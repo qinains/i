@@ -311,15 +311,22 @@ function updateTransport(){
 }
 function updateEndpoint(){
     const anthropic=$('protocol').value==='anthropic';
-    $('base-url').placeholder=anthropic?'https://api.anthropic.com':'https://api.deepseek.com';
-    setText('endpoint-help',anthropic?'Enter the API root URL, /v1, or full /v1/messages URL.':'Enter the API root URL or full /chat/completions URL. The endpoint is appended only once.');
+    const responses=$('protocol').value==='responses';
+    $('base-url').placeholder=anthropic?'https://api.anthropic.com':responses?'https://api.openai.com/v1':'https://api.deepseek.com';
+    setText('endpoint-help',anthropic?'Enter the API root URL, /v1, or full /v1/messages URL.':responses?'Enter the API root URL, /v1, or full /v1/responses URL.':'Enter the API root URL or full /chat/completions URL. The endpoint is appended only once.');
     const maximum=modelMaximum(currentConfiguration());
     const suggestions=modelSuggestions(currentConfiguration());
     $('model-options').replaceChildren(...suggestions.map(name=>{const option=node('option');option.value=name;return option;}));
     setText('model-help',suggestions.length?'Reference models from provider documentation, not your account permissions. Select a suggestion or enter a model ID manually.':'Enter the model ID supplied by your API provider. No verified model catalog or thinking capabilities are available for this endpoint.');
-    $('use-model-max').hidden=!maximum;$('reasoning-options').hidden=!maximum;
+    $('use-model-max').hidden=!maximum;$('reasoning-options').hidden=!maximum&&!responses;
+    setText('reasoning-label',responses?'Thinking effort (Responses)':'Thinking mode (DeepSeek)');
+    for(const option of $('reasoning-effort').options){
+        option.hidden=option.disabled=(option.value==='max'&&responses)||(['medium','xhigh'].includes(option.value)&&!responses);
+    }
+    if($('reasoning-effort').selectedOptions[0]?.disabled)$('reasoning-effort').value='default';
     if(maximum){$('max-tokens').max=maximum;$('use-max-tokens').checked=true;}else $('max-tokens').removeAttribute('max');
-    $('token-parameter-option').hidden=anthropic||!!maximum;$('anthropic-tokens-note').hidden=!anthropic;
+    $('token-parameter-option').hidden=anthropic||responses||!!maximum;
+    $('anthropic-tokens-note').hidden=!anthropic;$('responses-tokens-note').hidden=!responses;
     try{$('resolved-endpoint').textContent=uiText('Request URL: {url}',{url:normalizeEndpoint($('base-url').value.trim(),$('protocol').value)});}catch{$('resolved-endpoint').textContent=uiText('The request URL appears after a valid API URL is entered.');}
 }
 function validateConfig(config){normalizeEndpoint(config.base_url,config.protocol);validateCustomHeaders(config.custom_headers);if(!config.model.trim()||!Number.isSafeInteger(config.max_tokens)||config.max_tokens<1)throw new Error('Model and a positive output token limit are required.');const maximum=modelMaximum(config);if(maximum&&config.max_tokens>maximum)throw new Error('DeepSeek maximum output tokens: 393216.');if(config.transport==='relay'&&!config.relay_token)throw new Error('Relay access token is required.');}
@@ -412,9 +419,10 @@ function bind(){
     $('btn-clear-history').addEventListener('click',safe(async()=>{if(tasks.runningId||!confirm(uiText('Delete ALL saved conversations on this device? Workspace files and credentials are retained.')))return;const reports=await Promise.all([...new Set([...controller.records.keys(),...controller.agents.keys(),...controller.agentStarts.keys()])].map(id=>controller.close(id)));if(reports.some(report=>!report.closed||report.errors.length))throw new Error('Conversation cleanup failed; saved conversations were retained.');for(const id of controller.records.keys())await store.deleteSession(id);controller.records.clear();ui.openedSessionIds=[];activeId=null;await newSession(ui.activeWorkspaceId??'default');}));
     $('test-connection').addEventListener('click',safe(async()=>{
         if(tasks.runningId||testController)return;const config=currentConfiguration();validateConfig(config);testController=new AbortController();$('cancel-test').hidden=false;updateControls();setText('test-result','Testing…');
-        const body={model:config.model,messages:[{role:'user',content:'Hi'}],stream:false,[config.protocol==='anthropic'||config.use_max_tokens?'max_tokens':'max_completion_tokens']:5};
+        const responses=config.protocol==='responses';
+        const body=responses?{model:config.model,input:[{role:'user',content:'Hi'}],stream:false,store:false,max_output_tokens:16}:{model:config.model,messages:[{role:'user',content:'Hi'}],stream:false,[config.protocol==='anthropic'||config.use_max_tokens?'max_tokens':'max_completion_tokens']:5};
         if(config.protocol==='anthropic'){body.system=[];body.messages[0].content=[{type:'text',text:'Hi'}];}
-        try{const result=JSON.parse(await requestCompletion({endpoint:config.base_url,protocol:config.protocol,body,apiKey:config.api_key,transport:config.transport,relayToken:config.relay_token,customHeaders:config.custom_headers,controller:testController}));if(config.protocol==='anthropic'?result.type!=='message'||result.role!=='assistant'||!Array.isArray(result.content):!result.choices?.[0]?.message)throw new Error(uiText('Unexpected response; model connection not verified.'));setText('test-result','Connection verified.');}
+        try{const result=JSON.parse(await requestCompletion({endpoint:config.base_url,protocol:config.protocol,body,apiKey:config.api_key,transport:config.transport,relayToken:config.relay_token,customHeaders:config.custom_headers,controller:testController}));if(responses?result.object!=='response'||!['completed','incomplete'].includes(result.status)||!Array.isArray(result.output):config.protocol==='anthropic'?result.type!=='message'||result.role!=='assistant'||!Array.isArray(result.content):!result.choices?.[0]?.message)throw new Error(uiText('Unexpected response; model connection not verified.'));setText('test-result','Connection verified.');}
         catch(error){delete $('test-result').dataset.i18n;$('test-result').textContent=redact(error.message??error);}finally{testController=null;$('cancel-test').hidden=true;updateControls();}
     }));
     $('cancel-test').addEventListener('click',()=>testController?.abort());

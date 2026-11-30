@@ -19,6 +19,12 @@ test('Anthropic protocol survives saved configuration and profile roundtrips',()
     saveProfile(store,'native',native);assert.equal(loadProfile(store,'native').protocol,'anthropic');
     assert.throws(()=>saveConfiguration(store,{...native,protocol:'messages'}));
 });
+test('Responses options persist without accepting DeepSeek-only reasoning options',()=>{
+    const store=storage(),native={...settings,protocol:'responses',reasoning_effort:'xhigh'};
+    saveConfiguration(store,native);assert.equal(loadConfiguration(store).reasoning_effort,'xhigh');
+    assert.throws(()=>saveConfiguration(store,{...native,reasoning_effort:'max'}));
+    assert.throws(()=>saveConfiguration(store,{...native,protocol:'openai'}));
+});
 test('legacy configuration migrates to direct streaming without sending or changing key', () => {
     const store = storage();
     const {transport,stream,relay_token,...legacy} = settings;

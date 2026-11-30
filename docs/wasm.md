@@ -26,6 +26,9 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory web
 | --- | --- | --- |
 | OpenAI-compatible (Chat Completions) | `https://api.deepseek.com` 或 `https://api.deepseek.com/chat/completions` | `https://api.deepseek.com/chat/completions` |
 | Anthropic (Messages) | `https://api.anthropic.com`、`https://api.anthropic.com/v1` 或 `https://api.anthropic.com/v1/messages` | `https://api.anthropic.com/v1/messages` |
+| OpenAI (Responses) | `https://api.openai.com`、`https://api.openai.com/v1` 或 `https://api.openai.com/v1/responses` | `https://api.openai.com/v1/responses` |
+
+Responses 使用原生 JSON 或 SSE、`max_output_tokens` 和 `store: false`。完整验证通过后才发送工具调用给审批流程；兼容会话会在后续请求中重用不透明推理项，而不会显示其加密内容。
 
 也支持自定义服务的路径前缀，不根据域名或模型名称猜测协议。Anthropic 使用原生 Messages 请求、system/content blocks、tool_use/tool_result 和图片格式，支持 JSON 和流式响应；续聊保留 thinking/signature 原始块。切换协议或账号仍需新建会话或明确换绑，不自动发送旧历史。浏览器不支持 Responses 或原生进程 provider/plugin；原生已有协议不变。
 

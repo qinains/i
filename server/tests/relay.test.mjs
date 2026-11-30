@@ -28,6 +28,27 @@ test('Anthropic allowlisted targets get only native credentials and fixed versio
 test('startup requires strong token, exact origin and HTTPS endpoint allowlist', async () => {
     for (const patch of [{token:''},{origin:'*'},{origin:'ftp://localhost'},{endpoints:['http://api.example/v1/chat/completions']},{endpoints:[endpoint+'?x=1']}]) await assert.rejects(createRelayServer({token,origin,endpoints:[endpoint],...patch}));
 });
+test('Responses is an explicit relay endpoint and retains native Bearer routing',async()=>{
+    const target='https://api.example/v1/responses';
+    let observed;
+    const upstream=http.createServer(async(req,res)=>{
+        const chunks=[];for await(const chunk of req)chunks.push(chunk);
+        observed={headers:req.headers,body:JSON.parse(Buffer.concat(chunks))};
+        res.writeHead(200,{'content-type':'application/json'});res.end('{"object":"response"}');
+    });
+    await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));
+    const f=await fixture({endpoints:[target],lookup:async()=>[{address:'8.8.8.8',family:4}],connect:(url,opts,cb)=>{
+        assert.equal(url.href,target);
+        return http.request(`http://127.0.0.1:${upstream.address().port}`,{...opts,lookup:undefined},cb);
+    }});
+    try {
+        const body={model:'fixture',input:'Hi',store:false};
+        const result=await fetch(f.url,{method:'POST',headers:{...headers,'x-harness-upstream':target,'x-api-key':'NOT_SENT'},body:JSON.stringify(body)});
+        assert.equal(result.status,200);assert.deepEqual(await result.json(),{object:'response'});
+        assert.deepEqual(observed.body,body);assert.equal(observed.headers.authorization,'Bearer MODEL_KEY');
+        assert.equal(observed.headers['x-api-key'],undefined);
+    } finally {await f.close();upstream.closeAllConnections();await new Promise(resolve=>upstream.close(resolve));}
+});
 test('bounded requests, rate, concurrent requests, deadlines and disconnect abort', async () => {
     const f = await fixture({limits:{bytes:4,rate:1}});
     try {

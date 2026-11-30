@@ -41,9 +41,13 @@ impl Default for BrowserConfig {
 }
 impl BrowserConfig {
     pub fn validate(&self) -> Result<()> {
-        ensure!(matches!(self.protocol.as_str(), "openai" | "anthropic"), "unsupported browser protocol");
+        ensure!(matches!(self.protocol.as_str(), "openai" | "anthropic" | "responses"), "unsupported browser protocol");
         ensure!(
-            matches!(self.reasoning_effort.as_str(), "default" | "none" | "low" | "high" | "max"),
+            match self.protocol.as_str() {
+                "responses" =>
+                    matches!(self.reasoning_effort.as_str(), "default" | "none" | "low" | "medium" | "high" | "xhigh"),
+                _ => matches!(self.reasoning_effort.as_str(), "default" | "none" | "low" | "high" | "max"),
+            },
             "invalid reasoning_effort"
         );
         ensure!(matches!(self.transport.as_str(), "direct" | "relay"), "invalid transport");
@@ -84,7 +88,7 @@ impl BrowserConfig {
         Ok(())
     }
     pub fn endpoint(&self) -> Result<String> {
-        ensure!(matches!(self.protocol.as_str(), "openai" | "anthropic"), "unsupported browser protocol");
+        ensure!(matches!(self.protocol.as_str(), "openai" | "anthropic" | "responses"), "unsupported browser protocol");
         let mut url = url::Url::parse(&self.base_url)?;
         ensure!(
             matches!(url.scheme(), "http" | "https")
@@ -102,6 +106,8 @@ impl BrowserConfig {
         );
         if self.protocol == "anthropic" && !path.ends_with("/v1/messages") {
             url.set_path(&format!("{path}{}", if path.ends_with("/v1") { "/messages" } else { "/v1/messages" }));
+        } else if self.protocol == "responses" && !path.ends_with("/responses") {
+            url.set_path(&format!("{path}{}", if path.is_empty() { "/v1/responses" } else { "/responses" }));
         } else if self.protocol == "openai" && !path.ends_with("/chat/completions") {
             url.set_path(&format!("{path}/chat/completions"));
         } else {
@@ -121,6 +127,9 @@ impl BrowserConfig {
         if self.protocol == "anthropic" {
             return super::anthropic::body(self, history, &definitions);
         }
+        if self.protocol == "responses" {
+            return super::responses::body(self, history, &definitions);
+        }
         let history: Vec<_> = history.iter().cloned().map(strip_private_metadata).collect();
         let mut body = json!({"model":self.model,"messages":history,"tools":definitions,"stream":self.stream});
         body[if self.use_max_tokens || self.is_deepseek() { "max_tokens" } else { "max_completion_tokens" }] =
@@ -139,6 +148,9 @@ impl BrowserConfig {
     pub fn normalize_response_with_tools(&self, mut response: Value, extra: &[Value]) -> Result<Value> {
         if self.protocol == "anthropic" {
             return super::anthropic::normalize_response(response, extra);
+        }
+        if self.protocol == "responses" {
+            return super::responses::normalize_response(response, extra);
         }
         ensure!(self.protocol == "openai", "unsupported browser protocol");
         let choice = response["choices"]

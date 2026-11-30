@@ -30,7 +30,7 @@ fn openai_outbound_history_removes_provider_private_metadata_without_mutating_hi
 #[test]
 fn browser_configuration_rejects_unsupported_protocols_and_invalid_limits() {
     for changes in [
-        json!({"protocol":"responses"}),
+        json!({"protocol":"unsupported"}),
         json!({"reasoning_effort":"ultra"}),
         json!({"max_tokens":0}),
         json!({"base_url":"https://user:pass@example.test"}),
@@ -40,6 +40,45 @@ fn browser_configuration_rejects_unsupported_protocols_and_invalid_limits() {
         value.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
         let cfg: BrowserConfig = serde_json::from_value(value).unwrap();
         assert!(cfg.validate().is_err());
+    }
+}
+
+#[test]
+fn responses_replays_only_validated_native_output() {
+    let cfg: BrowserConfig = serde_json::from_value(json!({
+        "base_url":"https://api.example", "model":"fixture", "protocol":"responses",
+        "reasoning_effort":"high", "max_tokens":4096, "api_key":"SECRET"
+    }))
+    .unwrap();
+    assert_eq!(cfg.endpoint().unwrap(), "https://api.example/v1/responses");
+    let output = json!([
+        {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"},
+        {"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":"{}","status":"completed"}
+    ]);
+    let response = json!({"object":"response","status":"completed","output":output});
+    let normalized = cfg.normalize_response(response.clone()).unwrap();
+    let mut history = vec![
+        json!({"role":"user","content":"hello"}),
+        normalized["choices"][0]["message"].clone(),
+        json!({"role":"tool","tool_call_id":"call_1","content":"ok"}),
+    ];
+    let body = cfg.body(&history).unwrap();
+    assert_eq!(body["store"], false);
+    assert_eq!(body["max_output_tokens"], 4096);
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(body["input"][1], output[0]);
+    assert_eq!(body["input"][2], output[1]);
+    assert_eq!(body["input"][3]["call_id"], "call_1");
+    assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["strict"] == false));
+    assert!(!body.to_string().contains("SECRET"));
+    history[1]["_responses_output"][1]["arguments"] = json!("{\"path\":\"forged\"}");
+    assert!(cfg.body(&history).is_err());
+    for (path, value) in
+        [("/status", json!("incomplete")), ("/output/1/name", json!("shell")), ("/output/1/arguments", json!("[]"))]
+    {
+        let mut bad = response.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(cfg.normalize_response(bad).is_err());
     }
 }
 
