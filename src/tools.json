@@ -18,7 +18,7 @@
     "type": "function",
     "function": {
       "name": "read",
-      "description": "Batch UTF-8 line ranges after search/glob: 1-based, end inclusive, default 200, max 1000 lines/range. Do not reread unchanged content. Per-file errors; next={file_index,start_line}. Shared max_bytes defaults to 12000.",
+      "description": "Batch read UTF-8 line ranges (1-based, inclusive). Default 200, maximum 1000 lines per range. Returns bounded JSON with per-file errors and continuation; prefer search first.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -50,7 +50,7 @@
     "type": "function",
     "function": {
       "name": "edit",
-      "description": "Batch ordered replacements in one file. Each old must be unique, or disambiguated by line_number (1-based, current text, single line). Validate all before one approved write; failure leaves file unchanged. Prefer over full rewrites.",
+      "description": "Apply 1..64 sequential replacements atomically to one file. Each old must match exactly once; line_number disambiguates a single-line occurrence. All replacements validate before writing. Requires approval.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -66,7 +66,7 @@
     "type": "function",
     "function": {
       "name": "list",
-      "description": "List one directory with types/sizes; prefer glob for discovery. Default 100 entries/12000 bytes. Pass next as cursor.",
+      "description": "List one workspace directory with bounded JSON and numeric continuation. Use glob for recursive discovery.",
       "parameters": {"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500},"cursor":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1024,"maximum":64000}},"additionalProperties":false}
     }
   },
@@ -74,16 +74,16 @@
     "type":"function",
     "function":{
       "name":"glob",
-      "description":"Recursive file discovery (e.g. **/*.rs, src/**/*.{js,css}). Patterns match full workspace-relative paths. Skips .git/node_modules/target/.i unless include_ignored. Default 100 paths/12000 bytes; pass next as cursor. Max 10000 scanned entries: narrow path.",
-      "parameters":{"type":"object","properties":{"patterns":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":1024}},"path":{"type":"string"},"include_ignored":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500},"cursor":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1024,"maximum":64000}},"required":["patterns"],"additionalProperties":false}
+      "description":"Find workspace-relative file paths recursively using glob patterns. Skips .git, node_modules, target and .i by default; path narrows traversal. Returns bounded JSON and numeric continuation.",
+      "parameters":{"type":"object","properties":{"patterns":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"}},"path":{"type":"string"},"include_ignored":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500},"cursor":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1024,"maximum":64000}},"required":["patterns"],"additionalProperties":false}
     }
   },
   {
     "type":"function",
     "function":{
       "name":"search",
-      "description":"Recursive line search; literal/case-sensitive by default. mode=files returns only filenames. regex uses Rust syntax (alternatives combine terms); snippets bounded around matches. glob matches workspace-relative paths. Default 50 hits/12000 bytes; pass next as cursor on unchanged files. Skips binary/oversize (skipped count) and build dirs unless include_ignored. Max 10000 entries/64 MiB: narrow path.",
-      "parameters":{"type":"object","properties":{"pattern":{"type":"string","minLength":1,"maxLength":1024},"regex":{"type":"boolean"},"case_sensitive":{"type":"boolean"},"mode":{"type":"string","enum":["content","files"]},"glob":{"type":"string","maxLength":1024},"path":{"type":"string"},"include_ignored":{"type":"boolean"},"context_lines":{"type":"integer","minimum":0,"maximum":3},"limit":{"type":"integer","minimum":1,"maximum":200},"max_bytes":{"type":"integer","minimum":1024,"maximum":64000},"cursor":{"type":"object","properties":{"file_index":{"type":"integer","minimum":0},"line":{"type":"integer","minimum":0}},"required":["file_index","line"],"additionalProperties":false}},"required":["pattern"],"additionalProperties":false}
+      "description":"Search UTF-8 file lines, literal and case-sensitive by default. Optional line-based Rust regex (no lookaround/backreferences), glob filter, 0..3 context lines or filenames-only mode. Returns bounded JSON with opaque continuation and skipped file count. Narrow path/glob to reduce scanning.",
+      "parameters":{"type":"object","properties":{"pattern":{"type":"string","minLength":1,"maxLength":1024},"regex":{"type":"boolean"},"case_sensitive":{"type":"boolean"},"glob":{"type":"string"},"path":{"type":"string"},"include_ignored":{"type":"boolean"},"mode":{"type":"string","enum":["content","files"]},"context_lines":{"type":"integer","minimum":0,"maximum":3},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"object","properties":{"file_index":{"type":"integer","minimum":0},"line":{"type":"integer","minimum":0}},"additionalProperties":false},"max_bytes":{"type":"integer","minimum":1024,"maximum":64000}},"required":["pattern"],"additionalProperties":false}
     }
   },
   {

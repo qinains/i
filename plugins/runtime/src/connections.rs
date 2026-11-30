@@ -26,7 +26,10 @@ fn executable(id: &str) -> String {
 fn target() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("windows", "aarch64") => Ok("aarch64-pc-windows-msvc"),
         ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         _ => bail!("No verified connection package for this platform; build the helpers from source"),
     }
@@ -138,7 +141,7 @@ fn extract(bytes: &[u8], directory: &Path, expected_target: &str) -> Result<()> 
     let mut seen = std::collections::HashSet::new();
     for index in 0..zip.len() {
         let mut file = zip.by_index(index)?;
-        let name = file.name()?.into_owned();
+        let name = std::str::from_utf8(file.name_raw()).context("Invalid plugin member name")?.to_owned();
         ensure!(names.contains(&name.as_str()) && seen.insert(name.clone()), "Unexpected or duplicate plugin path");
         ensure!(
             file.size() <= LIMIT as u64
@@ -349,6 +352,7 @@ fn activate(
         json!(if id == "claude" { "https://api.anthropic.com/v1" } else { "https://api.openai.com/v1" });
     value["model"] = json!(model);
     value["provider_operations"] = json!(false);
+    value["provider_cleanup"] = json!(false);
     for key in ["api_key", "api_key_env"] {
         value.as_object_mut().unwrap().remove(key);
     }
@@ -368,10 +372,19 @@ pub(crate) fn check_connection(paths: &AppPaths, provider: &Value) -> Result<()>
     if let Some(id) = provider.get("managed_connection") {
         let id = id.as_str().context("Invalid managed connection")?;
         let exe = checked_exe(paths, id, true)?;
+        let args = provider["exec"].as_array().context("Invalid managed worker binding")?;
         ensure!(
-            provider["exec"][0].as_str().map(Path::new) == Some(exe.as_path()),
+            args.len() == 4
+                && args[0].as_str().map(Path::new) == Some(exe.as_path())
+                && args[1] == "--data-dir"
+                && args[3] == "worker",
             "Installed plugin changed; run /login again to reconnect"
         );
+        let directory = Path::new(args[2].as_str().context("Invalid managed credential directory")?);
+        let root = dunce::canonicalize(&paths.data_dir)?;
+        let canonical = dunce::canonicalize(directory).context("Cannot open saved managed credential directory")?;
+        ensure!(directory.is_absolute() && directory.is_dir(), "Invalid managed credential directory");
+        state::inside(&root, canonical.strip_prefix(&root).context("Credential directory escapes plugin data")?)?;
     }
     Ok(())
 }

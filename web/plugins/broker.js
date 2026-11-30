@@ -47,9 +47,9 @@ export function createPluginBroker({snapshot,descriptor,context,store}){
                     if(value.key!=='system')throw new Error('Unknown prompt.');
                     if(op==='kv.put')validatePrompt(value.value);
                     if(op!=='kv.get'){
-                        context.pauseBudget(true);let approved;
-                        try{approved=await context.approve(`CHANGE SYSTEM PROMPT\nApplies to the next task.\n${op==='kv.delete'?'Reset to built-in prompt':value.value}`,{force:true});}finally{context.pauseBudget(false);}
-                        if(!approved)throw new Error('Prompt change denied.');check();
+                        context.pauseBudget(true);let allowed;
+                        try{allowed=await context.approve(`CHANGE SYSTEM PROMPT\nApplies to the next task.\n${op==='kv.delete'?'Reset to built-in prompt':value.value}`,{force:true});}finally{context.pauseBudget(false);}
+                        if(!allowed)throw new Error('Prompt change denied.');check();
                     }
                 }
                 if(op==='kv.get')result={value:await store.kvGet(owner,value.key)};

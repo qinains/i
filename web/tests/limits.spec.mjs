@@ -23,7 +23,7 @@ test('browser tasks exceed 32 rounds, DeepSeek maximum and thinking controls sur
     await expect(page.locator('#max-tokens')).toHaveValue('393216');
     await expect(page.locator('#use-max-tokens')).toBeChecked();
     await page.locator('#reasoning-effort').selectOption('low');
-    expect(await page.locator('#reasoning-effort option').evaluateAll(options=>options.filter(option=>!option.hidden).map(option=>option.value))).toEqual(['default','none','low','high','max']);
+    expect(await page.locator('#reasoning-effort option:enabled').evaluateAll(options=>options.map(option=>option.value))).toEqual(['default','none','low','high','max']);
     await page.locator('[data-settings-tab=connection]').click();await page.locator('#remember-config').check();
     await page.locator('#save-config').click();await page.locator('#close-settings').click();
     await page.locator('#input').fill('Continue for 35 tool rounds');await page.locator('#btn-send').click();
@@ -48,7 +48,7 @@ test('other providers do not advertise a guessed maximum or DeepSeek thinking se
     await page.locator('#base-url').fill('https://api.other.example/v1');await page.locator('#model').fill('custom');
     await page.locator('[data-settings-tab=connection]').click();
     await expect(page.locator('#use-model-max')).toBeHidden();await expect(page.locator('#reasoning-options')).toBeHidden();
-    await expect(page.locator('#max-tokens')).toHaveValue('65536');
+    await expect(page.locator('#max-tokens')).toHaveValue('8192');
     await expect(page.locator('#model-options option')).toHaveCount(0);
     await expect(page.locator('#model')).toHaveValue('custom');
     await page.locator('#max-tokens').fill('12345');

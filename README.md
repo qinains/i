@@ -2,25 +2,15 @@
 
 ![lninl — the central i](assets/lninl.svg)
 
-**Describe a task. Build something useful.**
+**Small core. Your tools. Your model.**
 
-A coding assistant for your browser and terminal. Bring your own model API, ask it to create or edit files, preview a website, and download your work as a ZIP. Keep workspaces and conversations on your device, and review changes before approving them.
+A plugin-first Rust coding agent with a shared Native/browser WASM core. Native tools and plugin tools share one execution pipeline; plugins run as persistent, bounded JSON-line workers. The expanded cross-platform implementation is no longer subject to the historical 1,024-line target. The central **i** in **lninl** is generated in Rust, not embedded in model prompts.
 
 [简体中文](README.zh-CN.md) · [Website & docs](https://i.lninl.com/docs/) · [Write a plugin](docs/plugin-development.md) · [Contributing / PR](CONTRIBUTING.md) · [MIT](LICENSE)
 
-## Start here
+## What is implemented
 
-1. **No installation:** [open the browser workspace](https://i.lninl.com/app/).
-2. **Connect a model:** enter your API URL, model ID and key. [First-time connection guide](docs/connect-model.md) explains where to get them. Model API usage is billed separately.
-3. **Describe your task:** upload files or start from an empty workspace. Approve changes, preview the result, and export a ZIP.
-
-Prefer your terminal? [Download a native client](https://github.com/qinains/i/releases/latest), extract it and run `bin/i` (`bin/i.exe` on Windows). First launch guides you through configuration. No Rust or Node installation is needed to run a release binary.
-
-In direct browser mode, requests go to your chosen model service. Local file storage does not mean local AI inference. See [security boundaries](SECURITY.md) before saving credentials or enabling plugins.
-
-## Capabilities and developer details
-
-- [Browser WASM PWA](docs/wasm.md): isolated workspaces, independent conversation tabs, reload recovery of history/drafts, streaming Chat Completions / Responses / Anthropic Messages, persistent OPFS files, approvals, ZIP downloads and offline startup. Direct mode is default; an [own same-origin relay](server/README.md) is optional for APIs without CORS. Shell/process plugins are disabled. Build with `./scripts/build_web.sh`, then publish static assets over HTTPS (localhost for development).
+- [Browser WASM PWA](docs/wasm.md): isolated workspaces, independent conversation tabs, reload recovery of history/drafts, streaming Chat Completions, persistent OPFS files, approvals, ZIP downloads and offline startup. Direct mode is default; an [own same-origin relay](server/README.md) is optional for APIs without CORS. Shell/process plugins are disabled. Install locked build dependencies with `npm ci --prefix web`, then build with `./scripts/build_web.sh` and publish static assets over HTTPS (localhost for development).
   Scratch workspaces and a separate `/tmp` mount live only in page memory. Isolated HTML previews disable scripts by default; trusted JavaScript can be explicitly enabled. Install Rust/WASM tool plugins as `.hplugin.zip` packages. This is not a backend server; see the [browser guide](docs/wasm.md) for preview capabilities and limits.
 
 - Replaceable provider workers for OpenAI Chat/Responses, DeepSeek and Anthropic Messages; no vendor wire-format branches in the core. See [provider contracts and limits](docs/providers.md).
@@ -32,13 +22,11 @@ In direct browser mode, requests go to your chosen model service. Local file sto
 - Append-only reference snapshots/deltas, stable public tool schemas, and accounting from **actual provider usage**, not guessed cache hits.
 - Desktop configuration under `~/.i/config`, with platform-supplied paths for persistent data, disposable cache, and temporary runtime files.
 
-There is no core provider/model capacity table. Official runtime plugins, the console, development fixtures and repository tools are Rust. Frontend tests and PWA assets use Node.js; no Python installation is required.
-
-Independent tools under `tools/` have their own lockfiles. From the repository root, add `--target-dir target` to Cargo commands or set `CARGO_TARGET_DIR` to the absolute repository `target/` path to share compatible build artifacts instead of creating a target directory per tool. Cargo may serialize concurrent builds and still rebuild incompatible feature/profile combinations.
+There is no core provider/model capacity table. Official runtime plugins and the console are Rust; Python is only used by development fixtures and optional examples.
 
 ## Install
 
-### From source (for developers)
+### From source (recommended)
 
 Requires Rust 1.91+. Build the audited repository rather than assuming a
 same-named crates.io package or Homebrew tap is this project:
@@ -302,15 +290,23 @@ Standard and min-size packages are generated under `dist/`. Size depends on the 
 
 ```sh
 # AArch64 size optimization; omit --outline on other architectures.
-cargo run --features packaging --bin i-package -- --profile min-size --outline
-cargo run --locked --manifest-path tools/native-tool/Cargo.toml -- check-package 'dist/*.tar.gz' 'dist/*.tar.xz'
+python3 scripts/package.py --profile min-size --outline
+python3 scripts/check_package.py 'dist/*.tar.gz' 'dist/*.tar.xz'
 ```
 
-Packaging and verification use Rust tools; distributed executables need no development toolchain. For a short source-tree startup command after setting `DEEPSEEK_API_KEY`, use `./scripts/start.sh [workspace]`; it builds the Rust binaries and avoids clipboard line-break errors in long commands.
+Packaging/checking scripts are development utilities; distributed Rust executables do not require Python. For a short source-tree startup command after setting `DEEPSEEK_API_KEY`, use `./scripts/start.sh [workspace]`; it builds the Rust binaries and avoids clipboard line-break errors in long commands.
+
+## Current verification scope
+
+GitHub CI passes the native Linux, macOS and Windows matrices on both ARM64 and x86_64: bundled/packaging runs pass 386 tests per Unix target and 372 per Windows target (default: 373/360), each with one existing ignored test. All six optimized package builds and their offline integration checks pass; a separate download audit verifies all 14 archives. Node unit tests pass 151, Cordis build tests 5, and Python script tests 17. See the [tested commits, CI runs and verification limits](docs/verification.md).
+
+CI rebuilds browser WASM from source. Chromium and WebKit each passed all 144 tests in the latest acceptance run. A reproduced startup race in the corrupt-session test fixture was fixed; the two earlier intermittent WebKit failures did not recur, but their causes remain unconfirmed. Native Unix CI passes PTY/setup restoration and TLS rejection, superseding the earlier local QEMU coverage gap. Local Windows ARM64 TTY checks cover Chinese editing/navigation, multiline paste, history drafts, approvals, Ctrl-C and mode restoration, not full editor parity. An earlier local HTTP-fixture assertion remains unexplained despite passing reruns.
+
+Bounded synthetic DeepSeek `deepseek-flash` live checks pass native read/write, approvals and session resume without replay, plus browser SSE display/reload/cancellation through actual WASM. CI makes no additional paid model calls. Other provider accounts, Developer ID signing and Apple notarization remain unverified; no Release was published and these results are not formal signed-distribution acceptance.
 
 ## Size and verification (historical native snapshot)
 
-The table and validation counts below describe the earlier native snapshot, not the current cross-platform source. Current `src/` is 3,165 physical Rust lines excluding `src/tests.rs` and including packaging/completions and inline tests; runtime, vendor, JS and assets are additional. The old 1,024-line guard is explicitly ignored. See [current verification and known failures](docs/wasm.md).
+The table and validation counts below describe the earlier native snapshot, not the current cross-platform source. Current `src/` is 7,021 physical Rust lines excluding `src/tests.rs` and including packaging/completions and inline tests; runtime, vendor, JS and assets are additional. The old 1,024-line guard is explicitly ignored. See [current verification and known failures](docs/verification.md).
 
 | Scope | Physical Rust lines |
 |---|---:|
@@ -320,7 +316,7 @@ The table and validation counts below describe the earlier native snapshot, not 
 
 The six provider source files contribute 1,076 of the runtime lines. Core plus those files is already 2,100 lines, before Responses/runtime support. A selected provider is required for model calls; the complete client is not claimed to fit in 1,024 lines.
 
-Globset is an unmodified crates.io dependency, pinned in Cargo.lock; the earlier local feature-only patch has been removed. Its notices are included in THIRD_PARTY_LICENSES.txt. HTTP/retry/worker transport stays in the core; provider encoding lives in replaceable providers as documented above.
+The separately vendored globset dependency adds 3405 upstream Rust lines including tests/benches, previously fetched from the registry; its Rust sources are unchanged, only dependency features differ. See [provenance and integrity checks](vendor/globset/VENDORED.md). HTTP/retry/worker transport stays in the core; vendor encoding moved to replaceable providers as documented above.
 
 Counts include blank lines/comments under committed rustfmt settings. Dedicated test modules are excluded; test entry declarations remain counted. The core test recursively checks all production Rust under `src/`, plus `build.rs` if present. Required core logic must not be hidden in plugins. `src/tools.json` is a required static schema asset, parsed once; it is disclosed separately rather than counted as Rust.
 
@@ -329,10 +325,9 @@ cargo fmt --all -- --check
 cargo build --workspace --locked --features bundled
 cargo test --workspace --locked --features bundled
 cargo clippy --workspace --locked --all-targets --features bundled -- -D warnings
-cargo run --locked --manifest-path tools/native-tool/Cargo.toml -- check-tls target/debug/i --web
-cargo run --locked --manifest-path tools/native-tool/Cargo.toml -- check-console target/debug/i
-cargo test --locked --manifest-path examples/rust-plugin/Cargo.toml
-cargo test --locked --manifest-path tools/repo-tool/Cargo.toml
+python3 scripts/check_tls.py --web
+python3 scripts/check_console.py
+python3 -m unittest discover -s examples -p 'test_plugins.py'
 ```
 
 Current local validation: **188 bundled workspace Rust tests (182 without bundled)**, **295 upstream globset tests plus 5 doc tests**, **1 Rust replacement-example test** and **3 protocol-example tests**, plus pseudo-terminal editor and offline native-TLS rejection checks, on macOS with mocked APIs. Before the transport replacement, an earlier live DeepSeek `deepseek-flash` smoke request returned `OK` with exit 0 in 1.98 seconds end-to-end: 113 input tokens, 0 cache-read tokens, no tools, and a 32-token output cap. A separate thinking + PNG request (`reasoning_effort: low`, 1,024-token cap) correctly identified a red square on the left and a blue circle on the right in 2.13 seconds: 349 input tokens, 44 completion tokens including 33 reasoning tokens, 0 cache-read tokens and no tool calls. Reasoning content was present but not displayed. These individual requests verify connectivity/basic vision, not a warmed-workload cache target or worker speedup. CI is configured for Ubuntu/macOS/Windows, but Windows execution, a mobile implementation, and throughput benchmarks are not claimed. API success/error bodies are bounded to 48 MiB. Filesystem races, hard links, detached children, concurrent session writers, and approved code with user privileges remain outside any sandbox guarantee.

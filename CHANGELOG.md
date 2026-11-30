@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Use the Cordis runtime for typed services, component lifecycles, and shutdown
+  across native and browser clients.
+- Retain the native login helpers, browser pairing, verified plugin catalog,
+  and published native download links on the Cordis line.
+
 ## 0.1.4 - 2026-11-18
 
 - Recover from transient browser save failures and export unsent drafts, queued

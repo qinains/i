@@ -12,11 +12,11 @@ pub trait AgentHost {
     async fn before_turn(&mut self, history: &mut Vec<Value>) -> Result<()>;
     async fn complete(&mut self, history: &[Value]) -> Result<Value>;
     async fn before_tools(&mut self, history: &[Value], pending: usize) -> Result<usize>;
-    async fn before_dispatch(&mut self, _call: &Value) -> Result<()> {
+    async fn before_dispatch(&mut self, _history: &[Value], _call: &Value) -> Result<()> {
         Ok(())
     }
     async fn dispatch(&mut self, call: &Value, image_slots: usize) -> Result<Value>;
-    async fn after_dispatch(&mut self, _call: &Value, _result: &Value) -> Result<()> {
+    async fn after_dispatch(&mut self, _history: &[Value], _call: &Value, _result: &Value) -> Result<()> {
         Ok(())
     }
     async fn checkpoint(&mut self, history: &mut Vec<Value>) -> Result<()>;
@@ -27,20 +27,7 @@ pub trait AgentHost {
 
 pub async fn run<H: AgentHost>(host: &mut H, messages: &mut Vec<Value>, max_steps: usize) -> Result<()> {
     ensure!(max_steps > 0, "max_steps must be positive");
-    run_with_limit(host, messages, Some(max_steps)).await
-}
-
-pub async fn run_unlimited<H: AgentHost>(host: &mut H, messages: &mut Vec<Value>) -> Result<()> {
-    run_with_limit(host, messages, None).await
-}
-
-async fn run_with_limit<H: AgentHost>(host: &mut H, messages: &mut Vec<Value>, max_steps: Option<usize>) -> Result<()> {
-    let mut step = 0usize;
-    loop {
-        step = step.saturating_add(1);
-        if max_steps.is_some_and(|limit| step > limit) {
-            bail!("step limit exceeded");
-        }
+    for step in 1..=max_steps {
         ensure!(!host.cancelled(), "cancelled");
         host.emit(json!({"type":"step","step":step,"max_steps":max_steps}))?;
         host.before_turn(messages).await?;
@@ -68,13 +55,14 @@ async fn run_with_limit<H: AgentHost>(host: &mut H, messages: &mut Vec<Value>, m
         for call in calls {
             let name = field(&call["function"], "name")?;
             host.emit(json!({"type":"tool","name":name,"arguments":call["function"]["arguments"]}))?;
+            host.before_dispatch(messages, &call).await?;
             // Hosts encode ordinary tool failures; hook/transport policy failures remain fatal.
             let result = if host.cancelled() {
                 json!({"output":"ERROR: cancelled"})
             } else {
-                host.before_dispatch(&call).await?;
                 host.dispatch(&call, 8 - images.len() / 2).await?
             };
+            host.after_dispatch(messages, &call, &result).await?;
             for image in result.get("images").unwrap_or(&json!([])).as_array().context("invalid tool images")? {
                 ensure!(images.len() / 2 < 8 && image["type"] == "image_url", "invalid/excessive tool images");
                 let url = field(&image["image_url"], "url")?;
@@ -88,7 +76,6 @@ async fn run_with_limit<H: AgentHost>(host: &mut H, messages: &mut Vec<Value>, m
                 images.push(image.clone());
             }
             let output = field(&result, "output")?;
-            host.after_dispatch(&call, &result).await?;
             host.emit(json!({"type":"tool_result","name":name,"text":clip(output,600)}))?;
             messages.push(json!({"role":"tool","tool_call_id":call["id"],"content":clip(output,limit)}));
         }
@@ -98,4 +85,5 @@ async fn run_with_limit<H: AgentHost>(host: &mut H, messages: &mut Vec<Value>, m
         host.checkpoint(messages).await?;
         ensure!(!host.cancelled(), "cancelled");
     }
+    bail!("step limit exceeded")
 }

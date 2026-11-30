@@ -4,21 +4,8 @@ import {uiText} from '../i18n.js';
 export const PROMPT_PLUGIN='builtin.prompts';
 export const promptOwner=workspaceId=>({workspaceId,pluginId:PROMPT_PLUGIN});
 export function validatePrompt(value){if(typeof value!=='string'||!value.trim()||new TextEncoder().encode(value).length>131072)throw new Error('Prompt must contain 1-131072 UTF-8 bytes.');return value;}
-export async function ensureDefaultPrompts(manager,store,workspaceId){
-    if(!workspaceId||workspaceId.startsWith('temp-'))return;
-    const owner=promptOwner(workspaceId);if(await store.defaultInitialized(owner))return;
-    const installed=(await manager.list()).find(p=>p.id===PROMPT_PLUGIN);
-    const response=await fetch(new URL('../plugin-pkg/builtin.prompts-1.0.0.hplugin.zip',import.meta.url),{credentials:'omit'});
-    if(!response.ok)throw new Error('Default prompt plugin could not be loaded.');
-    const preview=await manager.preview(new Uint8Array(await response.arrayBuffer()));
-    if(preview.manifest.id!==PROMPT_PLUGIN||preview.manifest.permissions.workspace!=='none')throw new Error('Invalid default prompt plugin.');
-    if(installed&&(installed.status!=='installed'||installed.digest!==preview.digest))throw new Error('Default prompt plugin identity differs from the bundled package.');
-    if(!installed)await manager.install(preview);
-    await manager.enable(workspaceId,PROMPT_PLUGIN,{workspace:'none',storage:true});
-    await store.markDefaultInitialized(owner);
-}
 export async function applyPrompts(agent,snapshot,store){
-    const enabled=snapshot.tools.some(tool=>tool.pluginId===PROMPT_PLUGIN);
+    const enabled=snapshot.tools.some(tool=>tool.pluginId===PROMPT_PLUGIN&&tool.permissions.storage);
     const saved=enabled?await store.kvGet(promptOwner(snapshot.workspaceId),'system'):null;
     agent.set_system_prompt(saved===null?'':validatePrompt(saved));
 }

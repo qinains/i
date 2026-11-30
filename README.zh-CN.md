@@ -4,19 +4,9 @@
 
 ![lninl：突出中间的 i](assets/lninl.svg)
 
-**描述任务，把想法变成可用的成果。**
+**Small core. Your tools. Your model.**
 
-在浏览器或终端中使用的 AI 编程助手。连接自己的模型，让 AI 帮你创建和修改文件、预览网页，把成果打包成 ZIP 带走。工作区和会话保存在自己的设备上，修改前可由你审核批准。
-
-## 先用起来
-
-1. **免安装**：[打开浏览器工作台](https://i.lninl.com/app/)。
-2. **连接模型**：填写 API URL、模型 ID 和密钥。不知道去哪里获取？看[三步连接教程](docs/connect-model.md)。API 费用由服务商单独收取。
-3. **描述任务**：上传文件或从空工作区开始，审核修改，预览结果，下载 ZIP。
-
-喜欢终端？[下载客户端](https://github.com/qinains/i/releases/latest)，解压后运行 `bin/i`（Windows 为 `bin/i.exe`），首次自动引导配置。运行发布包不需要安装 Rust 或 Node。
-
-浏览器直连会把模型请求发送给你选择的 API；文件保存在本地不等于 AI 在本地推理。保存密钥或启用插件前请了解[安全边界](SECURITY.md)。
+插件优先的 Rust 编程 Agent，原生终端与浏览器 WASM 共用核心。内置工具和插件工具走同一执行流程；插件使用有边界、有超时的常驻 worker。扩展后的跨平台实现不再以历史的1024行作为目标。品牌 **lninl** 中间的 **i** 由代码绘制，只用于界面，不进入模型提示词。
 
 文件工具优先减少模型轮次与上下文：内置 `glob/search` 定位，`read.files` 批量读取区间，`edit.edits` 单文件批量修改，默认紧凑输出并提供续查位置。不保留旧参数接口，详见[文件工具](docs/file-tools.md)。
 
@@ -26,7 +16,7 @@ Web/console 支持待发送图片与长文本折叠标记，图片可补充说�
 
 ## 当前能力
 
-- [浏览器 WASM PWA](docs/wasm.md)：隔离工作区、独立会话 Tab、刷新恢复上下文/草稿、Chat Completions / Responses / Anthropic 流式请求、OPFS 文件、审批、ZIP 下载和离线启动；默认直连，缺少 CORS 时可选[自有同源转发](server/README.md)。浏览器禁用 shell/进程插件。执行 `./scripts/build_web.sh` 后通过 HTTPS 发布静态产物，localhost 用于开发。
+- [浏览器 WASM PWA](docs/wasm.md)：隔离工作区、独立会话 Tab、刷新恢复上下文/草稿、流式模型请求、OPFS 文件、审批、ZIP 下载和离线启动；默认直连，缺少 CORS 时可选[自有同源转发](server/README.md)。浏览器禁用 shell/进程插件。先执行 `npm ci --prefix web` 安装锁定的构建依赖，再执行 `./scripts/build_web.sh`，通过 HTTPS 发布静态产物，localhost 用于开发。
   支持刷新即丢弃的 Scratch 工作区、独立 `/tmp` 和隔离 HTML 快照预览；脚本默认关闭，可信代码可确认开启，非完整后端服务器。
 
 - 可替换的 OpenAI Chat/Responses、DeepSeek、Anthropic provider worker；核心不再包含服务商 wire-format 分支。详见[provider 契约与边界](docs/providers.md)。
@@ -37,9 +27,7 @@ Web/console 支持待发送图片与长文本折叠标记，图片可补充说�
 - 参考资料以快照/增量追加，保持已有前缀；缓存命中以**服务端真实 usage**为准。
 - 桌面配置集中在 `~/.i/config/`；持久数据、可删除缓存、临时运行文件分开。
 
-核心没有服务商/模型容量表。正式运行时、插件、控制台、开发测试 fixture 和仓库工具全部是 Rust；前端测试与 PWA 资源使用 Node.js，无需安装 Python。
-
-`tools/` 下的独立工具各有锁文件。从仓库根目录执行时，可给 Cargo 加 `--target-dir target`，或把 `CARGO_TARGET_DIR` 设为仓库 `target/` 的绝对路径，共享兼容的构建产物，避免每个工具单独生成 target。并发构建可能等待 Cargo 锁，不同 feature/profile 组合仍可能重新编译。
+核心没有服务商/模型容量表。正式运行时、插件和控制台全部是 Rust；Python 仅用于开发测试与可选示例。
 
 ## 安装与启动
 
@@ -270,19 +258,27 @@ API 配置可增加 `"proxy":"socks5h://127.0.0.1:3067"`，通过 Xray SOCKS5 �
 
 **下述为共享核心/WASM 重构前的历史测量，不代表当前版本体积。** 当前构建方式、能力边界及继承的网络测试失败见 [WASM 文档](docs/wasm.md)。
 
-原生 release 与 min-size 包生成到 `dist/`。体积随目标平台、编译器、功能和压缩格式变化，请测量实际发布产物，不沿用旧快照数字。`bundled` 包含可选控制台与 worker；参见 [打包说明](docs/packaging.md)。
+普通 release 与 min-size 的 macOS arm64 包生成到 `dist/`。**此前1.91 MiB程序／0.72 MiB包存在 HTTPS feature 回归，必须更换，不能作为完整可用版本的体积结果。** 保留 ureq 3.4.2 真正的 native TLS 连接器，并加入 Markdown、可替换审批/provider 和显式 Files 支持后，开启 outlining 的完整程序为 **2.20 MiB**，**XZ 发布包为0.88 MiB**，gzip 为1.16 MiB；普通 min-size 为2.23 MiB。**只有 XZ 下载包低于1 MiB，解压后的完整程序仍未达到1 MiB以内。** 全部工具、Unicode 搜索、中文编辑与可替换 worker 均保留，核心现为1024行，provider、部署功能与可选的进程内系统凭据桥接代码另计。模型和网页 HTTPS 已通过要求真实 ClientHello、证书错误且无 panic 的新测试；旧测试把连接断开误判为证书拒绝。请重新解压最新包并重启，不要继续运行旧解压目录里的程序。详见 [修正后的体积报告](docs/size-report.md)。
 
 ```sh
 # AArch64 额外体积优化；其他架构去掉 --outline。
-cargo run --features packaging --bin i-package -- --profile min-size --outline
-cargo run --locked --manifest-path tools/native-tool/Cargo.toml -- check-package 'dist/*.tar.gz' 'dist/*.tar.xz'
+python3 scripts/package.py --profile min-size --outline
+python3 scripts/check_package.py 'dist/*.tar.gz' 'dist/*.tar.xz'
 ```
 
-打包和检查使用 Rust 工具，发布的程序无需开发工具链。在源码目录设置好 `DEEPSEEK_API_KEY` 后，可用短命令 `./scripts/start.sh [工作区]` 构建并启动，避免长命令粘贴时被换行拆开。
+打包/检查脚本属于开发工具，发布的 Rust 程序无需 Python。在源码目录设置好 `DEEPSEEK_API_KEY` 后，可用短命令 `./scripts/start.sh [工作区]` 构建并启动，避免长命令粘贴时被换行拆开。
+
+## 当前验证范围
+
+GitHub CI 已通过 Linux、macOS、Windows 各自 ARM64/x86_64 的六平台原生矩阵：bundled/packaging 每个 Unix 目标 386 项、Windows 目标 372 项通过（默认配置分别为 373/360 项），各保留 1 项既有 ignored。六个平台的优化安装包构建及离线集成检查通过，另独立下载审计了全部 14 个归档。Node 单元测试 151 项、Cordis 构建测试 5 项、Python 脚本测试 17 项通过。具体提交、CI 链接和边界见[验证记录](docs/verification.md)。
+
+CI 从源码重建浏览器 WASM，最新验收中 Chromium 和 WebKit 均通过 144 项测试。已复现并修复损坏会话测试准备阶段的启动竞态；较早的两个 WebKit 偶发失败未再出现，但原因仍未确认。原生 Unix CI 的 PTY、setup 恢复和 TLS 拒绝检查已通过，补上先前本地 QEMU 的覆盖缺口。真实 Windows ARM64 终端验证覆盖中文编辑导航、多行粘贴、历史草稿、审批、Ctrl-C 和模式恢复，不代表完整编辑器一致性。较早一次本地 HTTP fixture 断言失败虽未在重跑中复现，原因仍未确认。
+
+DeepSeek `deepseek-flash` 已通过限额合成任务实测：原生读写、审批、会话恢复且不重放，以及实际 WASM 浏览器 SSE 显示、刷新和取消。本轮 CI 未新增付费模型请求。其他 provider 账户、Developer ID 签名和 Apple 公证仍未验证；没有发布 Release，这些结果不等同于正式签名发行验收。
 
 ## 行数与验证（历史原生快照）
 
-下表及后续测试数量属于旧原生快照，不代表当前跨平台实现。当前 `src/` 为3165物理行（排除 `src/tests.rs`，包含 packaging/completions 和文件内测试），另计运行时、vendor、JS及资源；旧1024行检查已显式 ignored。当前验证及已知失败见 [WASM 文档](docs/wasm.md)。
+下表及后续测试数量属于旧原生快照，不代表当前跨平台实现。当前 `src/` 为7021物理行（排除 `src/tests.rs`，包含 packaging/completions 和文件内测试），另计运行时、vendor、JS及资源；旧1024行检查已显式 ignored。当前验证及已知失败见[验证记录](docs/verification.md)。
 
 | 范围 | Rust物理行数 |
 |---|---:|
@@ -292,7 +288,7 @@ cargo run --locked --manifest-path tools/native-tool/Cargo.toml -- check-package
 
 六个 provider 文件占运行时1076行，核心加它们已为2100行，尚未包含 Responses 和运行时支持。调用模型必需选用一个 provider，不宣称完整客户端全部必需代码不超过1024行。
 
-globset 已改回未经修改的 crates.io 官方依赖，由 Cargo.lock 锁定，不再维护本地 feature 补丁与源码副本。其许可保留在 THIRD_PARTY_LICENSES.txt。HTTP/重试/worker 传输仍留在核心；服务商编码按新架构移入可替换 provider，单独披露。
+另随源码保存 globset 的3405行上游 Rust（含测试/bench，原先由 registry 获取）；上游 Rust 源码未改，只调整依赖 feature，并有哈希及特性合并检查。详见 [来源与校验](vendor/globset/VENDORED.md)。HTTP/重试/worker 传输仍留在核心；服务商编码按新架构移入可替换 provider，单独披露。
 
 包含 rustfmt 后的注释/空行，排除独立测试模块，测试入口声明仍计入。核心测试递归检查 `src/` 生产 Rust 和存在的 `build.rs`，不能把必需核心逻辑藏进插件。`src/tools.json` 是必需静态 schema 资产，单独披露，不算 Rust 行数。
 
@@ -301,10 +297,9 @@ cargo fmt --all -- --check
 cargo build --workspace --locked --features bundled
 cargo test --workspace --locked --features bundled
 cargo clippy --workspace --locked --all-targets --features bundled -- -D warnings
-cargo run --locked --manifest-path tools/native-tool/Cargo.toml -- check-tls target/debug/i --web
-cargo run --locked --manifest-path tools/native-tool/Cargo.toml -- check-console target/debug/i
-cargo test --locked --manifest-path examples/rust-plugin/Cargo.toml
-cargo test --locked --manifest-path tools/repo-tool/Cargo.toml
+python3 scripts/check_tls.py --web
+python3 scripts/check_console.py
+python3 -m unittest discover -s examples -p 'test_plugins.py'
 ```
 
 当前本地通过 **188个 bundled 工作区 Rust 测试（非 bundled 为182个）、295个 globset 上游测试及5个文档测试、1个 Rust 替换示例测试、3个协议示例测试**，另通过伪终端编辑与本地自签证书拒绝测试，环境为 macOS、mock API。替换网络实现之前的一次真实 DeepSeek `deepseek-flash` 冒烟请求返回 `OK`，退出码0，端到端1.98秒：输入113 tokens、缓存读取0 tokens、无工具、输出上限32 tokens。另一次 thinking + PNG 测试（low effort、上限1024 tokens）在2.13秒内正确识别左侧红色正方形和右侧蓝色圆形：输入349、输出44（含推理33）、缓存读取0 tokens，无工具调用；思考字段非空但未展示。这些单次请求仅验证连通性/基础看图，不验证热工作负载缓存目标或 worker 加速。CI 配置了 Ubuntu/macOS/Windows，但不宣称 Windows 已运行通过、移动端已实现或已有吞吐基准。HTTP 成功/错误体上限48 MiB；文件竞态、硬链接、脱离进程组的子进程、并发会话写入及用户权限代码不属于沙箱保证。

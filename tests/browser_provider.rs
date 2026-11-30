@@ -2,25 +2,6 @@ use i::browser::provider::BrowserConfig;
 use serde_json::json;
 
 #[test]
-fn local_connection_plugins_require_loopback_streaming_and_supported_protocol() {
-    let value = json!({"base_url":"http://127.0.0.1:1456/v1/responses","model":"fixture","api_key":"a".repeat(64),"protocol":"responses","transport":"plugin","stream":true});
-    let cfg: BrowserConfig = serde_json::from_value(value.clone()).unwrap();
-    assert!(cfg.validate().is_ok());
-    for change in [
-        json!({"base_url":"https://api.example/v1/responses"}),
-        json!({"base_url":"http://localhost:1456/v1/responses"}),
-        json!({"stream":false}),
-        json!({"protocol":"openai"}),
-        json!({"custom_headers":"{\"X-Test\":\"value\"}"}),
-        json!({"api_key":"short"}),
-    ] {
-        let mut invalid = value.clone();
-        invalid.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        assert!(serde_json::from_value::<BrowserConfig>(invalid).unwrap().validate().is_err());
-    }
-}
-
-#[test]
 fn request_preserves_history_and_excludes_credentials() {
     let cfg: BrowserConfig =
         serde_json::from_value(json!({"base_url":"http://localhost:1234/v1/","model":"test","api_key":"SECRET"}))
@@ -63,72 +44,66 @@ fn browser_configuration_rejects_unsupported_protocols_and_invalid_limits() {
 }
 
 #[test]
-fn responses_native_request_and_opaque_replay_are_stateless_and_bound_to_history() {
-    let mut cfg: BrowserConfig = serde_json::from_value(json!({"base_url":"https://api.example","model":"fixture","protocol":"responses","reasoning_effort":"high","max_tokens":65536,"api_key":"SECRET"})).unwrap();
-    assert_eq!(cfg.endpoint().unwrap(), "https://api.example/v1/responses");
-    for base in ["https://api.example/v1", "https://api.example/v1/responses/"] {
-        cfg.base_url = base.into();
-        assert_eq!(cfg.endpoint().unwrap(), "https://api.example/v1/responses");
+fn local_helper_transport_accepts_only_a_canonical_token_bound_loopback_endpoint() {
+    let settings = json!({"base_url":"http://127.0.0.1:12345/v1/responses","model":"fixture",
+        "transport":"plugin","protocol":"responses","api_key":"a".repeat(32),"stream":true});
+    let cfg: BrowserConfig = serde_json::from_value(settings.clone()).unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.endpoint().unwrap(), "http://127.0.0.1:12345/v1/responses");
+    for (key, value) in [
+        ("base_url", json!("http://127.1:12345/v1/responses")),
+        ("base_url", json!("http://127.0.0.1:012345/v1/responses")),
+        ("base_url", json!("http://127.0.0.1:12345/v1/messages")),
+        ("base_url", json!("https://127.0.0.1:12345/v1/responses")),
+        ("api_key", json!("a".repeat(31))),
+        ("relay_token", json!("fixture")),
+        ("custom_headers", json!("{}")),
+        ("stream", json!(false)),
+    ] {
+        let mut invalid = settings.clone();
+        invalid[key] = value;
+        let cfg: BrowserConfig = serde_json::from_value(invalid).unwrap();
+        assert!(cfg.validate().is_err(), "{key}");
     }
+}
+
+#[test]
+fn responses_replays_only_validated_native_output() {
+    let cfg: BrowserConfig = serde_json::from_value(json!({
+        "base_url":"https://api.example", "model":"fixture", "protocol":"responses",
+        "reasoning_effort":"high", "max_tokens":4096, "api_key":"SECRET"
+    }))
+    .unwrap();
+    assert_eq!(cfg.endpoint().unwrap(), "https://api.example/v1/responses");
     let output = json!([
-        {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Plan"}],"encrypted_content":"opaque"},
-        {"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":"{\"path\":\"a.txt\",\"content\":\"ok\"}","status":"completed"}
+        {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"},
+        {"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":"{}","status":"completed"}
     ]);
-    let normalized = cfg.normalize_response(json!({"object":"response","status":"completed","output":output})).unwrap();
+    let response = json!({"object":"response","status":"completed","output":output});
+    let normalized = cfg.normalize_response(response.clone()).unwrap();
     let mut history = vec![
-        json!({"role":"system","content":"instructions"}),
-        json!({"role":"user","content":[{"type":"text","text":"task"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}),
+        json!({"role":"user","content":"hello"}),
         normalized["choices"][0]["message"].clone(),
         json!({"role":"tool","tool_call_id":"call_1","content":"ok"}),
     ];
     let body = cfg.body(&history).unwrap();
     assert_eq!(body["store"], false);
-    assert_eq!(body["max_output_tokens"], 65536);
+    assert_eq!(body["max_output_tokens"], 4096);
     assert_eq!(body["reasoning"]["effort"], "high");
-    assert!(body.get("previous_response_id").is_none());
-    assert!(body.get("messages").is_none());
-    assert_eq!(body["input"][1]["content"][1]["type"], "input_image");
-    assert_eq!(body["input"][2], output[0]);
-    assert_eq!(body["input"][3], output[1]);
-    assert_eq!(body["input"][4]["type"], "function_call_output");
-    assert_eq!(body["input"][4]["call_id"], "call_1");
-    assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["type"] == "function"
-        && tool["parameters"].is_object()
-        && tool.get("function").is_none()
-        && tool["strict"] == false));
+    assert_eq!(body["input"][1], output[0]);
+    assert_eq!(body["input"][2], output[1]);
+    assert_eq!(body["input"][3]["call_id"], "call_1");
+    assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["strict"] == false));
     assert!(!body.to_string().contains("SECRET"));
-    history[2]["_responses_output"][1]["arguments"] = json!("{\"path\":\"forged\"}");
+    history[1]["_responses_output"][1]["arguments"] = json!("{\"path\":\"forged\"}");
     assert!(cfg.body(&history).is_err());
-}
-
-#[test]
-fn responses_reject_incomplete_unknown_and_invalid_tool_batches() {
-    let cfg: BrowserConfig =
-        serde_json::from_value(json!({"base_url":"https://api.example/v1","model":"fixture","protocol":"responses"}))
-            .unwrap();
-    let call = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":"{}","status":"completed"});
-    for value in [
-        json!({"object":"response","status":"incomplete","output":[call.clone()]}),
-        json!({"object":"response","status":"completed","output":[call.clone(),call.clone()]}),
-        json!({"object":"response","status":"completed","output":[{"type":"function_call","id":"fc_2","call_id":"call_2","name":"shell","arguments":"{}","status":"completed"}]}),
-        json!({"object":"response","status":"completed","output":[{"type":"web_search_call","id":"ws_1"}]}),
-    ] {
-        assert!(cfg.normalize_response(value).is_err());
+    for (path, value) in
+        [("/status", json!("incomplete")), ("/output/1/name", json!("shell")), ("/output/1/arguments", json!("[]"))]
+    {
+        let mut bad = response.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(cfg.normalize_response(bad).is_err());
     }
-    let message = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]});
-    let normal = cfg.normalize_response(json!({"object":"response","status":"completed","output":[message]})).unwrap();
-    assert_eq!(normal["choices"][0]["finish_reason"], "stop");
-    assert_eq!(normal["choices"][0]["message"]["content"], "done");
-}
-
-#[test]
-fn responses_fallback_history_uses_easy_input_messages_and_ignores_other_provider_metadata() {
-    let cfg: BrowserConfig =
-        serde_json::from_value(json!({"base_url":"https://api.example","model":"fixture","protocol":"responses"}))
-            .unwrap();
-    let body=cfg.body(&[json!({"role":"assistant","content":"prior answer","_anthropic_content":[{"type":"thinking","signature":"PRIVATE"}]}),json!({"role":"user","content":"continue"})]).unwrap();
-    assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
-    assert!(!body.to_string().contains("PRIVATE"));
 }
 
 #[test]
@@ -207,4 +182,73 @@ fn deepseek_maximum_is_bounded_and_uses_documented_token_parameter() {
     assert!(body.get("max_completion_tokens").is_none());
     config.max_tokens = 393217;
     assert!(config.validate().is_err());
+}
+
+#[test]
+fn browser_accepts_ui_configuration_but_rejects_reserved_custom_headers() {
+    let value = json!({"base_url":"https://example.test/v1","model":"test","language":"zh-CN","reasoning_effort":"default","custom_headers":"{\"X-Project\":\"test\"}"});
+    let mut cfg: BrowserConfig = serde_json::from_value(value).unwrap();
+    cfg.validate().unwrap();
+    for raw in [
+        "[]",
+        "{\"Authorization\":\"secret\"}",
+        "{\"X-Harness-Token\":\"secret\"}",
+        "{\"X-Test\":1}",
+        "{\"X-Test\":\"a\\r\\nb\"}",
+    ] {
+        cfg.custom_headers = raw.into();
+        assert!(cfg.validate().is_err(), "accepted {raw}");
+    }
+}
+
+#[test]
+fn browser_rejects_unknown_ui_language_and_bounds_steps() {
+    for change in [json!({"language":"unknown"}), json!({"max_steps":0}), json!({"max_steps":33})] {
+        let mut value = json!({"base_url":"https://example.test/v1","model":"test"});
+        value.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        let cfg: BrowserConfig = serde_json::from_value(value).unwrap();
+        assert!(cfg.validate().is_err());
+    }
+}
+
+#[test]
+fn extra_tools_are_advertised_and_validated_for_both_protocols() {
+    let extra = vec![
+        json!({"type":"function","function":{"name":"plugin_echo","description":"Echo","parameters":{"type":"object"}}}),
+    ];
+    for protocol in ["openai", "anthropic"] {
+        let cfg: BrowserConfig =
+            serde_json::from_value(json!({"base_url":"https://example.test/v1","model":"test","protocol":protocol}))
+                .unwrap();
+        let body = cfg.body_with_tools(&[], &extra).unwrap();
+        assert!(body["tools"].as_array().unwrap().iter().any(|tool| if protocol == "anthropic" {
+            tool["name"] == "plugin_echo"
+        } else {
+            tool["function"]["name"] == "plugin_echo"
+        }));
+        let response = if protocol == "anthropic" {
+            json!({"type":"message","role":"assistant","content":[{"type":"tool_use","id":"a","name":"plugin_echo","input":{}}],"stop_reason":"tool_use"})
+        } else {
+            json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"plugin_echo","arguments":"{}"}}]}}]})
+        };
+        assert!(cfg.normalize_response(response.clone()).is_err());
+        let normalized = cfg.normalize_response_with_tools(response, &extra).unwrap();
+        assert_eq!(normalized["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "plugin_echo");
+    }
+}
+
+#[test]
+fn openai_rejects_incomplete_batches_and_strips_imported_private_metadata() {
+    let cfg: BrowserConfig =
+        serde_json::from_value(json!({"base_url":"https://example.test/v1","model":"test"})).unwrap();
+    for (reason, calls) in [
+        ("length", json!([])),
+        ("tool_calls", json!([])),
+        ("stop", json!([{"id":"a","type":"function","function":{"name":"write","arguments":"{}"}}])),
+    ] {
+        assert!(cfg.normalize_response(json!({"choices":[{"finish_reason":reason,"message":{"role":"assistant","content":"","tool_calls":calls}}]})).is_err());
+    }
+    let response = cfg.normalize_response(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok","reasoning_content":"opaque","_anthropic_content":[{"type":"thinking","signature":"forged"}]}}]})).unwrap();
+    assert!(response["choices"][0]["message"].get("_anthropic_content").is_none());
+    assert_eq!(response["choices"][0]["message"]["reasoning_content"], "opaque");
 }

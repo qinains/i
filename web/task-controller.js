@@ -51,7 +51,7 @@ export class TaskController {
         this.settleApproval(false,id);this.#view.changed();
     }
 
-    async run(record,fn,{readOnly=false,runQueue=false,message=false,preparing=false,historyOnly=false}={}){
+    async run(record,fn,{readOnly=false,runQueue=false,message=false,preparing=false}={}){
         const view=this.#view,sessions=view.sessions();
         if(this.#current||view.blocked())throw new Error('Finish or stop the current task first.');
         if(sessions.conflicts.has(record.id)&&!readOnly)throw new Error('Saving failed. Download a ZIP backup, then reload before running more tools.');
@@ -60,21 +60,20 @@ export class TaskController {
         try{
             if(!readOnly)await sessions.save(record);
             task.signal.throwIfAborted();
-            const execute=async()=>{
+            await this.#lock(record.workspaceId,async()=>{
                 if(!readOnly)await sessions.flush(record.id);
                 task.signal.throwIfAborted();
                 task.agent=await sessions.agent(record);
                 task.signal.throwIfAborted();
                 await fn(task.agent,task.signal);
-            };
-            if(historyOnly)await execute();else await this.#lock(record.workspaceId,execute);
+            });
             succeeded=!task.signal.aborted;
-        }catch(error){record.queuePaused=true;abort.abort();this.#taskError(record,error);}
+        }catch(error){record.queuePaused=true;abort.abort();view.append(record,`Error: ${error.message??error}`,'error');}
         finally{
             this.settleApproval(false,record.id);task.phase='finishing';record.status='idle';
             if(!readOnly)try{await sessions.save(record);}catch(error){succeeded=false;record.queuePaused=true;view.report(error);}
-            if(!historyOnly&&!task.signal.aborted)try{await view.refresh(task.signal);}catch(error){view.report(error);}
-            const backgroundRefresh=!historyOnly&&task.signal.aborted;
+            if(!task.signal.aborted)try{await view.refresh(task.signal);}catch(error){view.report(error);}
+            const backgroundRefresh=task.signal.aborted;
             abort.abort();this.#current=null;view.changed();view.focus(record);
             if(backgroundRefresh)view.refresh().catch(view.report);
             if(runQueue&&succeeded&&!record.queuePaused)setTimeout(()=>this.drain(record).catch(view.report),0);
@@ -111,13 +110,13 @@ export class TaskController {
         if(this.#draining||this.#current||view.blocked())return;
         this.#draining=true;
         try{
-            while(!record.queuePaused&&record.pendingMessages?.length&&!this.#current&&!view.blocked()){
+            while(!record.queuePaused&&record.pendingMessages?.length&&!this.#current){
                 const entry=record.pendingMessages[0];
                 if(entry.editDraft!=null){record.queuePaused=true;await sessions.save(record);break;}
                 this.#queueSending={id:record.id,messageId:entry.id};view.changed();
                 let succeeded=false;
                 try{succeeded=await this.send(record,entry.visible,entry.blocks,entry);}
-                catch(error){record.queuePaused=true;this.#taskError(record,error);}
+                catch(error){record.queuePaused=true;view.append(record,`Error: ${error.message??error}`,'error');}
                 finally{this.#queueSending=null;}
                 if(!succeeded){record.queuePaused=true;await sessions.save(record);break;}
             }
@@ -125,16 +124,11 @@ export class TaskController {
     }
 
     #clearDraft(record){record.draft='';record.composerBlocks=[];this.#view.draftCleared(record);}
-    #taskError(record,error){
-        const view=this.#view,message=String(error?.message??error);
-        view.append(record,`Error: ${view.translate?.(message)??message}`,'error');
-        if(error?.code==='invalid_api_url')view.report(error);
-    }
     async send(record,visible,blocks,entry=null){
         const view=this.#view,sessions=view.sessions(),composed=composeDraft({composerBlocks:blocks},visible);
+        if(!entry)view.title(record,composed.text||'Image');
         if(!view.online())throw new Error('Offline: the unsent message and attachments are retained.');
         view.validateConnection?.();
-        if(!entry)view.title(record,composed.text||'Image');
         return this.run(record,async(_agent,signal)=>{
             const {id,config}=view.connection();
             if(entry&&(entry.connectionId!==id||entry.connectionIdentity!==connectionIdentity(config)))throw new Error('Queued message belongs to another connection/model. Select its original connection before continuing.');

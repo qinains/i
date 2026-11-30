@@ -2,9 +2,6 @@ const DB='harness_state';
 import {validateSession} from './records.js';
 const LIMIT=64*1024*1024;
 const MiB=1024*1024;
-export class SessionRevisionConflict extends Error {
-    constructor(){super('Session changed in another window. Reload before continuing; your draft is not overwritten.');}
-}
 async function prepareImages(record,budget){
     validateSession(record);
     const draft=record.composerBlocks??[],queued=record.pendingMessages??[];
@@ -22,11 +19,13 @@ async function prepareImages(record,budget){
     }
     if(bytes>budget)throw new Error('Saved images exceed the restore memory budget.');
     const copies=[];
-    // WebKit can invalidate IDB-backed Blob handles when their record is
-    // replaced. Own bytes before autosave, serially to bound transient memory.
+    // WebKit may retire IDB-backed blobs when autosave replaces their record.
     for(const block of images)copies.push(new Blob([await block.blob.arrayBuffer()],{type:block.blob.type}));
     for(const [index,block]of images.entries())block.blob=copies[index];
     return {record,bytes};
+}
+export class SessionRevisionConflict extends Error {
+    constructor(){super('Session changed in another window. Reload before continuing; your draft is not overwritten.');}
 }
 function checked(record) {
     validateSession(record);
@@ -64,8 +63,6 @@ export async function openStateStore() {
             try{return await prepareImages(record,budget);}
             catch(error){
                 if(error.name!=='NotFoundError')throw error;
-                // A concurrent replacement may retire this read's Blob handle.
-                // Retry once, but never silently adopt a different revision.
                 const fresh=await new Promise((resolve,reject)=>{
                     const tx=db.transaction('sessions'),request=tx.objectStore('sessions').get(record.id);
                     tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);

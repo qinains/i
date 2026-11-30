@@ -1,11 +1,11 @@
 use super::*;
 mod files;
-fn binding(root: &Path, config: Value) -> std::path::PathBuf {
+fn binding(root: &Path, body: &str) -> std::path::PathBuf {
     let path = root.join("api.json");
     fs::write(
         &path,
         json!({"protocol":"independent-vendor","api_key_env":"PROVIDER_TEST_TOKEN",
-        "provider":{"exec":support::fixture("provider",config),"cwd":root}})
+        "provider":{"exec":["python3","-c",support::python(body)],"cwd":root}})
         .to_string(),
     )
     .unwrap();
@@ -24,9 +24,77 @@ fn bounded(command: &mut Command) -> Output {
     child.wait_with_output().unwrap()
 }
 #[test]
+fn connection_completion_uses_the_worker_without_sending_host_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = binding(
+        dir.path(),
+        r#"import json,sys,os
+p=json.load(sys.stdin); d=p['data']
+assert p['event']=='provider_complete' and d['version']==1
+assert d['history'][-1]['content']=='hello' and d['max_tokens']==8192
+assert os.getenv('PROVIDER_TEST_TOKEN') is None and 'api_key' not in d and 'key' not in d
+print(json.dumps({'version':1,'response':{'choices':[{'finish_reason':'stop','message':{'role':'assistant','content':'connection result'}}]}}))"#,
+    );
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["provider"]["completion"] = json!("plugin");
+    settings["base_url"] = json!("https://unused.example.test/v1");
+    settings["model"] = json!("fixture");
+    fs::write(&config, settings.to_string()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut command, dir.path());
+    command.current_dir(dir.path()).arg("--config").arg(&config).arg("hello").env("PROVIDER_TEST_TOKEN", "fixture");
+    let output = bounded(&mut command);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("connection result"));
+}
+
+#[test]
+fn connection_completion_rejects_an_entire_mixed_tool_batch_and_provider_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = binding(
+        dir.path(),
+        r#"import json,sys
+p=json.load(sys.stdin)
+assert p['event']=='provider_complete'
+calls=[{'type':'function','id':str(n),'function':{'name':name,'arguments':json.dumps(args)}} for n,(name,args) in enumerate([('write',{'path':'should-not-exist','content':'bad'}),('not_advertised',{})])]
+print(json.dumps({'version':1,'response':{'choices':[{'finish_reason':'tool_calls','message':{'role':'assistant','content':'','tool_calls':calls}}]}}))"#,
+    );
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["provider"]["completion"] = json!("plugin");
+    settings["base_url"] = json!("https://unused.example.test/v1");
+    settings["model"] = json!("fixture");
+    fs::write(&config, settings.to_string()).unwrap();
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, dir.path());
+        command.current_dir(dir.path()).arg("--config").arg(&config);
+        command
+    };
+    let result = bounded(command().args(["--yolo", "hello"]));
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("pending tool calls were not executed"));
+    assert!(!dir.path().join("should-not-exist").exists());
+    let result = bounded(command().args(["--provider-action", r#"{"op":"files.list"}"#]));
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("connection plugins do not expose provider management"));
+}
+
+#[test]
 fn independent_provider_owns_wire_format_but_never_receives_credentials() {
     let dir = tempfile::tempdir().unwrap();
-    let config = binding(dir.path(), json!({"kind":"independent"}));
+    let config = binding(
+        dir.path(),
+        r#"import json,sys,os
+p=json.load(sys.stdin); d=p['data']
+assert os.getenv('PROVIDER_TEST_TOKEN') is None
+assert 'api_key' not in d and 'key' not in d
+assert d['protocol']=='independent-vendor' and d['version']==1
+if p['event']=='provider_prepare':
+    result={'version':1,'url':d['base_url']+'/custom','body':{'question':d['history'][-1]['content'],'cap':d['max_tokens']},'headers':{'x-adapter':'custom'},'auth':{'header':'x-provider-key','prefix':'Key '}}
+else:
+    result={'version':1,'response':{'choices':[{'finish_reason':'stop','message':{'role':'assistant','content':d['response']['answer']}}]}}
+print(json.dumps(result))"#,
+    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -95,7 +163,21 @@ fn provider_failures_cross_origin_and_reserved_headers_never_send_http_or_fall_b
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
-        let config = binding(dir.path(), json!({"kind":"fault","fault":fault}));
+        let code = format!(
+            r#"import json,sys
+p=json.load(sys.stdin); d=p['data']; fault={fault:?}
+if fault=='failure': raise RuntimeError('provider unavailable')
+r={{'version':1,'url':d['base_url']+'/custom','body':{{}},'headers':{{}},'auth':None}}
+if fault=='origin': r['url']='http://different.invalid/custom'
+if fault=='header': r['headers']={{'Host':'different.invalid'}}
+if fault=='auth_name': r['auth']={{'header':'invalid header','prefix':''}}
+if fault=='auth_prefix': r['auth']={{'header':'x-key','prefix':'bad\nvalue'}}
+if fault=='auth_collision':
+    r['headers']={{'X-Key':'shadow'}}; r['auth']={{'header':'x-key','prefix':''}}
+if fault=='version': r['version']=2
+print(json.dumps(r))"#
+        );
+        let config = binding(dir.path(), &code);
         if fault == "missing" {
             fs::write(&config, json!({"provider":{"exec":[dir.path().join("missing-worker")]}}).to_string()).unwrap();
         }

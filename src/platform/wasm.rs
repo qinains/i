@@ -9,22 +9,22 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = opfsOpen)]
     async fn open() -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = opfsOpenWorkspace)]
-    async fn open_workspace_js(id: &str) -> std::result::Result<JsValue, JsValue>;
+    async fn open_workspace(id: &str) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = opfsBegin)]
     async fn begin(root: &JsValue, mode: &str, signal: &JsValue) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = opfsRelease)]
-    fn release(root: &JsValue) -> std::result::Result<JsValue, JsValue>;
-    #[wasm_bindgen(catch, js_name = opfsRead)]
-    async fn read(root: &JsValue, path: &str, limit: usize) -> std::result::Result<JsValue, JsValue>;
-    #[wasm_bindgen(catch, js_name = opfsWrite)]
-    async fn write(root: &JsValue, path: &str, bytes: &[u8]) -> std::result::Result<JsValue, JsValue>;
+    async fn release(root: &JsValue) -> std::result::Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = opfsWriteIfVersion)]
-    async fn write_versioned(
+    async fn write_if_version(
         root: &JsValue,
         path: &str,
         bytes: &[u8],
         expected: &JsValue,
-    ) -> std::result::Result<JsValue, JsValue>;
+    ) -> std::result::Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_name = opfsRead)]
+    async fn read(root: &JsValue, path: &str, limit: usize) -> std::result::Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = opfsWrite)]
+    async fn write(root: &JsValue, path: &str, bytes: &[u8]) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = opfsMkdir)]
     async fn mkdir(root: &JsValue, path: &str) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = opfsRemove)]
@@ -49,43 +49,30 @@ fn name(path: &Path) -> Result<&str> {
     path.to_str().context("non-Unicode path")
 }
 
-#[derive(Clone)]
 pub struct OpfsFileSystem {
     root: JsValue,
 }
 impl OpfsFileSystem {
-    pub async fn write_if_version(&self, path: &Path, bytes: &[u8], expected: &JsValue) -> Result<()> {
-        write_versioned(&self.root, name(path)?, bytes, expected).await.map_err(js_error)?;
-        Ok(())
-    }
-    pub async fn transaction(&self, write: bool, signal: &JsValue) -> Result<OpfsTransaction> {
-        let root = begin(&self.root, if write { "exclusive" } else { "shared" }, signal).await.map_err(js_error)?;
-        Ok(OpfsTransaction { fs: Self { root } })
-    }
     pub async fn open() -> Result<Self> {
         Ok(Self { root: open().await.map_err(js_error)? })
     }
     pub async fn open_workspace(id: &str) -> Result<Self> {
-        super::super::browser::session::workspace_id(id)?;
-        Ok(Self { root: open_workspace_js(id).await.map_err(js_error)? })
+        crate::browser::session::workspace_id(id)?;
+        Ok(Self { root: open_workspace(id).await.map_err(js_error)? })
     }
-}
-pub struct OpfsTransaction {
-    fs: OpfsFileSystem,
-}
-impl OpfsTransaction {
-    pub fn fs(&self) -> OpfsFileSystem {
-        self.fs.clone()
+    pub async fn transaction(&self, mode: &str, signal: &JsValue) -> Result<Self> {
+        Ok(Self { root: begin(&self.root, mode, signal).await.map_err(js_error)? })
     }
-}
-impl Drop for OpfsTransaction {
-    fn drop(&mut self) {
-        let _ = release(&self.fs.root);
+    pub async fn release(&self) -> Result<()> {
+        release(&self.root).await.map_err(js_error)
+    }
+    pub async fn write_if_version(&self, path: &Path, bytes: &[u8], expected: &JsValue) -> Result<()> {
+        write_if_version(&self.root, name(path)?, bytes, expected).await.map_err(js_error)
     }
 }
 impl FileSystem for OpfsFileSystem {
-    fn resolve_path(&self, name: &str, allow_root: bool) -> Result<PathBuf> {
-        crate::browser::session::browser_path(name, allow_root)
+    fn resolve_path(&self, value: &str, allow_root: bool) -> Result<PathBuf> {
+        crate::browser::session::browser_path(value, allow_root)
     }
     async fn read_file_limited(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         Ok(Uint8Array::new(&read(&self.root, name(path)?, limit).await.map_err(js_error)?).to_vec())
@@ -108,10 +95,6 @@ impl FileSystem for OpfsFileSystem {
     }
     async fn metadata(&self, path: &Path) -> Result<Option<FileMetadata>> {
         from_js(&metadata(&self.root, name(path)?).await.map_err(js_error)?)
-    }
-    async fn symlink_metadata(&self, path: &Path) -> Result<Option<FileMetadata>> {
-        // OPFS does not support symbolic links; metadata is sufficient
-        self.metadata(path).await
     }
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
         let p = self.resolve_path(name(path)?, true)?;
@@ -144,9 +127,6 @@ impl ProcessRunner for LimitedProcess {
     async fn execute(&self, _: &str, _: &[&str]) -> Result<ProcessOutput> {
         bail!("process execution is disabled in browser")
     }
-    async fn execute_shell(&self, _: &str, _: &Path, _: std::time::Duration, _: usize) -> Result<ProcessOutput> {
-        bail!("shell execution is disabled in browser")
-    }
     fn is_supported(&self) -> bool {
         false
     }
@@ -154,14 +134,6 @@ impl ProcessRunner for LimitedProcess {
 pub struct WasmPlatform {
     pub fs: OpfsFileSystem,
     pub terminal: WebTerminal,
-    root: PathBuf,
-}
-impl WasmPlatform {
-    pub async fn new(root: PathBuf, event: Function, approval: Function) -> Result<Self> {
-        let fs = OpfsFileSystem::open().await?;
-        let terminal = WebTerminal { event, approval };
-        Ok(Self { fs, terminal, root })
-    }
 }
 impl Platform for WasmPlatform {
     type FileSystem = OpfsFileSystem;
@@ -178,8 +150,5 @@ impl Platform for WasmPlatform {
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities::BROWSER
-    }
-    fn root(&self) -> &Path {
-        &self.root
     }
 }

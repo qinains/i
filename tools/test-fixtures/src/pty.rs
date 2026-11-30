@@ -44,6 +44,19 @@ pub fn run(binary: &str) {
             self.master.write_all(bytes).unwrap();
             String::from_utf8_lossy(&self.read(Duration::from_millis(250))).into_owned()
         }
+        fn expect(&mut self, bytes: &[u8], ready: impl Fn(&str) -> bool) -> String {
+            self.master.write_all(bytes).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut output = Vec::new();
+            loop {
+                output.extend(self.read(Duration::from_millis(250)));
+                let text = String::from_utf8_lossy(&output);
+                if ready(&text) {
+                    return text.into_owned();
+                }
+                assert!(Instant::now() < deadline, "console response timed out: {text}");
+            }
+        }
     }
     let binary = Path::new(binary).canonicalize().expect("build i-plugins before the PTY test");
     let root = tempfile::tempdir().unwrap();
@@ -75,30 +88,43 @@ pub fn run(binary: &str) {
     }
     let child = command.spawn().unwrap();
     let mut console = Console { master, child };
-    console.read(Duration::from_millis(250));
-    let menu = console.send(b"/");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut startup = Vec::new();
+    while !(startup.windows(b"\x1b[?2004h".len()).any(|bytes| bytes == b"\x1b[?2004h")
+        && startup.windows(b"lninl>".len()).any(|bytes| bytes == b"lninl>"))
+    {
+        assert!(Instant::now() < deadline, "console did not become ready: {}", String::from_utf8_lossy(&startup));
+        startup.extend(console.read(Duration::from_millis(25)));
+    }
+    let menu = console.expect(b"/", |text| text.contains("Show available commands") && text.contains("/mode"));
     assert!(menu.contains("Show available commands") && menu.contains("/mode"), "{menu}");
-    let filtered = console.send(b"mo");
+    let filtered = console.expect(b"mo", |text| text.contains("/mode"));
     assert!(filtered.contains("/mode") && !filtered.contains("Show available commands"), "{filtered}");
-    let filled = console.send(b"\r");
+    let filled = console.expect(b"\r", |text| text.contains("/mode ask"));
     assert!(filled.contains("/mode ask") && !filled.contains("[mode:"), "{filled}");
-    let chosen = console.send(b"\x1b[B\t");
+    let chosen = console.expect(b"\x1b[B\t", |text| text.contains("/mode auto"));
     assert!(chosen.contains("/mode auto") && !chosen.contains("[mode:"), "{chosen}");
-    assert!(console.send(b"\r").contains("[mode: auto;"));
+    assert!(console.expect(b"\r", |text| text.contains("[mode: auto;")).contains("[mode: auto;"));
     let pasted = console.send(b"\x1b[200~/exit\n/mode ask\x1b[201~");
     assert!(console.child.try_wait().unwrap().is_none() && !pasted.contains("exit requested"));
     assert!(!pasted.contains("[mode: ask;"));
-    let rejected = console.send(b"\r");
+    let rejected = console.expect(b"\r", |text| {
+        text.contains("invalid slash command arguments") || text.contains("unknown or multiline slash command")
+    });
     assert!(
         rejected.contains("invalid slash command arguments") || rejected.contains("unknown or multiline slash command"),
         "{rejected}"
     );
-    assert!(console.send(b"/not-real\r").contains("unknown or multiline slash command"));
+    assert!(
+        console
+            .expect(b"/not-real\r", |text| text.contains("unknown or multiline slash command"))
+            .contains("unknown or multiline slash command")
+    );
     console.send(b"/help");
     console.send(b"\x1b");
     thread::sleep(Duration::from_millis(150));
     console.read(Duration::from_millis(250));
-    assert!(console.send(b"\r").contains("Show available commands"));
+    assert!(console.expect(b"\r", |text| text.contains("Show available commands")).contains("Show available commands"));
     console.send(b"/ex\t");
     assert!(console.child.try_wait().unwrap().is_none());
     console.send(b"\r");

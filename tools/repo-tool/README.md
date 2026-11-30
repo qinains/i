@@ -1,15 +1,13 @@
 # Repository audit and export tool
 
-This independent Rust workspace replaces the license-notice, release-export and
-globset policy scripts. It does not execute dependency source code or use an
+This independent Rust workspace provides license notices, release-source export,
+and search benchmarking. It does not execute dependency source code or use an
 external interpreter, GitHub CLI, curl, or Git executable.
 
 ```sh
 cargo test --locked --manifest-path tools/repo-tool/Cargo.toml
 cargo run --locked --manifest-path tools/repo-tool/Cargo.toml -- licenses
 cargo run --locked --manifest-path tools/repo-tool/Cargo.toml -- licenses --check
-cargo run --locked --manifest-path tools/repo-tool/Cargo.toml -- check-globset
-cargo run --locked --manifest-path tools/repo-tool/Cargo.toml -- check-no-python
 cargo run --locked --manifest-path tools/repo-tool/Cargo.toml -- export-release
 cargo run --locked --manifest-path tools/repo-tool/Cargo.toml -- bench-search BEFORE AFTER --runs 7
 ```
@@ -17,12 +15,6 @@ cargo run --locked --manifest-path tools/repo-tool/Cargo.toml -- bench-search BE
 From the repository root, use `--target-dir target`, or set `CARGO_TARGET_DIR`
 to the absolute repository target directory, to share compatible artifacts across
 independent workspaces. Feature/profile differences can still require rebuilding.
-
-`check-no-python` rejects repository interpreter source/bytecode, retired script
-references, and direct shell/workflow/Node/Rust interpreter entrypoints while
-allowing Python language descriptions and user-authored external plugins. It
-skips generated dependency/build/cache trees. This focused dependency guard is
-not a general parser or proof against dynamically constructed subprocess code.
 
 License collection uses `cargo metadata --all-features --locked --offline`,
 checks complete package identities against each selected Cargo.lock, and retains

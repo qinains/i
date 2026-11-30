@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.91"
 license = "MIT"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

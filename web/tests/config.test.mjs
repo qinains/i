@@ -1,16 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {saveConfiguration, loadConfiguration, clearConfiguration, CONFIG_KEY,saveProfile,loadProfile,PROFILES_KEY,modelMaximum,modelSuggestions,DEFAULT_CONFIGURATION} from '../config.js';
+import {saveConfiguration, loadConfiguration, clearConfiguration, CONFIG_KEY,saveProfile,loadProfile,PROFILES_KEY,modelMaximum,modelSuggestions} from '../config.js';
 const settings = {base_url:'https://model.example/v1',model:'fixture',api_key:'SECRET',protocol:'openai',max_tokens:4000,use_max_tokens:false,reasoning_effort:'default',language:'zh-CN',transport:'direct',stream:true,relay_token:''};
 function storage() {
     const values = new Map();
     return {getItem:key => values.get(key) ?? null,setItem:(key,value) => values.set(key,value),removeItem:key => values.delete(key)};
 }
-test('new connections default to 64K while saved limits remain unchanged',()=>{
-    assert.equal(DEFAULT_CONFIGURATION.max_tokens,65536);
-    const store=storage();saveProfile(store,'existing',{...settings,max_tokens:8192});
-    assert.equal(loadProfile(store,'existing').max_tokens,8192);
-});
 test('entire harness configuration roundtrips after explicit saving', () => {
     const store = storage();
     assert.equal(loadConfiguration(store),null);
@@ -24,13 +19,11 @@ test('Anthropic protocol survives saved configuration and profile roundtrips',()
     saveProfile(store,'native',native);assert.equal(loadProfile(store,'native').protocol,'anthropic');
     assert.throws(()=>saveConfiguration(store,{...native,protocol:'messages'}));
 });
-test('Responses protocol and explicit reasoning strength survive local connection profiles',()=>{
-    const store=storage();
-    for(const reasoning_effort of ['default','none','low','medium','high','xhigh']){
-        const config={...settings,protocol:'responses',reasoning_effort,max_tokens:65536};
-        saveProfile(store,'responses',config);assert.equal(loadProfile(store,'responses').protocol,'responses');
-        assert.equal(loadProfile(store,'responses').reasoning_effort,reasoning_effort);
-    }
+test('Responses options persist without accepting DeepSeek-only reasoning options',()=>{
+    const store=storage(),native={...settings,protocol:'responses',reasoning_effort:'xhigh'};
+    saveConfiguration(store,native);assert.equal(loadConfiguration(store).reasoning_effort,'xhigh');
+    assert.throws(()=>saveConfiguration(store,{...native,reasoning_effort:'max'}));
+    assert.throws(()=>saveConfiguration(store,{...native,protocol:'openai'}));
 });
 test('legacy configuration migrates to direct streaming without sending or changing key', () => {
     const store = storage();

@@ -1,12 +1,9 @@
 use super::*;
 use anyhow::{Context, ensure};
-use command_group::{CommandGroup, GroupChild};
 use std::{
     fs,
     io::{self, Read, Write},
-    process::{Command, ExitStatus, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::Command,
 };
 
 pub struct NativeFs {
@@ -69,7 +66,7 @@ impl FileSystem for NativeFs {
         ensure!(file.metadata()?.is_file(), "expected a regular file");
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= limit, "file exceeds {} MiB limit", limit / (1024 * 1024));
+        ensure!(bytes.len() <= limit, "file exceeds byte limit");
         Ok(bytes)
     }
     async fn write_file(&self, path: &Path, content: &[u8]) -> Result<()> {
@@ -101,13 +98,6 @@ impl FileSystem for NativeFs {
             Err(e) => Err(e.into()),
         }
     }
-    async fn symlink_metadata(&self, path: &Path) -> Result<Option<FileMetadata>> {
-        match fs::symlink_metadata(self.path(path)?) {
-            Ok(m) => Ok(Some(FileMetadata { len: m.len(), is_file: m.is_file(), is_dir: m.is_dir() })),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
         Ok(dunce::canonicalize(self.path(path)?)?.strip_prefix(&self.root)?.to_path_buf())
     }
@@ -131,114 +121,16 @@ pub struct NativeProcess;
 impl ProcessRunner for NativeProcess {
     async fn execute(&self, program: &str, args: &[&str]) -> Result<ProcessOutput> {
         let out = Command::new(program).args(args).output()?;
-        Ok(ProcessOutput {
-            status: out.status.code().unwrap_or(-1),
-            stdout: out.stdout,
-            stderr: out.stderr,
-            timed_out: false,
-        })
-    }
-    async fn execute_shell(
-        &self,
-        command: &str,
-        working_dir: &Path,
-        timeout: Duration,
-        io_limit: usize,
-    ) -> Result<ProcessOutput> {
-        let command = command.to_string();
-        let working_dir = working_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let mut cmd = Command::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
-            cmd.args(if cfg!(windows) { &["/D", "/C"][..] } else { &["-c"][..] })
-                .arg(&command)
-                .current_dir(&working_dir)
-                .env_remove("I_APPROVAL_TOKEN")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut child = cmd.group_spawn().context("start shell")?;
-            let stdout = drain(child.inner().stdout.take().context("missing stdout")?, io_limit);
-            let stderr = drain(child.inner().stderr.take().context("missing stderr")?, io_limit);
-            let (status, timed_out) = wait_process(child, timeout, || Ok(false))?;
-            // Detached descendants can retain pipes; never block forever joining reader threads.
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while !(stdout.is_finished() && stderr.is_finished()) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            let stdout_bytes = collected_bytes(stdout, io_limit);
-            let stderr_bytes = collected_bytes(stderr, io_limit);
-            let stdout_truncated = stdout_bytes.len() > io_limit;
-            let stderr_truncated = stderr_bytes.len() > io_limit;
-            let mut stdout_final =
-                if stdout_bytes.len() > io_limit { stdout_bytes[..io_limit].to_vec() } else { stdout_bytes };
-            let mut stderr_final =
-                if stderr_bytes.len() > io_limit { stderr_bytes[..io_limit].to_vec() } else { stderr_bytes };
-            if stdout_truncated {
-                stdout_final.extend_from_slice(b"\n[truncated]");
-            }
-            if stderr_truncated {
-                stderr_final.extend_from_slice(b"\n[truncated]");
-            }
-            Ok(ProcessOutput {
-                status: status.code().unwrap_or(-1),
-                stdout: stdout_final,
-                stderr: stderr_final,
-                timed_out,
-            })
-        })
-        .await?
+        Ok(ProcessOutput { status: out.status.code().unwrap_or(-1), stdout: out.stdout, stderr: out.stderr })
     }
     fn is_supported(&self) -> bool {
         true
-    }
-}
-fn wait_process(mut child: GroupChild, limit: Duration, full: impl Fn() -> Result<bool>) -> Result<(ExitStatus, bool)> {
-    let start = Instant::now();
-    loop {
-        let status = child.try_wait()?;
-        let stopped = start.elapsed() >= limit || full()?;
-        if status.is_some() || stopped {
-            let _ = child.kill();
-            return Ok((status.unwrap_or(child.wait()?), stopped));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-fn drain(mut reader: impl Read + Send + 'static, limit: usize) -> thread::JoinHandle<io::Result<Vec<u8>>> {
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut buffer = [0; 8192];
-        while let n @ 1.. = reader.read(&mut buffer)? {
-            let retain = n.min((limit + 1).saturating_sub(kept.len()));
-            kept.extend_from_slice(&buffer[..retain]);
-        }
-        Ok(kept)
-    })
-}
-fn collected_bytes(handle: thread::JoinHandle<io::Result<Vec<u8>>>, _limit: usize) -> Vec<u8> {
-    if !handle.is_finished() {
-        return Vec::new();
-    }
-    match handle.join() {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
     }
 }
 pub struct NativePlatform {
     pub fs: NativeFs,
     pub terminal: NativeTerminal,
     pub process: NativeProcess,
-}
-impl NativePlatform {
-    pub fn new(root: PathBuf, readline: fn(&str) -> Result<String>) -> Result<Self> {
-        let fs = NativeFs::new(root)?;
-        let terminal = NativeTerminal { readline };
-        let process = NativeProcess;
-        Ok(Self { fs, terminal, process })
-    }
-    pub fn root(&self) -> &Path {
-        &self.fs.root
-    }
 }
 impl Platform for NativePlatform {
     type FileSystem = NativeFs;
@@ -255,8 +147,5 @@ impl Platform for NativePlatform {
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities::NATIVE
-    }
-    fn root(&self) -> &Path {
-        &self.fs.root
     }
 }

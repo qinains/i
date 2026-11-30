@@ -1,4 +1,20 @@
 {
+  "anes@0.1.6": {
+    "files": [
+      {
+        "file": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "upstream_file": "LICENSE-APACHE"
+      },
+      {
+        "file": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "upstream_file": "LICENSE-MIT"
+      }
+    ],
+    "repository": "https://github.com/zrzka/anes-rs",
+    "revision": "378ac7461ecac29fde9e10df7b08359d1315a9ad"
+  },
   "asn1-rs-impl@0.2.0": {
     "files": [
       {

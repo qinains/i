@@ -44,6 +44,17 @@ pub struct AnalysisSpec {
     pub prompt: String,
     pub selection: Selection,
 }
+impl AnalysisSpec {
+    pub fn reflection(scope: &str) -> Result<Self> {
+        let mut spec: Self = serde_json::from_str(include_str!("../plugins/reflection-spec.json"))?;
+        match scope {
+            "all" => {}
+            "user" | "assistant" => spec.selection.roles = vec![scope.into()],
+            _ => anyhow::bail!("Usage: /reflect [all|user|assistant]"),
+        }
+        Ok(spec)
+    }
+}
 fn prefix(text: &str, bytes: usize) -> &str {
     let mut end = text.len().min(bytes);
     while !text.is_char_boundary(end) {
@@ -224,6 +235,18 @@ pub fn request(prompt: &str, transcript: &Value, images: &Value) -> Result<Vec<V
 pub fn validate_summary(summary: &str) -> Result<()> {
     ensure!(!summary.trim().is_empty() && summary.len() <= 128000, "analysis summary must contain 1..128000 bytes");
     Ok(())
+}
+pub fn redact(value: &mut Value, secrets: &[&str]) {
+    match value {
+        Value::String(text) => {
+            for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+                *text = text.replace(secret, "[redacted]");
+            }
+        }
+        Value::Object(fields) => fields.values_mut().for_each(|value| redact(value, secrets)),
+        Value::Array(items) => items.iter_mut().for_each(|value| redact(value, secrets)),
+        _ => {}
+    }
 }
 pub fn disable_tools(body: &mut Value) -> Result<()> {
     let object = body.as_object_mut().context("analysis body must be an object")?;

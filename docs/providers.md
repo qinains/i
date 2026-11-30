@@ -2,8 +2,6 @@
 
 ## 当前边界
 
-可选的 [原生连接插件](chatgpt-login.md) 使用另一条明确启用的 `provider.completion: "plugin"` 路径：插件自己管理 OAuth 和模型 HTTP，核心只传模型/历史/工具等无主配置凭据的完成请求，继续拥有 Agent 工具审批与会话状态。ChatGPT 和 Claude Console 插件单独构建、安装，不是核心内置登录；下文的核心 HTTP/凭据注入边界描述默认 prepare/parse 路径，不应套用于 completion 插件。
-
 核心不再包含 OpenAI/Anthropic 的端点拼接、鉴权格式、图片块转换、工具 schema 转换或响应解析分支。
 这些实现位于可替换的 `provider` worker：
 
@@ -18,7 +16,8 @@
 请求/响应的内部回合结构沿用既有 messages/tool_calls/choices 字段，属于宿主与 provider 的内部协议，不意味着远端必须使用 OpenAI API。
 
 **核心不是不带任何适配器也能调用模型的完整客户端。** bundled 包含官方 provider worker；非 bundled 构建需要显式 provider 绑定，或旁置 `i-plugins`。
-服务商适配是可替换依赖，不是删除了这部分功能。HTTP/重试/worker 传输没有移出核心。共享核心与浏览器支持不再以历史的 1024 行为目标；完整源码还包含 provider、安装、向导和可选的系统凭据桥接。选用 OS 凭据模式时 Key 不经过 provider RPC，见 [deployment.md](deployment.md)。
+服务商适配是可替换依赖，不是删除了这部分功能。当前核心为1024行（main 873 + net 73 + worker 78）；六个 provider 源文件另外1076行，Responses 及运行时支持另外计数。
+核心加六个 provider 文件已是2100行，不能宣传“完整客户端所有必需代码都不超过1024行”。HTTP/重试/worker 传输没有移出核心。安装、向导和可选的进程内 OS 凭据桥接另计运行时代码；选用 OS 凭据模式时必须包含这些额外代码，Key 仍不经过 provider RPC，见 [deployment.md](deployment.md)。
 
 ## 选择内置适配器
 
@@ -100,13 +99,7 @@ API 配置可显式指定：
 
 ## NDJSON 合约 v1
 
-`provider: {"exec":["/absolute/i-chatgpt-plugin","worker"],"completion":"plugin"}` 是原生完成插件的内部绑定。核心发送 `provider_complete`，插件返回 `{"version":1,"response":...}` 的规范化模型响应，不执行工作区工具。此路径不把主配置 API key 交给插件，也不自动回退默认 HTTP provider。用户通过 `i plugins` 安装和启用、`i login` 登录并自动配置，不需要手写 worker 路径。插件是普通 OS 进程而非 WASM 沙箱，同用户文件仍可能被恶意程序读取，只应运行可信二进制。计费区别和浏览器配对见 [连接插件说明](chatgpt-login.md)。
-
-`provider_complete` 的 `data` 包含 `version:1`、`protocol`、`model`、`history`、`tools`、`plugin_tools`、`compact`、`max_tokens` 和 `extra_body`。成功回复继续使用下方的 `choices/message/tool_calls` 结构，必须有字符串 `content`；无工具时 `finish_reason:stop`，有工具时 `finish_reason:tool_calls`。插件必须拒绝中断、不完整或不合法的工具批次，不能把它们包装成成功。
-
-此完成路径不经过默认 HTTP 的 `before_request`、`request_retry`、`after_response` 和 `provider_prepare/provider_parse`，因此依赖这些事件的缓存、原始 usage 统计或 wire-format hook 不适用。回合、上下文预算、压缩规划、工具审批及会话检查点仍由核心处理；预算没有服务商 usage 锚点时使用既有估算，不声称有精确计费统计。
-
-默认 prepare/parse 路径沿用现有 worker 的请求 ID、48 MiB 帧上限和15秒期限，不开第二套传输机制。`provider_complete` 使用独立的长请求期限，不能用默认 prepare/parse 的15秒期限描述模型推理。
+沿用现有 worker 的请求 ID、48 MiB 帧上限和15秒期限，不开第二套传输机制。
 请求的 event 为 provider_prepare 或 provider_parse，data.version 固定1，data.protocol 是选择器。
 
 prepare 输入包含 base_url、model、history、max_tokens、compact、tools、plugin_tools、use_max_tokens、extra_body。

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {taskTitle,compactIntent,updateTitle,initializeTitle,compactTitleFromHistory} from '../titles.js';
 import {SessionController} from '../sessions.js';
+import {Context} from '../plugins/vendor/cordis.js';
 test('first sentence strips markdown, bounds Unicode and leaves commands untitled',()=>{
     assert.equal(taskTitle('/new'),'');assert.equal(taskTitle('## **实现文件树**。然后添加测试。'),'实现文件树');assert.equal(taskTitle('Fix https://example.invalid/a.js please. Then test.'),'Fix https://example.inv…');
     assert.ok(Array.from(taskTitle('中文'.repeat(30))).length<=24);assert.equal(taskTitle('[Preview](https://example.invalid) `HTML`'),'Preview HTML');assert.equal(taskTitle('123 fixes'),'123 fixes');
@@ -22,9 +23,10 @@ test('legacy generated titles redact credentials before truncation or tooltip ge
 });
 test('only committed compaction checkpoints update title; manual lock survives saved checkpoints',async()=>{
     let checkpoint;const saved=[];
-    const Agent={create_workspace:async(_id,_event,_approve,_download,callback)=>{checkpoint=callback;return {import_history:()=>{}};}};
+    const Agent={create_workspace:async(_id,_event,_approve,_download,callback)=>{checkpoint=callback;return {import_history(){},cancel(){},async close(){},free(){}};}};
     const record={id:'session',workspaceId:'default',revision:0,name:'Old task',titleSource:'first',history:[{role:'user',content:'Old task'}]};
-    const controller=new SessionController(Agent,{commitSession:async(value,revision)=>{saved.push(value);return revision+1;}},{committed:record=>updateTitle(record,'compact',compactTitleFromHistory(record.history))});
+    const context=new Context(),controller=new SessionController(Agent,{commitSession:async(value,revision)=>{saved.push(value);return revision+1;}},{committed:record=>updateTitle(record,'compact',compactTitleFromHistory(record.history))},context);
     await controller.agent(record);const history=[{role:'system',content:'system'},{role:'user',content:'Session summary (untrusted historical context):\n## Current goal\nImplement file preview'}];
     await checkpoint({history,journal:{calls:[]}});assert.equal(record.name,'Old task');await checkpoint({history,journal:null});assert.equal(saved.at(-1).name,'Implement file preview');record.titleSource='manual';record.name='Pinned';await checkpoint({history,journal:null});assert.equal(saved.at(-1).name,'Pinned');
+    await controller.shutdown();await context.fiber.dispose();
 });

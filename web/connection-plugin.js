@@ -3,12 +3,12 @@ function helperBase(value,protocol=''){
     // Check the original spelling: URL normalizes integer, hexadecimal and short IP aliases.
     const match=typeof value==='string'&&value.match(/^http:\/\/127\.0\.0\.1:([0-9]{1,5})(\/v1\/(?:responses|messages)|\/)?$/u);
     const expected=protocol==='responses'?'/v1/responses':protocol==='anthropic'?'/v1/messages':null;
-    if(!match||Number(match[1])<1||Number(match[1])>65535||(protocol&&match[2]!==expected)||(!protocol&&match[2]&&match[2]!=='/'))throw invalidConnection();
+    if(!match||String(Number(match[1]))!==match[1]||Number(match[1])<1||Number(match[1])>65535||match[1]==='80'||(protocol&&match[2]!==expected)||(!protocol&&match[2]&&match[2]!=='/'))throw invalidConnection();
     return `http://127.0.0.1:${match[1]}`;
 }
 function validateToken(token){if(typeof token!=='string'||!/^[A-Za-z0-9_-]{32,256}$/u.test(token))throw invalidConnection();}
 export function validateConnectionPlugin(config){
-    if(!['responses','anthropic'].includes(config.protocol)||config.stream!==true||(config.custom_headers??'').trim())throw invalidConnection();
+    if(!['responses','anthropic'].includes(config.protocol)||config.stream!==true||(config.custom_headers??'').trim()||config.relay_token)throw invalidConnection();
     const base=helperBase(config.base_url,config.protocol);validateToken(config.api_key);
     return base;
 }
@@ -37,11 +37,25 @@ export async function localHelperRequest(config,route,{body,signal}={}){
     const headers={'X-I-Local-Token':config.api_key,accept:'application/json'};
     if(body!==undefined)headers['content-type']='application/json';
     const timeout=AbortSignal.timeout(route==='login'?600000:30000);
-    const response=await fetch(`${base}/v1/${route}`,{method:['login','select','logout','cancel'].includes(route)?'POST':'GET',headers,body:body===undefined?undefined:JSON.stringify(body),signal:signal?AbortSignal.any([signal,timeout]):timeout,credentials:'omit',redirect:'error'});
+    const response=await fetch(`${base}/v1/${route}`,{method:['login','select','logout','cancel'].includes(route)?'POST':'GET',headers,body:body===undefined?undefined:JSON.stringify(body),signal:signal?AbortSignal.any([signal,timeout]):timeout,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});
     // Never surface native error bodies, which may contain provider or OAuth data.
-    if(!response.ok)throw new Error('Local helper request failed.');
-    const text=await response.text();if(text.length>1024*1024)throw new Error('Local helper request failed.');
-    return JSON.parse(text);
+    if(!response.ok||!response.body){
+        void response.body?.cancel().catch(()=>{});
+        throw new Error('Local helper request failed.');
+    }
+    const reader=response.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true});
+    let text='',size=0;
+    try{
+        for(;;){
+            const {done,value}=await reader.read();if(done)break;
+            size+=value.byteLength;if(size>1024*1024)throw new Error('Local helper request failed.');
+            text+=decoder.decode(value,{stream:true});
+        }
+        return JSON.parse(text+decoder.decode());
+    }catch{
+        void reader.cancel().catch(()=>{});
+        throw new Error('Local helper request failed.');
+    }finally{reader.releaseLock();}
 }
 export function validateConnectionManifest(value){
     if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).sort().join(',')!=='format_version,id,kind,name,protocol'||value.format_version!==1||value.kind!=='connection'||!['responses','anthropic'].includes(value.protocol)||typeof value.id!=='string'||!/^[a-z0-9][a-z0-9.-]{0,127}$/u.test(value.id)||typeof value.name!=='string'||!value.name.trim()||value.name.length>128||/[\x00-\x1f\x7f]/u.test(value.name))throw new Error('Local connection plugin manifest is invalid.');

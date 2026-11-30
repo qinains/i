@@ -11,10 +11,11 @@ fn cli_runs_local_analysis_without_a_task_or_session_mutation() {
     let manifest = root.join("plugins.json");
     let original=json!({"version":1,"workspace":root,"messages":[{"role":"system","content":"HOST_SYSTEM"},{"role":"user","content":"real input"},{"role":"assistant","content":"NOT_USER_INPUT"}]}).to_string();
     fs::write(&session, &original).unwrap();
-    let worker = support::fixture(
+    let worker = json!([
+        support::fixture_binary(),
         "analysis-filter",
-        json!({"denied":["HOST_SYSTEM","NOT_USER_INPUT"],"summary":"offline reflection"}),
-    );
+        json!({"denied":["HOST_SYSTEM","NOT_USER_INPUT"],"summary":"offline reflection"}).to_string()
+    ]);
     fs::write(
         &manifest,
         json!({"tools":[],"analyses":[{"name":"review","selection":{"roles":["user"]},"exec":worker}]}).to_string(),

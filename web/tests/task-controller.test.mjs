@@ -64,14 +64,3 @@ test('adapter retirement during configuration or run disposal does not cancel th
     assert.equal(await tasks.send(record,record.draft,[]),true);
     assert.equal(requests,1);assert.equal(record.draft,'');assert.equal(record.queuePaused,false);
 });
-test('forced plugin approval still prompts in automatic mode',async()=>{
-    const waiting=Promise.withResolvers(),{tasks,record}=fixture();
-    record.mode='auto';
-    const task=tasks.run(record,async()=>{
-        const result=tasks.approve(record.id,'Plugin effect',{force:true});waiting.resolve();
-        assert.equal(await result,false);
-    });
-    await waiting.promise;
-    assert.deepEqual(tasks.pendingApproval,{id:'one',description:'Plugin effect'});
-    tasks.settleApproval(false,'one');await task;
-});

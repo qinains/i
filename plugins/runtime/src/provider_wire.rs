@@ -5,10 +5,34 @@ use serde_json::{Value, json};
 pub(super) fn endpoint(base: &str, protocol: Protocol) -> String {
     let base = base.trim_end_matches('/');
     match protocol {
+        Protocol::Openai if base.ends_with("/chat/completions") => base.to_owned(),
         Protocol::Openai => format!("{base}/chat/completions"),
+        Protocol::Anthropic if base.ends_with("/v1/messages") => base.to_owned(),
         Protocol::Anthropic if base.ends_with("/v1") => format!("{base}/messages"),
         Protocol::Anthropic => format!("{base}/v1/messages"),
     }
+}
+
+fn canonical_tools(message: &Value) -> Result<Vec<Value>> {
+    let empty = json!([]);
+    let calls = message.get("tool_calls").filter(|value| !value.is_null()).unwrap_or(&empty);
+    let calls = calls.as_array().context("invalid saved tool_calls")?;
+    ensure!(calls.len() <= 128, "too many saved tool calls");
+    let mut canonical = Vec::new();
+    for call in calls {
+        let id = field(call, "id")?;
+        ensure!(
+            !id.is_empty() && !canonical.iter().any(|previous: &Value| previous["id"] == id),
+            "duplicate/empty saved tool id"
+        );
+        ensure!(call["type"] == "function", "unsupported saved tool call type");
+        let name = field(&call["function"], "name")?;
+        ensure!(!name.is_empty(), "empty saved tool name");
+        let input: Value = serde_json::from_str(field(&call["function"], "arguments")?)?;
+        ensure!(input.is_object(), "saved tool arguments must be an object");
+        canonical.push(json!({"id":id,"name":name,"input":input}));
+    }
+    Ok(canonical)
 }
 fn anthropic_parts(content: &Value) -> Result<Vec<Value>> {
     if let Some(text) = content.as_str() {
@@ -72,7 +96,17 @@ pub(super) fn request_body(
             )
         } else if role == "assistant" {
             if let Some(saved) = message.get("_anthropic_content") {
-                (role, saved.as_array().context("invalid saved Anthropic content")?.clone())
+                let saved = saved.as_array().context("invalid saved Anthropic content")?;
+                let canonical = canonical_tools(message)?;
+                let replay = normalize_response(
+                    Protocol::Anthropic,
+                    json!({"type":"message","role":"assistant","content":saved,"stop_reason":if canonical.is_empty() {"end_turn"} else {"tool_use"}}),
+                )?;
+                ensure!(
+                    canonical == canonical_tools(&replay["choices"][0]["message"])?,
+                    "saved Anthropic tool batch mismatch"
+                );
+                (role, saved.clone())
             } else {
                 let mut blocks = anthropic_parts(&message["content"])?;
                 let calls = message.get("tool_calls").filter(|v| !v.is_null()).cloned().unwrap_or(json!([]));
@@ -96,8 +130,15 @@ pub(super) fn request_body(
     Ok(json!({"model":model,"system":system,"messages":messages,"tools":tools,
         "tool_choice":{"type":"auto"},"max_tokens":max_tokens}))
 }
-pub(super) fn normalize_response(protocol: Protocol, response: Value) -> Result<Value> {
+pub(super) fn normalize_response(protocol: Protocol, mut response: Value) -> Result<Value> {
     if protocol == Protocol::Openai {
+        if let Some(choices) = response["choices"].as_array_mut() {
+            for choice in choices {
+                if let Some(message) = choice["message"].as_object_mut() {
+                    message.retain(|key, _| !key.starts_with('_'));
+                }
+            }
+        }
         return Ok(response);
     }
     ensure!(
@@ -115,7 +156,13 @@ pub(super) fn normalize_response(protocol: Protocol, response: Value) -> Result<
                 calls.push(json!({"id":field(block,"id")?,"type":"function","function":{
                     "name":field(block,"name")?,"arguments":block["input"].to_string()}}));
             }
-            Some("thinking" | "redacted_thinking") => {}
+            Some("thinking") => {
+                field(block, "thinking")?;
+                field(block, "signature")?;
+            }
+            Some("redacted_thinking") => {
+                field(block, "data")?;
+            }
             _ => bail!("unsupported Anthropic response block: {}", block["type"]),
         }
     }

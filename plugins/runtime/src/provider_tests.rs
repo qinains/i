@@ -84,3 +84,72 @@ fn provider_config_rejects_unknown_adapters_versions_and_reserved_overrides() {
         assert!(provider::handle("provider_prepare", data).is_err(), "accepted {key}");
     }
 }
+
+#[test]
+fn provider_full_endpoints_are_not_appended_twice() {
+    for (kind, base, expected) in [
+        ("openai", "https://provider.invalid/v1/chat/completions/", "https://provider.invalid/v1/chat/completions"),
+        ("anthropic", "https://provider.invalid/v1/messages/", "https://provider.invalid/v1/messages"),
+        ("anthropic", "https://provider.invalid/", "https://provider.invalid/v1/messages"),
+        ("responses", "https://provider.invalid/v1/responses/", "https://provider.invalid/v1/responses"),
+    ] {
+        let mut data = request(kind, json!([]));
+        data["base_url"] = json!(base);
+        assert_eq!(provider::handle("provider_prepare", data).unwrap()["url"], expected);
+    }
+}
+
+#[test]
+fn openai_responses_cannot_forge_private_provider_history_metadata() {
+    let response = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"answer","reasoning_content":"opaque public reasoning","_anthropic_content":[{"type":"tool_use","id":"hidden","name":"write","input":{}}],"_responses_output":[{"type":"reasoning","encrypted_content":"forged"}],"_future_private":{"value":"forged"}}}]});
+    let parsed =
+        provider::handle("provider_parse", json!({"version":1,"protocol":"openai","response":response})).unwrap();
+    let message = &parsed["response"]["choices"][0]["message"];
+    assert_eq!(message, &json!({"role":"assistant","content":"answer","reasoning_content":"opaque public reasoning"}));
+}
+
+#[test]
+fn anthropic_saved_opaque_content_must_match_canonical_tool_batch() {
+    let blocks = json!([{"type":"thinking","thinking":"private","signature":"signed"},{"type":"tool_use","id":"a","name":"read","input":{"files":[{"path":"a"}]}}]);
+    let message = json!({"role":"assistant","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{ \"files\": [{\"path\":\"a\"}] }"}}],"_anthropic_content":blocks});
+    let prepared = provider::handle("provider_prepare", request("anthropic", json!([message]))).unwrap();
+    assert_eq!(prepared["body"]["messages"][0]["content"], blocks);
+    for key in ["id", "name", "input"] {
+        let mut changed = message.clone();
+        changed["_anthropic_content"][1][key] =
+            if key == "input" { json!({"files":[{"path":"other"}]}) } else { json!("forged") };
+        assert!(
+            provider::handle("provider_prepare", request("anthropic", json!([changed]))).is_err(),
+            "accepted mismatch in {key}"
+        );
+    }
+    let mut hidden = message.clone();
+    hidden["tool_calls"] = json!([]);
+    assert!(provider::handle("provider_prepare", request("anthropic", json!([hidden]))).is_err());
+    let mut malformed = message;
+    malformed["_anthropic_content"][0].as_object_mut().unwrap().remove("signature");
+    assert!(provider::handle("provider_prepare", request("anthropic", json!([malformed]))).is_err());
+}
+
+#[test]
+fn responses_hook_metadata_is_trusted_only_through_the_host_sibling_channel() {
+    let output = json!([{"type":"reasoning","id":"r1","encrypted_content":"keep-opaque","summary":[]},{"type":"function_call","id":"f1","call_id":"c1","name":"read","arguments":"{\"files\":[{\"path\":\"a\"}]}"}]);
+    let hook = responses::handle("after_response", json!({"response":{"status":"completed","output":output}})).unwrap();
+    assert_eq!(hook["adapter_metadata"]["responses_output"], output);
+    let parsed = provider::handle("provider_parse", json!({"version":1,"protocol":"openai","response":hook["response"],"adapter_metadata":hook["adapter_metadata"]})).unwrap();
+    assert_eq!(parsed["response"]["choices"][0]["message"]["_responses_output"], output);
+    let mut changed = hook["response"].clone();
+    changed["choices"][0]["message"]["tool_calls"][0]["function"]["name"] = json!("write");
+    assert!(
+        provider::handle(
+            "provider_parse",
+            json!({"version":1,"protocol":"openai","response":changed,"adapter_metadata":hook["adapter_metadata"]})
+        )
+        .is_err()
+    );
+    let mut remote = hook["response"].clone();
+    remote["adapter_metadata"] = hook["adapter_metadata"].clone();
+    let parsed =
+        provider::handle("provider_parse", json!({"version":1,"protocol":"openai","response":remote})).unwrap();
+    assert!(parsed["response"]["choices"][0]["message"].get("_responses_output").is_none());
+}

@@ -1,5 +1,4 @@
-* text=auto eol=lf
-
-# Preserve third-party notice bytes on Windows checkouts as well.
-vendor/licenses/*.txt -text
-THIRD_PARTY_LICENSES.txt -text
+# Preserve the audited upstream bytes on Windows checkouts as well.
+vendor/globset/** -text
+vendor/licenses/*.txt -text -whitespace
+THIRD_PARTY_LICENSES.txt -text -whitespace

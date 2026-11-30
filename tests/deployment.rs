@@ -23,6 +23,128 @@ fn setup(root: &Path) -> Command {
 fn value(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
+fn request_socket(socket: std::net::TcpStream) -> std::net::TcpStream {
+    // Accepted sockets can inherit the listener's nonblocking mode on Windows/BSD.
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    socket
+}
+#[test]
+fn request_socket_waits_for_delayed_bytes() {
+    use std::{io::Read, sync::mpsc, time::Duration};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let mut socket = request_socket(socket);
+    let (sender, receiver) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut byte = [0];
+        sender.send(socket.read_exact(&mut byte).map(|()| byte[0])).unwrap();
+    });
+    assert!(matches!(receiver.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+    client.write_all(b"x").unwrap();
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(), b'x');
+    reader.join().unwrap();
+}
+#[test]
+fn bundled_provider_worker_replies_with_matching_ids_and_rejects_unknown_protocols() {
+    let root = tempfile::tempdir().unwrap();
+    let mut child = command(root.path())
+        .args(["--runtime", "provider"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(concat!(
+        "{\"id\":9,\"event\":\"provider_prepare\",\"data\":{\"version\":1,\"protocol\":\"openai\",\"base_url\":\"http://127.0.0.1:1234/v1\",\"model\":\"offline\",\"history\":[],\"tools\":[],\"plugin_tools\":[],\"extra_body\":{},\"max_tokens\":42}}\n",
+        "{\"id\":10,\"event\":\"provider_prepare\",\"data\":{\"version\":1,\"protocol\":\"unknown\"}}\n"
+    ).as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let replies: Vec<Value> =
+        String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies[0]["id"], 9);
+    assert_eq!(replies[0]["data"]["url"], "http://127.0.0.1:1234/v1/chat/completions");
+    assert_eq!(replies[0]["data"]["body"]["model"], "offline");
+    assert_eq!(replies[1]["id"], 10);
+    assert!(replies[1].get("error").is_some());
+}
+#[test]
+fn setup_start_uses_the_bundled_provider() {
+    use std::io::Read;
+    let root = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "start never reached provider");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        let mut socket = request_socket(socket);
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let headers = String::from_utf8(request).unwrap();
+        assert!(headers.starts_with("POST /v1/responses "));
+        let length: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        let mut bytes = vec![0; length];
+        socket.read_exact(&mut bytes).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["model"], "offline-model");
+        let body = json!({"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"bundled provider works"}]}]}).to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let out = setup(root.path()).args(["--url", &format!("http://{address}/v1")]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = command(root.path())
+        .args(["start", "-C"])
+        .arg(root.path())
+        .args(["--max-steps", "1", "--task", "hello", "--no-logo"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("bundled provider works"));
+    server.join().unwrap();
+}
+#[test]
+fn bundled_anthropic_provider_translates_native_shell_calls() {
+    let root = tempfile::tempdir().unwrap();
+    let mut child = command(root.path())
+        .args(["--runtime", "provider"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"id":1,"event":"provider_parse","data":{"version":1,"protocol":"anthropic","response":{"type":"message","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call_1","name":"shell","input":{"command":"pwd"}}]}}});
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["data"]["response"]["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "shell");
+}
 #[test]
 fn simple_setup_is_offline_portable_and_preserves_advanced_configuration() {
     let root = tempfile::tempdir().unwrap();

@@ -9,33 +9,32 @@
   <link rel="stylesheet" href="style.css">
   <script type="module" src="theme.js"></script>
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icons/icon.svg">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
 </head>
 <body>
 <div id="app">
   <header>
-    <span class="brand"><img src="icons/wordmark.svg" alt="lninl" width="82" height="25"></span>
+    <img class="brand" src="./icons/wordmark.svg" alt="lninl" width="84" height="26">
     <label class="sr-only" for="workspace-select" data-i18n="Workspace">Workspace</label>
     <select id="workspace-select" title="Current workspace"></select>
     <div id="session-tabs" role="tablist" aria-label="Conversations"></div>
     <button id="btn-new-session" aria-label="New conversation" title="New conversation; shares workspace files" data-i18n-aria-label="New conversation" data-i18n-title="New conversation; shares workspace files">
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 1v12M1 7h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
     </button>
-    <button id="settings-btn" class="icon-action" aria-label="Settings" title="Settings" data-i18n-aria-label="Settings" data-i18n-title="Settings"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 3-1 3-3 1-2 3 2 2-1 3 3 2 3-1 2 2 3-2 1-3 3-1V9l-3-1-1-3-3 1-3-3z"/><circle cx="12" cy="12" r="3"/></svg><span data-i18n="Settings">Settings</span></button>
-    <button id="plugins-btn" class="icon-action" aria-label="Plugins" title="Plugins" data-i18n-aria-label="Plugins" data-i18n-title="Plugins"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 3h6v5h5v6h-5v6H9v-6H4V8h5z"/></svg><span data-i18n="Plugins">Plugins</span></button>
+    <button id="settings-btn" data-i18n="Settings">Settings</button>
   </header>
   <div id="context-bar">
     <div class="context-location"><button id="btn-files" aria-expanded="false" data-i18n="Files">Files</button>
       <span id="current-path">/workspace</span><span id="conversation-title"></span></div>
-    <details id="conversation-menu" open><summary class="icon-action" aria-label="Conversation actions" title="Conversation actions" data-i18n-aria-label="Conversation actions" data-i18n-title="Conversation actions"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="4"/></svg></summary><div class="context-actions" role="toolbar" aria-label="Conversation actions" data-i18n-aria-label="Conversation actions">
+    <div class="context-actions" role="toolbar" aria-label="Conversation actions" data-i18n-aria-label="Conversation actions">
       <div class="action-group">
         <button id="btn-history" data-i18n="History">History</button>
         <button id="btn-clear" class="icon-action" aria-label="Clear" title="Clear display, not model history" data-i18n-aria-label="Clear" data-i18n-title="Clear display, not model history"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 14 9-10 7 6-9 10H8l-4-4zm5-5 7 6M11 20h10"/></svg></button>
         <button id="btn-reset" class="icon-action" aria-label="Reset conversation" title="Reset conversation" data-i18n-aria-label="Reset conversation" data-i18n-title="Reset conversation"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 8M4 4v6h6"/></svg></button>
       </div>
       <div class="action-group"><button id="btn-download" data-i18n="Download ZIP">Download ZIP</button></div>
-    </div></details>
+    </div>
   </div>
   <div id="main-content">
     <aside id="file-panel" hidden aria-label="Workspace files" data-i18n-aria-label="Workspace files">
@@ -63,7 +62,7 @@
       <form id="input-line">
         <div id="composer-attachments" aria-label="Pending attachments" data-i18n-aria-label="Pending attachments" hidden></div>
         <label for="input" class="prompt">❯</label>
-        <input id="input" dir="auto" aria-label="Task" data-i18n-aria-label="Task" placeholder="Describe a task, or type /help" data-i18n-placeholder="Describe a task, or type /help" autocomplete="off" disabled>
+        <input id="input" aria-label="Task" data-i18n-aria-label="Task" placeholder="Describe a task, or type /help" data-i18n-placeholder="Describe a task, or type /help" autocomplete="off" disabled>
         <button id="btn-send" type="submit" data-i18n="Send">Send</button><button id="btn-cancel" type="button" hidden data-i18n="Stop">Stop</button>
       </form>
     </main>
@@ -71,97 +70,69 @@
   <footer id="status-bar">
     <span id="mode-control" data-mode="ask"><label class="sr-only" for="execution-mode" data-i18n="Execution mode">Execution mode</label><select id="execution-mode" aria-label="Execution mode" data-i18n-aria-label="Execution mode"><option value="ask" data-i18n="Ask before changes">Ask before changes</option><option value="auto" data-i18n="Auto approve changes">Auto approve changes</option></select><span id="mode-hint" data-i18n="Shift+Tab to switch">Shift+Tab to switch</span></span>
     <span id="status" data-i18n="Loading…">Loading…</span><span id="save-status" role="status" data-i18n="Opening storage…">Opening storage…</span>
+    <button id="export-unsent" type="button" hidden data-i18n="Export unsent messages">Export unsent messages</button>
     <span id="model-name">No model</span><span id="step-counter"></span><span class="spacer"></span><span id="pwa-status"></span>
     <button id="btn-install" hidden data-i18n="Install app">Install app</button><button id="btn-update" hidden data-i18n="Apply app update">Apply app update</button>
   </footer>
   <div id="global-error" role="alert" hidden></div>
-  <button id="export-unsent" type="button" data-i18n="Download unsent draft" hidden>Download unsent draft</button>
 </div>
-<dialog id="plugins-modal" aria-labelledby="plugins-title">
-  <div class="dialog-heading"><h1 id="plugins-title" data-i18n="Plugins">Plugins</h1><button id="close-plugins" aria-label="Close" data-i18n-aria-label="Close">×</button></div>
-  <div class="settings-body">
-    <section id="connection-plugin-settings"><h3 data-i18n="Local connection plugins">Local connection plugins</h3><p class="note" data-i18n="Connection plugins run separately on your computer. Open the pairing link printed by a trusted plugin, then Save changes to enable its connection. No executable is installed by this page.">Connection plugins run separately on your computer. Open the pairing link printed by a trusted plugin, then Save changes to enable its connection. No executable is installed by this page.</p><button id="connection-plugin-open" type="button" data-i18n="Manage connection plugins">Manage connection plugins</button></section>
-    <p class="note" data-i18n="Native connection plugins are not WASM-sandboxed. Install only trusted plugins; they run with your operating-system permissions.">Native connection plugins are not WASM-sandboxed. Install only trusted plugins; they run with your operating-system permissions.</p>
-    <section id="analysis-plugin-settings"><h3 data-i18n="Reflection report">Reflection report</h3><p data-i18n="Reflect on this conversation (one extra model request)">Reflect on this conversation (one extra model request)</p><code>/reflect [all|user|assistant]</code><p class="note" data-i18n="Bundled analysis plugins do not grant conversation access to third-party WASM plugins.">Bundled analysis plugins do not grant conversation access to third-party WASM plugins.</p></section>
-    <section id="plugin-settings"></section>
-  </div>
-</dialog>
 <dialog id="settings-modal" aria-labelledby="settings-title">
   <div class="dialog-heading"><h1 id="settings-title" data-i18n="Settings">Settings</h1><button id="close-settings" aria-label="Close settings" data-i18n-aria-label="Close settings">×</button></div>
   <nav class="settings-nav" aria-label="Settings groups" data-i18n-aria-label="Settings groups">
     <button data-settings-tab="connection" aria-selected="true">Model connection</button><button data-settings-tab="recovery">Workspace & recovery</button>
-    <button data-settings-tab="appearance">Appearance</button><button data-settings-tab="advanced">Advanced</button>
+    <button data-settings-tab="appearance">Appearance</button><button data-settings-tab="advanced">Advanced</button><button data-settings-tab="plugins">Plugins</button>
   </nav>
   <div class="settings-body">
+    <section data-settings-panel="plugins" hidden></section>
     <section data-settings-panel="connection">
-      <div id="welcome-connection" hidden>
-        <h2 data-i18n="Welcome — connect your AI">Welcome — connect your AI</h2>
-        <p data-i18n="Enter your provider's API URL, model and API key below, then save to get started. Nothing is sent until you send a message or test the connection.">Enter your provider's API URL, model and API key below, then save to get started. Nothing is sent until you send a message or test the connection.</p>
-      </div>
-      <details id="connection-guide">
-        <summary data-i18n="First time? Get an API key and connect in 3 steps">First time? Get an API key and connect in 3 steps</summary>
-        <ol>
-          <li><span data-i18n="1. Create an API key on your provider’s official platform. API usage is billed separately from chat subscriptions.">1. Create an API key on your provider’s official platform. API usage is billed separately from chat subscriptions.</span><div class="guide-links"><a href="https://platform.deepseek.com/" target="_blank" rel="noopener noreferrer">DeepSeek ↗</a><a href="https://help.aliyun.com/zh/model-studio/get-api-key" target="_blank" rel="noopener noreferrer">Alibaba Cloud ↗</a><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">OpenAI ↗</a><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Anthropic ↗</a></div></li>
-          <li><span data-i18n="2. Copy the API URL and exact model ID, then paste the key only into the API key field.">2. Copy the API URL and exact model ID, then paste the key only into the API key field.</span><p class="note" data-i18n="DeepSeek example: OpenAI-compatible (Chat Completions), API URL https://api.deepseek.com, model deepseek-flash. For other providers, use their own settings; do not mix keys, regions or plans.">DeepSeek example: OpenAI-compatible (Chat Completions), API URL https://api.deepseek.com, model deepseek-flash. For other providers, use their own settings; do not mix keys, regions or plans.</p></li>
-          <li data-i18n="3. Test the connection, then Save changes. Testing sends a small paid API request. Direct browser access also requires CORS support.">3. Test the connection, then Save changes. Testing sends a small paid API request. Direct browser access also requires CORS support.</li>
-        </ol>
-        <a href="https://i.lninl.com/docs/connect-model/" target="_blank" rel="noopener noreferrer" data-i18n="Step-by-step guide and troubleshooting →">Step-by-step guide and troubleshooting →</a>
-      </details>
       <div class="connection-actions">
         <div class="form-field"><label for="profile-select" data-i18n="Connection">Connection</label><select id="profile-select"><option value="" data-i18n="This session only">This session only</option></select></div>
         <div class="connection-buttons"><button id="save-as-profile" data-i18n="Add connection">Add connection</button><button id="delete-profile" data-i18n="Delete this connection">Delete this connection</button></div>
       </div>
-      <form id="connection-form" method="dialog" autocomplete="off" novalidate></form>
-      <form id="relay-form" method="dialog" autocomplete="off" novalidate></form>
       <fieldset id="settings">
         <legend class="sr-only" data-i18n="Model connection">Model connection</legend>
-        <div class="form-field"><label for="protocol" data-i18n="API protocol">API protocol</label><select id="protocol"><option value="openai" data-i18n="OpenAI-compatible (Chat Completions)">OpenAI-compatible (Chat Completions)</option><option value="responses" data-i18n="OpenAI (Responses)">OpenAI (Responses)</option><option value="anthropic" data-i18n="Anthropic (Messages)">Anthropic (Messages)</option></select></div>
+        <div class="form-field"><label for="protocol" data-i18n="API protocol">API protocol</label><select id="protocol"><option value="openai" data-i18n="OpenAI-compatible (Chat Completions)">OpenAI-compatible (Chat Completions)</option><option value="anthropic" data-i18n="Anthropic (Messages)">Anthropic (Messages)</option><option value="responses" data-i18n="OpenAI (Responses)">OpenAI (Responses)</option></select></div>
         <div class="form-field"><label for="transport" data-i18n="Connection method">Connection method</label><select id="transport"><option value="direct" data-i18n="Direct — requires API CORS support">Direct — requires API CORS support</option><option value="relay" data-i18n="Own same-origin relay">Own same-origin relay</option><option value="plugin" data-i18n="Local connection plugin">Local connection plugin</option></select></div>
+        <div id="relay-options" hidden><div class="form-field"><label for="relay-token" data-i18n="Relay access token">Relay access token</label><input id="relay-token" type="password" autocomplete="off"></div><p class="note" data-i18n="Your model key passes through your own server. Switching is never automatic.">Your model key passes through your own server. Switching is never automatic.</p></div>
         <section id="local-plugin-options" hidden aria-labelledby="local-plugin-heading">
           <h3 id="local-plugin-heading" data-i18n="Local connection plugin">Local connection plugin</h3>
-          <p data-i18n="Run a trusted connection plugin on this computer, then open its pairing link. Example:">Run a trusted connection plugin on this computer, then open its pairing link. Example:</p><code id="local-plugin-command"></code>
-          <p><a href="https://i.lninl.com/docs/chatgpt-login/" target="_blank" rel="noopener noreferrer" data-i18n="Step-by-step guide and troubleshooting →">Step-by-step guide and troubleshooting →</a></p>
-          <p class="note" data-i18n="The pairing secret authorizes this browser to use your local plugin. It is not a provider token. OAuth credentials stay in the native plugin.">The pairing secret authorizes this browser to use your local plugin. It is not a provider token. OAuth credentials stay in the native plugin.</p>
-          <p class="note" data-i18n="Native connection plugins are not WASM-sandboxed. Install only trusted plugins; they run with your operating-system permissions.">Native connection plugins are not WASM-sandboxed. Install only trusted plugins; they run with your operating-system permissions.</p>
-          <p class="note" data-i18n="Pairing creates an unsaved new connection. Review it and Save changes; existing connections are unchanged.">Pairing creates an unsaved new connection. Review it and Save changes; existing connections are unchanged.</p>
+          <p data-i18n="Run a trusted local helper and open its private pairing link.">Run a trusted local helper and open its private pairing link.</p>
+          <code id="local-plugin-command"></code>
+          <p class="note" data-i18n="Pairing is not saved until you apply the new connection. Provider credentials stay in the native helper.">Pairing is not saved until you apply the new connection. Provider credentials stay in the native helper.</p>
           <output id="local-plugin-identity" class="note"></output>
           <div class="actions"><button id="local-plugin-check" type="button" data-i18n="Check local plugin">Check local plugin</button><button id="local-plugin-login" type="button" data-i18n="Log in to provider">Log in to provider</button><button id="local-plugin-logout" type="button" data-i18n="Log out of provider">Log out of provider</button><button id="local-plugin-cancel" type="button" hidden data-i18n="Cancel login">Cancel login</button></div>
           <p id="local-plugin-status" class="note" role="status"></p>
-          <div class="form-field"><label for="local-plugin-account" data-i18n="Plugin account">Plugin account</label><select id="local-plugin-account"><option value="" data-i18n="No signed-in plugin account.">No signed-in plugin account.</option></select></div>
-          <div class="form-field"><label for="local-plugin-model" data-i18n="Plugin model">Plugin model</label><select id="local-plugin-model"><option value="" data-i18n="Select a model returned by your local plugin.">Select a model returned by your local plugin.</option></select></div>
-          <p class="note" data-i18n="Deleting this connection removes its browser pairing secret, not the native login. Use Log out of provider separately.">Deleting this connection removes its browser pairing secret, not the native login. Use Log out of provider separately.</p>
+          <div class="form-field"><label for="local-plugin-account" data-i18n="Plugin account">Plugin account</label><select id="local-plugin-account"></select></div>
+          <div class="form-field"><label for="local-plugin-model" data-i18n="Plugin model">Plugin model</label><select id="local-plugin-model"></select></div>
         </section>
-        <div id="relay-options" hidden><div class="form-field"><label for="relay-token" data-i18n="Relay access token">Relay access token</label><input id="relay-token" form="relay-form" type="password" autocomplete="off"></div><p class="note" data-i18n="Your model key passes through your own server. Switching is never automatic.">Your model key passes through your own server. Switching is never automatic.</p></div>
         <div class="form-field">
-          <label for="base-url" data-i18n="API URL">API URL</label><input id="base-url" form="connection-form" type="url" placeholder="https://api.deepseek.com" autocomplete="off" aria-describedby="endpoint-help resolved-endpoint">
+          <label for="base-url" data-i18n="API URL">API URL</label><input id="base-url" type="url" placeholder="https://api.deepseek.com" autocomplete="off" aria-describedby="endpoint-help resolved-endpoint">
           <p id="endpoint-help" class="note" data-i18n="Enter the API root URL or full /chat/completions URL. The endpoint is appended only once.">Enter the API root URL or full /chat/completions URL. The endpoint is appended only once.</p>
           <output id="resolved-endpoint" class="note"></output>
         </div>
         <div class="form-field"><label for="model" data-i18n="Model">Model</label><input id="model" list="model-options" placeholder="Model identifier" data-i18n-placeholder="Model identifier" autocomplete="off" aria-describedby="model-help"><datalist id="model-options"></datalist><p id="model-help" class="note"></p></div>
-        <div class="form-field"><label for="api-key" data-i18n="API key">API key</label><div class="input-action"><input id="api-key" form="connection-form" type="password" autocomplete="off"><button id="toggle-key" type="button" data-i18n="Show">Show</button></div></div>
-        <p id="credential-privacy" class="note" data-i18n="Your connection stays in this browser's local storage when Remember is enabled, not in workspace files or conversations. In Direct mode your key is sent only to your selected API; Relay mode passes it through your own relay. Installed WASM plugins cannot access connection settings or browser storage directly.">Your connection stays in this browser's local storage when Remember is enabled, not in workspace files or conversations. In Direct mode your key is sent only to your selected API; Relay mode passes it through your own relay. Installed WASM plugins cannot access connection settings or browser storage directly.</p>
+        <div class="form-field"><label for="api-key" data-i18n="API key">API key</label><div class="input-action"><input id="api-key" type="password" autocomplete="off"><button id="toggle-key" type="button" data-i18n="Show">Show</button></div></div>
         <div id="model-generation">
           <div class="limit-fields">
-            <div id="reasoning-options" class="form-field" hidden><label id="reasoning-label" for="reasoning-effort" data-i18n="Thinking mode (DeepSeek)">Thinking mode (DeepSeek)</label><select id="reasoning-effort"><option value="default" data-i18n="Provider default">Provider default</option><option value="none" data-i18n="Thinking off">Thinking off</option><option value="low" data-i18n="Thinking low">Thinking low</option><option value="medium" data-i18n="Thinking medium">Thinking medium</option><option value="high" data-i18n="Thinking high">Thinking high</option><option value="xhigh" data-i18n="Thinking extra high">Thinking extra high</option><option value="max" data-i18n="Thinking maximum">Thinking maximum</option></select></div>
-            <div class="form-field"><label for="max-tokens" data-i18n="Maximum output tokens">Maximum output tokens</label><input id="max-tokens" type="number" min="1" value="65536"></div>
+            <div id="reasoning-options" class="form-field" hidden><label id="reasoning-label" for="reasoning-effort" data-i18n="Thinking mode (DeepSeek)">Thinking mode (DeepSeek)</label><select id="reasoning-effort"><option value="default" data-i18n="Provider default">Provider default</option><option value="none" data-i18n="Thinking off">Thinking off</option><option value="low" data-i18n="Thinking low">Thinking low</option><option value="medium" data-i18n="Thinking medium">Thinking medium</option><option value="high" data-i18n="Thinking high">Thinking high</option><option value="max" data-i18n="Thinking maximum">Thinking maximum</option><option value="xhigh" data-i18n="Thinking extra high">Thinking extra high</option></select></div>
+            <div class="form-field"><label for="max-tokens" data-i18n="Maximum output tokens">Maximum output tokens</label><input id="max-tokens" type="number" min="1" value="8192"></div>
           </div>
           <button id="use-model-max" type="button" hidden data-i18n="Use DeepSeek maximum (393216)">Use DeepSeek maximum (393216)</button>
           <p class="note" data-i18n="This is a per-response ceiling, not a target. Reasoning and tool arguments consume output tokens; input and output still share the context limit.">This is a per-response ceiling, not a target. Reasoning and tool arguments consume output tokens; input and output still share the context limit.</p>
           <label id="token-parameter-option" class="choice"><input id="use-max-tokens" type="checkbox" checked><span data-i18n="Send max_tokens (otherwise max_completion_tokens)">Send max_tokens (otherwise max_completion_tokens)</span></label>
           <p id="anthropic-tokens-note" class="note" hidden data-i18n="Anthropic always uses max_tokens.">Anthropic always uses max_tokens.</p>
-          <p id="responses-note" class="note" hidden data-i18n="Responses uses max_output_tokens and store: false. Conversation context stays in your browser and is replayed to your selected API. Reasoning options depend on your model.">Responses uses max_output_tokens and store: false. Conversation context stays in your browser and is replayed to your selected API. Reasoning options depend on your model.</p>
+          <p id="responses-tokens-note" class="note" hidden data-i18n="Responses always uses max_output_tokens.">Responses always uses max_output_tokens.</p>
         </div>
         <label class="choice"><input id="stream" type="checkbox" checked><span data-i18n="Stream model output">Stream model output</span></label>
         <details id="connection-extra"><summary data-i18n="More connection options">More connection options</summary><div class="form-field"><label for="custom-headers" data-i18n="Custom headers (Direct only)">Custom headers (Direct only)</label><textarea id="custom-headers" rows="3" placeholder='{"X-Client":"example"}'></textarea></div></details>
         <details id="cors-help"><summary data-i18n="Desktop CORS extension">Desktop CORS extension</summary>
-          <p data-i18n="Download our opt-in CORS helper. Ordinary mode changes response headers for one tab and the exact API URL; it cannot fix rejected OPTIONS, authentication or TLS failures.">Download our opt-in CORS helper. Ordinary mode changes response headers for one tab and the exact API URL; it cannot fix rejected OPTIONS, authentication or TLS failures.</p>
-          <div class="actions"><a href="./downloads/harness-cors-helper-chromium-0.3.2.zip" download>Chrome / Edge ZIP</a><a href="./downloads/harness-cors-helper-firefox-0.3.2.zip" download>Firefox ZIP</a><a href="./downloads/harness-cors-helper-safari-0.3.2.zip" download data-i18n="Safari source ZIP">Safari source ZIP</a></div>
-          <p data-i18n="Chrome / Edge: OPTIONS 401/403/405 can use the separately confirmed Preflight repair mode. Requires debugger permission; real API authentication is unchanged.">Chrome / Edge: OPTIONS 401/403/405 can use the separately confirmed Preflight repair mode. Requires debugger permission; real API authentication is unchanged.</p>
+          <p data-i18n="Download our opt-in CORS helper. It changes response headers only for one tab and the exact API URL; it cannot fix rejected OPTIONS, authentication or TLS failures.">Download our opt-in CORS helper. It changes response headers only for one tab and the exact API URL; it cannot fix rejected OPTIONS, authentication or TLS failures.</p>
+          <div class="actions"><a href="./downloads/harness-cors-helper-chromium-0.1.0.zip" download>Chrome / Edge ZIP</a><a href="./downloads/harness-cors-helper-firefox-0.1.0.zip" download>Firefox ZIP</a><a href="./downloads/harness-cors-helper-safari-0.1.0.zip" download data-i18n="Safari source ZIP">Safari source ZIP</a></div>
           <ol>
             <li data-i18n="Chrome / Edge: unzip, open chrome://extensions or edge://extensions, enable Developer mode, then Load unpacked.">Chrome / Edge: unzip, open chrome://extensions or edge://extensions, enable Developer mode, then Load unpacked.</li>
             <li data-i18n="Firefox: about:debugging, This Firefox, Load Temporary Add-on. Unsigned packages last until restart.">Firefox: about:debugging, This Firefox, Load Temporary Add-on. Unsigned packages last until restart.</li>
             <li data-i18n="Safari: ZIP is source, not an installer. Convert and build with Xcode, then enable the containing app extension. See README in the ZIP. iPhone requires a signed containing app.">Safari: ZIP is source, not an installer. Convert and build with Xcode, then enable the containing app extension. See README in the ZIP. iPhone requires a signed containing app.</li>
-            <li data-i18n="Save API settings, open the extension, click Start, and confirm. The button becomes Stop. Keep Direct selected and retry manually. It reads only the public API URL from the page.">Save API settings, open the extension, click Start, and confirm. The button becomes Stop. Keep Direct selected and retry manually. It reads only the public API URL from the page.</li>
+            <li data-i18n="Click the extension on the Harness tab, paste the full Request URL shown above, authorize and enable, then retry manually. Turn it off after use. Keep connection method Direct.">Click the extension on the Harness tab, paste the full Request URL shown above, authorize and enable, then retry manually. Turn it off after use. Keep connection method Direct.</li>
           </ol>
         </details>
         <label class="choice"><input id="remember-config" type="checkbox"><span data-i18n="Remember credentials on this device">Remember credentials on this device</span></label>
@@ -183,7 +154,7 @@
     <section data-settings-panel="appearance" hidden>
       <div class="form-field"><label for="theme-select" data-i18n="Theme">Theme</label><select id="theme-select"><option value="auto" data-i18n="Automatic (system)">Automatic (system)</option><option value="light" data-i18n="Light">Light</option><option value="dark" data-i18n="Dark">Dark</option></select></div>
       <p class="note" data-i18n="Theme changes apply immediately and are saved separately from API credentials. Previewed websites keep their own styles.">Theme changes apply immediately and are saved separately from API credentials. Previewed websites keep their own styles.</p>
-      <div class="form-field"><label for="lang-select" data-i18n="Language">Language</label><select id="lang-select"><option value="en">English</option></select></div>
+      <div class="form-field"><label for="lang-select" data-i18n="Language">Language</label><select id="lang-select"><option value="en">English</option><option value="zh-CN">简体中文</option><option value="zh-TW">繁體中文</option><option value="ja">日本語</option><option value="ko">한국어</option><option value="fr">Français</option><option value="de">Deutsch</option></select></div>
       <p class="note" data-i18n="Task and model text retain their original language.">Task and model text retain their original language.</p>
     </section>
     <section data-settings-panel="advanced" hidden>

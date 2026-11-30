@@ -5,7 +5,7 @@ async function setup(page){
     await page.locator('[data-settings-tab=connection]').click();await page.locator('#stream').uncheck();await page.locator('#save-config').click();await page.locator('#close-settings').click();
 }
 test('refresh restores selected session, real model history, transcript, draft and persistent files',async({page})=>{
-    await setup(page);await page.locator('#settings-btn').click();await page.locator('[data-settings-tab=connection]').click();await page.locator('#remember-config').check();await page.locator('#save-config').click();await page.locator('#close-settings').click();const histories=[];
+    await setup(page);await page.locator('#settings-btn').click();await page.locator('[data-settings-tab=connection]').click();await page.locator('#remember-config').check();await page.locator('#close-settings').click();const histories=[];
     await page.route('**/mock/v1/chat/completions',async route=>{
         histories.push(route.request().postDataJSON().messages);
         await route.fulfill({contentType:'application/json',body:JSON.stringify({choices:[{finish_reason:'stop',message:{role:'assistant',content:'Saved reply'}}]})});
@@ -46,4 +46,25 @@ test('untrusted model output stays text and interrupted stream reload never retr
     let calls=0;page.on('request',r=>{if(r.url().endsWith('/chat/completions'))calls++;});
     await page.reload();await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#output')).toContainText('First visible');
     await expect(page.locator('#output')).toContainText(/interrupted|incomplete/);expect(calls).toBe(0);
+});
+
+test('invalid saved history remains available for raw export instead of being deleted',async({page})=>{
+    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');
+    const id=await page.locator('[role=tab][aria-selected=true]').getAttribute('data-session-id');
+    const original=await page.evaluate(async id=>{
+        const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('harness_state',1);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+        try{return await new Promise((resolve,reject)=>{
+            const tx=db.transaction('sessions','readwrite'),store=tx.objectStore('sessions'),get=store.get(id);let record;
+            get.onsuccess=()=>{record={...get.result,history:[{role:'user',content:'unrecognized historical fixture'}],futureFormat:99};store.put(record);};
+            tx.oncomplete=()=>resolve(record);tx.onabort=()=>reject(tx.error);
+        });}finally{db.close();}
+    },id);
+    await page.reload();await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator('#global-error')).toContainText('retained in storage');
+    const exported=await page.evaluate(async id=>{
+        const {openStateStore}=await import('/state/store.js'),store=await openStateStore();
+        try{return JSON.parse(JSON.stringify((await store.load()).sessions.find(record=>record.id===id)));}finally{store.close();}
+    },id);
+    expect(exported).toEqual(original);
+    await expect(page.locator(`[role=tab][data-session-id="${id}"]`)).toHaveCount(0);
 });

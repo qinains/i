@@ -14,7 +14,7 @@ fn check_pipeline(vision: bool) {
     let reasoning = "private-fixture-reasoning 中文\n  preserve spaces";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut command = Command::new(plugin_binary());
+    let mut command = plugin_command();
     support::isolate(&mut command, root);
     let manifest = command.args(["manifest", "standard"]).output().unwrap();
     assert!(manifest.status.success());
@@ -100,7 +100,7 @@ fn check_pipeline(vision: bool) {
         );
         assert!(restored.iter().filter(|m| m["role"] == "tool").all(|m| m["content"].is_string()));
     }
-    let mut command = Command::new(plugin_binary());
+    let mut command = plugin_command();
     support::isolate(&mut command, root);
     let output = command.args(["cache-report", "-C", root.to_str().unwrap()]).output().unwrap();
     assert!(output.status.success());

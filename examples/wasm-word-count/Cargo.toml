@@ -16,5 +16,3 @@ panic = "abort"
 opt-level = "z"
 lto = true
 strip = true
-
-[workspace]

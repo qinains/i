@@ -1,35 +1,28 @@
 import {fetchCatalog} from '/app/plugins/catalog.js';
-import {translate} from './i18n.js';
 
+const load=document.getElementById('plugins-load');
 const list=document.getElementById('plugins-list');
 const status=document.getElementById('plugins-status');
-const load=document.getElementById('plugins-load');
-let plugins=[],state='',loading=false;
-const t=key=>translate(document.documentElement.lang,key);
-function element(tag,text){const node=document.createElement(tag);node.textContent=text;return node;}
-function externalLink(text,url){
-    const link=element('a',text);link.href=url;link.target='_blank';link.rel='noopener noreferrer';link.referrerPolicy='no-referrer';return link;
+function node(tag,text){const element=document.createElement(tag);element.textContent=text;return element;}
+function link(label,url){
+    const element=node('a',label);element.href=url;
+    element.target='_blank';element.rel='noopener noreferrer';element.referrerPolicy='no-referrer';
+    return element;
 }
-function render(){
-    document.title=t('plugins.title')+' · i';
-    status.textContent=state?t('plugins.'+state):'';
-    list.replaceChildren();
-    for(const plugin of plugins){
-        const card=document.createElement('article');card.className='plugin-card';
-        card.append(element('h3',plugin.name),element('code',plugin.id+' · '+plugin.version),element('p',plugin.description));
-        card.append(element('p',t('plugins.permissions')),element('pre',JSON.stringify(plugin.permissions,null,2)));
-        const links=document.createElement('nav');
-        links.append(externalLink(t('plugins.repository'),plugin.repository),externalLink(t('plugins.download'),plugin.package.url));
-        card.append(links);list.append(card);
-    }
+function card(entry){
+    const result=document.createElement('article');
+    const links=document.createElement('p');
+    links.append(link('查看固定版本源码',`${entry.repository}/tree/${entry.source_revision}`),' · ',link('下载插件包',entry.package.url));
+    result.append(node('h2',entry.name),node('p',`${entry.id} · ${entry.version} · ${entry.license}`),
+        node('p',entry.description),node('p',`workspace: ${entry.permissions.workspace}; storage: ${entry.permissions.storage}`),links);
+    return result;
 }
 load.addEventListener('click',async()=>{
-    if(loading)return;
-    loading=true;load.disabled=true;state='loading';render();
-    try{const catalog=await fetchCatalog();plugins=catalog.plugins;state=plugins.length?'updated':'empty';}
-    catch{plugins=[];state='error';}
-    finally{loading=false;load.disabled=false;render();}
+    load.disabled=true;status.textContent='正在加载目录…';list.replaceChildren();
+    try{
+        const {plugins}=await fetchCatalog();
+        list.replaceChildren(...plugins.map(card));
+        status.textContent=plugins.length?`已加载 ${plugins.length} 个插件。`:'目录暂时没有插件。';
+    }catch{status.textContent='目录加载失败。请重试，或在工作台导入已有插件包。';}
+    finally{load.disabled=false;}
 });
-document.addEventListener('site-language-change',render);
-render();
-load.click();

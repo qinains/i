@@ -2,9 +2,8 @@ import {test,expect} from './fixtures.mjs';
 test('tabs contain compact close icons and a minimal logo, including touch layout',async({page},testInfo)=>{
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');
     const brand=page.getByRole('img',{name:'lninl'});
-    await expect(brand).toHaveAttribute('src','icons/wordmark.svg');
-    await expect.poll(()=>brand.evaluate(el=>el.naturalWidth)).toBeGreaterThan(0);
-    await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href','icons/icon.svg');
+    await expect(brand).toHaveAttribute('src','./icons/wordmark.svg');
+    await expect.poll(()=>brand.evaluate(el=>el.complete&&el.naturalWidth>0)).toBe(true);
     const first=await page.locator('[role=tab]').getAttribute('data-session-id');
     await page.locator('#btn-new-session').click();await expect(page.locator('.session-tab')).toHaveCount(2);
     const group=page.locator('.session-tab').filter({has:page.locator(`[data-session-id="${first}"]`)});
@@ -38,6 +37,6 @@ test('background approval stays with its owning session',async({page})=>{
 });
 test('legacy shared labels migrate once without moving or splitting old files',async({page})=>{
     await page.addInitScript(()=>{if(!localStorage.getItem('i_workspaces')){localStorage.setItem('i_workspaces',JSON.stringify({A:{},B:{}}));localStorage.setItem('i_current_workspace','B');}});
-    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#workspace-select option:checked')).toHaveText('B');await expect(page.locator('#workspace-select option:not([disabled]):not([value="__new__"]):not([value="__scratch__"])')).toHaveCount(1);await expect(page.locator('#global-error')).toContainText('shared one file directory');
+    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#workspace-select option:checked')).toHaveText('B');await expect(page.locator('#workspace-select option:not([disabled]):not([value^="__"])')).toHaveCount(1);await expect(page.locator('#global-error')).toContainText('shared one file directory');
     await page.reload();await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#workspace-select option:checked')).toHaveText('B');
 });

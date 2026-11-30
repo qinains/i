@@ -82,6 +82,28 @@ pub(crate) fn normalize(response: &Value) -> Result<Value> {
     Ok(json!({"usage":response["usage"],"choices":[{"finish_reason":if calls.is_empty(){"stop"}else{"tool_calls"},
         "message":{"role":"assistant","content":texts.join("\n"),"tool_calls":calls,"_responses_output":output}}]}))
 }
+pub(crate) fn restore_metadata(response: &mut Value, metadata: &Value) -> Result<()> {
+    if metadata.is_null() {
+        return Ok(());
+    }
+    ensure!(
+        metadata["version"] == 1
+            && metadata
+                .as_object()
+                .is_some_and(|fields| fields.keys().all(|key| matches!(key.as_str(), "version" | "responses_output"))),
+        "invalid trusted adapter metadata"
+    );
+    let replay = normalize(&json!({"status":"completed","output":metadata["responses_output"]}))?;
+    let canonical = &response["choices"][0]["message"];
+    let saved = &replay["choices"][0]["message"];
+    ensure!(
+        ["role", "content", "tool_calls"].iter().all(|key| canonical[*key] == saved[*key]),
+        "trusted Responses output does not match canonical assistant message"
+    );
+    response["choices"][0]["message"]["_responses_output"] = metadata["responses_output"].clone();
+    Ok(())
+}
+
 pub(crate) fn handle(event: &str, mut data: Value) -> Result<Value> {
     if event == "before_request" {
         ensure!(
@@ -128,6 +150,8 @@ pub(crate) fn handle(event: &str, mut data: Value) -> Result<Value> {
         }
         data["body"] = Value::Object(result);
     } else if event == "after_response" {
+        // Only the host forwards this sibling field; remote response fields are untrusted.
+        data["adapter_metadata"] = json!({"version":1,"responses_output":data["response"]["output"]});
         data["response"] = normalize(&data["response"])?;
     }
     Ok(data)

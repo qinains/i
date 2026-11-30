@@ -61,8 +61,7 @@ export async function withFileTransaction(root,id,mode,fn,signal){
 export function withFileRoot(root,id,mode,fn){
     const lease=checked(root,mode);
     if(lease){
-        // An exclusive scope may be shared by Promise.all callers; its lock
-        // excludes other scopes, not competing streams within this scope.
+        // Threads sharing an exclusive scope still need one writable operation at a time.
         const operation=(lease.mode==='exclusive'?lease.tail:Promise.resolve()).then(()=>{lease.cancellation?.throwIfAborted();return fn(lease.root);});
         if(lease.mode==='exclusive')lease.tail=operation.catch(()=>{});
         lease.pending.add(operation);

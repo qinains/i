@@ -39,7 +39,8 @@ impl Api {
             );
             selection.roles = roles.to_vec();
         }
-        let transcript = i::analysis::project(history, &selection)?;
+        let mut transcript = i::analysis::project(history, &selection)?;
+        i::analysis::redact(&mut transcript, &[&self.key]);
         let data = self.plugins.call(
             entry,
             "analysis_prepare",
@@ -49,12 +50,29 @@ impl Api {
             summary.as_str().context("invalid analysis summary")?.to_owned()
         } else {
             let input = i::analysis::request(field(&data, "prompt")?, &transcript, &json!([]))?;
-            i::analysis::response_text(&self.complete(&input, true).await?)?
+            i::analysis::response_text(&self.complete_analysis(&input).await?)?
         };
         i::analysis::validate_summary(&summary)?;
         let result = self.plugins.call(entry, "analysis_result", json!({"summary":summary,"state":data["state"]}))?;
-        let summary = field(&result, "summary")?;
+        let mut summary = json!(field(&result, "summary")?);
+        i::analysis::redact(&mut summary, &[&self.key]);
+        let summary = summary.as_str().context("invalid analysis summary")?;
         i::analysis::validate_summary(summary)?;
         Ok(summary.to_owned())
+    }
+
+    async fn complete_analysis(&self, input: &[Value]) -> Result<Value> {
+        ensure!(!self.config.provider_operations, "Analysis is not available with provider management enabled");
+        if self.plugins.provider["completion"] == "plugin" {
+            return self.complete_with_connection(input, true).await;
+        }
+        let mut plan = self.prepare(input, true, None).await?;
+        ensure!(plan["method"].as_str().unwrap_or("POST") == "POST", "Analysis requires a POST completion");
+        i::analysis::disable_tools(&mut plan["body"])?;
+        let response = self
+            .send(&plan, &serde_json::to_vec(&plan["body"])?, None, Duration::from_secs(180))
+            .await
+            .map_err(|_| anyhow::anyhow!("Analysis completion failed; check the model connection"))?;
+        Ok(self.provider("provider_parse", json!({"response":response}))?["response"].take())
     }
 }

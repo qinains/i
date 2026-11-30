@@ -39,7 +39,7 @@ test('pairing is an unsaved new plugin connection and inference uses only local 
     const requests=await mockPlugin(page);
     await page.goto('/'+fragment);await expect(page.locator('#status')).toHaveText('Ready');
     expect(new URL(page.url()).hash).toBe('');expect(requests).toHaveLength(0);
-    await expect(page.locator('#transport')).toHaveValue('plugin');await expect(page.locator('#base-url')).toBeHidden();await expect(page.locator('#api-key')).toBeHidden();await expect(page.locator('#connection-guide')).toBeHidden();
+    await expect(page.locator('#transport')).toHaveValue('plugin');await expect(page.locator('#base-url')).toBeHidden();await expect(page.locator('#api-key')).toBeHidden();await expect(page.locator('#connection-extra')).toBeHidden();
     await expect(page.locator('#local-plugin-command')).toHaveText(/^i plugins serve chatgpt --origin /);
     expect(await page.evaluate(()=>JSON.parse(localStorage.getItem('i_harness_profiles')).current)).toBe('original');
     await page.locator('#local-plugin-check').click();await expect(page.locator('#local-plugin-status')).toHaveText('Plugin accounts and models refreshed.');
@@ -51,6 +51,14 @@ test('pairing is an unsaved new plugin connection and inference uses only local 
     const inference=requests.find(item=>item.path==='/v1/responses');expect(inference.body.stream).toBe(true);expect(inference.body.model).toBe('real-model');expect(JSON.stringify(inference.body)).not.toContain(token);
     const count=requests.length;await page.reload();await expect(page.locator('#status')).toHaveText('Ready');expect(requests).toHaveLength(count);await page.locator('#settings-btn').click();await expect(page.locator('#transport')).toHaveValue('plugin');
     await page.locator('#local-plugin-check').click();await expect(page.locator('#local-plugin-account')).toHaveValue('first');page.once('dialog',dialog=>dialog.accept());await page.locator('#local-plugin-account').selectOption('second');await expect(page.locator('#local-plugin-status')).toHaveText('Plugin account selected.');await page.locator('#local-plugin-logout').click();await expect(page.locator('#local-plugin-status')).toHaveText('Plugin account signed out.');
+});
+test('switching a pairing draft to Direct clears the local capability and makes no request',async({page})=>{
+    const requests=await mockPlugin(page);await page.goto('/'+fragment);
+    await expect(page.locator('#transport')).toHaveValue('plugin');
+    await page.locator('#transport').selectOption('direct');
+    await expect(page.locator('#api-key')).toHaveValue('');
+    await expect(page.locator('#base-url')).toHaveValue('');
+    expect(requests).toHaveLength(0);
 });
 test('plugin login is explicit and cancellation reaches native plugin before abort',async({page})=>{
     const requests=await mockPlugin(page,{pendingLogin:true});await page.goto('/'+fragment);await expect(page.locator('#status')).toHaveText('Ready');expect(requests).toHaveLength(0);

@@ -27,12 +27,6 @@ mod desktop;
 mod installation;
 mod model_settings;
 mod proxy;
-pub fn model_proxy() -> Result<Option<String>> {
-    proxy::model()
-}
-pub fn apply_connection_proxy(command: &mut std::process::Command, id: &str) -> Result<()> {
-    proxy::apply_connection(command, id)
-}
 static HOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn entry(args: Vec<String>) -> Result<()> {
     use std::io::IsTerminal;
@@ -44,21 +38,30 @@ pub fn entry(args: Vec<String>) -> Result<()> {
         _ => Ok(()),
     }
 }
+pub fn model_proxy() -> Result<Option<String>> {
+    proxy::model()
+}
+pub fn apply_connection_proxy(command: &mut std::process::Command, id: &str) -> Result<()> {
+    proxy::apply_connection(command, id)
+}
+pub fn check_connection(provider: &Value) -> Result<()> {
+    if provider.get("managed_connection").is_some() {
+        ensure!(provider["completion"] == "plugin", "managed connection requires plugin completion");
+        connections::check_connection(&paths::AppPaths::desktop()?, provider)?;
+    }
+    Ok(())
+}
 pub fn deployment_key(name: &str, current: String) -> Result<String> {
     if !current.is_empty() || !name.starts_with("I_CREDENTIAL_") {
         return Ok(current);
     }
     credentials::load(name)
 }
-pub fn check_connection(provider: &Value) -> Result<()> {
-    if provider.get("managed_connection").is_none() {
-        return Ok(());
-    }
-    connections::check_connection(&paths::AppPaths::desktop()?, provider)
-}
 pub fn resolve_manifest(value: Value) -> Result<Value> {
     if value.get("builtin_profile").is_none() {
-        if value["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "search")) {
+        if value["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| matches!(tool["name"].as_str(), Some("search" | "find_files")))
+        }) {
             return desktop::resolve_legacy(value, &paths::AppPaths::desktop()?);
         }
         return Ok(value);
@@ -132,7 +135,8 @@ fn configured(args: &[String]) -> Result<(Value, PathBuf)> {
         None => Ok((json!({}), env::current_dir()?)),
     }
 }
-fn handle(command: &str, event: Value, args: &[String]) -> Result<Value> {
+pub use handle as dispatch;
+pub fn handle(command: &str, event: Value, args: &[String]) -> Result<Value> {
     ensure!(event["data"].is_object(), "event data must be an object");
     let kind = text(&event, "event")?;
     let workspace = event["workspace"].as_str().unwrap_or(".");
@@ -186,7 +190,7 @@ pub(crate) fn executable() -> Result<Vec<String>> {
 fn run(args: Vec<String>) -> Result<i32> {
     let command = args
         .first()
-        .context("usage: i-plugins console|init|setup|install|start|paths|logo|manifest|cache-report|provider-files; worker modules: provider|approval|budget|compact|reflection|cache|responses|memory|prompts|search|web|skills|steering|brand|smoke")?;
+        .context("usage: i-plugins console|init|setup|install|start|plugins|login|paths|logo|manifest|cache-report|provider-files; worker modules: provider|approval|budget|compact|reflection|cache|responses|memory|prompts|search|web|skills|steering|brand|smoke")?;
     if matches!(command.as_str(), "plugins" | "login") {
         return connections::run_cli(command, &args[1..]);
     }
@@ -250,7 +254,7 @@ fn run(args: Vec<String>) -> Result<i32> {
         ensure!(bytes.len() <= 48 * 1024 * 1024 && bytes.last() == Some(&b'\n'), "invalid/oversized worker frame");
         let event: Value = serde_json::from_slice(&bytes)?;
         let id = event["id"].as_u64().context("worker request needs unsigned id")?;
-        let reply = match handle(command, event, &args[1..]) {
+        let reply = match dispatch(command, event, &args[1..]) {
             Ok(data) => json!({"id":id,"data":data}),
             Err(error) => json!({"id":id,"error":format!("{error:#}")}),
         };

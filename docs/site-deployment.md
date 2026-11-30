@@ -7,10 +7,11 @@
 ## 本地构建
 
 ```sh
+npm ci --prefix web
 sh scripts/build_web.sh
-cargo run --locked --manifest-path tools/site-tool/Cargo.toml -- site
-cargo test --locked --manifest-path tools/site-tool/Cargo.toml
-cargo run --locked --manifest-path tools/site-tool/Cargo.toml -- serve --directory dist/site --port 8090
+python3 scripts/build_site.py
+python3 -m unittest discover -s site -p test_build.py
+python3 -m http.server 8090 --directory dist/site
 ```
 
 打开 `http://localhost:8090/`，工作台为 `/app/`。构建器校验 app 静态资源的 SHA-256，
@@ -53,34 +54,9 @@ i.lninl.com {
 ```
 
 不要覆盖无关站点，也不要把仓库根目录设为 Web root。Relay 是另外的授权服务，
-如果站点托管在 GitHub Pages，不能假设它自动拥有同源 `/app/api/chat/completions` 路由。
-自建时可运行独立的 `i-relay` 中继程序，不需要 Node 服务；中继只转发 API，不提供静态文件。
-完整环境变量、安全限制及 Caddy 路由示例见 [中继部署](../server/README.md)。
+如果站点托管在 GitHub Pages，不能假设它自动拥有同源 `/relay` 路由。
 
 ## 发布后验收
-
-首页下载专区通过 `site/releases.json` 列出已核对的原生发布包，不在浏览器运行时调用
-GitHub API。发布新版本时，先等待三个平台构建及包内离线测试通过，检查归档中的
-`BUILD.json` 与 `SHA256SUMS`，再对照下载归档及相邻 `.sha256` 的实际摘要更新清单。
-清单只接受约定的平台、target、文件名和 64 位摘要；无发布记录的客户端显示发布进度，
-不生成假下载链接。`v*` tag 工作流先创建草稿 Release，验收后再显式公开。
-如用 `i-<version>-macos-arm64-developer-id.dmg` 作为 macOS 下载包，先验证 Apple 公证票据和
-Gatekeeper 评估，再上传镜像和相邻校验文件并更新清单。原有 tar 归档可以保留在 Release 中。
-
-首页、共享导航、文档首页和文档目录支持 `locales/languages.json` 中的 17 种语言。
-首次按 `navigator.languages` 选择；手动选择保存在 `lninl_site_language`，
-主题保存在 `lninl_site_theme`。它们不读取工作台的连接或密钥配置。
-文档首页和导航的译文维护在 `locales/site/`。文章译文放在
-`docs/translations/<语言>/<原文件名>.md`，例如登录插件指南的英文版。
-添加译文时保持二、三级标题的顺序和层级，以便各语言共用原文的段落链接。
-切换语言时正文、页内目录和编辑链接一起更新；没有所选语言的译文时显示原文并注明语言。
-站内搜索也会检索所选语言的译文。网站不会自动翻译技术文章。
-交互工作台只是前端示例，不会发起模型请求。减少动态效果偏好会禁用入场和光标动画。
-
-像素字形统一定义在 `assets/brand.rs`。完整 `lninl` 用于官网、工作台、终端与 README，
-方形图标仅保留青色像素 `i`，用于 favicon、PWA、Apple Touch 图标和 CORS Helper。
-更新设计后执行 `cargo run --locked --manifest-path tools/site-tool/Cargo.toml -- brand-icons`
-同步 SVG，再运行 Web 构建生成 PNG。已安装应用的图标更新时间由浏览器决定，不要清除工作区数据。
 
 首页、文档、站内搜索、移动布局、MIT/贡献页面、三套扩展下载、`/app/`、WASM MIME、
 PWA scope 与离线资源均需检查。跨托管平台但保留相同 HTTPS origin 时，浏览器

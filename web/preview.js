@@ -7,8 +7,6 @@ import {fileKind} from './file-browser.js';
 import {markdownHtml,staticDocument,textDocument} from './file-content.js';
 import {moduleGraph} from './preview-modules.js';
 import {highlightSource} from './highlight.js';
-import {bindResponsiveDisclosure} from './responsive-ui.js';
-import {installPreviewStorage} from './preview-storage.js';
 const ORIGIN='https://workspace.invalid';
 const SNAPSHOT_LIMIT=16*1024*1024,OUTPUT_LIMIT=48*1024*1024;
 const types={html:'text/html',htm:'text/html',css:'text/css',js:'text/javascript',mjs:'text/javascript',json:'application/json',txt:'text/plain',svg:'image/svg+xml',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',ico:'image/x-icon',woff:'font/woff',woff2:'font/woff2',mp3:'audio/mpeg',mp4:'video/mp4'};
@@ -103,7 +101,7 @@ export async function compilePreview({files,entry},{scripts=false}={}){
     document.head.prepend(policy,baseElement);
     if(graph){const map=document.createElement('script');map.type='importmap';map.textContent=JSON.stringify({imports:graph.imports}).replaceAll('<','\\u003c');baseElement.after(map);}
     if(scripts){const encoded=Object.fromEntries(Object.entries(files).map(([path,file])=>[path,{type:file.type,base64:base64(file.bytes)}]));
-        const bootstrap=document.createElement('script');bootstrap.src=dataUrl('text/javascript',`(${installPreviewStorage.toString()})();(${virtualServer.toString()})(${JSON.stringify(encoded)},${JSON.stringify(entry)});`);baseElement.after(bootstrap);}
+        const bootstrap=document.createElement('script');bootstrap.src=dataUrl('text/javascript',`(${virtualServer.toString()})(${JSON.stringify(encoded)},${JSON.stringify(entry)});`);baseElement.after(bootstrap);}
     const html='<!doctype html>'+document.documentElement.outerHTML;
     if(new TextEncoder().encode(html).length>OUTPUT_LIMIT)throw new Error('Expanded preview exceeds 48 MiB.');
     return html;
@@ -120,7 +118,6 @@ export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}
     const refresh=iconButton('refresh-preview','Refresh preview','M20 10a8 8 0 1 0-1 8M20 4v6h-6');
     const close=iconButton('close-preview','Close preview','m6 6 12 12M6 18 18 6');
     const fullscreen=iconButton('preview-fullscreen','Toggle fullscreen','M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5');
-    const exitFullscreen=iconButton('preview-exit-fullscreen','Exit fullscreen','M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5');
     const status=node('p','','note');status.id='preview-status';status.role='status';const frame=node('iframe');frame.id='preview-frame';frame.title='Isolated HTML preview';frame.setAttribute('sandbox','');frame.referrerPolicy='no-referrer';frame.hidden=true;
     const back=node('button','Files');back.id='preview-back';back.dataset.i18n='Files';
     const mode=node('select');mode.id='preview-mode';mode.setAttribute('aria-label',uiText('Preview mode'));mode.dataset.i18nAriaLabel='Preview mode';
@@ -129,32 +126,12 @@ export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}
     const content=node('div','','preview-content');content.append(source,frame);
     const trust=node('label','','preview-scripts-label');const caption=node('span','允许JS');caption.dataset.i18n=caption.textContent;const scripts=node('input');scripts.id='preview-scripts';scripts.type='checkbox';scripts.checked=false;trust.append(scripts,caption);
     const actions=node('div','','preview-actions');actions.append(mode,refresh,fullscreen,close);
-    const options=node('details');options.id='preview-options';options.open=true;
-    const optionToggle=node('summary','','icon-action');optionToggle.setAttribute('aria-label',uiText('Preview options'));optionToggle.dataset.i18nAriaLabel='Preview options';optionToggle.title=uiText('Preview options');optionToggle.dataset.i18nTitle='Preview options';
-    const toggleIcon=document.createElementNS('http://www.w3.org/2000/svg','svg');toggleIcon.setAttribute('viewBox','0 0 24 24');toggleIcon.setAttribute('aria-hidden','true');
-    const togglePath=document.createElementNS(toggleIcon.namespaceURI,'path');togglePath.setAttribute('d','M4 7h16M4 17h16M8 4v6m8 4v6');toggleIcon.append(togglePath);optionToggle.append(toggleIcon);
-    const optionBody=node('div','','preview-options'),extraControls=node('div','','preview-extra-controls');optionBody.append(extraControls,trust,status);options.append(optionToggle,optionBody);
-    tools.append(back,entry,actions);panel.append(tools,options,content,exitFullscreen);document.getElementById('main-content').append(panel);
-    bindResponsiveDisclosure(options,{onLayout:mobile=>{if(mobile)extraControls.append(mode,fullscreen);else{actions.prepend(mode);actions.insertBefore(fullscreen,close);}}});
+    const options=node('div','','preview-options');options.append(trust,status);
+    tools.append(back,entry,actions);panel.append(tools,options,content);document.getElementById('main-content').append(panel);
     const button=node('button','Preview HTML');button.id='btn-preview';document.getElementById('btn-download').before(button);
     button.dataset.i18n=button.textContent;
     entry.dataset.i18nAriaLabel='HTML entry path';
-    let generation=0,workspaceId,previousOptionsOpen=false,exitPosition,exitDrag,suppressExitClick=false;
-    function positionExit(x,y){
-        exitPosition={x:Math.max(12,Math.min(x,panel.clientWidth-56)),y:Math.max(12,Math.min(y,panel.clientHeight-56))};
-        exitFullscreen.style.setProperty('--preview-exit-x',`${exitPosition.x}px`);
-        exitFullscreen.style.setProperty('--preview-exit-y',`${exitPosition.y}px`);
-    }
-    function setFullscreen(enabled,{focus=true}={}){
-        if(enabled===panel.classList.contains('fullscreen'))return;
-        if(enabled){previousOptionsOpen=options.open;options.open=false;}
-        panel.classList.toggle('fullscreen',enabled);
-        if(enabled&&exitPosition)positionExit(exitPosition.x,exitPosition.y);
-        if(!enabled)options.open=previousOptionsOpen;
-        fullscreen.setAttribute('aria-pressed',String(enabled));
-        if(focus)(enabled?exitFullscreen:fullscreen).focus();
-    }
-    fullscreen.setAttribute('aria-pressed','false');
+    let generation=0,workspaceId;
     async function show(path){
         if(isBusy())throw new Error('Finish the active task before taking a preview snapshot.');
         if(path)entry.value=path;const current=owner();if(!current)return;
@@ -179,18 +156,12 @@ export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}
             if(result.snapshot){result.html=await compilePreview(result.snapshot,{scripts:execute});delete result.snapshot;}
             if(id!==generation)return;
             const ext=selectedEntry.split('.').at(-1)?.toLowerCase()||'';
-            source.hidden=selectedMode==='preview'&&!!result.html;
-            if(!source.hidden){
-                if(result.text.length>128*1024)source.textContent=result.text;
-                else source.innerHTML=highlightSource(result.text,ext);
-            }
+            source.innerHTML=highlightSource(result.text,ext);source.hidden=selectedMode==='preview'&&!!result.html;
             frame.setAttribute('sandbox',execute&&selectedMode!=='source'?'allow-scripts':'');
             if(result.html){frame.srcdoc=result.html;frame.hidden=selectedMode==='source';}
             status.textContent=uiText(kind==='html'&&selectedMode!=='source'?(execute?'Read-only snapshot. Trusted JS, local ES modules and fetch enabled. No backend or CDN. CSP is not a complete network sandbox.':'Read-only snapshot. Scripts disabled. Local HTML / CSS / images supported; no backend.'):'Read-only file preview.');
-            if(execute&&selectedMode!=='source')status.textContent+=' '+uiText('Preview storage is temporary and isolated; refreshing the preview clears it.');
         }
         catch(error){if(id===generation){
-            options.open=true;
             if(error?.name==='NotFoundError'){
                 const location=browserPath(selectedEntry),path=`/${location.mount}/${location.path}`;
                 status.textContent=uiText('Preview file not found: {path}. It may not have been created or may have been moved. Select an existing file; no file was created or deleted.',{path});
@@ -199,43 +170,13 @@ export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}
         }}
         finally{if(id===generation){refresh.disabled=isBusy();scripts.disabled=isBusy();entry.disabled=isBusy();mode.disabled=isBusy();}}
     }
-    function hide(notify=true){setFullscreen(false,{focus:false});++generation;workspaceId=null;panel.hidden=true;frame.hidden=true;source.hidden=true;source.textContent='';frame.removeAttribute('srcdoc');refresh.disabled=false;scripts.disabled=false;entry.disabled=false;mode.disabled=false;if(notify)onChange({open:false});}
+    function hide(notify=true){++generation;workspaceId=null;panel.hidden=true;frame.hidden=true;source.hidden=true;source.textContent='';frame.removeAttribute('srcdoc');refresh.disabled=false;scripts.disabled=false;entry.disabled=false;mode.disabled=false;if(notify)onChange({open:false});}
     scripts.addEventListener('change',()=>{
         if(scripts.checked&&!confirm(uiText('Run trusted JavaScript? Scripts can read ALL files in this preview snapshot. The opaque frame protects Harness storage, but browser CSP is not complete network isolation. Only enable for code you trust.'))){scripts.checked=false;return;}
         show().catch(onError);
     });
     mode.addEventListener('change',()=>{show().catch(onError);});back.addEventListener('click',()=>{hide();onBack();});
     button.addEventListener('click',()=>show().catch(onError));refresh.addEventListener('click',()=>show().catch(onError));close.addEventListener('click',()=>hide());
-    fullscreen.addEventListener('click',()=>setFullscreen(!panel.classList.contains('fullscreen')));
-    exitFullscreen.dataset.i18nTitle='Drag to move; click to exit fullscreen';
-    exitFullscreen.title=uiText('Drag to move; click to exit fullscreen');
-    exitFullscreen.addEventListener('pointerdown',event=>{
-        if(event.button!==0||!event.isPrimary)return;
-        const box=exitFullscreen.getBoundingClientRect();
-        exitDrag={id:event.pointerId,x:event.clientX,y:event.clientY,left:box.left,top:box.top,moved:false};
-        suppressExitClick=false;exitFullscreen.setPointerCapture(event.pointerId);
-    });
-    exitFullscreen.addEventListener('pointermove',event=>{
-        if(exitDrag?.id!==event.pointerId)return;
-        const dx=event.clientX-exitDrag.x,dy=event.clientY-exitDrag.y;
-        if(!exitDrag.moved&&Math.hypot(dx,dy)<5)return;
-        exitDrag.moved=true;positionExit(exitDrag.left+dx,exitDrag.top+dy);
-    });
-    function finishExitDrag(event){
-        if(exitDrag?.id!==event.pointerId)return;
-        suppressExitClick=exitDrag.moved||event.type==='pointercancel';exitDrag=null;
-        if(exitFullscreen.hasPointerCapture(event.pointerId))exitFullscreen.releasePointerCapture(event.pointerId);
-    }
-    exitFullscreen.addEventListener('pointerup',finishExitDrag);
-    exitFullscreen.addEventListener('pointercancel',finishExitDrag);
-    exitFullscreen.addEventListener('lostpointercapture',finishExitDrag);
-    exitFullscreen.addEventListener('click',event=>{if(suppressExitClick&&event.detail!==0){suppressExitClick=false;return;}setFullscreen(false);});
-    exitFullscreen.addEventListener('keydown',event=>{
-        const direction={ArrowLeft:[-10,0],ArrowRight:[10,0],ArrowUp:[0,-10],ArrowDown:[0,10]}[event.key];
-        if(!direction)return;event.preventDefault();const box=exitFullscreen.getBoundingClientRect();
-        positionExit(box.left+direction[0],box.top+direction[1]);
-    });
-    window.addEventListener('resize',()=>{if(exitPosition&&panel.classList.contains('fullscreen'))positionExit(exitPosition.x,exitPosition.y);});
-    document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!event.defaultPrevented&&panel.classList.contains('fullscreen')){event.preventDefault();setFullscreen(false);}});
+    fullscreen.addEventListener('click',()=>{panel.classList.toggle('fullscreen');});
     return {show,hide,restore:async state=>{hide(false);mode.value=state.mode;if(state.selected)entry.value=state.selected;else entry.value='index.html';if(state.open&&state.selected)await show(state.selected);},selectWorkspace:id=>{if(workspaceId&&workspaceId!==id)hide(false);}};
 }

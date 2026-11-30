@@ -43,6 +43,18 @@ test('local metadata uses capability header, omits cookies and rejects redirects
     try{await localHelperRequest(config,'status');assert.equal(seen.endpoint,url+'/v1/status');assert.equal(seen.options.headers['X-I-Local-Token'],token);assert.equal(seen.options.headers.authorization,undefined);assert.equal(seen.options.credentials,'omit');assert.equal(seen.options.redirect,'error');await assert.rejects(localHelperRequest(config,'../../evil'));await localHelperRequest(config,'cancel',{body:{}});assert.equal(seen.options.method,'POST');assert.equal(seen.options.body,'{}');}
     finally{globalThis.fetch=original;}
 });
+test('management replies are byte-bounded and never expose helper error contents',async()=>{
+    const original=globalThis.fetch;let cancelled=false;
+    try{
+        globalThis.fetch=async()=>new Response(new ReadableStream({
+            start(controller){controller.enqueue(new Uint8Array(1024*1024+1));},cancel(){cancelled=true;},
+        }));
+        await assert.rejects(localHelperRequest(config,'status'),{message:'Local helper request failed.'});
+        assert.ok(cancelled);
+        globalThis.fetch=async()=>new Response('FAKE_PRIVATE_DIAGNOSTIC',{status:400});
+        await assert.rejects(localHelperRequest(config,'status'),{message:'Local helper request failed.'});
+    }finally{globalThis.fetch=original;}
+});
 test('manifests are limited typed metadata and never executable or arbitrary instructions',()=>{
     const manifest={format_version:1,kind:'connection',id:'openai.chatgpt',name:'ChatGPT',protocol:'responses'};
     assert.deepEqual(validateConnectionManifest(manifest),manifest);

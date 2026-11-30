@@ -32,6 +32,11 @@ pub(crate) fn handle(event: &str, data: Value) -> Result<Value> {
                 );
             }
             let base = field(&data, "base_url")?;
+            let base = if kind == "responses" {
+                base.trim_end_matches('/').strip_suffix("/responses").unwrap_or(base)
+            } else {
+                base
+            };
             let history = data["history"].as_array().context("missing history")?;
             let max_tokens = data["max_tokens"].as_u64().context("missing max_tokens")?;
             let mut definitions: Vec<Value> =
@@ -64,11 +69,14 @@ pub(crate) fn handle(event: &str, data: Value) -> Result<Value> {
             Ok(prepared)
         }
         "provider_parse" => {
-            let response = if kind == "responses" {
+            let mut response = if kind == "responses" {
                 super::responses::handle("after_response", json!({"response":data["response"]}))?["response"].take()
             } else {
                 wire::normalize_response(protocol, data["response"].clone())?
             };
+            if protocol == Protocol::Openai && kind != "responses" {
+                super::responses::restore_metadata(&mut response, &data["adapter_metadata"])?;
+            }
             Ok(json!({"version":1,"response":response}))
         }
         _ => bail!("unknown provider event: {event}"),

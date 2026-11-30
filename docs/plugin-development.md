@@ -3,12 +3,9 @@
 本教程产出两个不同的插件：浏览器 `.hplugin.zip` 和桌面 NDJSON worker。
 都不需要真实 API key 即可构建和测试。CORS 浏览器扩展不属于此教程的工具插件。
 
-完成浏览器插件后，参阅[插件发布指南](plugin-publishing.md)，通过
-[社区注册表](https://github.com/qinains/i-plugins)的 PR 提交到[插件目录](https://i.lninl.com/plugins/)。
-
 ## 准备环境
 
-从源码仓库根目录操作，要求 Rust 1.91+、Cargo；前端还需 Node.js 22+，不需要 Python。浏览器测试
+从源码仓库根目录操作，要求 Rust 1.91+、Cargo、Node.js、Python 3。浏览器测试
 还需要 npm 依赖和 Playwright 浏览器。首次为浏览器插件安装 target：
 
 ```sh
@@ -94,7 +91,7 @@ npm ci
 node serve.mjs
 ```
 
-打开终端输出的 localhost 地址。顶部「插件」→ 选择 `.hplugin.zip`，检查权限后
+打开终端输出的 localhost 地址。设置 → 插件 → 选择 `.hplugin.zip`，检查权限后
 为当前持久工作区启用。上传 `notes.txt`，内容为 `hello world`。
 配置自己的模型后可要求调用统计工具，预期 `words:2,characters:11`。
 这一步会调用服务商；不要把自己的 key 发进 issue 或测试日志。

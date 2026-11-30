@@ -7,9 +7,8 @@ fn setup(root: &Path, deny: bool) -> std::path::PathBuf {
     let config = app.join("config");
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&config).unwrap();
-    let fixture = support::fixture("unused", json!({}));
     let exe = data.join(format!("connection-fixture{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(fixture[0].as_str().unwrap(), &exe).unwrap();
+    fs::copy(support::fixture_binary(), &exe).unwrap();
     let digest = format!("{:x}", Sha256::digest(fs::read(&exe).unwrap()));
     fs::write(
         config.join("native-plugins.json"),
@@ -26,7 +25,7 @@ fn setup(root: &Path, deny: bool) -> std::path::PathBuf {
     config.join("config.json")
 }
 fn console(root: &Path, input: &[u8]) -> Output {
-    let mut cmd = Command::new(plugin_binary());
+    let mut cmd = plugin_command();
     support::isolate(&mut cmd, root);
     let mut child = cmd
         .args(["console", "--bin", env!("CARGO_BIN_EXE_i"), "--no-logo", "-C", root.to_str().unwrap()])
@@ -203,7 +202,7 @@ fn oauth_wait_can_be_cancelled_without_waiting_for_callback_timeout() {
     let root = tempfile::tempdir().unwrap();
     setup(root.path(), false);
     fs::write(root.path().join(".app/data/slow-login"), "fixture").unwrap();
-    let mut cmd = Command::new(plugin_binary());
+    let mut cmd = plugin_command();
     support::isolate(&mut cmd, root.path());
     let mut child = cmd
         .args(["console", "--no-logo", "-C", root.path().to_str().unwrap()])

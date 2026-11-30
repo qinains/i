@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {stageText,stageImage,composeDraft,removeBlock} from '../composer.js';
 import {SessionController} from '../sessions.js';
+import {Context} from '../plugins/vendor/cordis.js';
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII=','base64');
 test('long paste is compact but expands exactly once alongside a caption',()=>{
     const record={},text='中文\n'.repeat(500)+'[Image #1]';
@@ -36,7 +37,7 @@ test('ordinary typed placeholders are never attachments and oversized expanded t
 });
 test('saved indicator cannot overtake a newly staged attachment draft',async()=>{
     let release;const statuses=[];
-    const controller=new SessionController(null,{commitSession:()=>new Promise(resolve=>{release=resolve;})},{saving:(_id,status)=>statuses.push(status)});
+    const controller=new SessionController(null,{commitSession:()=>new Promise(resolve=>{release=resolve;})},{saving:(_id,status)=>statuses.push(status)},new Context());
     const record={id:'draft',workspaceId:'default',revision:0};
     controller.records.set(record.id,record);
     const first=controller.save(record);await new Promise(setImmediate);

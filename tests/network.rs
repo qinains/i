@@ -141,12 +141,17 @@ fn run_observed(root: &Path, base: &str, mut config: Value, retry: Option<std::s
 #[test]
 fn disconnect_after_tool_retries_identical_request_without_replaying_tool_or_hiding_usage() {
     let root = tempfile::tempdir().unwrap();
-    let mut manifest: Value = serde_json::from_str(include_str!("../plugins/cache.json")).unwrap();
-    for hook in manifest["hooks"].as_array_mut().unwrap() {
-        hook["exec"][0] =
-            json!(format!("{}/target/debug/i-plugins{}", env!("CARGO_MANIFEST_DIR"), std::env::consts::EXE_SUFFIX));
-    }
-    manifest["tools"] = json!([{"name":"once","description":"test","parameters":{"type":"object"},"exec":support::fixture("append-tool",json!({}))}]);
+    let worker = support::python(
+        "import json,sys\nfrom pathlib import Path\ne=json.load(sys.stdin); p=Path(e['workspace'])/'calls.txt'\nwith p.open('a') as f: f.write('once\\n')\njson.dump({'output':'done'},sys.stdout)",
+    );
+    fs::write(root.path().join("worker.py"), worker).unwrap();
+    let exec = json!([env!("CARGO_BIN_EXE_i"), "--runtime", "cache"]);
+    let mut manifest = json!({"tools":[],"hooks":[
+        {"events":["session_load","after_response","request_retry"],"exec":exec},
+        {"events":["before_request"],"exec":exec}
+    ]});
+    manifest["tools"] =
+        json!([{"name":"once","description":"test","parameters":{"type":"object"},"exec":["python3","worker.py"]}]);
     let path = root.path().join("plugins.json");
     fs::write(&path, manifest.to_string()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -175,7 +180,8 @@ fn disconnect_after_tool_retries_identical_request_without_replaying_tool_or_hid
     let output = run(root.path(), &base, json!({"network_retries":1,"plugins":path}));
     server.join().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(fs::read_to_string(root.path().join("calls.txt")).unwrap(), "once\n");
+    let expected = if cfg!(windows) { "once\r\n" } else { "once\n" };
+    assert_eq!(fs::read_to_string(root.path().join("calls.txt")).unwrap(), expected);
     assert!(String::from_utf8_lossy(&output.stderr).contains("network retry 1/1"));
     let saved: Value = serde_json::from_slice(&fs::read(root.path().join(".i/sessions/net.json")).unwrap()).unwrap();
     assert_eq!(saved["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count(), 1);
@@ -383,7 +389,10 @@ fn bundled_manifest_and_worker_use_the_same_executable() {
     assert!(output.status.success());
     let manifest: Value = serde_json::from_slice(&output.stdout).unwrap();
     for entry in manifest["tools"].as_array().unwrap().iter().chain(manifest["hooks"].as_array().unwrap()) {
-        assert_eq!(entry["exec"][0], env!("CARGO_BIN_EXE_i"));
+        assert_eq!(
+            dunce::canonicalize(entry["exec"][0].as_str().unwrap()).unwrap(),
+            dunce::canonicalize(env!("CARGO_BIN_EXE_i")).unwrap()
+        );
         assert_eq!(entry["exec"][1], "--runtime");
         assert_eq!(entry["exec"][2], "memory");
     }

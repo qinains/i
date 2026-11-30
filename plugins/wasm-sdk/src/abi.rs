@@ -20,7 +20,7 @@ impl<P: Plugin> Abi<P> {
         Some(ptr)
     }
     pub fn free(&mut self, ptr: usize, len: usize) -> bool {
-        if self.buffers.get(&ptr).is_none_or(|v| v.len() != len) {
+        if !self.buffers.get(&ptr).is_some_and(|v| v.len() == len) {
             return false;
         }
         self.buffers.remove(&ptr);

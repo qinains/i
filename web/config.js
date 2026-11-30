@@ -1,9 +1,8 @@
-import {languageCodes} from './languages.js';
 import {validateConnectionPlugin} from './connection-plugin.js';
 export const CONFIG_KEY = 'i_harness_config';
 export const PROFILES_KEY = 'i_harness_profiles';
 export const DEFAULT_CONFIGURATION = Object.freeze({base_url:'',model:'',api_key:'',protocol:'openai',
-    max_tokens:65536,use_max_tokens:true,reasoning_effort:'default',language:'en',transport:'direct',stream:true,relay_token:'',custom_headers:''});
+    max_tokens:8192,use_max_tokens:true,reasoning_effort:'default',language:'en',transport:'direct',stream:true,relay_token:'',custom_headers:''});
 
 export function modelSuggestions(settings){
     try{
@@ -24,8 +23,9 @@ function validated(settings) {
         if (typeof settings[key] !== 'string') throw new Error('Invalid harness configuration.');
         result[key] = settings[key];
     }
-    if (!['openai','anthropic','responses'].includes(settings.protocol) || !languageCodes.includes(settings.language)
-        || !['default','none','low','medium','high','max','xhigh'].includes(settings.reasoning_effort)
+    const validLanguages = ['en','zh-CN','zh-TW','ja','ko','fr','de','es','pt','ru','ar','it','nl','pl','tr','vi','th'];
+    if (!['openai','anthropic','responses'].includes(settings.protocol) || !validLanguages.includes(settings.language)
+        || !['default','none','low','high',...(settings.protocol==='responses'?['medium','xhigh']:['max'])].includes(settings.reasoning_effort)
         || !Number.isSafeInteger(settings.max_tokens) || settings.max_tokens < 1
         || !['direct','relay','plugin'].includes(settings.transport) || typeof settings.stream !== 'boolean'
         || typeof settings.use_max_tokens !== 'boolean') throw new Error('Invalid harness configuration.');

@@ -225,6 +225,8 @@ pub fn check() -> Result<()> {
     fs::write(ant.join("slow"), b"")?;
     let address = helper.url.trim_start_matches("http://");
     type PendingLogin = thread::JoinHandle<Result<()>>;
+    let login_pid =
+        || fs::read_to_string(ant.join("login-started")).ok()?.trim().parse::<i32>().ok().filter(|pid| *pid > 0);
     let login = |close: bool| -> Result<Option<PendingLogin>> {
         let mut socket = TcpStream::connect(address)?;
         write!(
@@ -232,7 +234,7 @@ pub fn check() -> Result<()> {
             "POST /v1/login HTTP/1.1\r\nHost: {address}\r\nOrigin: https://i.lninl.com\r\nX-I-Local-Token: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
             helper.token
         )?;
-        until(|| ant.join("login-started").exists())?;
+        until(|| login_pid().is_some())?;
         if close {
             socket.shutdown(Shutdown::Both)?;
             Ok(None)

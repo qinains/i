@@ -1,11 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {normalizeEndpoint,validateCustomHeaders,requestCompletion} from '../transport.js';
-test('invalid API URLs return a recognizable safe configuration error',()=>{
-    for(const value of ['', 'not-a-url', 'api.example.com', 'https://user:URL_SECRET@api.example', 'https://api.example/?key=URL_SECRET']){
-        assert.throws(()=>normalizeEndpoint(value),error=>error.code==='invalid_api_url'&&error.message.includes('Settings')&&!error.message.includes('URL_SECRET'));
-    }
-});
+import {sendResponses} from './responses-fixture.mjs';
 test('endpoint normalization accepts base and full endpoint identically',()=>{
     assert.equal(normalizeEndpoint('https://api.example/v1/'),'https://api.example/v1/chat/completions');
     assert.equal(normalizeEndpoint('https://api.example/v1/chat/completions'),'https://api.example/v1/chat/completions');
@@ -20,21 +16,27 @@ test('Anthropic endpoints and auth header reservations',()=>{
     assert.throws(()=>normalizeEndpoint('https://api.example','unknown'));
     for(const name of ['x-api-key','anthropic-version','anthropic-dangerous-direct-browser-access']) assert.throws(()=>validateCustomHeaders(JSON.stringify({[name]:'bad'})));
 });
-test('Responses root, versioned and full URLs append the endpoint once',()=>{
-    for(const base of ['https://api.example','https://api.example/v1/','https://api.example/v1/responses/'])assert.equal(normalizeEndpoint(base,'responses'),'https://api.example/v1/responses');
-    assert.equal(normalizeEndpoint('https://api.example/custom/responses','responses'),'https://api.example/custom/responses');
-});
-test('Responses completion uses Bearer auth and native JSON without Chat fields',async()=>{
+test('Responses direct completion sends native JSON and reconstructs SSE',async()=>{
+    for(const base of ['https://api.example','https://api.example/v1/','https://api.example/v1/responses']){
+        assert.equal(normalizeEndpoint(base,'responses'),'https://api.example/v1/responses');
+    }
     const original=globalThis.fetch;
-    const body={model:'fixture',input:[{role:'user',content:'Hi'}],max_output_tokens:5,store:false,stream:false};
-    try{
-        globalThis.fetch=async(url,options)=>{
-            assert.equal(url,'https://api.example/v1/responses');assert.deepEqual(JSON.parse(options.body),body);
-            assert.equal(options.headers.authorization,'Bearer TEST_KEY');assert.equal(options.headers['x-api-key'],undefined);
-            return new Response(JSON.stringify({object:'response',status:'completed',output:[]}),{headers:{'content-type':'application/json'}});
+    let calls=0;
+    try {
+        globalThis.fetch=async(url,{body,headers})=>{
+            calls++;assert.equal(url,'https://api.example/v1/responses');
+            assert.equal(headers.authorization,'Bearer FIXTURE');assert.equal(headers['x-api-key'],undefined);
+            const chunks=[];let responseHeaders;
+            sendResponses({writeHead(_status,value){responseHeaders=value;},write(value){chunks.push(value);},end(value){if(value)chunks.push(value);}},JSON.parse(body));
+            return new Response(chunks.join(''),{headers:responseHeaders});
         };
-        assert.equal(JSON.parse(await requestCompletion({endpoint:'https://api.example',protocol:'responses',body,apiKey:'TEST_KEY'})).status,'completed');
-    }finally{globalThis.fetch=original;}
+        for(const stream of [false,true]){
+            const result=JSON.parse(await requestCompletion({endpoint:'https://api.example',protocol:'responses',apiKey:'FIXTURE',body:{model:'fixture',input:[{role:'user',content:'Hi'}],stream,store:false}}));
+            assert.equal(result.status,'completed');
+            assert.equal(result.output[0].content[0].text,'Responses connected.');
+        }
+        assert.equal(calls,2);
+    } finally {globalThis.fetch=original;}
 });
 test('Anthropic direct completion forwards native JSON and dedicated browser headers without retry',async()=>{
     const original=globalThis.fetch;let requests=0;

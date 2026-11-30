@@ -30,15 +30,18 @@ impl<F: FileSystem> Workspace<F> {
     }
     pub async fn execute(&self, name: &str, args: &Value) -> Result<Value> {
         ensure!(args.is_object(), "tool arguments must be an object");
-        match name {
+        let output = match name {
+            "list" => return self.list_page(args).await,
             "glob" => return self.glob(args).await,
             "search" => return self.search(args).await,
-            "read" => return self.read_batch(args).await,
-            "list" => return self.list_page(args).await,
-            _ => {}
-        }
-        let output = match name {
+            "read" => {
+                fields(args, &["files", "max_bytes"])?;
+                return self.read_batch(args).await;
+            }
             "write" | "edit" | "view_image" => {
+                if name == "edit" {
+                    fields(args, &["path", "edits"])?;
+                }
                 let path = self.fs.resolve_path(field(args, "path")?, false)?;
                 if name == "write" {
                     let content = field(args, "content")?;
@@ -54,38 +57,35 @@ impl<F: FileSystem> Workspace<F> {
                             "url":format!("data:{mime};base64,{}", STANDARD.encode(bytes))}}]}));
                     }
                     let original = String::from_utf8(bytes).context("expected UTF-8 text")?;
-                    if name == "edit" {
-                        #[derive(serde::Deserialize)]
-                        #[serde(deny_unknown_fields)]
-                        struct Edit {
-                            old: String,
-                            new: String,
-                            line_number: Option<usize>,
-                        }
-                        let edits: Vec<Edit> =
-                            serde_json::from_value(args["edits"].clone()).context("edits must be an array")?;
-                        ensure!((1..=64).contains(&edits.len()), "provide 1..64 edits");
-                        let mut updated = original.clone();
-                        for edit in &edits {
-                            updated = text::replace_once(&updated, &edit.old, &edit.new, edit.line_number)?;
-                            ensure!(updated.len() <= self.limits.write_bytes, "file exceeds byte limit");
-                        }
+                    let edits = args["edits"].as_array().context("edits must be an array")?;
+                    ensure!((1..=64).contains(&edits.len()), "edit accepts 1..64 replacements");
+                    let mut updated = original.clone();
+                    for edit in edits {
+                        ensure!(edit.is_object(), "replacement must be an object");
+                        fields(edit, &["old", "new", "line_number"])?;
+                        let line = edit.get("line_number").map(|_| number(edit, "line_number", 0)).transpose()?;
+                        updated = text::replace_once(&updated, field(edit, "old")?, field(edit, "new")?, line)?;
                         ensure!(updated.len() <= self.limits.write_bytes, "file exceeds byte limit");
-                        ensure!(
-                            self.fs.read_file_limited(&path, self.limits.file_bytes).await? == original.as_bytes(),
-                            "file changed during edit; retry"
-                        );
-                        self.fs.write_file(&path, updated.as_bytes()).await?;
-                        format!("Edited {} ({} replacements)", path.display(), edits.len())
-                    } else {
-                        unreachable!()
                     }
+                    ensure!(
+                        self.fs.read_file_limited(&path, self.limits.file_bytes).await? == original.as_bytes(),
+                        "file changed during edit; retry"
+                    );
+                    self.fs.write_file(&path, updated.as_bytes()).await?;
+                    format!("Edited {}", path.display())
                 }
             }
             _ => bail!("unsupported tool: {name}"),
         };
         Ok(json!({"output":text::clip(&output, self.limits.output_bytes)}))
     }
+}
+fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
+    let object = value.as_object().context("tool arguments must be an object")?;
+    for key in object.keys() {
+        ensure!(allowed.contains(&key.as_str()), "unsupported argument: {key}");
+    }
+    Ok(())
 }
 pub fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key].as_str().with_context(|| format!("missing string argument: {key}"))

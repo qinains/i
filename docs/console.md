@@ -16,8 +16,10 @@ long/multiline text. Images wait for Enter and allow an optional caption.
 - Up/Down recalls up to 50 submissions and restores an unsubmitted draft.
   Approval responses and `/mode` control commands are excluded from history; history is memory-only.
 - Enter submits. A terminal supporting **bracketed paste** inserts pasted newlines
-  without submitting them. Newlines/tabs appear as `\n`/`\t` in the editable row,
-  but the actual task retains them. Other pasted control characters are removed.
+  without submitting them. Multiline text or at least 1000 Unicode scalar values
+  folds to `[Pasted Content #N ... chars]`; the actual task retains the full text,
+  including line breaks and tabs. Unfolded tabs appear as `\t` in the editable row.
+  Other pasted control characters are removed.
 - In the main console, a leading `/` opens the supported-command menu with descriptions. Prefix typing filters; Up/Down selects; Tab or Enter only fills a candidate. Press Enter again with the menu closed to execute, or Escape to dismiss it. `/mode ` completes `ask`, `auto`, `status`. Pending approval commands appear only when there is a pending request. Slash characters inside prose do not open the menu.
 - `/help` and the menu use the same platform-filtered `web/commands.json` catalog as the browser. Unknown commands, multiline slash commands and invalid arguments on argumentless commands never become model tasks or steering instructions. The old raw `i` readline fallback retains Tab prefix completion, not the full popup; its help no longer advertises placeholder setup/language/session operations or a fake resume action.
 - Ctrl-D on an empty draft closes input (the current task can finish); with a
@@ -74,7 +76,7 @@ configured in CI. No paid model requests are needed:
 
 ```sh
 cargo build --workspace --features bundled --locked
-cargo run --locked --manifest-path tools/native-tool/Cargo.toml -- check-console target/debug/i
+python3 scripts/check_console.py
 ```
 
 The PTY check covers Chinese deletion/cursor positions, insertion, history,

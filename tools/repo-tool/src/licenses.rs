@@ -18,14 +18,21 @@ const FIRST_PARTY: &[&str] = &[
     "i-wasm-protocol",
     "i-wasm-package",
     "i-wasm-sdk",
+    "wasm-prompts",
     "i-chatgpt",
     "i-repo-tool",
     "i-native-tool",
     "i-site-tool",
     "i-test-fixtures",
 ];
-const PUBLIC_REPOSITORIES: &[&str] =
-    &["madsmtm/objc2", "DoumanAsh/clipboard-win", "r-efi/r-efi", "bytecodealliance/wasm-tools", "rusticata/asn1-rs"];
+const PUBLIC_REPOSITORIES: &[&str] = &[
+    "madsmtm/objc2",
+    "DoumanAsh/clipboard-win",
+    "r-efi/r-efi",
+    "bytecodealliance/wasm-tools",
+    "rusticata/asn1-rs",
+    "zrzka/anes-rs",
+];
 
 pub(crate) fn sha256(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -337,10 +344,12 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
     ensure!(include.is_none() || manifest.is_some(), "--include-license requires --manifest-path");
     let main = metadata(root, manifest.as_deref())?;
     let mut packages = main["packages"].as_array().context("metadata packages")?.clone();
-    // Independent repository tools have their own locks; their dependencies must not disappear.
+    // Include the independently locked tools and bundled WASM prompt dependency graph.
     if manifest.is_none() {
-        for tool in tool_manifests(root)? {
-            for package in metadata(root, Some(&tool))?["packages"].as_array().context("tool packages")? {
+        let built_in = root.join("plugins/wasm-prompts/Cargo.toml");
+        let manifests = tool_manifests(root)?.into_iter().chain(built_in.is_file().then_some(built_in));
+        for manifest in manifests {
+            for package in metadata(root, Some(&manifest))?["packages"].as_array().context("independent packages")? {
                 if !packages.iter().any(|old| identity(old) == identity(package)) {
                     packages.push(package.clone());
                 }
@@ -409,8 +418,12 @@ mod tests {
     #[test]
     fn hashed_vendor_notices_are_exempt_from_git_line_ending_conversion() {
         let attributes = fs::read_to_string(crate::root().join(".gitattributes")).unwrap();
-        assert!(attributes.lines().any(|line| line.trim() == "vendor/licenses/*.txt -text"));
-        assert!(attributes.lines().any(|line| line.trim() == "THIRD_PARTY_LICENSES.txt -text"));
+        for path in ["vendor/licenses/*.txt", "THIRD_PARTY_LICENSES.txt"] {
+            assert!(attributes.lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some(path) && fields.any(|field| field == "-text")
+            }));
+        }
     }
 
     #[test]

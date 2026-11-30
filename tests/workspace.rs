@@ -7,7 +7,7 @@ use std::path::Path;
 
 #[test]
 fn reject_workspace_escape() {
-    for p in ["../x", "/x", "C:/x", "a\\b", "x\0", "a/../b", ""] {
+    for p in ["../x", "/x", "C:/x", "a\\b", "x\0", "a/../b", "", ".", "././"] {
         assert!(validate(p, false).is_err(), "{p:?}");
     }
     assert!(validate("中文/文件.txt", false).is_ok());
@@ -60,4 +60,32 @@ async fn file_limit_prevents_write() {
     );
     assert!(ws.execute("write", &json!({"path":"x","content":"abc"})).await.is_err());
     assert!(!root.path().join("x").exists());
+}
+
+#[tokio::test]
+async fn only_canonical_read_and_edit_forms_are_accepted() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = Workspace::new(NativeFs::new(root.path().into()).unwrap(), Limits::browser());
+    ws.fs.write_file(Path::new("a"), b"old\r\n").await.unwrap();
+    for args in [
+        json!({"path":"a"}),
+        json!({"path":"a","offset":1,"limit":1}),
+        json!({"files":[{"path":"a"}],"path":"missing"}),
+        json!({"files":[{"path":"a"}],"offset":1}),
+        json!({"files":[{"path":"a"}],"limit":1}),
+    ] {
+        assert!(ws.execute("read", &args).await.is_err(), "accepted obsolete or mixed read: {args}");
+    }
+    for args in [
+        json!({"path":"a","old":"old","new":"wrong"}),
+        json!({"path":"a","old":"old","new":"wrong","edits":[{"old":"old","new":"new"}]}),
+        json!({"path":"a","line_number":1,"edits":[{"old":"old","new":"new"}]}),
+        json!({"path":"a","edits":[{"old":"old","new":"new","path":"other"}]}),
+    ] {
+        assert!(ws.execute("edit", &args).await.is_err(), "accepted obsolete or mixed edit: {args}");
+        assert_eq!(ws.fs.read_file(Path::new("a")).await.unwrap(), b"old\r\n");
+    }
+    ws.execute("edit", &json!({"path":"a","edits":[{"old":"old","new":"new"}]})).await.unwrap();
+    assert_eq!(ws.fs.read_file(Path::new("a")).await.unwrap(), b"new\r\n");
+    assert!(ws.execute("read", &json!({"files":[{"path":"a"}]})).await.is_ok());
 }

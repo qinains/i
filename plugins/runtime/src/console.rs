@@ -457,25 +457,27 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
         if line.trim().is_empty() {
             continue;
         }
-        match connections.handle(
-            &line,
-            &paths,
-            &mut backend,
-            running.is_some()
-                || !followups.is_empty()
-                || approval.load(Ordering::Acquire)
-                || exiting
-                || !steering::pending(&inbox)?.is_empty(),
-        ) {
-            Ok(Some(message)) => {
-                ui.note(&message)?;
-                continue;
+        if !line.contains(['\n', '\r']) {
+            match connections.handle(
+                &line,
+                &paths,
+                &mut backend,
+                running.is_some()
+                    || !followups.is_empty()
+                    || approval.load(Ordering::Acquire)
+                    || exiting
+                    || !steering::pending(&inbox)?.is_empty(),
+            ) {
+                Ok(Some(message)) => {
+                    ui.note(&message)?;
+                    continue;
+                }
+                Err(error) => {
+                    ui.note(&format!("[plugin operation failed: {error:#}; current connection preserved]"))?;
+                    continue;
+                }
+                Ok(None) => {}
             }
-            Err(error) => {
-                ui.note(&format!("[plugin operation failed: {error:#}; current connection preserved]"))?;
-                continue;
-            }
-            Ok(None) => {}
         }
         if line.split_whitespace().next() == Some("/reflect") {
             let busy = running.is_some()

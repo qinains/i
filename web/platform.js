@@ -2,8 +2,8 @@ import {readChatCompletion} from './sse.js';
 import {readAnthropicMessage} from './anthropic-sse.js';
 import {readResponses} from './responses-sse.js';
 import {modelDeadline} from './model-deadline.js';
-import {validateCustomHeaders} from './transport.js';
 import {validateConnectionPlugin} from './connection-plugin.js';
+import {validateCustomHeaders} from './transport.js';
 import {validateWorkspaceId,isTemporaryWorkspace,browserPath} from './workspaces.js';
 import {MemoryDirectory} from './memory-fs.js';
 import {beginFileTransaction,releaseFileTransaction,withFileTransaction,withFileRoot} from './opfs-locks.js';
@@ -65,20 +65,12 @@ async function readRaw(root, path, limit) {
 }
 async function writeRaw(root, path, content) {
     const [dir, name] = await parent(root, path, true);
-    let file,created=false,writer;
-    try{file=await dir.getFileHandle(name);}catch(error){
-        if(error.name!=='NotFoundError')throw error;
-        file=await dir.getFileHandle(name,{create:true});created=true;
-    }
+    const writer = await (await dir.getFileHandle(name, {create: true})).createWritable();
     try {
-        writer=await file.createWritable();
         await writer.write(content);
         await writer.close();
     } catch (error) {
-        try { await writer?.abort(); } catch { /* Preserve the original write failure. */ }
-        // Existing committed files must survive failure. Only remove a new,
-        // uncommitted placeholder while the exclusive lease is still held.
-        if(created)try{await dir.removeEntry(name);}catch{ /* Preserve the original write failure. */ }
+        try { await writer.abort(); } catch { /* Preserve the original write failure. */ }
         throw error;
     }
 }
@@ -149,18 +141,27 @@ export async function opfsList(root,path){return files(root,'shared',raw=>listRa
 export async function opfsMetadata(root,path){return files(root,'shared',raw=>metadataRaw(raw,path));}
 export function createController() { return new AbortController(); }
 export function abortFetch(controller) { controller.abort(); }
+export function awaitWithController(value, controller) {
+    const signal = controller.signal;
+    if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Cancelled', 'AbortError'));
+    return new Promise((resolve, reject) => {
+        const aborted = () => { signal.removeEventListener('abort', aborted); reject(signal.reason ?? new DOMException('Cancelled', 'AbortError')); };
+        signal.addEventListener('abort', aborted, {once: true});
+        Promise.resolve(value).then(result => { signal.removeEventListener('abort', aborted); resolve(result); }, error => { signal.removeEventListener('abort', aborted); reject(error); });
+    });
+}
 export async function fetchModel(url, body, key, controller, options = {}, onEvent = () => {}) {
     if (new TextEncoder().encode(body).length > HTTP_LIMIT) throw new Error('Request exceeds 48 MiB');
     const request = JSON.parse(body),stream=request.stream===true;
     const requestId = globalThis.crypto.randomUUID();
+    const local=options.transport==='plugin';
     const headers = {'content-type': 'application/json'};
     const protocol=options.protocol ?? 'openai';
     if(!['openai','anthropic','responses'].includes(protocol)) throw new Error('Unsupported model protocol.');
-    if(options.transport==='plugin'){
-        validateConnectionPlugin({base_url:url,api_key:key,protocol,stream,custom_headers:options.customHeaders??''});
+    if(local){
+        validateConnectionPlugin({base_url:url,protocol,api_key:key,stream,custom_headers:options.customHeaders,relay_token:options.relayToken});
         headers['X-I-Local-Token']=key;
-        delete request.apiKey;delete request.api_key;
-        body=JSON.stringify(request);
+        delete request.api_key;delete request.apiKey;body=JSON.stringify(request);
     }else if(protocol==='anthropic') {
         if(key) headers['x-api-key']=key;
         headers['anthropic-version']='2023-06-01';
@@ -180,18 +181,20 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
         url = relay.href;
     }
     const notify = (type,text = '',progress = {}) => onEvent({type,request_id:requestId,text,...progress});
-    const deadline=modelDeadline(controller.signal??controller),signal=deadline.signal;
+    const longRunning=local||options.transport==='relay';
+    const deadline=modelDeadline(controller.signal??controller,{idleMs:longRunning?1800000:180000,totalMs:longRunning?3600000:1800000}),signal=deadline.signal;
     let reader;
     try {
         if (stream) notify('stream_start');
-        const response = await fetch(url, {method: 'POST', headers, body, signal, redirect: 'error', credentials: 'omit'});
+        const response = await fetch(url, {method: 'POST', headers, body, signal, redirect: 'error', credentials: 'omit',...(local?{referrerPolicy:'no-referrer'}:{})});
         if (!response.body) throw new Error('Empty model response');
-        const raw=response.body.getReader();deadline.touch();
+        const raw=response.body.getReader();
+        deadline.touch();
         reader={read:async()=>{const result=await raw.read();if(result.value?.byteLength)deadline.touch();return result;},cancel:()=>raw.cancel(),releaseLock:()=>raw.releaseLock()};
         if (response.ok && stream) {
             if (!response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) throw new Error('Expected SSE; disable Stream to retry manually.');
-            const parser=protocol==='anthropic'?readAnthropicMessage:protocol==='responses'?readResponses:readChatCompletion;
-            const result = await parser(reader,{signal,allowedTools:protocol!=='openai'?(request.tools??[]).map(tool=>tool.name):[],onDelta:text => notify('assistant_delta',text),onReasoning:text=>notify('reasoning_delta',text),onProgress:progress=>notify('stream_progress','',progress)});
+            const parse=protocol==='anthropic'?readAnthropicMessage:protocol==='responses'?readResponses:readChatCompletion;
+            const result = await parse(reader,{signal,allowedTools:protocol!=='openai'?(request.tools??[]).map(tool=>tool.name):[],onDelta:text => notify('assistant_delta',text),onReasoning:text=>notify('reasoning_delta',text),onProgress:progress=>notify('stream_progress','',progress)});
             signal.throwIfAborted();
             notify('stream_end');
             return JSON.stringify(result);
@@ -206,11 +209,12 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
     } catch (error) {
         if (stream) notify('stream_error');
         await reader?.cancel().catch(() => {});
-        let detail = error?.name==='TimeoutError'?'No model response data received for 30 minutes. Previously committed files are retained; retry manually or check the endpoint.':String(error.message ?? error);
+        const cause=signal.aborted?signal.reason:error;
+        let detail = String(cause?.message ?? cause);
         for (const secret of [key,options.relayToken]) if (secret) detail = detail.split(secret).join('[redacted]');
-        if (error instanceof TypeError) detail += ' (Network request failed; check connectivity, endpoint and CORS in developer tools.)';
+        if (!signal.aborted&&cause instanceof TypeError) detail += ' (Network request failed; check connectivity, endpoint and CORS in developer tools.)';
         throw new Error(detail);
-    } finally {deadline.dispose();reader?.releaseLock();}
+    } finally { deadline.dispose();reader?.releaseLock(); }
 }
 async function readText(reader,signal) {
     const chunks = [];

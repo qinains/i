@@ -1,7 +1,7 @@
-// Native test workers implement the production NDJSON framing contract.
+// Test-only adapter: concise request handlers run inside a framed worker fixture.
 #![allow(dead_code)]
 use std::{path::Path, process::Command};
-pub fn fixture(mode: &str, config: serde_json::Value) -> serde_json::Value {
+pub fn fixture_binary() -> std::path::PathBuf {
     let binary = std::env::var_os("I_TEST_FIXTURE_BIN").map(std::path::PathBuf::from).unwrap_or_else(|| {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/debug")
@@ -9,9 +9,32 @@ pub fn fixture(mode: &str, config: serde_json::Value) -> serde_json::Value {
     });
     assert!(
         binary.is_absolute() && binary.is_file(),
-        "build the Rust fixtures first: cargo build --manifest-path tools/test-fixtures/Cargo.toml --target-dir target (or set absolute I_TEST_FIXTURE_BIN)"
+        "build the Rust fixtures first: cargo build --manifest-path tools/test-fixtures/Cargo.toml --target-dir target"
     );
-    serde_json::json!([binary, mode, config.to_string()])
+    binary
+}
+pub fn python(body: &str) -> String {
+    format!(
+        r#"import io,json,sys
+source={}
+wire_in,wire_out=sys.stdin,sys.stdout
+for line in wire_in:
+    frame=json.loads(line)
+    ident=frame.pop('id')
+    captured=io.StringIO()
+    sys.stdin,sys.stdout=io.StringIO(json.dumps(frame)),captured
+    try:
+        exec(source,{{'__name__':'__main__'}})
+        reply={{'id':ident,'data':json.loads(captured.getvalue())}}
+    except Exception as error:
+        reply={{'id':ident,'error':str(error)}}
+    finally:
+        sys.stdin,sys.stdout=wire_in,wire_out
+    wire_out.write(json.dumps(reply)+'\n')
+    wire_out.flush()
+"#,
+        serde_json::to_string(body).unwrap()
+    )
 }
 pub fn isolate(command: &mut Command, root: &Path) {
     for key in [

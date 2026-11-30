@@ -29,7 +29,7 @@ sha2 = "0.10"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 serde_urlencoded = "0.7" # Reference oracle only, not linked into release programs.

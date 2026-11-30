@@ -131,6 +131,7 @@ pub async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn nested_io_certificate_errors_are_permanent() {
@@ -140,7 +141,7 @@ mod tests {
         assert!(tls_failure(&outer));
         assert!(!tls_failure(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused)));
     }
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     async fn endpoint(header: &'static str, delay: Duration) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -153,6 +154,7 @@ mod tests {
         });
         (url, task)
     }
+
     #[tokio::test]
     async fn exchange_respects_the_remaining_logical_deadline() {
         let (url, task) = endpoint("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", Duration::from_millis(300)).await;
@@ -161,6 +163,7 @@ mod tests {
         task.abort();
         assert!(result.is_err(), "remaining request budget must not be ignored");
     }
+
     #[tokio::test]
     async fn declared_oversized_body_is_rejected_before_collecting_it() {
         let (url, task) = endpoint("HTTP/1.1 200 OK\r\nContent-Length: 50331649\r\n\r\n", Duration::ZERO).await;
