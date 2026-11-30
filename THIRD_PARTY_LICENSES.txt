@@ -42,10 +42,6 @@ anyhow 1.0.104
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [85ad950cce8752f716dbf49be95b2639172cb49f291336d57f1fdc9989e38179]; LICENSE-MIT [30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652]
 
-arbitrary 1.5.0
-Declared license: MIT OR Apache-2.0
-Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [66a2ea9ed607dd0eb80857cbfda11e96415a9d4246fd280f36ed3a6360d6414b]
-
 asn1-rs 0.7.2
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [9206df1d7be3fb30bcb3e920853805f4984858318d245297209268fac172d5ea]
@@ -170,7 +166,7 @@ clap_lex 1.1.1
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [9b689eac99cd74074238eacc6355aa7f26971ad99fcef4a2fa0fdb1c80407a3a]; LICENSE-MIT [4498464c2864825d7bb4c83e2ac4e9dbb533d49964fbf218c24f8d44ee4e87a9]
 
-clipboard-win 5.4.1
+clipboard-win 5.4.2
 Declared license: BSL-1.0
 Notices: c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566.txt [8d8291caf1cee26d23acf3eb67c9f9a2d58f1c681b16a4fbe8cbfb9e3c0b5a9b]
 
@@ -258,10 +254,6 @@ deranged 0.5.9
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-Apache [b4839ecf405b5fa4a20f234ae6b686ab7f245e7eec8eb634174b833ea86a4653]; LICENSE-MIT [1b66e3be6894b377a3b48201fbe33aab04c6a214f09309100a532b70ed497687]
 
-derive_arbitrary 1.5.0
-Declared license: MIT OR Apache-2.0
-Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [66a2ea9ed607dd0eb80857cbfda11e96415a9d4246fd280f36ed3a6360d6414b]
-
 digest 0.10.7
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [9c5127ab88e8f55b26f7846eefbe1f582b9c2c596c65bfbb9a622b0c6f678d13]
@@ -338,7 +330,7 @@ foreign-types-shared 0.1.1
 Declared license: MIT/Apache-2.0
 Notices: LICENSE-APACHE [6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a]; LICENSE-MIT [c9067b1cc20b89f5ab1a690ef204e81cc030a636ee11d60613ea03c62e326e27]
 
-form_urlencoded 1.2.2
+form_urlencoded 1.2.3
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [33ed9a8ecf556f161ec5d7e8761712f404d082bf9eeb8f6085d43517b5938be4]
 
@@ -822,10 +814,6 @@ rusticata-macros 4.1.0
 Declared license: MIT/Apache-2.0
 Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [9206df1d7be3fb30bcb3e920853805f4984858318d245297209268fac172d5ea]
 
-rustix 1.1.5
-Declared license: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
-Notices: COPYRIGHT [fde2a68c47d279384c0113efbc29bb43e263dd4cb33137c87365b0218a11d6aa]; LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-Apache-2.0_WITH_LLVM-exception [2f213ec6b1355dc841dc489c9e7ce1dddd07611df474efcf61b8a960797398e9]; LICENSE-MIT [30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652]
-
 rustix 1.1.6
 Declared license: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 Notices: COPYRIGHT [fde2a68c47d279384c0113efbc29bb43e263dd4cb33137c87365b0218a11d6aa]; LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-Apache-2.0_WITH_LLVM-exception [2f213ec6b1355dc841dc489c9e7ce1dddd07611df474efcf61b8a960797398e9]; LICENSE-MIT [30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652]
@@ -1138,7 +1126,7 @@ ureq-proto 0.6.5
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE.txt [283ea6cc2997a1a70da0049e09adf9317bb60ca1b51279b65196b83a69e1996b]; LICENSE-MIT.txt [bdcf37a4554aff6459fa3b548273030a8d278f4d657f5258c11858b976034cc9]
 
-url 2.5.8
+url 2.5.9
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [7a8093fb4a93f23e2bc9081b53b6187ea14a1c9303e513184726d8cdcbfa418a]
 
@@ -1418,10 +1406,6 @@ zerovec-derive 0.11.7
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
-zip 2.6.1
-Declared license: MIT
-Notices: LICENSE [04dc52136d82400b11df5f474949863a70a5d05d2278dec45b99c479494450a6]
-
 zip 9.1.2
 Declared license: MIT
 Notices: LICENSE [6ac8711fb340c62ce0a4ecd463342d3fa0e8e70de697c863a2e1c0c53006003c]
@@ -1496,32 +1480,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-
-===== 04dc52136d82400b11df5f474949863a70a5d05d2278dec45b99c479494450a6 =====
-The MIT License (MIT)
-
-Copyright (c) 2014 Mathijs van de Nes
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-Some files in the "tests/data" subdirectory of this repository are under other
-licences; see files named LICENSE.*.txt for details.
 
 ===== 05f344491a7d18e1a3188acbddf6f921284cb192e49d16391128d453000468ff =====
 Copyright (c) 2014-2026 Sean McArthur
@@ -5589,35 +5547,6 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
-===== 66a2ea9ed607dd0eb80857cbfda11e96415a9d4246fd280f36ed3a6360d6414b =====
-MIT License
-
-Copyright (c) 2019 Manish Goregaokar
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ===== 692b1604961dd580cfcde8cc33d2c587f5f6349b00c449662194fb1586e850c5 =====
 Copyright (c) 2021 RustCrypto Developers

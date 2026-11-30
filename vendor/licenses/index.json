@@ -53,6 +53,17 @@
     "repository": "https://github.com/DoumanAsh/clipboard-win",
     "revision": "3b27cf2bfd1adcfa6e0264eb51c1025ddaf0f342"
   },
+  "clipboard-win@5.4.2": {
+    "files": [
+      {
+        "file": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566.txt",
+        "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+        "upstream_file": "LICENSE"
+      }
+    ],
+    "repository": "https://github.com/DoumanAsh/clipboard-win",
+    "revision": "f832d4a85dd3727338634444aad5e4d0be638c29"
+  },
   "dispatch2@0.3.1": {
     "files": [
       {

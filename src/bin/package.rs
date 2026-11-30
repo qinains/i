@@ -503,7 +503,8 @@ mod checksum_tests {
         let mut archive = zip::ZipArchive::new(writer.finish().unwrap()).unwrap();
         for index in 0..archive.len() {
             let entry = archive.by_index(index).unwrap();
-            assert!(!entry.name().contains('\\'), "{}", entry.name());
+            let name = entry.name().unwrap();
+            assert!(!name.contains('\\'), "{name}");
         }
         assert!(archive.by_name("bundle/bin/i.exe").is_ok());
     }
