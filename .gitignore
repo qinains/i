@@ -14,6 +14,8 @@ __pycache__/
 /web/test-results/
 /web/playwright-report/
 /web/assets.json
+/web/LICENSE.txt
+/web/THIRD_PARTY_LICENSES.txt
 /web/service-worker.js
 /web/icons/icon-192.png
 /web/icons/icon-512.png

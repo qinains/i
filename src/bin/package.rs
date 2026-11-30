@@ -153,7 +153,7 @@ Release build does not mean public-release readiness. Windows terminal execution
 has not been locally verified. Binaries are not Developer-ID signed or
 notarized for macOS distribution (toolchain ad-hoc signatures may be present).
 Only the recorded native target was built; this is not a universal binary.
-This local package is not a dependency-license audit/publication artifact.
+Preserve LICENSE.txt, THIRD_PARTY_LICENSES.txt and upstream notices when redistributing.
 
 Sizes exclude personal configuration, sessions, metrics, caches, and build
 artifacts. SHA256SUMS covers every other packaged file, including BUILD.json.
@@ -273,6 +273,8 @@ fn main() -> Result<()> {
 
     // Copy logo and license
     fs::copy(root.join("assets/lninl.svg"), package_dir.join("logo.svg"))?;
+    fs::copy(root.join("LICENSE"), package_dir.join("LICENSE.txt"))?;
+    fs::copy(root.join("THIRD_PARTY_LICENSES.txt"), package_dir.join("THIRD_PARTY_LICENSES.txt"))?;
     fs::copy(root.join("vendor/globset/LICENSE-MIT"), package_dir.join("LICENSE-globset.txt"))?;
 
     // Generate BUILD.json

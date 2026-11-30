@@ -57,9 +57,20 @@ def check(archive):
         root = Path(temporary)
         extract_package(archive, root)
         bundle = next(root.iterdir())
+        expected_notices = {
+            'LICENSE.txt': 'LICENSE',
+            'THIRD_PARTY_LICENSES.txt': 'THIRD_PARTY_LICENSES.txt',
+        }
+        checked = set()
         for line in (bundle / 'SHA256SUMS').read_text().splitlines():
             digest, name = line.split('  ', 1)
-            assert hashlib.sha256((bundle / name).read_bytes()).hexdigest() == digest, name
+            data = (bundle / name).read_bytes()
+            assert hashlib.sha256(data).hexdigest() == digest, name
+            if name in expected_notices:
+                source = Path(__file__).resolve().parents[1] / expected_notices[name]
+                assert data == source.read_bytes(), name
+                checked.add(name)
+        assert checked == set(expected_notices), 'Package license notices missing from SHA256SUMS'
         suffix = '.exe' if os.name == 'nt' else ''
         core = bundle / 'bin' / ('i' + suffix)
         helper = [core, '--runtime']

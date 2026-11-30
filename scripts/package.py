@@ -140,7 +140,7 @@ Release build does not mean public-release readiness. Windows terminal execution
 has not been locally verified. Binaries are not Developer-ID signed or
 notarized for macOS distribution (toolchain ad-hoc signatures may be present).
 Only the recorded native target was built; this is not a universal binary.
-This local package is not a dependency-license audit/publication artifact.
+Preserve LICENSE.txt, THIRD_PARTY_LICENSES.txt and upstream notices when redistributing.
 
 Sizes exclude personal configuration, sessions, metrics, caches, and build
 artifacts. SHA256SUMS covers every other packaged file, including BUILD.json.
@@ -209,6 +209,8 @@ def main():
         (package / 'start.sh').write_text(LAUNCHER)
         (package / 'start.sh').chmod(0o755)
         shutil.copy2(ROOT / 'assets/lninl.svg', package / 'logo.svg')
+        shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE.txt')
+        shutil.copy2(ROOT / 'THIRD_PARTY_LICENSES.txt', package / 'THIRD_PARTY_LICENSES.txt')
         shutil.copy2(ROOT / 'vendor/globset/LICENSE-MIT', package / 'LICENSE-globset.txt')
         metadata = dict(version=version, target=host, profile=args.profile, layout='bundled',
                         tls='platform-native', rustc=rustc.splitlines()[0],

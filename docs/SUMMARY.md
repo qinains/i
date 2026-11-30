@@ -45,6 +45,7 @@
 - [国际化](i18n.md)
 - [站点部署](site-deployment.md)
 - [打包](packaging.md)
+- [第三方许可与声明](licenses.md)
 
 # 架构改进
 

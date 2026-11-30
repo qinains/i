@@ -6,6 +6,18 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  notices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo fetch --locked
+          for manifest in tools/*/Cargo.toml; do
+            cargo fetch --locked --manifest-path "$manifest"
+          done
+          cargo test --locked --manifest-path tools/repo-tool/Cargo.toml
+          cargo run --locked --manifest-path tools/repo-tool/Cargo.toml -- licenses --check
   browser:
     strategy:
       fail-fast: false

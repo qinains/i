@@ -15,6 +15,12 @@ class WebsiteTests(unittest.TestCase):
     def test_site_build(self):
         subprocess.run(["python3", str(ROOT / "scripts/build_site.py")], check=True)
         output = ROOT / "dist/site"
+        for target, source in [
+            ("app/LICENSE.txt", "LICENSE"),
+            ("app/THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_LICENSES.txt"),
+            ("third-party-licenses.txt", "THIRD_PARTY_LICENSES.txt"),
+        ]:
+            self.assertEqual((output / target).read_bytes(), (ROOT / source).read_bytes())
         for name in ["index.html", "docs/index.html", "docs/plugin-development/index.html", "docs/wasm-plugin-reference/index.html", "sitemap.xml", "search-index.json", "app/pkg/i_bg.wasm"]:
             self.assertTrue((output / name).is_file(), name)
         for name in ["app/tests", "app/node_modules", "docs/superpowers", "app/app.js.map"]:
