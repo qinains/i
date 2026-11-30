@@ -42,6 +42,15 @@ class WebsiteTests(unittest.TestCase):
         self.assertIn("hplugin.zip", tutorial)
         self.assertIn('https://i.lninl.com/docs/plugin-development/', tutorial)
         self.assertNotIn('href="javascript:', tutorial)
+        languages = json.loads((ROOT / "locales/languages.json").read_text())
+        sign_in = (output / "docs/chatgpt-login/index.html").read_text()
+        for language in languages:
+            code, direction = language["code"], language["dir"]
+            route = f"docs/chatgpt-login/{'' if code == 'zh-CN' else code + '/'}"
+            self.assertIn(f'href="/{route}" hreflang="{code}"', sign_in)
+            page = (output / route / "index.html").read_text()
+            self.assertIn(f'<html lang="{code}" dir="{direction}">', page)
+            self.assertIn(f'https://i.lninl.com/{route}', page)
 
 
 if __name__ == "__main__":

@@ -299,16 +299,10 @@ border-bottom:1px solid var(--line);
 min-width:0
 }
 .brand {
-display:flex;
-align-items:center;
+display:block;
 flex:0 0 auto;
-height:34px;
-color:var(--muted);
-margin-right:4px;
-font:500 16px/1 ui-monospace,SFMono-Regular,Consolas,monospace;
-letter-spacing:.3px
+margin-inline-end:4px
 }
-.brand-i { color:var(--accent);font-size:21px;font-weight:800;padding:0 1px }
 #add-workspace {
 width:26px;
 height:26px;

@@ -18,7 +18,7 @@ import {TaskController} from './task-controller.js';
 import {createBrowserApplication} from './application.js';
 import {node,renderMessage} from './render.js';
 import {legacyWorkspace} from './state/migration.js';
-import {applyWorkspaceTranslations,detectLanguage,uiText} from './i18n.js';
+import {applyWorkspaceTranslations,detectLanguage,populateLanguageSelect,uiText} from './i18n.js';
 import {openPluginStore} from './plugins/store.js';
 import {inspectPluginPackage} from './plugins/runner.js';
 import {mountPluginSettings} from './plugins/ui.js';
@@ -280,6 +280,7 @@ function onEvent(id,event){
 }
 async function submit(text){
     const record=active();if(!record||!text.trim())return;
+    if(/^\/reflect(?:\s|$)/u.test(text.trimStart()))return reflectConversation(record,text.trim());
     if(await tasks.submit(record,text))return;
     text=text.trim();record.draft='';$('input').value='';append(record,`> ${text}`,'user');
     commandMenu?.hide();
@@ -295,6 +296,24 @@ async function submit(text){
     if(text.startsWith('/resume ')){const value=text.slice(8).trim(),matches=[...controller.records.values()].filter(item=>item.workspaceId===record.workspaceId&&(item.id===value||item.name===value));if(matches.length!==1)throw new Error(uiText('Choose a unique conversation from /resume.'));await selectSession(matches[0].id);return;}
     if(text==='/config'){openSettings();return;}
     if(text.startsWith('/')){append(record,'Unknown command. Use /help.','error');return;}
+}
+async function reflectConversation(record,text){
+    const parts=text.split(/\s+/u),scope=parts[1]??'all';
+    if(parts.length>2||!['all','user','assistant'].includes(scope))throw new Error('Usage: /reflect [all|user|assistant]');
+    if(tasks.runningId||record.pendingMessages?.length||updateLocked||testController||localPluginController||pluginBusy)throw new Error('Finish or stop the current task first.');
+    if(record.composerBlocks?.length)throw new Error('Remove attachments before using /reflect.');
+    if(!navigator.onLine)throw new Error('Reflection requires a model connection.');
+    const config=agentConfiguration(),connection=selectedConnection;validateConfig(config);
+    if(!confirm(uiText('Reflection sends selected conversation text to the current model in one extra request. It does not change history, instructions or files. Continue?')))return;
+    record.draft='';$('input').value='';composerUi.refresh();commandMenu?.hide();
+    await tasks.run(record,async(_agent,signal)=>{
+        const agent=await controller.configure(record,config,connection);
+        signal.throwIfAborted();
+        const cancel=()=>agent.cancel();signal.addEventListener('abort',cancel,{once:true});
+        try{const result=await agent.reflect(scope);signal.throwIfAborted();append(record,result,'analysis');}
+        catch(error){if(signal.aborted){append(record,'Reflection cancelled.');return;}throw error;}
+        finally{signal.removeEventListener('abort',cancel);}
+    },{readOnly:true});
 }
 async function changeMode(mode){
     if(!['ask','auto'].includes(mode)||updateLocked||testController)throw new Error('Cannot change execution mode now.');
@@ -462,7 +481,7 @@ function bind(){
     theme.subscribe(mode=>{$('theme-select').value=mode;});
     $('theme-select').addEventListener('change',()=>{const saved=theme.setMode($('theme-select').value);setText('config-status',saved?'Theme saved locally; connection changes still require Save.':'Theme applied for this page; browser storage is unavailable.');});
     composerUi=mountComposer({input:$('input'),list:$('composer-attachments'),getRecord:active,isDisabled:()=>tasks.composerBlocked(activeId)||!!testController||!!localPluginController||pluginBusy||updateLocked||!ready,onError:report,onChange:(record,value)=>{record.draft=value;controller.later(record);commandMenu?.hide();updateComposerAction();}});
-    pluginUi=mountPluginSettings({manager:ensurePluginManager,currentWorkspace:()=>active()?.workspaceId,isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||updateLocked||!ready,onError:report,onBusy:value=>{pluginBusy=value;updateControls();}});
+    pluginUi=mountPluginSettings({manager:ensurePluginManager,promptStore:async()=>(await application.plugins()).store,defaultPrompt:async()=>(await import('./pkg/i.js')).BrowserAgent.default_system_prompt(),currentWorkspace:()=>active()?.workspaceId,isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||updateLocked||!ready,onError:report,onBusy:value=>{pluginBusy=value;updateControls();}});
     preview=mountPreview({owner:active,isBusy:()=>!!tasks.runningId||!!testController||updateLocked,onError:report,onChange:patch=>{const record=active();if(!record)return;Object.assign(fileView(),patch);saveFileView(record.workspaceId);renderFiles();if(patch.open&&matchMedia('(max-width:700px)').matches)showFiles(false);},onBack:()=>showFiles(true)});
     mountScratchControls({
         create:safe(async()=>{if(tasks.runningId||updateLocked)return;const name=prompt(uiText('Temporary workspace name (all files are lost on reload; download first):'));if(!name)return;const id=`temp-${crypto.randomUUID()}`;await opfsOpenWorkspace(id);workspaces.set(id,{id,name:displayName(name),storageKind:'temporary'});renderWorkspaces();await newSession(id);}),
@@ -557,7 +576,7 @@ function renderWorkspaces(){
     $('workspace-select').replaceChildren(...options);
 }
 async function main(){
-    bind();restoreConfiguration(DEFAULT_CONFIGURATION);
+    populateLanguageSelect($('lang-select'));bind();restoreConfiguration(DEFAULT_CONFIGURATION);
     try{
         await opfsOpenWorkspace('default');store=await openStateStore();const saved=await store.load();workspaces=new Map(saved.workspaces.map(record=>[record.id,record]));
         if(!workspaces.has('default')){const record={id:'default',name:'Default',createdAt:Date.now(),storageKind:'persistent'};await store.createWorkspace(record);workspaces.set('default',record);}

@@ -94,7 +94,7 @@ def check(archive):
             assert result.returncode == 0, (result.args, result.returncode, result.stdout, result.stderr)
             return result
         assert run([core, '--version']).stdout.strip() == 'i ' + metadata['version']
-        assert 'cx="171.5"' in run([*helper, 'logo', '--svg']).stdout
+        assert run([*helper, 'logo', '--svg']).stdout == (bundle / 'logo.svg').read_text(encoding='utf-8')
         run([*helper, 'init'])
         installed = root / 'installed/bin'
         run([core, 'install', '--bin-dir', installed])

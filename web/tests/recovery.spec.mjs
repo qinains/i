@@ -74,3 +74,23 @@ test('two windows reject conflicting session saves instead of overwriting a newe
     await page.locator('#input').fill('stale draft');await expect(page.locator('#global-error')).toContainText('another window');
     await second.reload();await expect(second.locator('#input')).toHaveValue('newer draft');await second.close();
 });
+test('two windows reject conflicting saves and the stale window can export its unsent draft and attachment',async({page,context})=>{
+    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#save-status')).toHaveText('Saved');const second=await context.newPage();await second.goto('/');await expect(second.locator('#status')).toHaveText('Ready');
+    await second.locator('#input').fill('newer draft');await expect(second.locator('#save-status')).toHaveText('Saved');
+    let modelRequests=0;page.on('request',request=>{if(request.url().includes('/chat/completions'))modelRequests++;});
+    const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII=';
+    await page.locator('#input').evaluate((input,png)=>{
+        const data=new DataTransfer();data.items.add(new File([Uint8Array.from(atob(png),c=>c.charCodeAt(0))],'image.png',{type:'image/png'}));
+        const event=new ClipboardEvent('paste',{bubbles:true,cancelable:true});Object.defineProperty(event,'clipboardData',{value:data});input.dispatchEvent(event);
+    },png);
+    await expect(page.locator('#input')).toHaveValue('[Image #1]');await page.locator('#input').fill('[Image #1] stale draft');
+    await expect(page.locator('#global-error')).toContainText('another window');
+    const download=page.waitForEvent('download');await page.locator('#export-unsent').click();
+    const artifact=await download;expect(artifact.suggestedFilename()).toBe('i-unsent-messages.json');
+    expect(JSON.parse(await readFile(await artifact.path(),'utf8'))).toEqual({
+        format:'i-unsent-session',version:1,draft:'[Image #1] stale draft',
+        attachments:[{kind:'image',token:'[Image #1]',mime:'image/png',base64:png}],queue:[],
+    });
+    expect(modelRequests).toBe(0);
+    await second.reload();await expect(second.locator('#input')).toHaveValue('newer draft');await second.close();
+});

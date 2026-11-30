@@ -1051,6 +1051,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "i-relay"
+version = "0.1.2"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "i-wasm-package"
 version = "0.1.0"
 dependencies = [

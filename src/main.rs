@@ -18,6 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod analysis_native;
 mod native_bundle;
 mod net;
 mod readline;
@@ -65,6 +66,10 @@ struct Args {
     config: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["task", "images", "session", "session_name", "sessions"], help = "Provider management JSON; no model generation; DELETE always asks")]
     provider_action: Option<String>,
+    #[arg(long, conflicts_with_all = ["task", "images", "provider_action", "sessions"], help = "Run a named analysis plugin without changing the saved session")]
+    analyze: Option<String>,
+    #[arg(long, requires = "analyze", value_parser = ["user", "assistant", "tool"], help = "Restrict analysis to selected roles (repeatable)")]
+    analysis_role: Vec<String>,
     #[arg(long, help = "API key directly (prefer over env var)")]
     api_key: Option<String>,
     #[arg(long, help = "Credential environment variable name (default: API_KEY)")]
@@ -188,6 +193,11 @@ async fn main() -> Result<()> {
     let session = args.session.as_deref().map(session_lock::SessionLock::acquire).transpose()?;
     let session_path = session.as_ref().map(session_lock::SessionLock::path);
     let mut messages = load_session(session_path, &workspace.root)?;
+    if let Some(name) = args.analyze {
+        ensure!(session_path.is_some(), "Analysis requires --session or --session-name");
+        println!("{}", api.analyze(&name, &messages, &args.analysis_role).await?);
+        return Ok(());
+    }
     messages = checked_history(api.plugins.emit("session_load", json!({"messages":messages}))?["messages"].take())?;
     let default_prompt = format!("{SYSTEM}\nWorkspace: {}", workspace.root.display());
     messages[0]["content"] =
@@ -406,6 +416,10 @@ impl Api {
         let builtins = if compact { json!([]) } else { tools().clone() };
         let additional: Vec<_> =
             if compact { vec![] } else { self.plugins.tools.iter().map(tool_definition).collect() };
+        let mut extra_body = json!(self.config.extra_body);
+        if compact {
+            i::analysis::disable_tools(&mut extra_body)?;
+        }
         let reply = Worker::complete(
             entry["exec"].clone(),
             dir,
@@ -414,7 +428,7 @@ impl Api {
             json!({"event":"provider_complete","workspace":self.plugins.root,
                 "data":{"version":1,"protocol":self.protocol,"history":history,"model":self.model,
                     "tools":builtins,"plugin_tools":additional,"compact":compact,
-                    "max_tokens":self.max_tokens,"extra_body":self.config.extra_body}}),
+                    "max_tokens":self.max_tokens,"extra_body":extra_body}}),
         )
         .await
         .context("connection provider completion failed")?;
@@ -637,6 +651,7 @@ struct Plugins {
     io_limit: usize,
     tools: Vec<Value>,
     hooks: Vec<Value>,
+    analyses: Vec<Value>,
     dir: PathBuf,
     root: PathBuf,
 }
@@ -734,6 +749,7 @@ fn load_plugins(path: Option<&Path>) -> Result<Plugins> {
         io_limit: 1024 * 1024,
         tools: plugins.clone(),
         hooks,
+        analyses: analysis_native::entries(&manifest)?,
         dir: path.and_then(Path::parent).filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).into(),
         root: env::current_dir()?,
     })

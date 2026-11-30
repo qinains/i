@@ -1,6 +1,7 @@
 #![allow(async_fn_in_trait)]
 
 pub mod agent;
+pub mod analysis;
 pub mod application;
 pub mod browser;
 pub mod error;

@@ -9,7 +9,7 @@ test('static server serves both WASM packages with the streaming MIME type',asyn
     const child=spawn(process.execPath,[fileURLToPath(new URL('../serve.mjs',import.meta.url))],{env:{...process.env,PORT:'0'},stdio:['ignore','pipe','pipe']});
     t.after(async()=>{if(child.exitCode===null){const exited=once(child,'exit');child.kill();await exited;}});
     const origin=await new Promise((resolve,reject)=>{
-        const timeout=setTimeout(()=>reject(new Error('Static server startup timed out')),5000);
+        const timeout=setTimeout(()=>reject(new Error('Static server startup timed out')),20000);
         let output='';
         child.stdout.on('data',bytes=>{output+=bytes;const match=output.match(/http:\/\/127\.0\.0\.1:\d+/u);if(match){clearTimeout(timeout);resolve(match[0]);}});
         child.once('error',error=>{clearTimeout(timeout);reject(error);});

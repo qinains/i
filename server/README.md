@@ -2,7 +2,23 @@
 
 This is optional. A static HTTPS PWA can call CORS-enabled APIs directly without Node or this service. A PWA does not bypass CORS; desktop users may instead configure their own trusted, narrowly scoped browser extension. This repository does not install extensions or disable browser security.
 
-## Run
+## Run the standalone Rust relay (recommended)
+
+```sh
+cargo build --locked --release -p i-relay
+./target/release/i-relay --help
+```
+
+`i-relay` uses the same `HARNESS_RELAY_TOKEN`, `HARNESS_PUBLIC_ORIGIN`,
+`HARNESS_UPSTREAMS` and `HARNESS_BASE_PATH` settings documented below. It serves
+no static files: serve the generated site separately from your HTTPS reverse
+proxy and forward only `<base path>api/chat/completions` to `127.0.0.1:8080`.
+Allow at least 31 minutes of idle stream reading on that route and propagate
+disconnects to cancel the upstream request. The Rust relay has a 180-second
+request upload limit and a 30-minute model inactivity limit that resets on data.
+Use `cargo test --locked -p i-relay` to verify the standalone executable.
+
+## Run the compatible Node relay
 
 Requires Node.js 24+. Build the frontend first from the repository root:
 

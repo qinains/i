@@ -38,6 +38,7 @@ class AdapterService extends Service {
     }
     run(...args){return this._operation('run',args,true);}
     run_message(...args){return this._operation('run_message',args,true);}
+    reflect(...args){return this._operation('reflect',args,true);}
     cancel(){this._state.agent?.cancel();}
     export_history(){return this._state.agent?this._state.agent.export_history():JSON.stringify(this._state.scope.record.history);}
     forget_credentials(){
@@ -45,7 +46,7 @@ class AdapterService extends Service {
         this._state.model.config=null;this._state.scope.configuration=null;
     }
 }
-for(const method of ['import_history','new_session','set_plugin_tools']){
+for(const method of ['import_history','new_session','set_plugin_tools','set_system_prompt']){
     Object.defineProperty(AdapterService.prototype,method,{value(...args){return this._invoke(method,args);}});
 }
 for(const method of ['upload','list_files','export_zip']){

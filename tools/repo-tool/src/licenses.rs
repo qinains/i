@@ -18,6 +18,7 @@ const FIRST_PARTY: &[&str] = &[
     "i-wasm-protocol",
     "i-wasm-package",
     "i-wasm-sdk",
+    "wasm-prompts",
     "i-chatgpt",
     "i-repo-tool",
     "i-native-tool",
@@ -343,10 +344,12 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
     ensure!(include.is_none() || manifest.is_some(), "--include-license requires --manifest-path");
     let main = metadata(root, manifest.as_deref())?;
     let mut packages = main["packages"].as_array().context("metadata packages")?.clone();
-    // Independent repository tools have their own locks; their dependencies must not disappear.
+    // Include the independently locked tools and bundled WASM prompt dependency graph.
     if manifest.is_none() {
-        for tool in tool_manifests(root)? {
-            for package in metadata(root, Some(&tool))?["packages"].as_array().context("tool packages")? {
+        let built_in = root.join("plugins/wasm-prompts/Cargo.toml");
+        let manifests = tool_manifests(root)?.into_iter().chain(built_in.is_file().then_some(built_in));
+        for manifest in manifests {
+            for package in metadata(root, Some(&manifest))?["packages"].as_array().context("independent packages")? {
                 if !packages.iter().any(|old| identity(old) == identity(package)) {
                     packages.push(package.clone());
                 }

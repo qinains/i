@@ -47,7 +47,7 @@ test('a failed dispatch save retains the draft or queued item without starting a
         const entry={id:'queued',visible:'queued body',blocks:[],connectionId:'fixture',connectionIdentity:connectionIdentity(config)};
         if(queued)record.pendingMessages=[entry];
         let requests=0;
-        sessions.configure=async()=>({set_plugin_tools(){},async run(){requests++;}});
+        sessions.configure=async()=>({set_system_prompt(){},set_plugin_tools(){},async run(){requests++;}});
         assert.equal(await tasks.send(record,queued?entry.visible:record.draft,[],queued?entry:null),false);
         assert.equal(record.draft,'keep draft');assert.deepEqual(record.transcript,[]);assert.equal(requests,0);
         if(queued)assert.deepEqual(record.pendingMessages,[entry]);
@@ -59,7 +59,7 @@ test('adapter retirement during configuration or run disposal does not cancel th
     let requests=0;
     sessions.configure=async()=>{
         tasks.adapterCancelled(record.id);
-        return {set_plugin_tools(){},async run(){requests++;tasks.adapterCancelled(record.id);}};
+        return {set_system_prompt(){},set_plugin_tools(){},async run(){requests++;tasks.adapterCancelled(record.id);}};
     };
     assert.equal(await tasks.send(record,record.draft,[]),true);
     assert.equal(requests,1);assert.equal(record.draft,'');assert.equal(record.queuePaused,false);

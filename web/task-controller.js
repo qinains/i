@@ -18,11 +18,11 @@ export class TaskController {
     get queueSending(){return this.#queueSending;}
     composerBlocked(id){const task=this.#current;return !!task&&task.record.id===id&&(task.phase==='preparing'||!task.message);}
 
-    async approve(id,description){
+    async approve(id,description,{force=false}={}){
         const task=this.#current;
         if(!task||task.record.id!==id||task.signal.aborted||task.pluginAbort?.signal.aborted||task.phase==='approval')return false;
         const {record}=task,sessions=this.#view.sessions();
-        if(record.mode==='auto'){await sessions.save(record);return !task.signal.aborted&&!task.pluginAbort?.signal.aborted;}
+        if(record.mode==='auto'&&!force){await sessions.save(record);return !task.signal.aborted&&!task.pluginAbort?.signal.aborted;}
         record.status='approval';task.phase='approval';
         await sessions.save(record);
         if(task.signal.aborted||task.pluginAbort?.signal.aborted)return false;
@@ -151,7 +151,7 @@ export class TaskController {
             if(!entry)view.draftCleared(record);
             view.transcriptChanged(record);if(entry)view.title(record,composed.text||'Image');view.changed();signal.throwIfAborted();
             const task=this.#current,pluginAbort=new AbortController();task.pluginAbort=pluginAbort;
-            try{await runPluginTask({agent,manager,store,record,text:composed.text,images,signal:AbortSignal.any([signal,pluginAbort.signal]),approve:description=>this.approve(record.id,description),beforeEffect:()=>sessions.flush(record.id),onUnavailable:id=>view.append(record,`Plugin unavailable: ${id}`,'error')});}
+            try{await runPluginTask({agent,manager,store,record,text:composed.text,images,signal:AbortSignal.any([signal,pluginAbort.signal]),approve:(description,options)=>this.approve(record.id,description,options),beforeEffect:()=>sessions.flush(record.id),onUnavailable:id=>view.append(record,`Plugin unavailable: ${id}`,'error')});}
             finally{pluginAbort.abort();task.pluginAbort=null;}
         },{runQueue:true,message:true,preparing:true});
     }

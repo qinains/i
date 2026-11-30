@@ -30,3 +30,14 @@ test('browser language guides a first visit without overriding a saved preferenc
     await page.reload();
     await expect(page.locator('html')).toHaveAttribute('lang','ja');
 });
+
+test('the full language catalog restores Arabic direction and follows an explicit switch back',async({page})=>{
+    await page.addInitScript(()=>localStorage.setItem('i_lang','ar'));
+    await page.goto('/');
+    await expect(page.locator('html')).toHaveAttribute('dir','rtl');
+    await page.locator('#settings-btn').click();
+    await page.locator('[data-settings-tab=appearance]').click();
+    await expect(page.locator('#lang-select option')).toHaveCount(17);
+    await page.locator('#lang-select').selectOption('en');
+    await expect(page.locator('html')).toHaveAttribute('dir','ltr');
+});

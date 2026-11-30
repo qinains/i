@@ -17,6 +17,7 @@ __pycache__/
 /web/LICENSE.txt
 /web/THIRD_PARTY_LICENSES.txt
 /web/service-worker.js
+/web/locale-catalog.js
 /web/icons/icon-192.png
 /web/icons/icon-512.png
 /web/downloads/

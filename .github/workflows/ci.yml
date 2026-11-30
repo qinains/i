@@ -17,6 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           cargo fetch --locked
+          cargo fetch --locked --manifest-path plugins/wasm-prompts/Cargo.toml
           for manifest in tools/*/Cargo.toml; do
             cargo fetch --locked --manifest-path "$manifest"
           done
@@ -50,6 +51,7 @@ jobs:
       - if: matrix.browser == 'chromium'
         run: |
           python3 -m unittest discover -s site -p test_build.py
+          node --test examples/verification-plugin.test.mjs
           cargo test --locked -p i-wasm-package --features cli --bin i-plugin-check
       - run: sh scripts/build_plugin_fixtures.sh
       - run: npm test --prefix web

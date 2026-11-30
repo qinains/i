@@ -181,7 +181,8 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
         url = relay.href;
     }
     const notify = (type,text = '',progress = {}) => onEvent({type,request_id:requestId,text,...progress});
-    const deadline=modelDeadline(controller.signal??controller,{idleMs:local?1800000:180000,totalMs:local?3600000:1800000}),signal=deadline.signal;
+    const longRunning=local||options.transport==='relay';
+    const deadline=modelDeadline(controller.signal??controller,{idleMs:longRunning?1800000:180000,totalMs:longRunning?3600000:1800000}),signal=deadline.signal;
     let reader;
     try {
         if (stream) notify('stream_start');

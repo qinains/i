@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY = "https://github.com/qinains/i"
 EXCLUDED = {"tools-composer-verification.md", "dependency-size-history.md", "dependency-audit.md", "dependency-size.md", "size-report.md"}
-FEATURED = ["index", "system-overview", "plugin-development", "wasm-plugin-reference", "plugins", "wasm", "deployment", "providers", "file-tools", "cors-extension", "site-deployment", "opfs-concurrency"]
+FEATURED = ["index", "system-overview", "plugin-development", "wasm-plugin-reference", "plugins", "wasm", "deployment", "chatgpt-login", "providers", "file-tools", "cors-extension", "site-deployment", "opfs-concurrency"]
 
 
 def slug(text):
@@ -183,31 +183,49 @@ def main():
     documents = sorted(path for path in (ROOT / "docs").glob("*.md") if path.name not in EXCLUDED)
     documents += [ROOT / "README.md", ROOT / "README.zh-CN.md", ROOT / "CONTRIBUTING.md", ROOT / "SECURITY.md", ROOT / "LICENSE"]
     pages = []
+    languages = json.loads((ROOT / "locales/languages.json").read_text())
+    default_language = next(language for language in languages if language["code"] == "zh-CN")
+    login_source = ROOT / "docs/chatgpt-login.md"
+    login_pages = []
     for path in documents:
         text = path.read_text(); title = next((line.lstrip("# ") for line in text.splitlines() if line.startswith("# ")), path.stem)
         pages.append({"source": path, "title": title, "url": route(path), "text": text})
+    for language in languages:
+        code = language["code"]
+        if language == default_language:
+            login_pages.append({**next(page for page in pages if page["source"] == login_source), "language": language})
+            continue
+        source = ROOT / "docs/translations" / code / login_source.name
+        text = source.read_text()
+        title = next(line.removeprefix("# ") for line in text.splitlines() if line.startswith("# "))
+        login_pages.append({"source": source, "title": title, "url": f"/docs/chatgpt-login/{code}/", "text": text, "language": language})
     by_slug = {page["source"].stem.lower(): page for page in pages}
     featured = [by_slug[key] for key in FEATURED if key in by_slug]
     sidebar = '<details class="docs-menu" open><summary>文档目录</summary><nav aria-label="文档">' + "".join(f'<a href="{page["url"]}">{html.escape(page["title"])}</a>' for page in featured) + '<details><summary>全部参考文档</summary>' + "".join(f'<a href="{page["url"]}">{html.escape(page["title"])}</a>' for page in pages if page not in featured) + "</details></nav></details>"
     template = (ROOT / "site/template.html").read_text()
     staging = Path(tempfile.mkdtemp(prefix="site-", dir=ROOT / "dist")); output = ROOT / "dist/site"
-    def emit(url, title, body, toc="", docs=False, catalog=False):
+    def emit(url, title, body, toc="", docs=False, catalog=False, language=default_language):
         canonical = origin + url; destination = staging / url.lstrip("/") / "index.html"; destination.parent.mkdir(parents=True, exist_ok=True)
-        values = {"TITLE": html.escape(title), "CANONICAL": html.escape(canonical, quote=True), "BODY": body, "SIDEBAR": sidebar if docs else "", "TOC": toc, "LAYOUT": "documentation" if docs else "landing", "CATALOG_CONNECT": " https://qinains.github.io" if catalog else ""}
+        values = {"TITLE": html.escape(title), "CANONICAL": html.escape(canonical, quote=True), "BODY": body, "SIDEBAR": sidebar if docs else "", "TOC": toc, "LAYOUT": "documentation" if docs else "landing", "CATALOG_CONNECT": " https://qinains.github.io" if catalog else "", "LANGUAGE": html.escape(language["code"]), "DIRECTION": html.escape(language["dir"])}
         rendered = template
         for key, value in values.items():
             rendered = rendered.replace("{{" + key + "}}", value)
         destination.write_text(rendered)
     emit("/", "i · lninl — Your tools. Your model.", (ROOT / "site/home.html").read_text())
     emit("/plugins/", "插件目录 · i", (ROOT / "site/plugins.html").read_text(), catalog=True)
-    for page in pages:
+    login_languages = '<nav class="doc-languages" aria-label="Languages">' + " ".join(
+        f'<a href="{html.escape(item["url"])}" hreflang="{html.escape(item["language"]["code"])}" lang="{html.escape(item["language"]["code"])}" dir="{html.escape(item["language"]["dir"])}">{html.escape(item["language"]["name"])}</a>' for item in login_pages
+    ) + "</nav>"
+    published = [page for page in pages if page["source"] != login_source] + login_pages
+    for page in published:
         body, sections = markdown(page["text"], page["source"])
         toc = '<nav aria-label="本页目录"><strong>本页内容</strong>' + "".join(f'<a class="level-{level}" href="#{html.escape(identifier)}">{html.escape(title)}</a>' for level, title, identifier in sections) + "</nav>"
-        emit(page["url"], page["title"] + " · i 文档", '<article>' + body + '<p class="source-link"><a href="' + REPOSITORY + '/edit/main/' + str(page["source"].relative_to(ROOT)) + '">在 GitHub 改进本页</a></p></article>', toc, True)
+        links = login_languages if "language" in page else ""
+        emit(page["url"], page["title"] + " · i 文档", links + '<article>' + body + '<p class="source-link"><a href="' + REPOSITORY + '/edit/main/' + str(page["source"].relative_to(ROOT)) + '">在 GitHub 改进本页</a></p></article>', toc, True, language=page.get("language", default_language))
     shutil.copytree(ROOT / "site/assets", staging / "assets")
     shutil.copyfile(ROOT / "THIRD_PARTY_LICENSES.txt", staging / "third-party-licenses.txt")
     (staging / "search-index.json").write_text(json.dumps([{key: page[key] for key in ["title", "url", "text"]} for page in pages], ensure_ascii=False))
-    urls = ["/", "/plugins/", "/downloads/"] + [page["url"] for page in pages] + ["/app/"]
+    urls = ["/", "/plugins/", "/downloads/"] + [page["url"] for page in published] + ["/app/"]
     (staging / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join("<url><loc>" + html.escape(origin + url) + "</loc></url>" for url in urls) + "</urlset>")
     (staging / "robots.txt").write_text("User-agent: *\nAllow: /\nSitemap: " + origin + "/sitemap.xml\n")
     (staging / "CNAME").write_text(urlsplit(origin).hostname + "\n"); (staging / ".nojekyll").write_text("")
@@ -229,7 +247,7 @@ def main():
             raise SystemExit("Refusing to replace an unrecognized output directory")
         shutil.rmtree(output)
     staging.rename(output)
-    print(f"Built {len(pages)} documentation pages and verified /app/ assets into {output}")
+    print(f"Built {len(published)} documentation pages and verified /app/ assets into {output}")
 
 
 if __name__ == "__main__":

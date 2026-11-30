@@ -141,6 +141,16 @@ impl BrowserConfig {
         self.body_with_tools(history, &[])
     }
 
+    pub fn analysis_body(&self, history: &[Value]) -> Result<Value> {
+        let mut body = self.body(history)?;
+        crate::analysis::disable_tools(&mut body)?;
+        Ok(body)
+    }
+
+    pub fn analysis_response_text(&self, response: Value) -> Result<String> {
+        crate::analysis::response_text(&self.normalize_response(response)?)
+    }
+
     pub fn body_with_tools(&self, history: &[Value], extra: &[Value]) -> Result<Value> {
         self.validate()?;
         let mut definitions =

@@ -1,4 +1,5 @@
 import {copy} from './ui-copy.js';
+import {languages,catalogs} from './locale-catalog.js';
 const translations = {
     'en': {
         'ui.download': '📦 Download',
@@ -239,13 +240,21 @@ const translations = {
 // Fallback to English for missing translations
 function t(key, lang, values={}) {
     const alias=Object.keys(translations.en).find(name=>translations.en[name]===key);
-    const text=copy[lang]?.[key] ?? translations[lang]?.[key] ?? (alias?translations[lang]?.[alias]:undefined) ?? translations.en[key] ?? key;
+    const text=copy[lang]?.[key] ?? translations[lang]?.[key] ?? (alias?translations[lang]?.[alias]:undefined) ?? catalogs[lang]?.[key] ?? (alias?catalogs[lang]?.[alias]:undefined) ?? translations.en[key] ?? key;
     return text.replace(/\{(\w+)\}/gu,(match,name)=>Object.hasOwn(values,name)?String(values[name]):match);
 }
 export function uiText(key,values={}){return t(key,document.documentElement.lang,values);}
 
-export function detectLanguage(languages,supported){
-    for(const preference of languages??[]){
+export function populateLanguageSelect(select){
+    const selected=select.value;
+    select.replaceChildren(...languages.map(({code,name,dir})=>{
+        const option=select.ownerDocument.createElement('option');option.value=code;option.textContent=name;option.lang=code;option.dir=dir;return option;
+    }));
+    if(languages.some(item=>item.code===selected))select.value=selected;
+}
+
+export function detectLanguage(preferences,supported=languages.map(item=>item.code)){
+    for(const preference of preferences??[]){
         if(typeof preference!=='string')continue;
         const tag=preference.toLowerCase(),parts=tag.split('-');
         const exact=supported.find(language=>language.toLowerCase()===tag);if(exact)return exact;
@@ -282,6 +291,7 @@ export function applyTranslations(lang) {
 
     // Update document language
     document.documentElement.lang = lang;
+    document.documentElement.dir=languages.find(item=>item.code===lang)?.dir??'ltr';
 }
 
 export { t };

@@ -20,7 +20,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
 };
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
 
 #[wasm_bindgen(module = "/web/platform.js")]
@@ -147,6 +147,17 @@ impl BrowserAgent {
     pub fn clear_configuration(&self) -> std::result::Result<(), JsValue> {
         self.forget_credentials()
     }
+    pub fn default_system_prompt() -> String {
+        SYSTEM.into()
+    }
+    pub fn set_system_prompt(&self, text: &str) -> std::result::Result<(), JsValue> {
+        let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
+        ensure_prompt(text).map_err(failure)?;
+        let mut state = self.state.borrow_mut();
+        let system = state.history.first_mut().ok_or_else(|| JsValue::from_str("missing system message"))?;
+        system["content"] = json!(if text.is_empty() { SYSTEM } else { text });
+        Ok(())
+    }
     pub fn forget_credentials(&self) -> std::result::Result<(), JsValue> {
         let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
         self.state.borrow_mut().config = BrowserConfig::default();
@@ -210,6 +221,33 @@ impl BrowserAgent {
     }
     pub async fn run(&self, task: &str) -> std::result::Result<JsValue, JsValue> {
         self.run_message(task, "[]").await
+    }
+    pub async fn reflect(&self, scope: &str) -> std::result::Result<String, JsValue> {
+        let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
+        let spec = crate::analysis::AnalysisSpec::reflection(scope).map_err(failure)?;
+        let (config, mut transcript) = {
+            let state = self.state.borrow();
+            (state.config.clone(), crate::analysis::project(&state.history, &spec.selection).map_err(failure)?)
+        };
+        let controller = controller();
+        self.controller.replace(Some(controller.clone()));
+        let result = async {
+            crate::analysis::redact(&mut transcript, &[&config.api_key, &config.relay_token]);
+            let history = crate::analysis::request(&spec.prompt, &transcript, &json!([]))?;
+            let body = config.analysis_body(&history)?;
+            let ignore = Closure::wrap(Box::new(|_: JsValue| {}) as Box<dyn FnMut(JsValue)>);
+            let response = fetch_config(&config, &body, &controller, ignore.as_ref().unchecked_ref()).await?;
+            let mut summary = config.analysis_response_text(response)?;
+            for secret in [&config.api_key, &config.relay_token] {
+                if !secret.is_empty() {
+                    summary = summary.replace(secret, "[redacted]");
+                }
+            }
+            Ok(summary)
+        }
+        .await;
+        self.controller.replace(None);
+        result.map_err(failure)
     }
     pub async fn run_message(&self, task: &str, images_json: &str) -> std::result::Result<JsValue, JsValue> {
         let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
@@ -290,6 +328,10 @@ fn ensure_history(text: &str) -> Result<Vec<Value>> {
     ensure!(text.len() <= 48 * 1024 * 1024, "history exceeds 48 MiB");
     agent::history::checked_history(serde_json::from_str(text)?)
 }
+fn ensure_prompt(text: &str) -> Result<()> {
+    ensure!(text.is_empty() || (!text.trim().is_empty() && text.len() <= 131_072), "invalid workspace system prompt");
+    Ok(())
+}
 impl BrowserAgent {
     async fn run_inner(&self, task: &str, images_json: &str) -> Result<JsValue> {
         ensure!(images_json.len() <= 24 * 1024 * 1024, "images exceed input limit");
@@ -327,6 +369,15 @@ impl BrowserAgent {
         Ok(JsValue::UNDEFINED)
     }
 }
+async fn fetch_config(config: &BrowserConfig, body: &Value, controller: &JsValue, event: &Function) -> Result<Value> {
+    let options = to_js(
+        &json!({"transport":config.transport,"relayToken":config.relay_token,"protocol":config.protocol,"customHeaders":config.custom_headers}),
+    )?;
+    let response = fetch(&config.endpoint()?, &body.to_string(), &config.api_key, controller, &options, event)
+        .await
+        .map_err(js_error)?;
+    Ok(serde_json::from_str(&response.as_string().context("expected model JSON")?)?)
+}
 fn archive_value(archive: &Archive) -> Result<JsValue> {
     let value = Object::new();
     Reflect::set(&value, &"filename".into(), &archive.filename.clone().into()).map_err(js_error)?;
@@ -353,18 +404,9 @@ impl AgentHost for BrowserHost {
     async fn complete(&mut self, history: &[Value]) -> Result<Value> {
         let config = &self.config;
         let definitions = self.plugins.schemas();
-        let body = config.body_with_tools(history, &definitions)?.to_string();
-        let options = to_js(
-            &json!({"transport":config.transport,"relayToken":config.relay_token,"protocol":config.protocol,"customHeaders":config.custom_headers}),
-        )?;
-        let response =
-            fetch(&config.endpoint()?, &body, &config.api_key, &self.controller, &options, &self.terminal.event)
-                .await
-                .map_err(js_error)?;
-        config.normalize_response_with_tools(
-            serde_json::from_str(&response.as_string().context("expected model JSON")?)?,
-            &definitions,
-        )
+        let body = config.body_with_tools(history, &definitions)?;
+        let response = fetch_config(config, &body, &self.controller, &self.terminal.event).await?;
+        config.normalize_response_with_tools(response, &definitions)
     }
     async fn before_tools(&mut self, history: &[Value], _: usize) -> Result<usize> {
         let assistant = history.last().context("missing assistant tool batch")?.clone();

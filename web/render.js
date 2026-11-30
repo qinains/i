@@ -32,7 +32,7 @@ export function renderMessage(record,{onChange=()=>{},onConfigure}={}) {
     }
     const el=node('div',messagePreview(record.text),`line ${record.type}`);
     el.dir=record.type==='tool'?'ltr':'auto';
-    if(record.type==='assistant' && record.text) {
+    if((record.type==='assistant'||record.type==='analysis') && record.text) {
         const copy=node('button',uiText('Copy'),'copy-btn');copy.type='button';copy.dataset.i18n='Copy';
         copy.addEventListener('click',async()=>{let key;try{await navigator.clipboard.writeText(record.text);key='Copied';}catch{key='Copy unavailable';}copy.dataset.i18n=key;copy.textContent=uiText(key);});
         el.append(copy);
