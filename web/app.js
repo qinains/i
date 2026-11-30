@@ -18,7 +18,7 @@ import {TaskController} from './task-controller.js';
 import {createBrowserApplication} from './application.js';
 import {node,renderMessage} from './render.js';
 import {legacyWorkspace} from './state/migration.js';
-import {applyWorkspaceTranslations,uiText} from './i18n.js';
+import {applyWorkspaceTranslations,detectLanguage,uiText} from './i18n.js';
 import {openPluginStore} from './plugins/store.js';
 import {inspectPluginPackage} from './plugins/runner.js';
 import {mountPluginSettings} from './plugins/ui.js';
@@ -44,6 +44,7 @@ const tasks=new TaskController({
     sessions:()=>controller,blocked:()=>updateLocked||!!testController||!!localPluginController||pluginBusy||!ready,
     plugins:()=>application.plugins(),online:()=>navigator.onLine,
     connection:()=>({id:selectedConnection,config:agentConfiguration()}),
+    validateConnection:()=>validateConfig(agentConfiguration()),
     changed:()=>{renderTabs();updateControls();},append,report,refresh,redact:text=>redact(text),
     transcriptChanged:record=>{if(record.id===activeId)renderTerminal(true);},
     focus:record=>{if(record.id===activeId)$('input').focus();},
@@ -71,7 +72,16 @@ const streams=new Map(),downloads=new Map(),saveStates=new Map();
 const active=()=>controller?.records.get(activeId);
 const secrets=()=>[applied.api_key,applied.relay_token,$('api-key').value,$('relay-token').value].filter(Boolean);
 const redact=text=>secrets().reduce((value,key)=>value.split(key).join('[redacted]'),String(text));
-function report(error){$('global-error').hidden=false;$('global-error').textContent=redact(error.message ?? error);}
+function report(error){
+    const output=$('global-error'),connection=error?.code==='invalid_api_url';
+    output.hidden=false;output.textContent=redact(connection?uiText(error.message):error.message??error);
+    if(connection){
+        output.dataset.connectionError='true';
+        const button=node('button',uiText('Open connection settings'),'copy-btn');
+        button.type='button';button.dataset.i18n='Open connection settings';button.addEventListener('click',openConnectionSettings);
+        output.append(button);
+    }else delete output.dataset.connectionError;
+}
 function safe(fn){return (...args)=>Promise.resolve().then(()=>fn(...args)).catch(report);}
 function persistUi(){
     if(!store)return Promise.resolve();
@@ -90,7 +100,7 @@ function append(record,text,type='system'){
 function renderTerminal(follow=false){
     const record=active();if(!record)return;
     const output=$('output'),previous=output.scrollTop;
-    output.replaceChildren(...record.transcript.map(line=>renderMessage(line,{onChange:()=>controller.later(record)})));
+    output.replaceChildren(...record.transcript.map(line=>renderMessage(line,{onChange:()=>controller.later(record),onConfigure:openConnectionSettings})));
     output.scrollTop=follow ? output.scrollHeight : record.scroll ?? previous;
 }
 function renderTabs(){
@@ -432,8 +442,14 @@ function saveConfig(){
     }else setText('config-status','Applied for this session only.');
     selectedConnection=nextId;pendingPluginConnection='';updateProfiles();
     applied={...config};$('model-name').textContent=config.model;applyWorkspaceTranslations(config.language);updateEndpoint();updateControls();
+    $('base-url').removeAttribute('aria-invalid');
+    if($('global-error').dataset.connectionError){$('global-error').hidden=true;delete $('global-error').dataset.connectionError;}
 }
 function openSettings(){if(!$('settings-modal').open)$('settings-modal').showModal();updateControls();if(!document.querySelector('[data-settings-panel=plugins]').hidden)pluginUi?.refresh();}
+function openConnectionSettings(){
+    openSettings();document.querySelector('[data-settings-tab=connection]').click();
+    $('base-url').setAttribute('aria-invalid','true');$('base-url').focus();
+}
 function showHistory(){
     const record=active();$('history-list').replaceChildren();
     for(const item of [...controller.records.values()].filter(item=>item.workspaceId===record.workspaceId).sort((a,b)=>b.updatedAt-a.updatedAt)){
@@ -566,7 +582,10 @@ async function main(){
             const bound=connections.records.find(connection=>connection.id===record.connectionId)?.settings;
             return [bound?.api_key,bound?.relay_token].filter(Boolean).reduce((text,key)=>text.split(key).join('[redacted]'),redact(text));
         });
-        let language;try{language=localStorage.getItem('i_lang');}catch{}if([...$('lang-select').options].some(option=>option.value===language)){applied.language=language;$('lang-select').value=language;applyWorkspaceTranslations(language);updateEndpoint();}
+        const languages=[...$('lang-select').options].map(option=>option.value);
+        let language;try{language=localStorage.getItem('i_lang');}catch{}
+        if(!languages.includes(language))language=selected?.settings.language??detectLanguage(navigator.languages?.length?navigator.languages:[navigator.language],languages);
+        applied.language=language;$('lang-select').value=language;applyWorkspaceTranslations(language);updateEndpoint();
         updateProfiles();if(saved.ui)ui={...ui,...saved.ui,panels:{...ui.panels,...saved.ui.panels}};
         ui.openedSessionIds=(ui.openedSessionIds??[]).filter(id=>controller.records.has(id));renderWorkspaces();
         const chosen=controller.records.get(ui.activeSessionId)??[...controller.records.values()][0];

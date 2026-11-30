@@ -128,6 +128,7 @@ export class TaskController {
         const view=this.#view,sessions=view.sessions(),composed=composeDraft({composerBlocks:blocks},visible);
         if(!entry)view.title(record,composed.text||'Image');
         if(!view.online())throw new Error('Offline: the unsent message and attachments are retained.');
+        view.validateConnection?.();
         return this.run(record,async(_agent,signal)=>{
             const {id,config}=view.connection();
             if(entry&&(entry.connectionId!==id||entry.connectionIdentity!==connectionIdentity(config)))throw new Error('Queued message belongs to another connection/model. Select its original connection before continuing.');

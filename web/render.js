@@ -14,7 +14,13 @@ function offerFullMessage(container,record){
 export function node(tag,text='',className='') {
     const el=document.createElement(tag);el.textContent=text;el.className=className;return el;
 }
-export function renderMessage(record,{onChange=()=>{}}={}) {
+export function renderMessage(record,{onChange=()=>{},onConfigure}={}) {
+    if(record.type==='error'&&record.text.trim()==="Error: Failed to construct 'URL': Invalid URL"){
+        const key='A previous attempt could not read the API URL. Open settings to check your API URL, API key and model.';
+        const el=node('div',uiText(key),'line error');el.dataset.i18n=key;
+        if(onConfigure){const button=node('button',uiText('Open connection settings'),'copy-btn');button.type='button';button.dataset.i18n='Open connection settings';button.addEventListener('click',onConfigure);el.append(button);}
+        return el;
+    }
     if(record.type==='reasoning'){
         const el=node('details','','line reasoning'),summary=node('summary',uiText(record.pending?'Thinking…':'Thinking'));
         el.open=record.expanded===true;

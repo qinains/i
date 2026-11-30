@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {t} from '../i18n.js';
+import {detectLanguage,t} from '../i18n.js';
+
+test('browser language matching honors locale order, script, and explicit supported languages',()=>{
+    const options=['en','zh-CN','zh-TW','ja','es'];
+    assert.equal(detectLanguage(['xx','zh-Hant-HK','ja'],options),'zh-TW');
+    assert.equal(detectLanguage(['zh-Hans-HK'],options),'zh-CN');
+    assert.equal(detectLanguage(['es-MX','ja-JP'],options),'es');
+    assert.equal(detectLanguage(['xx'],options),'en');
+});
 
 for(const [language,labels]of Object.entries({
     en:['Send','Queue message','Stop'],
