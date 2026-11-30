@@ -145,6 +145,36 @@ def copy_downloads(destination):
     shutil.copyfile(metadata, destination / metadata.name)
 
 
+def client_downloads(release):
+    version = release["version"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Invalid client release version")
+    formats = {
+        "macos": ("macOS Apple Silicon", "aarch64-apple-darwin", f"i-{version}-macos-arm64-developer-id.dmg"),
+        "windows": ("Windows x86-64", "x86_64-pc-windows-msvc", f"i-{version}-x86_64-pc-windows-msvc-min-size.zip"),
+        "linux": ("Linux x86-64", "x86_64-unknown-linux-gnu", f"i-{version}-x86_64-unknown-linux-gnu-min-size.tar.gz"),
+    }
+    clients = release["clients"]
+    if len(clients) != len(formats) or {client["platform"] for client in clients} != formats.keys():
+        raise ValueError("Invalid client release platform list")
+    rows = []
+    for client in clients:
+        label, target, filename = formats[client["platform"]]
+        sha = client["sha256"]
+        if client["target"] != target or client["file"] != filename or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ValueError("Invalid client release asset")
+        url = f"{REPOSITORY}/releases/download/v{version}/{filename}"
+        rows.append(f'<li><a href="{url}">{label}</a><p><code>{filename}</code></p><p>SHA-256: <code>{sha}</code></p></li>')
+    return (
+        f'<article><h1>下载原生客户端</h1><p>已发布版本：v{version}。'
+        '也可以直接<a href="/app/">打开浏览器工作台</a>。</p><ul>'
+        + "".join(rows)
+        + '</ul><p>macOS 安装包已签名并公证。其他格式、安装方式及校验说明见'
+        f'<a href="{REPOSITORY}/releases/tag/v{version}">发布页</a>和'
+        '<a href="/docs/deployment/">部署指南</a>。</p></article>'
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(); parser.add_argument("--origin", default="https://i.lninl.com"); args = parser.parse_args()
     origin = args.origin.rstrip("/")
@@ -177,7 +207,7 @@ def main():
     shutil.copytree(ROOT / "site/assets", staging / "assets")
     shutil.copyfile(ROOT / "THIRD_PARTY_LICENSES.txt", staging / "third-party-licenses.txt")
     (staging / "search-index.json").write_text(json.dumps([{key: page[key] for key in ["title", "url", "text"]} for page in pages], ensure_ascii=False))
-    urls = ["/", "/plugins/"] + [page["url"] for page in pages] + ["/app/"]
+    urls = ["/", "/plugins/", "/downloads/"] + [page["url"] for page in pages] + ["/app/"]
     (staging / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join("<url><loc>" + html.escape(origin + url) + "</loc></url>" for url in urls) + "</urlset>")
     (staging / "robots.txt").write_text("User-agent: *\nAllow: /\nSitemap: " + origin + "/sitemap.xml\n")
     (staging / "CNAME").write_text(urlsplit(origin).hostname + "\n"); (staging / ".nojekyll").write_text("")
@@ -191,6 +221,8 @@ def main():
             raise SystemExit("Stale application build; rebuild before publishing: " + name)
         target = staging / "app" / name; target.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(source, target)
     copy_downloads(staging / "downloads")
+    releases = json.loads((ROOT / "site/releases.json").read_text())
+    emit("/downloads/", "下载原生客户端 · i", client_downloads(releases))
     (staging / ".harness-site-build").write_text("generated\n")
     if output.exists():
         if not (output / ".harness-site-build").is_file():

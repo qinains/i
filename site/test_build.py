@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -20,6 +21,12 @@ class WebsiteTests(unittest.TestCase):
         self.assertIn("connect-src 'self' https://qinains.github.io;", plugin_page)
         self.assertIn("connect-src 'self';", (output / "index.html").read_text())
         self.assertTrue((output / "app/plugins/catalog.js").is_file())
+        release = json.loads((ROOT / "site/releases.json").read_text())
+        downloads = (output / "downloads/index.html").read_text()
+        for client in release["clients"]:
+            self.assertIn(f'https://github.com/qinains/i/releases/download/v{release["version"]}/{client["file"]}', downloads)
+            self.assertIn(client["sha256"], downloads)
+        self.assertIn("macos-arm64-developer-id.dmg", downloads)
         for target, source in [
             ("app/LICENSE.txt", "LICENSE"),
             ("app/THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_LICENSES.txt"),
