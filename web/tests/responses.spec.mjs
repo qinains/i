@@ -19,6 +19,7 @@ for(const stream of [false,true])test(`Responses ${stream?'SSE':'JSON'} uses Cor
     await expect(page.locator('#status')).toHaveText('Ready');
     await page.locator('#settings-btn').click();
     await page.locator('#protocol').selectOption('responses');
+    expect(await page.locator('#reasoning-effort option:enabled').evaluateAll(options=>options.map(option=>option.value))).toEqual(['default','none','low','medium','high','xhigh']);
     await page.locator('#base-url').fill(new URL('/mock/v1',page.url()).href);
     await page.locator('#model').fill('fixture');
     await page.locator('#api-key').fill('FIXTURE');
