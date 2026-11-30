@@ -93,7 +93,7 @@ def check(archive):
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
             assert result.returncode == 0, (result.args, result.returncode, result.stdout, result.stderr)
             return result
-        assert 'i 0.1.0' in run([core, '--version']).stdout
+        assert run([core, '--version']).stdout.strip() == 'i ' + metadata['version']
         assert 'cx="171.5"' in run([*helper, 'logo', '--svg']).stdout
         run([*helper, 'init'])
         installed = root / 'installed/bin'

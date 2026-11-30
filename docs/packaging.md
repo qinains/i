@@ -2,10 +2,18 @@
 
 ## 概述
 
-项目现在使用纯 Rust 实现的打包工具，不再依赖 Python。这样可以：
+原生分发包使用 Rust 打包；仓库仍保留 Python 版的离线验证和兼容打包脚本。Rust 打包工具提供：
 - 跨平台支持（macOS、Linux、Windows）
 - 统一技术栈（只需要 Rust 工具链）
 - 更好的性能和可维护性
+
+可选登录助手单独打包、校验，不会混入核心客户端：
+
+```sh
+cargo run --locked --manifest-path tools/native-tool/Cargo.toml --target-dir target -- package-connections --verify
+```
+
+下文 `v0.1.0` 的归档名是格式示例。已发布客户端和校验值以[下载页](/downloads/)为准。
 
 ## 快速开始
 

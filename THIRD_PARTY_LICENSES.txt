@@ -90,6 +90,10 @@ block-buffer 0.10.4
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [5ff5253f2cb9347c4b3b1c8ecc5057c4b534ae21fab479f8ac77409bb6d6efa4]
 
+block-buffer 0.12.1
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [775a3e20a9af7160992745230472e424f6a82c1ea17801107e5375bebd431db6]
+
 block2 0.6.2
 Declared license: MIT
 Notices: 7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54.txt [1aa0a34224480ff916817aafd48263c880fe53a1d116261a7bb8c952ee0173ab]
@@ -113,6 +117,10 @@ Notices: LICENSE [51f778ffff2c0705f0392f4202c932c7c93124850ced31abb7eef1e937da42
 cast 0.3.0
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [29ff9a98c41448cd5e8196348f6c86cd87927c1ccbb5cad09f8a9129bcac6f19]
+
+cc 1.10.0
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [84e1bbfebd74e4196cfa0ea5cf58e677aa24b47c6661adbb19fb07920d089d1d]
 
 cc 1.9.0
 Declared license: MIT OR Apache-2.0
@@ -174,6 +182,10 @@ command-group 5.0.1
 Declared license: Apache-2.0 OR MIT
 Notices: COPYRIGHT [2572d9f3e5566739b631228cb9adb1424ee97191db538c53f654a4fd126e3b05]; LICENSE-APACHE [85ad950cce8752f716dbf49be95b2639172cb49f291336d57f1fdc9989e38179]; LICENSE-MIT [30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652]
 
+const-oid 0.10.2
+Declared license: Apache-2.0 OR MIT
+Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [ea753cf1e3ec3e02b9f8fdb7876d2a82e881209eb54fdb0df52997e3a14e40d7]
+
 core-foundation 0.10.1
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [3bfacc197ff245b6217891d481f11cf9be791a06baa086ba1f80c80a2273e947]
@@ -222,6 +234,10 @@ crypto-common 0.1.7
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [692b1604961dd580cfcde8cc33d2c587f5f6349b00c449662194fb1586e850c5]
 
+crypto-common 0.2.2
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [dec912e37f888cf7a524f9f132c5bbb07dc13e90b026e0eab25697e74a08ddbb]
+
 ctrlc 3.5.2
 Declared license: MIT/Apache-2.0
 Notices: LICENSE-APACHE [fd7d8f1fe049992c00b619e8274cdb3566542bdb45cbf85426790ee1f7c127d8]; LICENSE-MIT [30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652]
@@ -249,6 +265,10 @@ Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be
 digest 0.10.7
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [9c5127ab88e8f55b26f7846eefbe1f582b9c2c596c65bfbb9a622b0c6f678d13]
+
+digest 0.11.3
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [c8d7f4fd612a2da8e6688d4f93aa4cf298d6423fd86df22d9db03935e56abcd6]
 
 dirs-next 2.0.0
 Declared license: MIT OR Apache-2.0
@@ -366,6 +386,10 @@ getrandom 0.4.3
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [e7330bf53074b4a9c5896f4a03d782be7f163381e45923d5e2369fe194a19f99]; LICENSE-MIT [94b1870d380ccf537d5bdfda2de882965c9afb814acc375cb1b47fc1a0014ee3]
 
+glob 0.3.4
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [14435fbcd271e2783f721b57b7bf4f6502c1379249a4300e0e5bb774686c2d90]
+
 globset 0.4.20
 Declared license: Unlicense OR MIT
 Notices: COPYING [65314a6c96683f76f7495709bb0ddecb4eaa6fa244b28f23c4812ef8e5524066]; LICENSE-MIT [154c1af2b38e25e5c18613dfe352eed29b0863cb39e494007822cdeb39150ac5]
@@ -410,6 +434,10 @@ httpdate 1.0.3
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [793b7448f5beb1535d9197bd3d2fd2f167c22322e3457465eec50159d96d7858]; LICENSE-MIT [8ee77b53f70150c23a51858d303c3c53d250780a6e2b72d38f869826043e9bae]
 
+hybrid-array 0.4.15
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [a1aa15c3898d79b739990fd6bdc2c0acb73410f8eea62de02d693633bf664193]
+
 hyper 1.12.0
 Declared license: MIT
 Notices: LICENSE [05f344491a7d18e1a3188acbddf6f921284cb192e49d16391128d453000468ff]
@@ -426,7 +454,15 @@ icu_collections 2.3.0
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
+icu_collections 2.4.0
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
 icu_locale_core 2.3.0
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
+icu_locale_core 2.4.0
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
@@ -434,7 +470,15 @@ icu_normalizer 2.3.0
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
+icu_normalizer 2.4.0
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
 icu_normalizer_data 2.3.0
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
+icu_normalizer_data 2.4.0
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
@@ -442,11 +486,23 @@ icu_properties 2.3.0
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
+icu_properties 2.4.0
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
 icu_properties_data 2.3.0
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
+icu_properties_data 2.4.0
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
 icu_provider 2.3.1
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
+icu_provider 2.4.0
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
@@ -525,6 +581,10 @@ Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be
 lru-slab 0.1.3
 Declared license: MIT OR Apache-2.0 OR Zlib
 Notices: LICENSE-APACHE [283ea6cc2997a1a70da0049e09adf9317bb60ca1b51279b65196b83a69e1996b]; LICENSE-MIT [c9cf4d18fd9d2ab3fb30d39facfe8cff8ff8354950e2de5c864707e6c80a2764]; LICENSE-ZLIB [cebce11166dcba4336442c8d748df16c004b436c49b40b30721e59f221bae058]
+
+lzma-rust2 0.24.0
+Declared license: Apache-2.0
+Notices: LICENSE [283ea6cc2997a1a70da0049e09adf9317bb60ca1b51279b65196b83a69e1996b]
 
 memchr 2.8.3
 Declared license: Unlicense OR MIT
@@ -854,6 +914,10 @@ sha2 0.10.9
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [4031faf6212ee74481b2597dc84fb61568d6a732480c3efdf317f2ac83d330b4]
 
+sha2 0.11.1
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4]; LICENSE-MIT [535a6aa345e8622e7a5cfd384e0c812d67f9c8f8f49f8b8369565fcb98c547fe]
+
 shlex 2.0.1
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [a759ce38c686a2042f62a0a6b8ea01781e3447726dcb68f4bb8b9f199feff12e]; LICENSE-MIT [cc5ba5589dfb7bbc1545df0cd433427aac08b1cdf3484161d6785996317b8c3c]
@@ -875,6 +939,10 @@ Declared license: MIT
 Notices: LICENSE [12c7116c4425c559c9d7aed5cafbc1d4039286f17619ee2e6dd25f59728e679e]
 
 smallvec 1.16.3
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [7f194ae45c2525a57443f7edabd392e8218109ee81a4bce70d385104c87c1a71]
+
+smallvec 1.16.4
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [7f194ae45c2525a57443f7edabd392e8218109ee81a4bce70d385104c87c1a71]
 
@@ -958,6 +1026,10 @@ tinystr 0.8.4
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
+tinystr 0.8.5
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
 tinytemplate 1.2.1
 Declared license: Apache-2.0 OR MIT
 Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [e298f3a2b24df9b5cb954b79aecd16909cadb06e88d792a8038f2cc1a7b1b50e]
@@ -1029,6 +1101,10 @@ Notices: LICENSE [c1e08ee9a7288bf649d6a78f6079006333df4212f5fcda85be1a0a451f7185
 try-lock 0.2.5
 Declared license: MIT
 Notices: LICENSE [381f992f70f7089ddd7c450295f7a3c5e7ee776ded8771991281a6b146c5e5b9]
+
+typed-path 0.13.0
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [85ad950cce8752f716dbf49be95b2639172cb49f291336d57f1fdc9989e38179]; LICENSE-MIT [30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652]
 
 typenum 1.20.1
 Declared license: MIT OR Apache-2.0
@@ -1155,6 +1231,10 @@ Declared license: CDLA-Permissive-2.0
 Notices: LICENSE [d30183ec6610abca89d6095d5f1dc56ea50248a1001cbb4549fadc3a582f6f9a]
 
 webpki-roots 1.0.10
+Declared license: CDLA-Permissive-2.0
+Notices: LICENSE [d30183ec6610abca89d6095d5f1dc56ea50248a1001cbb4549fadc3a582f6f9a]
+
+webpki-roots 1.0.11
 Declared license: CDLA-Permissive-2.0
 Notices: LICENSE [d30183ec6610abca89d6095d5f1dc56ea50248a1001cbb4549fadc3a582f6f9a]
 
@@ -1290,6 +1370,10 @@ yoke 0.8.3
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
+yoke 0.8.4
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
 yoke-derive 0.8.4
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
@@ -1322,13 +1406,25 @@ zerovec 0.11.8
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
+zerovec 0.11.9
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
 zerovec-derive 0.11.6
+Declared license: Unicode-3.0
+Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
+
+zerovec-derive 0.11.7
 Declared license: Unicode-3.0
 Notices: LICENSE [cde87abe221f413fede55ded0f17985f37b8fdc23e5f6cba9a3955437facb3ae]
 
 zip 2.6.1
 Declared license: MIT
 Notices: LICENSE [04dc52136d82400b11df5f474949863a70a5d05d2278dec45b99c479494450a6]
+
+zip 9.1.2
+Declared license: MIT
+Notices: LICENSE [6ac8711fb340c62ce0a4ecd463342d3fa0e8e70de697c863a2e1c0c53006003c]
 
 zlib-rs 0.6.8
 Declared license: Zlib
@@ -4818,6 +4914,36 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
+===== 535a6aa345e8622e7a5cfd384e0c812d67f9c8f8f49f8b8369565fcb98c547fe =====
+Copyright (c) 2016-2026 The RustCrypto Project Developers
+Copyright (c) 2016 Artyom Pavlov
+Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2006-2009 Graydon Hoare
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
 ===== 54987d63f26601410d0ef10b12769e0bf0e5889a2798eea03ea786cdbc1e65a5 =====
 Copyright (c) 2016-2025 Sean McArthur
 
@@ -5543,6 +5669,29 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+===== 6ac8711fb340c62ce0a4ecd463342d3fa0e8e70de697c863a2e1c0c53006003c =====
+The MIT License (MIT)
+
+Copyright (c) 2014 Mathijs van de Nes
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ===== 6d489af6292662d9e36d34ce49423784984a5f6e41d7b58f49b01264df59fa03 =====
 Creative Commons Legal Code
 
@@ -6186,6 +6335,33 @@ Except as otherwise noted (below and/or in individual files), Rust is
 licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
+
+===== 775a3e20a9af7160992745230472e424f6a82c1ea17801107e5375bebd431db6 =====
+Copyright (c) 2018-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ===== 7813bacdaa2b101210b073010307f381a880d6457bed79d2becf26901dc3b93f =====
 Short version for non-lawyers:
@@ -8761,6 +8937,33 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
+===== a1aa15c3898d79b739990fd6bdc2c0acb73410f8eea62de02d693633bf664193 =====
+Copyright (c) 2022-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
 ===== a1fff344297822d3e229f6943007694a29e6bede5b83349cb7c39117f4302e3c =====
 // Copyright 2015-2016 Brian Smith.
 //
@@ -10252,6 +10455,34 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+===== c8d7f4fd612a2da8e6688d4f93aa4cf298d6423fd86df22d9db03935e56abcd6 =====
+Copyright (c) 2017-2025 RustCrypto Developers
+Copyright (c) 2017 Artyom Pavlov
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
 ===== c9027c55c9307b0cc5252b75c7bb74bb8fbf7270c881fa3a0a745ef742568156 =====
 Copyrights in the Rand project are retained by their contributors. No
 copyright assignment is required to contribute to the Rand project.
@@ -10586,6 +10817,33 @@ MIT OR Apache-2.0
 
 ===== db2c904eb5685e69d3ea20f1f8187c8ed82b44077221fd99c4a68234739de941 =====
 Copyright (c) 2016 Joe Wilm
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+===== dec912e37f888cf7a524f9f132c5bbb07dc13e90b026e0eab25697e74a08ddbb =====
+Copyright (c) 2021-2026 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
