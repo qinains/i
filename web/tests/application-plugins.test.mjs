@@ -3,12 +3,19 @@ import assert from 'node:assert/strict';
 import {createApplicationPlugins} from '../plugins/application.js';
 import {Context, Service} from '../plugins/vendor/cordis.js';
 
+function inspectedPackage(){
+  const digest='a'.repeat(64);
+  return {manifest: {
+    id: 'example', name: 'Example', version: '1.0.0', format_version: 1,
+    runtime: 'harness-wasm-v1', entry: 'plugin.wasm', sha256: digest,
+    permissions: {workspace: 'none', storage: false}, tools: [],
+  }, digest, license: 'MIT'};
+}
+
 test('application mounts the real manager and owns the real store lifecycle', async () => {
   let closed = 0;
   const store = {close() { closed++; }};
-  const app = await createApplicationPlugins({store, inspectPackage: async bytes => ({
-    manifest: {id: 'example', version: '1.0.0'}, digest: 'abc', license: 'MIT',
-  })});
+  const app = await createApplicationPlugins({store, inspectPackage: async () => inspectedPackage()});
   const manager = app.context.get('pluginManager');
   assert.ok(app.context instanceof Context);
   assert.ok(manager instanceof Service);
@@ -26,7 +33,7 @@ test('shutdown drains a real manager operation before closing its store and reje
   const events = [];
   const app = await createApplicationPlugins({store: {close() { events.push('close'); }}, inspectPackage: async () => {
     entered.resolve(); await release.promise; events.push('inspect');
-    return {manifest: {id: 'example', version: '1.0.0'}, digest: 'abc', license: 'MIT'};
+    return inspectedPackage();
   }});
   const manager = app.manager, preview = manager.preview(new Uint8Array([1]));
   await entered.promise;
