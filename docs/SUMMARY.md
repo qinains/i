@@ -14,6 +14,7 @@
 - [插件系统](plugins.md)
 - [插件开发](plugin-development.md)
 - [插件目录发布指南](plugin-publishing.md)
+- [Native connection helpers](native-connection-helpers.md)
 - [WASM 插件](wasm.md)
 - [WASM 插件参考](wasm-plugin-reference.md)
 - [工作区隔离](workspace-isolation.md)

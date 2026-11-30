@@ -144,6 +144,13 @@ async fn main() -> Result<()> {
         provider["cwd"] = json!(dunce::canonicalize(parent.join(provider["cwd"].as_str().unwrap_or(".")))?);
         plugins.provider = provider;
     }
+    if let Some(completion) = plugins.provider.get("completion") {
+        ensure!(completion == "plugin", "unsupported connection plugin contract");
+        ensure!(
+            args.provider_action.is_none() && !config.provider_operations && !config.provider_cleanup,
+            "connection plugins do not expose provider management operations"
+        );
+    }
     let protocol = args.protocol.or(config.protocol.clone()).unwrap_or_else(|| "openai".into());
     let max_tokens = args.max_tokens.or(config.max_tokens).unwrap_or(8192);
     ensure!(max_tokens > 0, "max-tokens must be positive");
@@ -155,7 +162,11 @@ async fn main() -> Result<()> {
     let url = setting(args.base_url.or(config.base_url.clone()), "API_BASE_URL")?;
     let key_env = args.api_key_env.or(config.api_key_env.clone()).unwrap_or_else(|| "API_KEY".into());
     let key = args.api_key.or(config.api_key.clone()).unwrap_or_else(|| env::var(&key_env).unwrap_or_default());
-    let key = native_bundle::deployment_key(&key_env, key)?;
+    let key = if plugins.provider["completion"] == "plugin" {
+        String::new()
+    } else {
+        native_bundle::deployment_key(&key_env, key)?
+    };
     let client = net::client(config.proxy.as_deref())?;
     let api = Arc::new(Api { client, url, key, protocol, model: model.clone(), max_tokens, config, plugins });
     if let Some(action) = args.provider_action {
@@ -354,6 +365,9 @@ struct Api {
 impl Api {
     async fn complete(&self, history: &[Value], compact: bool) -> Result<Value> {
         ensure!(self.budget(history, 0, compact)?["fits"] != false, "context budget exhausted");
+        if self.plugins.provider["completion"] == "plugin" {
+            return self.complete_with_connection(history, compact).await;
+        }
         let prepared = self.prepare(history, compact, None).await?;
         ensure!(prepared["body"].is_object(), "provider body must be an object");
         let data = self.plugins.emit(
@@ -378,6 +392,42 @@ impl Api {
             .take();
         ensure!(result["choices"][0]["message"].is_object(), "provider returned no assistant message");
         result["choices"][0]["message"]["_usage"] = json!({"tokens":data["response"]["usage"],"anchor":anchor});
+        Ok(result)
+    }
+    async fn complete_with_connection(&self, history: &[Value], compact: bool) -> Result<Value> {
+        let entry = &self.plugins.provider;
+        let dir = dunce::canonicalize(self.plugins.dir.join(entry["cwd"].as_str().unwrap_or("")))?;
+        let builtins = if compact { json!([]) } else { tools().clone() };
+        let additional: Vec<_> =
+            if compact { vec![] } else { self.plugins.tools.iter().map(tool_definition).collect() };
+        let reply = Worker::complete(
+            entry["exec"].clone(),
+            dir,
+            self.plugins.io_limit,
+            json!({"event":"provider_complete","workspace":self.plugins.root,
+                "data":{"version":1,"protocol":self.protocol,"history":history,"model":self.model,
+                    "tools":builtins,"plugin_tools":additional,"compact":compact,
+                    "max_tokens":self.max_tokens,"extra_body":self.config.extra_body}}),
+        )
+        .await
+        .context("connection provider completion failed")?;
+        ensure!(reply["version"] == 1, "unsupported provider contract");
+        let allowed = |name: &Value| {
+            builtins.as_array().unwrap().iter().any(|tool| &tool["function"]["name"] == name)
+                || additional.iter().any(|tool| &tool["name"] == name)
+        };
+        let mut result = reply["response"].clone();
+        let choice = &result["choices"][0];
+        let calls = tool_calls(&choice["message"])?;
+        ensure!(
+            choice["message"]["role"] == "assistant"
+                && choice["message"]["content"].is_string()
+                && choice["finish_reason"] == if calls.is_empty() { "stop" } else { "tool_calls" }
+                && calls.iter().all(|call| allowed(&call["function"]["name"])),
+            "connection plugin returned an incomplete or unsupported response; pending tool calls were not executed"
+        );
+        let usage = result["usage"].clone();
+        result["choices"][0]["message"]["_usage"] = json!({"tokens":usage,"anchor":null});
         Ok(result)
     }
     async fn prepare(

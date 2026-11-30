@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) struct Worker {
     child: GroupChild,
     send: mpsc::Sender<Value>,
@@ -58,16 +59,48 @@ impl Worker {
         Ok(Self { child, send, receive, serial: 0 })
     }
     pub(super) fn call(&mut self, mut request: Value, timeout: Duration) -> Result<Value> {
+        self.call_inner(&mut request, timeout, None)
+    }
+    fn call_inner(&mut self, request: &mut Value, timeout: Duration, cancelled: Option<&AtomicBool>) -> Result<Value> {
         ensure!(self.child.try_wait()?.is_none(), "worker exited; request not sent");
         ensure!(self.receive.try_recv().is_err(), "unsolicited worker output/error");
+        ensure!(!cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)), "worker cancelled");
         self.serial += 1;
         request["id"] = json!(self.serial);
-        self.send.send(request)?;
-        let mut reply = self.receive.recv_timeout(timeout).context("worker timeout/disconnected")??;
+        self.send.send(request.take())?;
+        let mut reply = if let Some(flag) = cancelled {
+            let start = Instant::now();
+            loop {
+                ensure!(!flag.load(Ordering::Acquire), "worker cancelled");
+                let remaining = timeout.checked_sub(start.elapsed()).context("worker timeout")?;
+                match self.receive.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                    Ok(reply) => break reply?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(error) => return Err(error).context("worker disconnected"),
+                }
+            }
+        } else {
+            self.receive.recv_timeout(timeout).context("worker timeout/disconnected")??
+        };
         ensure!(reply["id"] == self.serial, "worker response ID mismatch");
         ensure!(reply.get("error").is_none(), "worker: {}", clip(&reply["error"].to_string(), 1000));
         ensure!(reply["data"].is_object(), "worker data must be an object");
         Ok(reply["data"].take())
+    }
+    pub(super) async fn complete(exec: Value, dir: PathBuf, limit: usize, mut request: Value) -> Result<Value> {
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+        let worker_cancel = Arc::clone(&cancel.0);
+        tokio::task::spawn_blocking(move || {
+            ensure!(!worker_cancel.load(Ordering::Acquire), "worker cancelled");
+            Worker::start(&exec, &dir, limit)?.call_inner(&mut request, Duration::from_secs(1800), Some(&worker_cancel))
+        })
+        .await?
     }
 }
 impl Drop for Worker {
