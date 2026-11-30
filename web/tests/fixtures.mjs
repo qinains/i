@@ -1,5 +1,8 @@
 import {test as base,expect} from '@playwright/test';
 import http from 'node:http';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 const usedWebKitPorts=new Set();
 
 // WebKit's ephemeral context rejects real OPFS on macOS; each test gets its
@@ -32,10 +35,11 @@ export const test = base.extend({
             // Playwright routing cannot intercept requests owned by a worker.
             // PWA suites exercise workers; model-routing suites isolate that layer.
             serviceWorkers:testInfo.file.endsWith('pwa.spec.mjs')?'allow':'block'};
-        let context;
+        let context,profile;
         try {
+            if(alias)profile=await mkdtemp(join(tmpdir(),'i-harness-webkit-'));
             context = browserName === 'webkit'
-                ? await playwright.webkit.launchPersistentContext(testInfo.outputPath('webkit-profile'),{...options,headless:true})
+                ? await playwright.webkit.launchPersistentContext(profile,{...options,headless:true})
                 : await browser.newContext(options);
             if(alias){
                 // Ports can also recur across worker restarts or separate runs.
@@ -43,17 +47,21 @@ export const test = base.extend({
                 // reloads within the test must retain the actual OPFS contents.
                 await base.step('Reset OPFS in a dedicated WebKit setup page',async()=>{
                     const setup=await context.newPage();
-                    try{
-                        await setup.route('**/__harness_test_storage__',route=>route.fulfill({contentType:'text/html',body:'<!doctype html><title>Test storage setup</title>'}));
-                        await setup.goto('/__harness_test_storage__');
-                        await setup.evaluate(async()=>{const root=await navigator.storage.getDirectory();for await(const name of root.keys())await root.removeEntry(name,{recursive:true});});
-                    }finally{await setup.close();}
+                    await setup.route('**/__harness_test_storage__',route=>route.fulfill({contentType:'text/html',body:'<!doctype html><title>Test storage setup</title>'}));
+                    await setup.goto('/__harness_test_storage__');
+                    await setup.evaluate(async()=>{const root=await navigator.storage.getDirectory();for await(const name of root.keys())await root.removeEntry(name,{recursive:true});});
+                    // Keep a blank window until the test page opens; closing the last
+                    // window can terminate a persistent WebKit process.
+                    await setup.goto('about:blank');
                 });
             }
             await use(context);
         } finally {
             try{await context?.close();}
-            finally{if(alias){alias.closeAllConnections();await new Promise(resolve=>alias.close(resolve));}}
+            finally{
+                if(alias){alias.closeAllConnections();await new Promise(resolve=>alias.close(resolve));}
+                if(profile)await rm(profile,{recursive:true,force:true,maxRetries:3});
+            }
         }
     }, {timeout:60_000}],
 });

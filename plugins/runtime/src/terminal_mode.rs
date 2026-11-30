@@ -23,6 +23,18 @@ mod platform {
         fn cfmakeraw(termios: *mut c_void);
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     }
+    fn set(attributes: &Attributes) -> io::Result<()> {
+        loop {
+            // SAFETY: the storage has the platform termios layout from tcgetattr.
+            if unsafe { tcsetattr(0, 0, (attributes as *const Attributes).cast()) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
     pub struct Mode(Attributes);
     impl Mode {
         pub fn enter() -> io::Result<Self> {
@@ -36,16 +48,15 @@ mod platform {
             unsafe {
                 cfmakeraw((&mut raw as *mut Attributes).cast());
             }
-            if unsafe { tcsetattr(0, 0, (&raw as *const Attributes).cast()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            set(&raw)?;
             Ok(guard)
         }
     }
     impl Drop for Mode {
         fn drop(&mut self) {
-            unsafe {
-                tcsetattr(0, 0, (&self.0 as *const Attributes).cast());
+            if let Err(error) = set(&self.0) {
+                use io::Write;
+                let _ = writeln!(io::stderr(), "[terminal mode restoration failed: {error}]");
             }
         }
     }

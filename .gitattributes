@@ -2,3 +2,4 @@
 vendor/globset/** -text
 vendor/licenses/*.txt -text -whitespace
 THIRD_PARTY_LICENSES.txt -text -whitespace
+assets/lninl.svg text eol=lf

@@ -99,10 +99,11 @@ class Console:
     def records(self):
         path=self.root/'calls.jsonl'
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-    def finish(self, code):
+    def finish(self, code, scenario='normal exit'):
         self.wait(lambda:self.child.poll() is not None); self.pump()
         assert self.child.returncode==code,(self.child.returncode,bytes(self.data[-1000:]))
-        assert termios.tcgetattr(self.slave)==self.original, 'terminal attributes not restored'
+        restored = termios.tcgetattr(self.slave)
+        assert restored==self.original, (scenario, 'terminal attributes not restored', self.original, restored, bytes(self.data[-400:]))
         assert b'\x1b[?2004l' in self.data, 'bracketed paste not disabled'
     def close(self):
         if self.child.poll() is None: self.child.kill(); self.child.wait()
@@ -209,11 +210,11 @@ else: print('任务完成',flush=True)
     for action in ('ctrl-c','sigterm','error'):
         console=Console(root,root/'does-not-exist' if action=='error' else backend)
         try:
-            if action=='error': console.send('测试失败\r');console.finish(1)
+            if action=='error': console.send('测试失败\r');console.finish(1,action)
             else:
                 console.send('等待\r');console.wait(lambda:b'WAITING' in console.data)
                 if action=='ctrl-c':console.send(b'\x03')
                 else: console.child.send_signal(signal.SIGTERM)
-                console.finish(130)
+                console.finish(130,action)
         finally:console.close()
 print('PASS: PTY Chinese editing/cursor, paste, history, resize, concurrent UTF-8 output, approvals, live plugin modes, Ctrl-C/SIGTERM/error restoration')
