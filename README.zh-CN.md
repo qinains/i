@@ -256,23 +256,17 @@ API 配置可增加 `"proxy":"socks5h://127.0.0.1:3067"`，通过 Xray SOCKS5 �
 
 ## 原生发布包
 
-**下述为共享核心/WASM 重构前的历史测量，不代表当前版本体积。** 当前构建方式、能力边界及继承的网络测试失败见 [WASM 文档](docs/wasm.md)。
-
-普通 release 与 min-size 的 macOS arm64 包生成到 `dist/`。**此前1.91 MiB程序／0.72 MiB包存在 HTTPS feature 回归，必须更换，不能作为完整可用版本的体积结果。** 保留 ureq 3.4.2 真正的 native TLS 连接器，并加入 Markdown、可替换审批/provider 和显式 Files 支持后，开启 outlining 的完整程序为 **2.20 MiB**，**XZ 发布包为0.88 MiB**，gzip 为1.16 MiB；普通 min-size 为2.23 MiB。**只有 XZ 下载包低于1 MiB，解压后的完整程序仍未达到1 MiB以内。** 全部工具、Unicode 搜索、中文编辑与可替换 worker 均保留，核心现为1024行，provider、部署功能与可选的进程内系统凭据桥接代码另计。模型和网页 HTTPS 已通过要求真实 ClientHello、证书错误且无 panic 的新测试；旧测试把连接断开误判为证书拒绝。请重新解压最新包并重启，不要继续运行旧解压目录里的程序。详见 [修正后的体积报告](docs/size-report.md)。
+原生归档生成到 `dist/`。比较体积时，请用相同目标平台、工具链和构建配置，分别记录归档大小与解包后的可执行文件大小。旧的体积实验曾禁用实际的 HTTPS 连接器，不能作为可用客户端的测量结果。详见 [打包指南](docs/packaging.md) 和 [验证记录](docs/verification.md)。
 
 ```sh
-# AArch64 额外体积优化；其他架构去掉 --outline。
-python3 scripts/package.py --profile min-size --outline
-python3 scripts/check_package.py 'dist/*.tar.gz' 'dist/*.tar.xz'
+python3 scripts/package.py --profile min-size
 ```
 
-打包/检查脚本属于开发工具，发布的 Rust 程序无需 Python。在源码目录设置好 `DEEPSEEK_API_KEY` 后，可用短命令 `./scripts/start.sh [工作区]` 构建并启动，避免长命令粘贴时被换行拆开。
+用 `python3 scripts/check_package.py` 检查上一步输出的归档文件，避免误验 `dist/` 中的旧包。打包和检查脚本是开发工具，已打包的客户端无需 Python。
 
 ## 当前验证范围
 
-GitHub CI 已通过 Linux、macOS、Windows 各自 ARM64/x86_64 的六平台原生矩阵：bundled/packaging 每个 Unix 目标 386 项、Windows 目标 372 项通过（默认配置分别为 373/360 项），各保留 1 项既有 ignored。六个平台的优化安装包构建及离线集成检查通过，另独立下载审计了全部 14 个归档。Node 单元测试 151 项、Cordis 构建测试 5 项、Python 脚本测试 17 项通过。具体提交、CI 链接和边界见[验证记录](docs/verification.md)。
-
-CI 从源码重建浏览器 WASM，最新验收中 Chromium 和 WebKit 均通过 144 项测试。已复现并修复损坏会话测试准备阶段的启动竞态；较早的两个 WebKit 偶发失败未再出现，但原因仍未确认。原生 Unix CI 的 PTY、setup 恢复和 TLS 拒绝检查已通过，补上先前本地 QEMU 的覆盖缺口。真实 Windows ARM64 终端验证覆盖中文编辑导航、多行粘贴、历史草稿、审批、Ctrl-C 和模式恢复，不代表完整编辑器一致性。较早一次本地 HTTP fixture 断言失败虽未在重跑中复现，原因仍未确认。
+Cordis 整合通过了 Linux、macOS、Windows 各自 ARM64/x86_64 的原生测试及离线打包检查。CI 从源码重建 WASM，并运行 Chromium 和 WebKit 回归。各次验收的提交、测试覆盖和已知边界见 [验证记录](docs/verification.md)。
 
 DeepSeek `deepseek-flash` 已通过限额合成任务实测：原生读写、审批、会话恢复且不重放，以及实际 WASM 浏览器 SSE 显示、刷新和取消。本轮 CI 未新增付费模型请求。其他 provider 账户、Developer ID 签名和 Apple 公证仍未验证；没有发布 Release，这些结果不等同于正式签名发行验收。
 
