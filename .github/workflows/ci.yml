@@ -42,6 +42,10 @@ jobs:
       - run: npm ci --prefix web
       - run: sh scripts/build_web.sh
       - run: node --test scripts/test_build_cordis.mjs
+      - if: matrix.browser == 'chromium'
+        run: |
+          python3 -m unittest discover -s site -p test_build.py
+          cargo test --locked -p i-wasm-package --features cli --bin i-plugin-check
       - run: sh scripts/build_plugin_fixtures.sh
       - run: npm test --prefix web
       - run: npx playwright install ${{ matrix.browser }}

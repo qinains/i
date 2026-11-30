@@ -15,6 +15,11 @@ class WebsiteTests(unittest.TestCase):
     def test_site_build(self):
         subprocess.run(["python3", str(ROOT / "scripts/build_site.py")], check=True)
         output = ROOT / "dist/site"
+        plugin_page = (output / "plugins/index.html").read_text()
+        self.assertIn("/app/?settings=plugins", plugin_page)
+        self.assertIn("connect-src 'self' https://qinains.github.io;", plugin_page)
+        self.assertIn("connect-src 'self';", (output / "index.html").read_text())
+        self.assertTrue((output / "app/plugins/catalog.js").is_file())
         for target, source in [
             ("app/LICENSE.txt", "LICENSE"),
             ("app/THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_LICENSES.txt"),

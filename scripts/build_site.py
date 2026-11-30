@@ -161,14 +161,15 @@ def main():
     sidebar = '<details class="docs-menu" open><summary>文档目录</summary><nav aria-label="文档">' + "".join(f'<a href="{page["url"]}">{html.escape(page["title"])}</a>' for page in featured) + '<details><summary>全部参考文档</summary>' + "".join(f'<a href="{page["url"]}">{html.escape(page["title"])}</a>' for page in pages if page not in featured) + "</details></nav></details>"
     template = (ROOT / "site/template.html").read_text()
     staging = Path(tempfile.mkdtemp(prefix="site-", dir=ROOT / "dist")); output = ROOT / "dist/site"
-    def emit(url, title, body, toc="", docs=False):
+    def emit(url, title, body, toc="", docs=False, catalog=False):
         canonical = origin + url; destination = staging / url.lstrip("/") / "index.html"; destination.parent.mkdir(parents=True, exist_ok=True)
-        values = {"TITLE": html.escape(title), "CANONICAL": html.escape(canonical, quote=True), "BODY": body, "SIDEBAR": sidebar if docs else "", "TOC": toc, "LAYOUT": "documentation" if docs else "landing"}
+        values = {"TITLE": html.escape(title), "CANONICAL": html.escape(canonical, quote=True), "BODY": body, "SIDEBAR": sidebar if docs else "", "TOC": toc, "LAYOUT": "documentation" if docs else "landing", "CATALOG_CONNECT": " https://qinains.github.io" if catalog else ""}
         rendered = template
         for key, value in values.items():
             rendered = rendered.replace("{{" + key + "}}", value)
         destination.write_text(rendered)
     emit("/", "i · lninl — Your tools. Your model.", (ROOT / "site/home.html").read_text())
+    emit("/plugins/", "插件目录 · i", (ROOT / "site/plugins.html").read_text(), catalog=True)
     for page in pages:
         body, sections = markdown(page["text"], page["source"])
         toc = '<nav aria-label="本页目录"><strong>本页内容</strong>' + "".join(f'<a class="level-{level}" href="#{html.escape(identifier)}">{html.escape(title)}</a>' for level, title, identifier in sections) + "</nav>"
@@ -176,7 +177,7 @@ def main():
     shutil.copytree(ROOT / "site/assets", staging / "assets")
     shutil.copyfile(ROOT / "THIRD_PARTY_LICENSES.txt", staging / "third-party-licenses.txt")
     (staging / "search-index.json").write_text(json.dumps([{key: page[key] for key in ["title", "url", "text"]} for page in pages], ensure_ascii=False))
-    urls = ["/"] + [page["url"] for page in pages] + ["/app/"]
+    urls = ["/", "/plugins/"] + [page["url"] for page in pages] + ["/app/"]
     (staging / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join("<url><loc>" + html.escape(origin + url) + "</loc></url>" for url in urls) + "</urlset>")
     (staging / "robots.txt").write_text("User-agent: *\nAllow: /\nSitemap: " + origin + "/sitemap.xml\n")
     (staging / "CNAME").write_text(urlsplit(origin).hostname + "\n"); (staging / ".nojekyll").write_text("")
