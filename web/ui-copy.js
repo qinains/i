@@ -43,6 +43,7 @@ export const copy={
         'Plugin accounts and models refreshed.':'已刷新插件账号和模型。','No signed-in plugin account.':'没有已登录的插件账号。',
         'Plugin account selected.':'已选择插件账号。','Plugin account signed out.':'插件账号已退出。',
         'Local helper request failed.':'本机助手请求失败。',
+        'Export unsent messages':'导出未发送消息','Download full message':'下载完整消息',
         'No plugins available.':'目录暂时没有插件。',
         'Catalog listing does not grant permissions or verify publisher identity.':'收录不代表授予权限或验证发布者身份。',
         'Catalog updated. Choose a package to inspect before installing.':'目录已更新。请选择要检查的插件包，再决定是否安装。',

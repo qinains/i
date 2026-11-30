@@ -1,4 +1,5 @@
 import {test,expect} from './fixtures.mjs';
+import {readFile} from 'node:fs/promises';
 test('reload restores a saved uninitialized conversation and draft without requiring a system message',async({page})=>{
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');
     await page.locator('#input').fill('unsent draft');await expect(page.locator('#save-status')).toHaveText('Saved');
@@ -12,7 +13,11 @@ test('reload restores a saved uninitialized conversation and draft without requi
 test('session save failure still allows a read-only ZIP backup',async({page})=>{
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await page.locator('#file-input').setInputFiles({name:'backup.txt',mimeType:'text/plain',buffer:Buffer.from('keep me')});await expect(page.locator('#file-list')).toContainText('backup.txt');await expect(page.locator('#save-status')).toHaveText('Saved');
     await page.evaluate(()=>{const original=IDBObjectStore.prototype.put;IDBObjectStore.prototype.put=function(value,...args){if(this.name==='sessions'){this.transaction.abort();throw new DOMException('Injected quota failure','QuotaExceededError');}return original.call(this,value,...args);};});
-    await page.locator('#input').fill('unsaved draft');await expect(page.locator('#save-status')).toHaveText('Save failed');const download=page.waitForEvent('download');await page.locator('#btn-download').click();expect((await download).suggestedFilename()).toMatch(/\.zip$/);
+    await page.locator('#input').fill('unsaved draft');await expect(page.locator('#save-status')).toHaveText('Save failed');
+    const backup=page.waitForEvent('download');await page.locator('#export-unsent').click();
+    const draft=await backup;expect(draft.suggestedFilename()).toBe('i-unsent-messages.json');
+    expect(JSON.parse(await readFile(await draft.path(),'utf8'))).toEqual({format:'i-unsent-session',version:1,draft:'unsaved draft',attachments:[],queue:[]});
+    const download=page.waitForEvent('download');await page.locator('#btn-download').click();expect((await download).suggestedFilename()).toMatch(/\.zip$/);
 });
 test('a later draft save succeeds after a one-time IndexedDB abort',async({page})=>{
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');

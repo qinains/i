@@ -1,10 +1,11 @@
-import {publishArchive} from './download.js';
+import {downloadBlob,publishArchive} from './download.js';
 import {DEFAULT_CONFIGURATION,saveConfiguration,clearConfiguration,deleteProfile,modelMaximum,modelSuggestions} from './config.js';
 import {loadConnections,saveConnection} from './connections.js';
 import {registerPwa} from './pwa.js';
 import {requestCompletion,normalizeEndpoint,validateCustomHeaders} from './transport.js';
 import {consumePairingFragment,connectionPluginDraft,configurationForManifest,validateConnectionPlugin,validateConnectionManifest,localHelperRequest,visiblePluginModels,loginAccount} from './connection-plugin.js';
 import {openStateStore} from './state/store.js';
+import {draftBackup} from './state/draft-backup.js';
 import {displayName,listWorkspaceDirectories,isTemporaryWorkspace} from './workspaces.js';
 import {opfsOpenWorkspace,opfsClearTmp,opfsFileVersion} from './platform.js';
 import {FileRefresh} from './file-refresh.js';
@@ -126,6 +127,10 @@ function updateComposerAction(){
     setText('btn-send',running||active()?.pendingMessages?.length?'Queue message':'Send');
     $('btn-cancel').hidden=!running||queueDraft;$('btn-cancel').disabled=!running;
 }
+function updateUnsentControl(){
+    const record=active();
+    $('export-unsent').hidden=!record||!controller.failed.has(record.id)||!(record.draft||record.composerBlocks?.length||record.pendingMessages?.length);
+}
 function updateControls(){
     renderStreamStatus();
     const record=active(),blocked=!!tasks.runningId||!!testController||!!localPluginController||pluginBusy||updateLocked||!ready;
@@ -139,6 +144,7 @@ function updateControls(){
     updateComposerAction();
     setText('status',!ready?'Unavailable':tasks.runningId?'Processing...':'Ready');
     setText('save-status',saveStates.get(activeId) ?? (ready?'Saved':'Opening storage…'));
+    updateUnsentControl();
     $('model-name').textContent=applied.model||uiText('No model');
     $('running-notice').hidden=!tasks.runningId||tasks.runningId===activeId;
     if(tasks.runningId)$('running-notice').querySelector('span').textContent=`${controller.records.get(tasks.runningId)?.name} is running. `;
@@ -470,6 +476,10 @@ function bind(){
     $('jump-running').addEventListener('click',safe(()=>selectSession(tasks.runningId)));
     $('approve').addEventListener('click',()=>tasks.settleApproval(true,activeId));$('deny').addEventListener('click',()=>tasks.settleApproval(false));
     $('btn-download').addEventListener('click',safe(()=>{const record=active();return tasks.run(record,async(agent,signal)=>{const zip=await agent.export_zip('{}',signal);signal.throwIfAborted();publish(record.id,zip).link.click();},{readOnly:true});}));
+    $('export-unsent').addEventListener('click',safe(async()=>{
+        const record=active();if(!record)return;
+        downloadBlob(await draftBackup(record,redact),'i-unsent-messages.json');
+    }));
     $('btn-upload').addEventListener('click',()=>$('file-input').click());
     $('file-input').addEventListener('change',safe(async()=>{const files=[...$('file-input').files];$('file-input').value='';await upload(files);}));
     $('btn-files').addEventListener('click',safe(()=>showFiles($('file-panel').hidden)));
@@ -548,7 +558,7 @@ async function main(){
         const response=await fetch(new URL('./commands.json',import.meta.url),{credentials:'omit'});if(!response.ok)throw new Error('Cannot load command catalog.');commandCatalog=await response.json();
         commandMenu=mountCommands($('input'),commandCatalog,()=>({files:listedFiles,sessions:[...controller.records.values()].filter(item=>item.workspaceId===active()?.workspaceId)}));
         const {default:init,BrowserAgent}=await import('./pkg/i.js');await init();
-        application=createBrowserApplication({Agent:BrowserAgent,store,openPluginStore,inspectPackage:inspectPluginPackage,hooks:{event:onEvent,approve:(id,description)=>tasks.approve(id,description),download:publish,error:report,committed:record=>{if(updateTitle(record,'compact',redact(compactTitleFromHistory(record.history))))renderTabs();},saving:(id,state)=>{saveStates.set(id,state);if(id===activeId)setText('save-status',state);}}});
+        application=createBrowserApplication({Agent:BrowserAgent,store,openPluginStore,inspectPackage:inspectPluginPackage,hooks:{event:onEvent,approve:(id,description)=>tasks.approve(id,description),download:publish,error:report,committed:record=>{if(updateTitle(record,'compact',redact(compactTitleFromHistory(record.history))))renderTabs();},saving:(id,state)=>{saveStates.set(id,state);if(id===activeId){setText('save-status',state);updateUnsentControl();}}}});
         controller=application.controller;
         const connections=loadConnections(localStorage);for(const warning of connections.warnings)report(new Error(warning));
         const selected=connections.records.find(record=>record.id===connections.current);if(selected){selectedConnection=selected.id;applied={...selected.settings};restoreConfiguration(applied);$('remember-config').checked=true;$('model-name').textContent=applied.model;}
