@@ -1,6 +1,29 @@
 const DB='harness_state';
 import {validateSession} from './records.js';
 const LIMIT=64*1024*1024;
+const MiB=1024*1024;
+async function prepareImages(record,budget){
+    validateSession(record);
+    const draft=record.composerBlocks??[],queued=record.pendingMessages??[];
+    if(!Array.isArray(draft))throw new Error('Invalid saved attachments.');
+    const groups=[draft,...queued.map(entry=>entry.blocks)],images=[];let bytes=0;
+    for(const [index,blocks]of groups.entries()){
+        let count=0,total=0;
+        for(const block of blocks){
+            if(!block||typeof block.token!=='string'||!block.token||!['image','text'].includes(block.kind)||block.kind==='text'&&typeof block.text!=='string')throw new Error('Invalid saved attachment.');
+            if(block.kind!=='image')continue;
+            if(!(block.blob instanceof Blob)||block.blob.size>8*MiB)throw new Error('Invalid or oversized saved image.');
+            count++;total+=block.blob.size;bytes+=block.blob.size;images.push(block);
+        }
+        if(index===0&&(count>8||total>16*MiB))throw new Error('Saved draft images exceed the size limit.');
+    }
+    if(bytes>budget)throw new Error('Saved images exceed the restore memory budget.');
+    const copies=[];
+    // WebKit may retire IDB-backed blobs when autosave replaces their record.
+    for(const block of images)copies.push(new Blob([await block.blob.arrayBuffer()],{type:block.blob.type}));
+    for(const [index,block]of images.entries())block.blob=copies[index];
+    return {record,bytes};
+}
 export class SessionRevisionConflict extends Error {
     constructor(){super('Session changed in another window. Reload before continuing; your draft is not overwritten.');}
 }
@@ -36,6 +59,18 @@ export async function openStateStore() {
     }
     return {
         async load(){const [workspaces,sessions,ui]=await Promise.all(['workspaces','sessions','ui'].map(all));return {workspaces,sessions,ui:ui.find(r=>r.key==='main') ?? null};},
+        async prepareSession(record,budget){
+            try{return await prepareImages(record,budget);}
+            catch(error){
+                if(error.name!=='NotFoundError')throw error;
+                const fresh=await new Promise((resolve,reject)=>{
+                    const tx=db.transaction('sessions'),request=tx.objectStore('sessions').get(record.id);
+                    tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);
+                });
+                if(!fresh||fresh.revision!==record.revision)throw error;
+                return prepareImages(fresh,budget);
+            }
+        },
         commitSession(snapshot,expectedRevision){
             checked(snapshot);const copy=structuredClone(snapshot);
             return write('sessions',(store,result,fail)=>{
