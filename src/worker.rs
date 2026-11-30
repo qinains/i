@@ -8,10 +8,14 @@ pub(super) struct Worker {
 }
 impl Worker {
     pub(super) fn start(exec: &Value, dir: &Path, limit: usize) -> Result<Self> {
+        Self::start_routed(exec, dir, limit, None)
+    }
+    fn start_routed(exec: &Value, dir: &Path, limit: usize, managed: Option<&str>) -> Result<Self> {
         let argv: Vec<String> = serde_json::from_value(exec.clone()).context("exec must be string array")?;
         let program = argv.first().context("empty exec")?;
         let program = if Path::new(program).components().count() > 1 { dir.join(program) } else { program.into() };
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(&argv[1..])
             .current_dir(dir)
             .env_clear()
@@ -24,8 +28,11 @@ impl Worker {
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .group_spawn()?;
+            .stderr(Stdio::piped());
+        if let Some(id) = managed {
+            i_plugins::apply_connection_proxy(&mut command, id)?;
+        }
+        let mut child = command.group_spawn()?;
         let mut input = child.inner().stdin.take().context("missing stdin")?;
         let mut output = io::BufReader::new(child.inner().stdout.take().context("missing stdout")?);
         let error = child.inner().stderr.take().context("missing stderr")?;
@@ -87,7 +94,13 @@ impl Worker {
         ensure!(reply["data"].is_object(), "worker data must be an object");
         Ok(reply["data"].take())
     }
-    pub(super) async fn complete(exec: Value, dir: PathBuf, limit: usize, mut request: Value) -> Result<Value> {
+    pub(super) async fn complete(
+        exec: Value,
+        dir: PathBuf,
+        limit: usize,
+        managed: Option<String>,
+        mut request: Value,
+    ) -> Result<Value> {
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -98,7 +111,11 @@ impl Worker {
         let worker_cancel = Arc::clone(&cancel.0);
         tokio::task::spawn_blocking(move || {
             ensure!(!worker_cancel.load(Ordering::Acquire), "worker cancelled");
-            Worker::start(&exec, &dir, limit)?.call_inner(&mut request, Duration::from_secs(1800), Some(&worker_cancel))
+            Worker::start_routed(&exec, &dir, limit, managed.as_deref())?.call_inner(
+                &mut request,
+                Duration::from_secs(1800),
+                Some(&worker_cancel),
+            )
         })
         .await?
     }

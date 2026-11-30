@@ -5,6 +5,21 @@ local account state. The host calls their worker protocol without passing its
 API keys. ChatGPT authorization and Claude Console API authorization are
 separate; the Claude helper does not use Claude Pro or Max plan usage.
 
+## Managed desktop login
+
+In the native console, use `/plugins` to manage an optional connection helper.
+Install and enable the selected helper before running `/login chatgpt` or
+`/login claude`. Select a model only after sign-in succeeds. `/cancel` stops
+the pending operation without replacing the active connection. Use
+`/model status` to inspect the current model, and `/proxy` for per-purpose
+routing settings.
+
+The same management commands are available as `i plugins` and `i login`.
+The managed path verifies the installed helper and keeps authorization state
+separate from both workspace files and the model configuration.
+
+## Standalone helpers
+
 Build the helpers from the workspace:
 
 ```sh

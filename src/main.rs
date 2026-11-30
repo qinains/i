@@ -144,6 +144,7 @@ async fn main() -> Result<()> {
         provider["cwd"] = json!(dunce::canonicalize(parent.join(provider["cwd"].as_str().unwrap_or(".")))?);
         plugins.provider = provider;
     }
+    i_plugins::check_connection(&plugins.provider)?;
     if let Some(completion) = plugins.provider.get("completion") {
         ensure!(completion == "plugin", "unsupported connection plugin contract");
         ensure!(
@@ -167,7 +168,12 @@ async fn main() -> Result<()> {
     } else {
         native_bundle::deployment_key(&key_env, key)?
     };
-    let client = net::client(config.proxy.as_deref())?;
+    let proxy = if config.proxy.is_none() && plugins.provider["completion"] != "plugin" {
+        i_plugins::model_proxy()?
+    } else {
+        None
+    };
+    let client = net::client(config.proxy.as_deref().or(proxy.as_deref()))?;
     let api = Arc::new(Api { client, url, key, protocol, model: model.clone(), max_tokens, config, plugins });
     if let Some(action) = args.provider_action {
         let action: Value = serde_json::from_str(&action)?;
@@ -404,6 +410,7 @@ impl Api {
             entry["exec"].clone(),
             dir,
             self.plugins.io_limit,
+            entry["managed_connection"].as_str().map(str::to_owned),
             json!({"event":"provider_complete","workspace":self.plugins.root,
                 "data":{"version":1,"protocol":self.protocol,"history":history,"model":self.model,
                     "tools":builtins,"plugin_tools":additional,"compact":compact,
