@@ -1,6 +1,7 @@
 import {readChatCompletion} from './sse.js';
 import {readAnthropicMessage} from './anthropic-sse.js';
 import {readResponses} from './responses-sse.js';
+import {validateConnectionPlugin} from './connection-plugin.js';
 import {validateCustomHeaders} from './transport.js';
 import {validateWorkspaceId,isTemporaryWorkspace,browserPath} from './workspaces.js';
 import {MemoryDirectory} from './memory-fs.js';
@@ -152,11 +153,16 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
     if (new TextEncoder().encode(body).length > HTTP_LIMIT) throw new Error('Request exceeds 48 MiB');
     const request = JSON.parse(body),stream=request.stream===true;
     const requestId = globalThis.crypto.randomUUID();
-    const signal = AbortSignal.any([controller.signal ?? controller,AbortSignal.timeout(180000)]);
+    const local=options.transport==='plugin';
+    const signal = AbortSignal.any([controller.signal ?? controller,AbortSignal.timeout(local?1800000:180000)]);
     const headers = {'content-type': 'application/json'};
     const protocol=options.protocol ?? 'openai';
     if(!['openai','anthropic','responses'].includes(protocol)) throw new Error('Unsupported model protocol.');
-    if(protocol==='anthropic') {
+    if(local){
+        validateConnectionPlugin({base_url:url,protocol,api_key:key,stream,custom_headers:options.customHeaders,relay_token:options.relayToken});
+        headers['X-I-Local-Token']=key;
+        delete request.api_key;delete request.apiKey;body=JSON.stringify(request);
+    }else if(protocol==='anthropic') {
         if(key) headers['x-api-key']=key;
         headers['anthropic-version']='2023-06-01';
         if(options.transport!=='relay') headers['anthropic-dangerous-direct-browser-access']='true';
@@ -178,7 +184,7 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
     let reader;
     try {
         if (stream) notify('stream_start');
-        const response = await fetch(url, {method: 'POST', headers, body, signal, redirect: 'error', credentials: 'omit'});
+        const response = await fetch(url, {method: 'POST', headers, body, signal, redirect: 'error', credentials: 'omit',...(local?{referrerPolicy:'no-referrer'}:{})});
         if (!response.body) throw new Error('Empty model response');
         reader = response.body.getReader();
         if (response.ok && stream) {

@@ -50,7 +50,10 @@ impl BrowserConfig {
             },
             "invalid reasoning_effort"
         );
-        ensure!(matches!(self.transport.as_str(), "direct" | "relay"), "invalid transport");
+        ensure!(matches!(self.transport.as_str(), "direct" | "relay" | "plugin"), "invalid transport");
+        if self.transport == "plugin" {
+            self.validate_connection_plugin()?;
+        }
         ensure!(
             matches!(
                 self.language.as_str(),
@@ -85,6 +88,25 @@ impl BrowserConfig {
         );
         self.validate_custom_headers()?;
         self.endpoint()?;
+        Ok(())
+    }
+    fn validate_connection_plugin(&self) -> Result<()> {
+        let url = url::Url::parse(&self.base_url).context("invalid local helper URL")?;
+        let port = url.port().filter(|port| *port > 0).context("local helper requires an explicit port")?;
+        let path = match self.protocol.as_str() {
+            "responses" => "/v1/responses",
+            "anthropic" => "/v1/messages",
+            _ => anyhow::bail!("unsupported local helper protocol"),
+        };
+        ensure!(
+            self.base_url == format!("http://127.0.0.1:{port}{path}")
+                && self.stream
+                && self.custom_headers.trim().is_empty()
+                && self.relay_token.is_empty()
+                && (32..=256).contains(&self.api_key.len())
+                && self.api_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid local connection plugin"
+        );
         Ok(())
     }
     pub fn endpoint(&self) -> Result<String> {
@@ -210,6 +232,7 @@ impl BrowserConfig {
                         | "content-length"
                         | "connection"
                         | "x-api-key"
+                        | "x-i-local-token"
                         | "anthropic-version"
                         | "anthropic-dangerous-direct-browser-access"
                 ) && !["x-harness-", "sec-", "proxy-"].iter().any(|prefix| key.starts_with(prefix)),

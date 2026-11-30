@@ -19,7 +19,7 @@ export function validateCustomHeaders(raw='') {
     for(const [name,text] of Object.entries(value)) {
         const key=name.toLowerCase();
         if(typeof text!=='string' || !/^[a-z0-9-]+$/u.test(key) || /[\r\n]/u.test(text)
-            || ['authorization','proxy-authorization','host','cookie','origin','content-type','accept','content-length','connection','x-api-key','anthropic-version','anthropic-dangerous-direct-browser-access'].includes(key)
+            || ['authorization','proxy-authorization','host','cookie','origin','content-type','accept','content-length','connection','x-api-key','x-i-local-token','anthropic-version','anthropic-dangerous-direct-browser-access'].includes(key)
             || key.startsWith('x-harness-') || key.startsWith('sec-') || key.startsWith('proxy-')) throw new Error('Invalid or reserved custom header.');
         result[key]=text;
     }
@@ -27,5 +27,5 @@ export function validateCustomHeaders(raw='') {
 }
 export async function requestCompletion({endpoint,body,apiKey='',protocol='openai',transport='direct',relayToken='',customHeaders='',controller,onEvent}) {
     const {fetchModel}=await import('./platform.js');
-    return fetchModel(normalizeEndpoint(endpoint,protocol),JSON.stringify(body),apiKey,controller ?? new AbortController(),{protocol,transport,relayToken,customHeaders},onEvent);
+    return fetchModel(transport==='plugin'?endpoint:normalizeEndpoint(endpoint,protocol),JSON.stringify(body),apiKey,controller ?? new AbortController(),{protocol,transport,relayToken,customHeaders},onEvent);
 }

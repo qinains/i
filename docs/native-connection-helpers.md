@@ -18,6 +18,17 @@ The same management commands are available as `i plugins` and `i login`.
 The managed path verifies the installed helper and keeps authorization state
 separate from both workspace files and the model configuration.
 
+## Browser pairing
+
+After enabling a trusted native helper, run
+`i plugins serve chatgpt --origin https://i.lninl.com` (or choose `claude`).
+Use the exact origin of the browser workbench. Open the private pairing link
+printed by the helper on the same machine; do not share it. The browser removes
+the fragment, opens a new unsaved connection, and contacts only the specified
+loopback port when you choose to check or log in. Save explicitly to apply the
+new connection. Provider credentials remain with the helper; the browser uses
+a separate capability token.
+
 ## Standalone helpers
 
 Build the helpers from the workspace:

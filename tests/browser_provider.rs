@@ -44,6 +44,30 @@ fn browser_configuration_rejects_unsupported_protocols_and_invalid_limits() {
 }
 
 #[test]
+fn local_helper_transport_accepts_only_a_canonical_token_bound_loopback_endpoint() {
+    let settings = json!({"base_url":"http://127.0.0.1:12345/v1/responses","model":"fixture",
+        "transport":"plugin","protocol":"responses","api_key":"a".repeat(32),"stream":true});
+    let cfg: BrowserConfig = serde_json::from_value(settings.clone()).unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.endpoint().unwrap(), "http://127.0.0.1:12345/v1/responses");
+    for (key, value) in [
+        ("base_url", json!("http://127.1:12345/v1/responses")),
+        ("base_url", json!("http://127.0.0.1:012345/v1/responses")),
+        ("base_url", json!("http://127.0.0.1:12345/v1/messages")),
+        ("base_url", json!("https://127.0.0.1:12345/v1/responses")),
+        ("api_key", json!("a".repeat(31))),
+        ("relay_token", json!("fixture")),
+        ("custom_headers", json!("{}")),
+        ("stream", json!(false)),
+    ] {
+        let mut invalid = settings.clone();
+        invalid[key] = value;
+        let cfg: BrowserConfig = serde_json::from_value(invalid).unwrap();
+        assert!(cfg.validate().is_err(), "{key}");
+    }
+}
+
+#[test]
 fn responses_replays_only_validated_native_output() {
     let cfg: BrowserConfig = serde_json::from_value(json!({
         "base_url":"https://api.example", "model":"fixture", "protocol":"responses",
