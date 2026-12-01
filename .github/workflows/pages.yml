@@ -24,7 +24,7 @@ jobs:
         with:
           toolchain: '1.95.0'
           targets: wasm32-unknown-unknown
-      - run: cargo install wasm-pack --version 0.15.1 --locked
+      - run: sh scripts/install_ci_wasm_pack.sh
       - run: npm ci --prefix web
       - run: sh scripts/build_web.sh
       - run: git diff --exit-code -- Cargo.lock plugins/wasm-prompts/Cargo.lock
