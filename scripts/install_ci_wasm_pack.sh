@@ -13,12 +13,17 @@ esac
 asset="wasm-pack-v$version-$target"
 archive=$(mktemp "${RUNNER_TEMP:?}/wasm-pack.XXXXXX")
 trap 'rm -f "$archive"' EXIT
-curl --fail --silent --show-error --location --retry 3 --max-time 60 \
-    "https://github.com/wasm-bindgen/wasm-pack/releases/download/v$version/$asset.tar.gz" -o "$archive"
-printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c
-bin="$RUNNER_TEMP/wasm-pack-bin"
-mkdir -p "$bin"
-tar -xOzf "$archive" "$asset/wasm-pack" > "$bin/wasm-pack"
-chmod 755 "$bin/wasm-pack"
+install_root="$RUNNER_TEMP/wasm-pack-install"
+bin="$install_root/bin"
+if curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+    "https://github.com/wasm-bindgen/wasm-pack/releases/download/v$version/$asset.tar.gz" -o "$archive"; then
+    printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c
+    mkdir -p "$bin"
+    tar -xOzf "$archive" "$asset/wasm-pack" > "$bin/wasm-pack"
+    chmod 755 "$bin/wasm-pack"
+else
+    printf '%s\n' 'Release download failed; building the locked wasm-pack version from source.' >&2
+    cargo install wasm-pack --version "$version" --locked --root "$install_root"
+fi
 "$bin/wasm-pack" --version
 printf '%s\n' "$bin" >> "${GITHUB_PATH:?}"
