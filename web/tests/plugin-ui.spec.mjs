@@ -28,6 +28,7 @@ test('plugin UI Chinese controls fit phone and never render manifest names as HT
     await expect(opener).toHaveText('插件');
     await page.locator('#settings-btn').click();await expect(page.locator('#settings-modal [data-settings-tab]')).toHaveCount(4);await page.locator('#close-settings').click();
     await opener.click();await expect(page.getByRole('dialog',{name:'插件'})).toBeVisible();
+    await expect(page.locator('#inspect-builtin-prompts')).toHaveText('查看内置提示词管理器');
     await page.locator('#plugin-file').setInputFiles({name:'count.hplugin.zip',mimeType:'application/zip',buffer:Buffer.from(await pluginPackage({name:'<img src=x onerror="window.pluginXSS=1">'}))});await expect(page.locator('#plugin-preview')).toContainText('未验证发布者');
     expect(await page.locator('#plugin-preview img').count()).toBe(0);expect(await page.evaluate(()=>window.pluginXSS)).toBeUndefined();
     for(const selector of ['header','#plugins-modal','#plugin-panel'])expect(await page.locator(selector).evaluate(element=>element.scrollWidth<=element.clientWidth+1)).toBe(true);

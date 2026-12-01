@@ -195,6 +195,7 @@
   "Receiving response…": "Recibiendo respuesta…",
   "Plugins": "Complementos",
   "Installed plugins": "Complementos instalados",
+  "Inspect bundled prompt manager": "Revisar el gestor de instrucciones incluido",
   "Choose plugin package": "Elegir paquete de complemento",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "Importa un paquete de complemento WASM compilado con Rust. Instalarlo no lo activa.",
   "No plugins installed.": "No hay complementos instalados.",

@@ -195,6 +195,7 @@
   "Receiving response…": "正在接收回复…",
   "Plugins": "插件",
   "Installed plugins": "已安装插件",
+  "Inspect bundled prompt manager": "查看内置提示词管理器",
   "Choose plugin package": "选择插件包",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "导入 Rust 构建的 WASM 插件包。安装后需单独为工作区启用。",
   "No plugins installed.": "尚未安装插件。",

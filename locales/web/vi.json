@@ -195,6 +195,7 @@
   "Receiving response…": "Đang nhận phản hồi…",
   "Plugins": "Tiện ích",
   "Installed plugins": "Tiện ích đã cài",
+  "Inspect bundled prompt manager": "Kiểm tra trình quản lý lời nhắc tích hợp",
   "Choose plugin package": "Chọn gói tiện ích",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "Nhập gói tiện ích WASM được biên dịch bằng Rust. Cài đặt không đồng nghĩa với bật tiện ích.",
   "No plugins installed.": "Chưa cài tiện ích nào.",

@@ -195,6 +195,7 @@
   "Receiving response…": "Antwoord ontvangen…",
   "Plugins": "Plug-ins",
   "Installed plugins": "Geïnstalleerde plug-ins",
+  "Inspect bundled prompt manager": "Ingebouwde promptbeheerder bekijken",
   "Choose plugin package": "Plug-inpakket kiezen",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "Importeer een met Rust gebouwd WASM-plug-inpakket. Installatie schakelt de plug-in niet in.",
   "No plugins installed.": "Geen plug-ins geïnstalleerd.",

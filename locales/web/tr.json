@@ -195,6 +195,7 @@
   "Receiving response…": "Yanıt alınıyor…",
   "Plugins": "Eklentiler",
   "Installed plugins": "Yüklü eklentiler",
+  "Inspect bundled prompt manager": "Yerleşik istem yöneticisini incele",
   "Choose plugin package": "Eklenti paketi seç",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "Rust ile derlenmiş bir WASM eklenti paketi içe aktarın. Yükleme, eklentiyi etkinleştirmez.",
   "No plugins installed.": "Yüklü eklenti yok.",

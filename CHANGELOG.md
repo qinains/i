@@ -10,6 +10,8 @@
   when switching workspaces, and redact custom header values from request errors.
 - Move plugin management to the browser workbench top bar and list installed
   plugins first. Both new and existing plugin links open the dedicated panel.
+- Keep website buttons readable in dark mode and improve keyboard focus in
+  the workbench. Translate the bundled prompt manager action.
 - Extend 17-language coverage across the website, workbench, PWA manifest, and
   CORS Helper. Keep the chosen language when switching model connections.
 - Smoke-test the GitHub Pages artifact before deployment, including WASM
