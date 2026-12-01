@@ -61,6 +61,25 @@ test('HTTP errors redact keys before clipping at the display boundary', async ()
         });
     } finally {server.closeAllConnections(); await new Promise(resolve => server.close(resolve));}
 });
+test('HTTP errors redact normalized and JSON-escaped custom header values before clipping', async () => {
+    const secret='PRIVATE_GATEWAY_CREDENTIAL',escaped='PRIVATE"QUOTED\\VALUE';
+    const server=http.createServer(async(req,res)=>{
+        for await(const chunk of req){}
+        const quoted=JSON.stringify(req.headers['x-gateway-quoted']);
+        res.writeHead(401);
+        res.end(quoted+'x'.repeat(2000-quoted.length-secret.length+1)+req.headers['x-gateway']);
+    });
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const customHeaders=JSON.stringify({'X-Gateway':`  ${secret}  `,'X-Gateway-Quoted':escaped});
+    try{
+        await assert.rejects(fetchModel(`http://127.0.0.1:${server.address().port}`,'{}','',new AbortController(),{customHeaders}),error=>{
+            assert.match(error.message,/^API 401: "\[redacted\]"/u);
+            assert.ok(!error.message.includes(secret.slice(0,-1)));
+            assert.ok(!error.message.includes('PRIVATE'));
+            return true;
+        });
+    }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+});
 test('write copies borrowed WASM bytes before its first await', async () => {
     const bytes = new Uint8Array([1,2]); let written;
     const root = {getFileHandle: async () => ({createWritable: async () => ({write: async data => {written = [...data];}, close: async () => {}})})};

@@ -22,6 +22,19 @@ test('refresh restores selected session, real model history, transcript, draft a
     await page.locator('#input').fill('CONTINUE');await page.locator('#input').press('Enter');await expect(page.locator('#status')).toHaveText('Ready');
     expect(histories[2].some(m=>m.content==='SECOND')).toBe(true);expect(histories[2].some(m=>m.content==='Saved reply')).toBe(true);
 });
+test('a saved legacy step counter is translated after restoring a conversation',async({page})=>{
+    await page.goto('/?lang=ja');await expect(page.locator('#input')).toBeEnabled();
+    await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js');
+        const store=await openStateStore();
+        try{
+            const {sessions:[record]}=await store.load();
+            await store.commitSession({...record,step:'[step 36]'},record.revision);
+        }finally{store.close();}
+    });
+    await page.reload();await expect(page.locator('#input')).toBeEnabled();
+    await expect(page.locator('#step-counter')).toHaveText('ステップ 36');
+});
 test('workspaces isolate files while sessions within a workspace share them',async({page})=>{
     await setup(page);await page.locator('#file-input').setInputFiles({name:'isolated.txt',mimeType:'text/plain',buffer:Buffer.from('workspace A')});
     await expect(page.locator('#file-list')).toContainText('isolated.txt');

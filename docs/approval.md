@@ -1,8 +1,6 @@
 # 可替换审批策略与控制台模式
 
-审批策略是可选 Rust 模块 `approval`（`plugins/runtime/src/approval.rs`），不是核心中的文件开关。
-核心仍负责最终放行/询问/拒绝、路径约束、执行与检查点；包括 HTTP/worker 传输在内的核心保持在1024物理行以内；选用的 provider 适配代码另计，详见 [providers.md](providers.md)。
-这里的审批是**工具执行授权**，不是模型 API 登录或密钥管理；模型凭据不会加入审批事件或 worker 环境。
+可选的 `approval` worker 提供工具审批策略；核心负责最终授权、路径约束、执行和检查点。审批不是模型登录，模型凭据不进入审批事件或 worker 环境。
 
 ## 控制台模式
 

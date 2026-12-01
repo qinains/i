@@ -150,6 +150,16 @@ export function awaitWithController(value, controller) {
         Promise.resolve(value).then(result => { signal.removeEventListener('abort', aborted); resolve(result); }, error => { signal.removeEventListener('abort', aborted); reject(error); });
     });
 }
+function redactRequestError(text, values) {
+    // Cover both header normalization and JSON error bodies that escape a value.
+    const secrets=[...new Set(values.filter(Boolean).flatMap(value=>{
+        const wire=value.replace(/^[\t ]+|[\t ]+$/gu,'');
+        return [value,wire,JSON.stringify(value).slice(1,-1),JSON.stringify(wire).slice(1,-1)];
+    }).filter(Boolean))].sort((a,b)=>b.length-a.length);
+    if(!secrets.length)return text;
+    const pattern=secrets.map(value=>value.replace(/[.*+?^${}()|[\]\\]/gu,'\\$&')).join('|');
+    return text.replace(new RegExp(pattern,'gu'),'[redacted]');
+}
 export async function fetchModel(url, body, key, controller, options = {}, onEvent = () => {}) {
     if (new TextEncoder().encode(body).length > HTTP_LIMIT) throw new Error('Request exceeds 48 MiB');
     const request = JSON.parse(body),stream=request.stream===true;
@@ -183,7 +193,7 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
     const notify = (type,text = '',progress = {}) => onEvent({type,request_id:requestId,text,...progress});
     const longRunning=local||options.transport==='relay';
     const deadline=modelDeadline(controller.signal??controller,{idleMs:longRunning?1800000:180000,totalMs:longRunning?3600000:1800000}),signal=deadline.signal;
-    let reader;
+    let reader,httpStatus;
     try {
         if (stream) notify('stream_start');
         const response = await fetch(url, {method: 'POST', headers, body, signal, redirect: 'error', credentials: 'omit',...(local?{referrerPolicy:'no-referrer'}:{})});
@@ -200,18 +210,14 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
             return JSON.stringify(result);
         }
         const text = await readText(reader,signal);
-        if (!response.ok) {
-            let detail = text;
-            for (const secret of [key,options.relayToken]) if (secret) detail = detail.split(secret).join('[redacted]');
-            throw new Error(`API ${response.status}: ${detail.slice(0,2000)}`);
-        }
+        if (!response.ok) {httpStatus=response.status;throw new Error(text);}
         return text;
     } catch (error) {
         if (stream) notify('stream_error');
         await reader?.cancel().catch(() => {});
         const cause=signal.aborted?signal.reason:error;
-        let detail = String(cause?.message ?? cause);
-        for (const secret of [key,options.relayToken]) if (secret) detail = detail.split(secret).join('[redacted]');
+        let detail=redactRequestError(String(cause?.message??cause),[key,options.relayToken,...Object.values(extra)]);
+        if(httpStatus!==undefined&&!signal.aborted)detail=`API ${httpStatus}: ${detail.slice(0,2000)}`;
         if (!signal.aborted&&cause instanceof TypeError) detail += ' (Network request failed; check connectivity, endpoint and CORS in developer tools.)';
         throw new Error(detail);
     } finally { deadline.dispose();reader?.releaseLock(); }

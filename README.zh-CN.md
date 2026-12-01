@@ -6,7 +6,7 @@
 
 **Small core. Your tools. Your model.**
 
-插件优先的 Rust 编程 Agent，原生终端与浏览器 WASM 共用核心。内置工具和插件工具走同一执行流程；插件使用有边界、有超时的常驻 worker。扩展后的跨平台实现不再以历史的1024行作为目标。品牌 **lninl** 中间的 **i** 由代码绘制，只用于界面，不进入模型提示词。
+面向原生终端和浏览器 WASM 的 Rust 编程 Agent。内置工具与插件共用校验和审批流程；原生插件使用有边界的 JSON-line worker，浏览器插件使用 WASM。
 
 文件工具优先减少模型轮次与上下文：内置 `glob/search` 定位，`read.files` 批量读取区间，`edit.edits` 单文件批量修改，默认紧凑输出并提供续查位置。不保留旧参数接口，详见[文件工具](docs/file-tools.md)。
 
@@ -16,8 +16,7 @@ Web/console 支持待发送图片与长文本折叠标记，图片可补充说�
 
 ## 当前能力
 
-- [浏览器 WASM PWA](docs/wasm.md)：隔离工作区、独立会话 Tab、刷新恢复上下文/草稿、流式模型请求、OPFS 文件、审批、ZIP 下载和离线启动；默认直连，缺少 CORS 时可选[自有同源转发](server/README.md)。浏览器禁用 shell/进程插件。先执行 `npm ci --prefix web` 安装锁定的构建依赖，再执行 `./scripts/build_web.sh`，通过 HTTPS 发布静态产物，localhost 用于开发。
-  支持刷新即丢弃的 Scratch 工作区、独立 `/tmp` 和隔离 HTML 快照预览；脚本默认关闭，可信代码可确认开启，非完整后端服务器。
+- [浏览器 WASM PWA](docs/wasm.md)：工作区、会话恢复、文件预览、流式 Chat Completions/Responses/Messages 和离线启动。默认直连，可选[自建同源 Relay](server/README.md)。浏览器安装 `.hplugin.zip`，不执行 Shell 或原生 worker。
 
 - 可替换的 OpenAI Chat/Responses、DeepSeek、Anthropic provider worker；核心不再包含服务商 wire-format 分支。详见[provider 契约与边界](docs/providers.md)。
 - 可显式启用 [DeepSeek Files 上传和作用域内 file_id 复用](docs/provider-files.md)；密钥与 HTTP 留在核心，上传失败不自动重试，默认仍用 Base64。[远端管理](docs/provider-files-management.md)支持列表、查询、强制确认删除和显式恢复映射，不调用模型。另支持 [OpenAI Responses/Anthropic Files 与可选生命周期管理](docs/files-lifecycle.md)，自动清理需单独授权。
@@ -129,7 +128,7 @@ i --runtime paths -C /path/to/project
 
 统一流程：参数验证、能力查找、审批、执行、文本/图片处理、历史配对；`before_tool` / `after_tool` 包围执行。整批调用先验证，再产生副作用；保存点保持调用与结果完整配对。
 
-- `read` / `view_image` 无需审批；写入、编辑、Shell 及**所有外部工具**均需审批。
+- 默认 ask 策略免审批内置 `read`、`view_image`、`list`、`glob`、`search`；写入、编辑、Shell 和外部工具需审批。
 - `--yolo`（别名 `--dangerously-skip-permissions`）选择自动审批，旧 `--yes` 已移除。仅用于可信环境；显式 ask/deny 仍生效，不隐式授予 Files 清理权限。
 - 路径限制在工作区内；读取拒绝非普通文件；图片校验签名、大小与路径。
 - 支持 PNG/JPEG/GIF/WebP；每个任务/工具批次最多8张，每张8 MiB；总传输限制可能更早触发。
@@ -160,7 +159,7 @@ i --runtime logo --svg > lninl.svg
 i --runtime console --no-logo -C /path/to/project
 ```
 
-`NO_COLOR` 关闭 ANSI。终端与 SVG 共用字形数据，中间的 i 用亮青色突出；纯文本仍保留独立圆点。品牌模块不计入核心1024行，也不写入提示词、工具 schema 或会话。
+`NO_COLOR` 关闭 ANSI。终端与 SVG 共用字形；Logo 不写入提示词、工具 schema 或会话。
 
 ### 中文交互编辑
 
@@ -170,40 +169,7 @@ i --runtime console --no-logo -C /path/to/project
 
 ## 预算、压缩与参考资料
 
-启用预算插件，并按实际模型显式提供参数，例如：
-
-```json
-{
-  "budget": {
-    "context_window": 1048576,
-    "compact_ratio": 0.8,
-    "safety_ratio": 0.02,
-    "tool_output_ratio": 0.02,
-    "image_tokens": 16384,
-    "images": "keep"
-  }
-}
-```
-
-这些是配置示例，不是通用模型规格。默认触发阈值为 `min(window × 0.8, window − 输出预留 − 安全量)`。工具输出预算按剩余容量和待执行调用数分配；另有默认1 MiB的 `io_limit_bytes` 资源上限。
-
-预算优先使用服务端返回的输入＋输出 usage，要求锚点匹配模型和历史前缀，再保守估算新增内容并预留工具 schema 开销。首次请求、前缀/模型变化、usage 缺失/不完整/非法时，退回轻量 UTF-8 字节估算；图片需要显式规划值。usage 是请求完成后才知道的，不能预测尚未发送的新输入。本地 BPE tokenizer 与词表已移除，显式请求 BPE 编码会报错，不会悄悄换算法。压缩仍比较一致的内容估算值，schema 不包含可执行清单。估算不是服务端精确计数保证。
-
-压缩已独立为可替换的 **`compact` worker 插件**，不再由预算插件实现。`standard` / `full` 默认启用它；`compact` / `responses-compact` 配置组合包含预算与压缩。`budget` / `responses-budget` 现在只做预算，不自动压缩。默认策略的保留数量、图片处理与提示词文件可放在 `config/compact.json`。
-
-压缩保留完整工具批次及近期历史，写 `.precompact.json` 备份；候选历史必须在可比 token 估算上缩小且满足预算。**摘要请求也在 HTTP 前检查预算**。过大摘要明确失败，目前没有分块摘要。图片可保留、描述或省略，不修改原图。压缩有损并可能重置缓存前缀。
-
-记忆与 Skill 追加不可信快照/增量，不改写 system 或已有历史；内容不变就不追加。压缩丢失基准时，先恢复快照，再进行最终预算检查与提交。
-
-### 替换内置插件
-
-在 `~/.i/config/bindings.json`（或 `$I_CONFIG_DIR/bindings.json`）中设置本机执行绑定：
-
-```json
-{"compact":{"exec":["/absolute/path/to/my-compactor"],"cwd":"/absolute/config"}}
-```
-
-同样可以替换预算、记忆、缓存等已选用的 worker，所有对应 hook/工具绑定一起替换；不替换核心安全校验或原生工具。压缩插件可以直接返回本地摘要，跳过摘要模型调用。插件失败或结果非法会明确报错，**不会悄悄回退到内置实现**。`init` 保留现有设置，修改后应重新生成并检查桌面清单；源码和发布包启动脚本会自动生成临时清单。详见[替换配置、协议与可运行 Rust 示例](docs/compaction.md)。
+上下文预算由用户提供模型限制，不内置容量表。可替换的 `compact` worker 保留完整工具批次并备份旧历史；记忆和 Skills 以不可信快照和增量追加。见[预算设置、worker 替换与 Rust 示例](docs/compaction.md)。
 
 ## 可选能力
 
@@ -217,17 +183,7 @@ i --runtime console --no-logo -C /path/to/project
 
 ## 真实缓存指标与99%目标
 
-默认 `observe` 不修改缓存请求选项；明确选择 `openai` / `anthropic` 才添加相应控制，已有字段优先保留。
-
-```sh
-i --runtime cache-report -C /path/to/project
-```
-
-命中率为 **Σ cache-read 输入 tokens / Σ全部输入 tokens**。OpenAI 已把 cached tokens 包含在总输入里；Anthropic 分母包含普通输入、缓存读取和缓存创建，创建不是命中；DeepSeek 采用实际返回的 hit/miss。usage 不明或准备请求缺少对应响应时，不能认证达标，`target_met` 为 `null`。
-
-统计持久化、加锁、原子更新，不存提示词、工具正文或凭据。`new/append/reset/compact` 是请求序列分类，**append 不等于命中**。冷请求和 miss 都保留；近期记录/stream 数量有界，累计计数保留。
-
-**99%是明确工作负载的可配置目标，不是已达成结果或服务商保证。** 冷启动、新内容、压缩、过期、路由均影响实际缓存。不能填充无用 tokens 或隐藏冷请求来美化指标。
+`i --runtime cache-report -C /path/to/project` 报告服务商实际返回的缓存用量。默认 `observe` 不改变请求。**99% 是可配置目标，不是保证。** 见[统计口径与诊断](docs/cache.md)。
 
 ## DeepSeek 低成本实测
 
@@ -248,58 +204,12 @@ thinking + 图片测试可使用 `examples/deepseek.thinking-vision.json`，配�
 
 ## 断网重连、代理与会话恢复
 
-API 配置可增加 `"proxy":"socks5h://127.0.0.1:3067"`，通过 Xray SOCKS5 入站并在代理端解析域名；HTTP 入站改用 `http://127.0.0.1:3067`。端口号本身不能判断协议。省略 `proxy` 继承代理环境变量，`"proxy":""` 强制直连。网页工具仍禁用代理、检查实际连接地址，避免绕过私网限制。
-
-`network_retries` 默认5，可设0–8。临时网络错误和可重试 HTTP 状态会按退避/Retry-After 重试，网络阶段总预算180秒；**不重放本地工具、不关闭 TLS 证书校验**。服务端可能已处理丢失响应的请求，重试可能重复计费；smoke 示例明确设为0。缓存统计把缺失响应保留为未知，不伪造命中。
-
-恢复会话：使用同一工作区、同一个控制台 `--session-name`，然后输入“继续”。启动脚本默认使用 `test`；核心也能通过 `--session FILE` 加载检查点。当前没有单独的 `--resume` 参数，不恢复未完成生成或未落盘队列。工具执行中强杀可能留下领先于检查点的副作用，应先核查。详见 [网络配置与恢复语义](docs/network.md)。
+网络故障可重试模型请求，但不重放本地工具。恢复时使用同一工作区与控制台会话名，或指定 `--session FILE`。见[代理设置、重试上限与恢复语义](docs/network.md)。
 
 ## 原生发布包
 
-**下述为共享核心/WASM 重构前的历史测量，不代表当前版本体积。** 当前构建方式、能力边界及继承的网络测试失败见 [WASM 文档](docs/wasm.md)。
-
-普通 release 与 min-size 的 macOS arm64 包生成到 `dist/`。**此前1.91 MiB程序／0.72 MiB包存在 HTTPS feature 回归，必须更换，不能作为完整可用版本的体积结果。** 保留 ureq 3.4.2 真正的 native TLS 连接器，并加入 Markdown、可替换审批/provider 和显式 Files 支持后，开启 outlining 的完整程序为 **2.20 MiB**，**XZ 发布包为0.88 MiB**，gzip 为1.16 MiB；普通 min-size 为2.23 MiB。**只有 XZ 下载包低于1 MiB，解压后的完整程序仍未达到1 MiB以内。** 全部工具、Unicode 搜索、中文编辑与可替换 worker 均保留，核心现为1024行，provider、部署功能与可选的进程内系统凭据桥接代码另计。模型和网页 HTTPS 已通过要求真实 ClientHello、证书错误且无 panic 的新测试；旧测试把连接断开误判为证书拒绝。请重新解压最新包并重启，不要继续运行旧解压目录里的程序。详见 [修正后的体积报告](docs/size-report.md)。
-
-```sh
-# AArch64 额外体积优化；其他架构去掉 --outline。
-python3 scripts/package.py --profile min-size --outline
-python3 scripts/check_package.py 'dist/*.tar.gz' 'dist/*.tar.xz'
-```
-
-打包/检查脚本属于开发工具，发布的 Rust 程序无需 Python。在源码目录设置好 `DEEPSEEK_API_KEY` 后，可用短命令 `./scripts/start.sh [工作区]` 构建并启动，避免长命令粘贴时被换行拆开。
+构建与离线校验见[打包指南](docs/packaging.md)；已发布归档与校验值见[下载页](https://i.lninl.com/downloads/)。
 
 ## 当前验证范围
 
-GitHub CI 已通过 Linux、macOS、Windows 各自 ARM64/x86_64 的六平台原生矩阵：bundled/packaging 每个 Unix 目标 386 项、Windows 目标 372 项通过（默认配置分别为 373/360 项），各保留 1 项既有 ignored。六个平台的优化安装包构建及离线集成检查通过，另独立下载审计了全部 14 个归档。Node 单元测试 151 项、Cordis 构建测试 5 项、Python 脚本测试 17 项通过。具体提交、CI 链接和边界见[验证记录](docs/verification.md)。
-
-CI 从源码重建浏览器 WASM，最新验收中 Chromium 和 WebKit 均通过 144 项测试。已复现并修复损坏会话测试准备阶段的启动竞态；较早的两个 WebKit 偶发失败未再出现，但原因仍未确认。原生 Unix CI 的 PTY、setup 恢复和 TLS 拒绝检查已通过，补上先前本地 QEMU 的覆盖缺口。真实 Windows ARM64 终端验证覆盖中文编辑导航、多行粘贴、历史草稿、审批、Ctrl-C 和模式恢复，不代表完整编辑器一致性。较早一次本地 HTTP fixture 断言失败虽未在重跑中复现，原因仍未确认。
-
-DeepSeek `deepseek-flash` 已通过限额合成任务实测：原生读写、审批、会话恢复且不重放，以及实际 WASM 浏览器 SSE 显示、刷新和取消。本轮 CI 未新增付费模型请求。其他 provider 账户、Developer ID 签名和 Apple 公证仍未验证；没有发布 Release，这些结果不等同于正式签名发行验收。
-
-## 行数与验证（历史原生快照）
-
-下表及后续测试数量属于旧原生快照，不代表当前跨平台实现。当前 `src/` 为7021物理行（排除 `src/tests.rs`，包含 packaging/completions 和文件内测试），另计运行时、vendor、JS及资源；旧1024行检查已显式 ignored。当前验证及已知失败见[验证记录](docs/verification.md)。
-
-| 范围 | Rust物理行数 |
-|---|---:|
-| 核心，含 HTTP/重试和 worker 传输 | **1024 / 1024** |
-| 运行时源码文件，排除独立测试文件但含文件内测试 | **5365** |
-| 按上述源码文件口径合计 | **6389** |
-
-六个 provider 文件占运行时1076行，核心加它们已为2100行，尚未包含 Responses 和运行时支持。调用模型必需选用一个 provider，不宣称完整客户端全部必需代码不超过1024行。
-
-另随源码保存 globset 的3405行上游 Rust（含测试/bench，原先由 registry 获取）；上游 Rust 源码未改，只调整依赖 feature，并有哈希及特性合并检查。详见 [来源与校验](vendor/globset/VENDORED.md)。HTTP/重试/worker 传输仍留在核心；服务商编码按新架构移入可替换 provider，单独披露。
-
-包含 rustfmt 后的注释/空行，排除独立测试模块，测试入口声明仍计入。核心测试递归检查 `src/` 生产 Rust 和存在的 `build.rs`，不能把必需核心逻辑藏进插件。`src/tools.json` 是必需静态 schema 资产，单独披露，不算 Rust 行数。
-
-```sh
-cargo fmt --all -- --check
-cargo build --workspace --locked --features bundled
-cargo test --workspace --locked --features bundled
-cargo clippy --workspace --locked --all-targets --features bundled -- -D warnings
-python3 scripts/check_tls.py --web
-python3 scripts/check_console.py
-python3 -m unittest discover -s examples -p 'test_plugins.py'
-```
-
-当前本地通过 **188个 bundled 工作区 Rust 测试（非 bundled 为182个）、295个 globset 上游测试及5个文档测试、1个 Rust 替换示例测试、3个协议示例测试**，另通过伪终端编辑与本地自签证书拒绝测试，环境为 macOS、mock API。替换网络实现之前的一次真实 DeepSeek `deepseek-flash` 冒烟请求返回 `OK`，退出码0，端到端1.98秒：输入113 tokens、缓存读取0 tokens、无工具、输出上限32 tokens。另一次 thinking + PNG 测试（low effort、上限1024 tokens）在2.13秒内正确识别左侧红色正方形和右侧蓝色圆形：输入349、输出44（含推理33）、缓存读取0 tokens，无工具调用；思考字段非空但未展示。这些单次请求仅验证连通性/基础看图，不验证热工作负载缓存目标或 worker 加速。CI 配置了 Ubuntu/macOS/Windows，但不宣称 Windows 已运行通过、移动端已实现或已有吞吐基准。HTTP 成功/错误体上限48 MiB；文件竞态、硬链接、脱离进程组的子进程、并发会话写入及用户权限代码不属于沙箱保证。
+具体提交、原生与浏览器 CI 矩阵及未验证边界见[验证记录](docs/verification.md)。集成验证不等于签名发行验收。

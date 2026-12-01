@@ -231,4 +231,4 @@ i --runtime cache-report -C PROJECT [--config FILE]
 
 `plugins/smoke.json` 是显式低成本连通性策略：移除工具、输出上限32 tokens、拒绝返回的工具调用，缓存只观察并写独立 `metrics/smoke-cache.json`。`examples/deepseek.smoke.json` 指向 DeepSeek 并只引用 `DEEPSEEK_TEST_API_KEY`，不存 key。真实请求仍计费，单次不能证明99%。smoke worker 支持显式 `--output-cap 1..1024`（默认32）；`plugins/smoke-thinking.json` 与 `examples/deepseek.thinking-vision.json` 提供1024上限的 thinking/看图测试配置，仍禁止工具。
 
-核心、插件、前端、示例与测试分开计数；源码行数与当前验证结果以 README 为准。固定工作负载的延迟、吞吐与真实命中率尚未实测，不能把 Rust 或常驻进程本身当成性能结论。
+见[验证范围](verification.md)。常驻 worker 不等于已实测延迟、吞吐或缓存收益。

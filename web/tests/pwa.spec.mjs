@@ -3,6 +3,19 @@ async function ready(page,url='/') {
     await page.goto(url); await expect(page.locator('#status')).toHaveText('Ready');
     await page.evaluate(async () => {await navigator.serviceWorker.ready; if (!navigator.serviceWorker.controller) await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));});
 }
+test('an existing offline status changes language without reloading',async({page,context})=>{
+    await page.goto('/?lang=ja');
+    await expect(page.locator('#input')).toBeEnabled();
+    await page.evaluate(async()=>{await navigator.serviceWorker.ready;if(!navigator.serviceWorker.controller)await new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));});
+    await context.setOffline(true);
+    await page.reload();
+    await expect(page.locator('#input')).toBeEnabled();
+    await expect(page.locator('#pwa-status')).toContainText('オフライン');
+    await page.locator('#settings-btn').click();
+    await page.locator('[data-settings-tab=appearance]').click();
+    await page.locator('#lang-select').selectOption('fr');
+    await expect(page.locator('#pwa-status')).toContainText('Hors ligne');
+});
 test('PWA caches only static resources; offline WASM, OPFS and ZIP work at a subpath', async ({page,context}) => {
     await ready(page,'/sub/');
     await page.locator('#file-input').setInputFiles({name:'offline.txt',mimeType:'text/plain',buffer:Buffer.from('offline workspace')});

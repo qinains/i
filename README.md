@@ -4,14 +4,13 @@
 
 **Small core. Your tools. Your model.**
 
-A plugin-first Rust coding agent with a shared Native/browser WASM core. Native tools and plugin tools share one execution pipeline; plugins run as persistent, bounded JSON-line workers. The expanded cross-platform implementation is no longer subject to the historical 1,024-line target. The central **i** in **lninl** is generated in Rust, not embedded in model prompts.
+A Rust coding agent for native terminals and browser WASM. Built-in and plugin tools share a validation and approval pipeline; native plugins use bounded JSON-line workers, while browser plugins use WASM.
 
 [简体中文](README.zh-CN.md) · [Website & docs](https://i.lninl.com/docs/) · [Write a plugin](docs/plugin-development.md) · [Contributing / PR](CONTRIBUTING.md) · [MIT](LICENSE)
 
 ## What is implemented
 
-- [Browser WASM PWA](docs/wasm.md): isolated workspaces, independent conversation tabs, reload recovery of history/drafts, streaming Chat Completions, persistent OPFS files, approvals, ZIP downloads and offline startup. Direct mode is default; an [own same-origin relay](server/README.md) is optional for APIs without CORS. Shell/process plugins are disabled. Install locked build dependencies with `npm ci --prefix web`, then build with `./scripts/build_web.sh` and publish static assets over HTTPS (localhost for development).
-  Scratch workspaces and a separate `/tmp` mount live only in page memory. Isolated HTML previews disable scripts by default; trusted JavaScript can be explicitly enabled. Install Rust/WASM tool plugins as `.hplugin.zip` packages. This is not a backend server; see the [browser guide](docs/wasm.md) for preview capabilities and limits.
+- [Browser WASM PWA](docs/wasm.md): workspaces, session recovery, file previews, streaming Chat Completions/Responses/Messages and offline startup. Direct mode is default; a [same-origin relay](server/README.md) is optional. Browser plugins use `.hplugin.zip`; shell and native workers do not run in the browser.
 
 - Replaceable provider workers for OpenAI Chat/Responses, DeepSeek and Anthropic Messages; no vendor wire-format branches in the core. See [provider contracts and limits](docs/providers.md).
 - Opt-in [DeepSeek Files uploads and scoped file_id reuse](docs/provider-files.md), with host-held credentials and no automatic upload retries; Base64 remains the default. [Remote Files management](docs/provider-files-management.md) supports list/get/delete and explicit reconciliation without generating a model response; ordinary DELETE always asks. [OpenAI Responses/Anthropic Files and opt-in lifecycle maintenance](docs/files-lifecycle.md) are also supported; automated cleanup requires a separate host capability.
@@ -126,9 +125,7 @@ Only legacy/static manifests need regeneration after relocation or selection cha
 
 ## Interactive input
 
-The console now edits Chinese input at UTF-8 character boundaries without adding third-party crates. Backspace/Delete, Left/Right, Home/End, in-memory history and bracketed paste are supported. Background output preserves the draft; `[task finished]` marks completion. Pasting does not submit embedded newlines on supporting terminals. The single-row viewport scrolls horizontally.
-
-This is a scalar editor, not a full Unicode grapheme engine: unsupported glyphs, including emoji/combining marks, display as ASCII escapes in the editable row while submitted text is retained. Non-TTY/piped operation remains line-based. Normal exit/error/Ctrl-C restores terminal modes; SIGKILL or panic-abort cannot run cleanup. See [console behavior and limitations](docs/console.md).
+The console supports history, bracketed paste, and UTF-8 scalar editing. Background output preserves the draft. See [console controls and terminal limits](docs/console.md) and [input and attachments](docs/composer.md).
 
 ## Storage and future mobile hosts
 
@@ -161,7 +158,7 @@ The mobile boundary is a storage/request contract, **not a shipped mobile backen
 
 Native and external tools use the same validation → approval → execution → result/image → history pipeline. `before_tool` and `after_tool` hooks surround execution. Complete call batches are validated before any execution, and checkpoints preserve call/result pairing.
 
-- `read` and `view_image` do not require approval; writes, edits, shell, and **every external tool** do.
+- The default ask policy exempts built-in `read`, `view_image`, `list`, `glob` and `search`; writes, edits, shell and external tools require approval.
 - `--yolo` (alias `--dangerously-skip-permissions`) selects auto approval; `--yes` was removed. Use only in trusted environments. Explicit ask/deny policies still apply; these flags do not grant Files cleanup permissions.
 - File paths reject workspace escape. Reads reject non-regular files; images check type signatures, size, and paths.
 - `--image FILE` and tool results support PNG/JPEG/GIF/WebP; at most 8 images per task/batch and 8 MiB per image. Aggregate transport limits can be reached earlier.
@@ -187,7 +184,7 @@ While a request or tool is running:
 
 Applied steering is persisted and acknowledged only after a successful save. Pending inbox entries and queued follow-ups are temporary and are not crash-durable. Approval frames on stderr use a per-child token.
 
-The logo is optional presentation code, outside the core limit:
+The logo is optional presentation code:
 
 ```sh
 i --runtime logo
@@ -200,40 +197,7 @@ i --runtime console --no-logo -C /path/to/project
 
 ## Budgets, compaction and references
 
-Enable the budget module and explicitly configure model metadata:
-
-```json
-{
-  "budget": {
-    "context_window": 1048576,
-    "compact_ratio": 0.8,
-    "safety_ratio": 0.02,
-    "tool_output_ratio": 0.02,
-    "image_tokens": 16384,
-    "images": "keep"
-  }
-}
-```
-
-These are operator-provided example values, not a universal model specification. The default trigger is `min(window × 0.8, window − output reservation − safety)`. Tool-output allocation depends on remaining capacity and pending calls, rather than a fixed token cutoff. The separate `io_limit_bytes` safety cap defaults to 1 MiB.
-
-Budgeting prioritizes returned input + output usage when its anchor matches the model and history prefix, then conservatively estimates new content and reserves a tool-schema allowance. First requests, changed prefixes/models, and incomplete or malformed usage use a lightweight UTF-8-byte estimate; images require an explicit planning value. Usage arrives after a request and cannot predict unseen input. There are no bundled BPE tokenizers/vocabularies; explicitly requesting a BPE encoding fails rather than silently switching algorithms. These estimates are not exact provider counts. Compaction compares consistent content estimates, and schemas contain no executable configuration.
-
-Compaction is a separate, replaceable **`compact` worker**, not part of the budget implementation. `standard`/`full` include it; `compact` and `responses-compact` profiles also include the required budget module. The `budget`/`responses-budget` profiles now count/limit context without automatic compaction. Default retention, image handling and prompt files can be selected in `config/compact.json`.
-
-Compaction preserves complete tool batches and recent history, saves a `.precompact.json` backup, and requires the proposed history to shrink by comparable token estimates and fit the budget. Summary requests are budget-checked **before HTTP**. Oversized summaries fail rather than silently overflowing; automatic chunked summarization is not implemented. Images may be kept, described, or omitted without changing original image files.
-
-Memory and Skills append untrusted snapshots and subsequent deltas instead of rewriting system/history prefixes. Unchanged sources add nothing. Missing baselines after compaction are restored before the final budget check and commit. Compression remains lossy and can reset provider cache prefixes.
-
-### Replace a built-in worker
-
-Put host-specific overrides in `~/.i/config/bindings.json` (or `$I_CONFIG_DIR/bindings.json`):
-
-```json
-{"compact":{"exec":["/absolute/path/to/my-compactor"],"cwd":"/absolute/config"}}
-```
-
-The same mechanism replaces selected workers such as budget, memory or cache. It replaces all corresponding hook/tool bindings, not the core safety checks or native tools. A replacement can return a local summary to skip the summary-model request. Invalid output or worker failure never silently falls back to the built-in implementation. `init` preserves existing settings; regenerate and inspect desktop bindings after changes. Both startup scripts generate fresh temporary bindings automatically. See [configuration, protocol and the runnable Rust example](docs/compaction.md).
+Context budgets use operator-supplied model limits; there is no built-in capacity table. The replaceable `compact` worker preserves complete tool batches and backs up the old history. Memory and Skills append untrusted snapshots and deltas. See [budget settings, worker overrides and the Rust example](docs/compaction.md).
 
 ## Optional capabilities
 
@@ -247,17 +211,7 @@ Settings such as `compact.json`, `web.json`, `skills.json`, `prompts.json`, and 
 
 ## Actual cache usage, not a promise
 
-The cache module defaults to `observe`: it does not change provider caching controls. Explicit `openai` or `anthropic` modes add supported controls without replacing explicit request fields.
-
-```sh
-i --runtime cache-report -C /path/to/project
-```
-
-The ratio is **Σ cache-read input tokens / Σ all input tokens**. OpenAI cached tokens are already included in its input total; Anthropic input includes ordinary + cache-read + cache-creation, and creation is not a hit. DeepSeek uses returned hit/miss counts. Unknown usage and prepared requests without observed responses prevent target certification (`target_met: null`).
-
-Statistics are durable, locked, and atomic; they contain no prompts, tool bodies, or credentials. `new`, `append`, `reset`, and `compact` classify request sequences, not actual hits. Cold requests and misses remain in the totals. The recent record/stream windows are bounded; cumulative counters remain.
-
-**99% is a configurable target for a defined workload, not an achieved result or unconditional guarantee.** Cold starts, new content, compaction, expiration, and routing affect hits. Do not pad prompts or hide cold requests to inflate the metric.
+`i --runtime cache-report -C /path/to/project` reports actual provider cache usage. The default `observe` mode does not change requests. **99% is a configurable target, not a guarantee.** See [cache accounting and diagnostics](docs/cache.md).
 
 ## Low-cost DeepSeek smoke test
 
@@ -278,56 +232,12 @@ For a thinking + image smoke test, use `examples/deepseek.thinking-vision.json` 
 
 ## Network recovery, proxies and resume
 
-API config accepts `"proxy":"socks5h://127.0.0.1:3067"` for an Xray SOCKS5 inbound with remote DNS, or `http://127.0.0.1:3067` for an HTTP CONNECT inbound. The port alone does not identify the protocol. Omit `proxy` to inherit proxy environment variables; `"proxy":""` forces direct connections. Web tools continue to disable proxies and validate actual destination addresses.
-
-`network_retries` defaults to 5 (0..8). Transient model failures use bounded backoff and Retry-After within a 180-second network budget; local tools are not replayed and TLS verification remains enabled. A lost model response can still be billed, so retries can duplicate provider charges. Smoke examples disable retries. Failed attempts remain unknown in cache accounting, not fabricated hits.
-
-To resume, select the same console `--session-name` and workspace, then enter a continuation task. The source launcher uses session `test`. Explicit core `--session FILE` also loads a saved checkpoint. There is no `--resume` flag; in-flight generation/unsaved queues are not restored. See [network settings, limits and recovery semantics](docs/network.md).
+Transient model failures can retry without replaying local tools. To resume, use the same console session name and workspace, or load an explicit `--session FILE`. See [proxy settings, retry limits and recovery](docs/network.md).
 
 ## Native release packages
 
-Standard and min-size packages are generated under `dist/`. Size depends on the target, enabled features, compiler and compression; measure the actual release artifact rather than relying on historical numbers. The bundled build includes the optional console and workers. See [packaging instructions](docs/packaging.md) and [browser build details](docs/wasm.md).
-
-```sh
-# AArch64 size optimization; omit --outline on other architectures.
-python3 scripts/package.py --profile min-size --outline
-python3 scripts/check_package.py 'dist/*.tar.gz' 'dist/*.tar.xz'
-```
-
-Packaging/checking scripts are development utilities; distributed Rust executables do not require Python. For a short source-tree startup command after setting `DEEPSEEK_API_KEY`, use `./scripts/start.sh [workspace]`; it builds the Rust binaries and avoids clipboard line-break errors in long commands.
+See the [packaging guide](docs/packaging.md) for builds and offline validation. Published artifacts and checksums are listed on the [download page](https://i.lninl.com/downloads/).
 
 ## Current verification scope
 
-GitHub CI passes the native Linux, macOS and Windows matrices on both ARM64 and x86_64: bundled/packaging runs pass 386 tests per Unix target and 372 per Windows target (default: 373/360), each with one existing ignored test. All six optimized package builds and their offline integration checks pass; a separate download audit verifies all 14 archives. Node unit tests pass 151, Cordis build tests 5, and Python script tests 17. See the [tested commits, CI runs and verification limits](docs/verification.md).
-
-CI rebuilds browser WASM from source. Chromium and WebKit each passed all 144 tests in the latest acceptance run. A reproduced startup race in the corrupt-session test fixture was fixed; the two earlier intermittent WebKit failures did not recur, but their causes remain unconfirmed. Native Unix CI passes PTY/setup restoration and TLS rejection, superseding the earlier local QEMU coverage gap. Local Windows ARM64 TTY checks cover Chinese editing/navigation, multiline paste, history drafts, approvals, Ctrl-C and mode restoration, not full editor parity. An earlier local HTTP-fixture assertion remains unexplained despite passing reruns.
-
-Bounded synthetic DeepSeek `deepseek-flash` live checks pass native read/write, approvals and session resume without replay, plus browser SSE display/reload/cancellation through actual WASM. CI makes no additional paid model calls. Other provider accounts, Developer ID signing and Apple notarization remain unverified; no Release was published and these results are not formal signed-distribution acceptance.
-
-## Size and verification (historical native snapshot)
-
-The table and validation counts below describe the earlier native snapshot, not the current cross-platform source. Current `src/` is 7,021 physical Rust lines excluding `src/tests.rs` and including packaging/completions and inline tests; runtime, vendor, JS and assets are additional. The old 1,024-line guard is explicitly ignored. See [current verification and known failures](docs/verification.md).
-
-| Scope | Physical Rust lines |
-|---|---:|
-| Core, including HTTP/retries and worker transport | **1,024 / 1,024** |
-| Runtime source files, excluding dedicated test files (including inline tests) | **5,365** |
-| Combined on that source-file basis | **6,389** |
-
-The six provider source files contribute 1,076 of the runtime lines. Core plus those files is already 2,100 lines, before Responses/runtime support. A selected provider is required for model calls; the complete client is not claimed to fit in 1,024 lines.
-
-The separately vendored globset dependency adds 3405 upstream Rust lines including tests/benches, previously fetched from the registry; its Rust sources are unchanged, only dependency features differ. See [provenance and integrity checks](vendor/globset/VENDORED.md). HTTP/retry/worker transport stays in the core; vendor encoding moved to replaceable providers as documented above.
-
-Counts include blank lines/comments under committed rustfmt settings. Dedicated test modules are excluded; test entry declarations remain counted. The core test recursively checks all production Rust under `src/`, plus `build.rs` if present. Required core logic must not be hidden in plugins. `src/tools.json` is a required static schema asset, parsed once; it is disclosed separately rather than counted as Rust.
-
-```sh
-cargo fmt --all -- --check
-cargo build --workspace --locked --features bundled
-cargo test --workspace --locked --features bundled
-cargo clippy --workspace --locked --all-targets --features bundled -- -D warnings
-python3 scripts/check_tls.py --web
-python3 scripts/check_console.py
-python3 -m unittest discover -s examples -p 'test_plugins.py'
-```
-
-Current local validation: **188 bundled workspace Rust tests (182 without bundled)**, **295 upstream globset tests plus 5 doc tests**, **1 Rust replacement-example test** and **3 protocol-example tests**, plus pseudo-terminal editor and offline native-TLS rejection checks, on macOS with mocked APIs. Before the transport replacement, an earlier live DeepSeek `deepseek-flash` smoke request returned `OK` with exit 0 in 1.98 seconds end-to-end: 113 input tokens, 0 cache-read tokens, no tools, and a 32-token output cap. A separate thinking + PNG request (`reasoning_effort: low`, 1,024-token cap) correctly identified a red square on the left and a blue circle on the right in 2.13 seconds: 349 input tokens, 44 completion tokens including 33 reasoning tokens, 0 cache-read tokens and no tool calls. Reasoning content was present but not displayed. These individual requests verify connectivity/basic vision, not a warmed-workload cache target or worker speedup. CI is configured for Ubuntu/macOS/Windows, but Windows execution, a mobile implementation, and throughput benchmarks are not claimed. API success/error bodies are bounded to 48 MiB. Filesystem races, hard links, detached children, concurrent session writers, and approved code with user privileges remain outside any sandbox guarantee.
+See [verification](docs/verification.md) for tested commits, the native and browser CI matrices, and known gaps. Integration results are not signed-distribution acceptance.

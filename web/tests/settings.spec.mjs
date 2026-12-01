@@ -64,6 +64,76 @@ test('Chinese settings translate labels, hints, actions and all groups without r
 test('language preference applies without API configuration and persists without storing a key',async({page})=>{
     await open(page);await page.locator('#api-key').fill('DUMMY_NOT_SAVED');await chinese(page);await expect(page.locator('#settings-title')).toHaveText('设置');await page.reload();await expect(page.locator('#input')).toBeEnabled();await expect(page.locator('#settings-btn')).toHaveText('设置');await expect(page.locator('#api-key')).toHaveValue('');expect(await page.evaluate(()=>JSON.stringify(localStorage).includes('DUMMY_NOT_SAVED'))).toBe(false);
 });
+test('a website language hint applies until the user chooses a workspace language',async({page,browserName})=>{
+    await page.goto('/?lang=ja');
+    await expect(page.locator('#input')).toBeEnabled();
+    await expect(page.locator('html')).toHaveAttribute('lang','ja');
+    await expect(page.locator('#workspace-select option[value=__scratch__]')).toHaveText('一時ワークスペース…');
+    await expect(page.locator('#output')).toContainText('ブラウザー版ワークスペースへようこそ');
+    await expect(page.locator('link[rel=manifest]')).toHaveAttribute('href',/manifest\.ja\.webmanifest$/);
+    const cdp=browserName==='chromium'?await page.context().newCDPSession(page):null;
+    const japanese=await cdp?.send('Page.getAppManifest');
+    if(japanese){
+        expect(japanese.errors).toEqual([]);
+        expect(JSON.parse(japanese.data).name).toBe('Harness ブラウザー版ワークスペース');
+    }
+    expect(await page.evaluate(()=>localStorage.getItem('i_lang'))).toBeNull();
+    await page.locator('#settings-btn').click();
+    await page.locator('[data-settings-tab=appearance]').click();
+    await page.locator('#lang-select').selectOption('fr');
+    await expect(page.locator('#workspace-select option[value=__new__]')).toHaveText('Nouvel espace de travail…');
+    await expect(page.locator('link[rel=manifest]')).toHaveAttribute('href',/manifest\.fr\.webmanifest$/);
+    const french=await cdp?.send('Page.getAppManifest');
+    if(french){
+        expect(french.errors).toEqual([]);
+        expect(JSON.parse(french.data).name).toBe('Espace de travail Harness');
+        expect(japanese.manifest.id).toBeTruthy();
+        expect(french.manifest.id).toBe(japanese.manifest.id);
+    }
+    await page.goto('/?lang=ja');
+    await expect(page.locator('#input')).toBeEnabled();
+    await expect(page.locator('html')).toHaveAttribute('lang','fr');
+});
+test('switching legacy connections cannot override the workspace language',async({page})=>{
+    await page.goto('/?lang=ja');
+    await expect(page.locator('#input')).toBeEnabled();
+    await page.evaluate(async()=>{
+        const {DEFAULT_CONFIGURATION}=await import('/config.js');
+        const {saveConnection}=await import('/connections.js');
+        for(const [language,model] of [['fr','legacy-french'],['en','legacy-english']]){
+            saveConnection(localStorage,model,{...DEFAULT_CONFIGURATION,base_url:'https://fixture.invalid',model,language});
+        }
+        localStorage.setItem('i_lang','ja');
+    });
+    await page.goto('/?lang=de');
+    await expect(page.locator('#input')).toBeEnabled();
+    await page.locator('#settings-btn').click();
+    await expect(page.locator('#model')).toHaveValue('legacy-english');
+    await page.locator('#profile-select').selectOption('legacy-french');
+    await expect(page.locator('#model')).toHaveValue('legacy-french');
+    await expect(page.locator('html')).toHaveAttribute('lang','ja');
+    await expect(page.locator('link[rel=manifest]')).toHaveAttribute('href',/manifest\.ja\.webmanifest$/);
+    await page.locator('[data-settings-tab=appearance]').click();
+    await expect(page.locator('#lang-select')).toHaveValue('ja');
+    await page.locator('[data-settings-tab=connection]').click();
+    await page.locator('#save-config').click();
+    await page.reload();
+    await expect(page.locator('#input')).toBeEnabled();
+    await expect(page.locator('html')).toHaveAttribute('lang','ja');
+    await expect(page.locator('#model')).toHaveValue('legacy-french');
+});
+test('workspace settings validation uses the selected language',async({page})=>{
+    await page.goto('/?lang=ja');
+    await expect(page.locator('#input')).toBeEnabled();
+    await page.locator('#settings-btn').click();
+    await page.locator('#base-url').fill('https://fixture.invalid');
+    await page.locator('#save-config').click();
+    await expect(page.locator('#global-error')).toHaveText('モデルと、0 より大きい出力トークン数の上限を指定してください。');
+    await page.locator('#model').fill('fixture');
+    await page.locator('#transport').selectOption('relay');
+    await page.locator('#save-config').click();
+    await expect(page.locator('#global-error')).toHaveText('リレーのアクセストークンを入力してください。');
+});
 test('Chinese settings controls fit narrow screens',async({page})=>{
     await page.setViewportSize({width:390,height:844});await open(page);await chinese(page);await page.locator('[data-settings-tab=connection]').click();
     for(const id of ['profile-select','save-as-profile','delete-profile','base-url','api-key','save-config']){const box=await page.locator('#'+id).boundingBox();expect(box.x).toBeGreaterThanOrEqual(0);expect(box.x+box.width).toBeLessThanOrEqual(390);}

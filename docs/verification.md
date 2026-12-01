@@ -1,6 +1,40 @@
 # Cross-platform verification
 
-Latest [acceptance CI](https://github.com/qinains/i/actions/runs/44225806048)
+## Cordis integration baseline
+
+[Integration CI](https://github.com/qinains/i/actions/runs/46425739823) on
+`690e81d1222721c8749a3fec7701444fe4535a57` passed all nine jobs: the six native
+targets, Chromium, WebKit, and the third-party notice check. The separate
+[security audit](https://github.com/qinains/i/actions/runs/46425741276) and
+[site build](https://github.com/qinains/i/actions/runs/46425750115) passed on the
+same commit. This verifies the integration, not a new published release.
+
+### Rechecking dependency and package changes
+
+Inspect the resolved features and duplicate versions on the target you are
+measuring. This example uses macOS arm64; change the target for other builds:
+
+```sh
+cargo tree --locked -p i --features bundled,packaging --target aarch64-apple-darwin -d
+cargo tree --locked -p i --features bundled,packaging --target aarch64-apple-darwin -e features -i regex-automata
+```
+
+Repeated entries marked `(*)` in `cargo tree` are not duplicate copies. A lockfile
+entry or a symbol attributed to a dependency is not a measurement of its effect
+on the shipped binary. Compare the installed executable and each archive format
+using the same target, toolchain, profile, and features. Keep historical numbers
+separate from current results.
+
+On Unix, `python3 scripts/package.py --profile min-size` creates both archives.
+Pass the exact filenames from that build to `scripts/check_package.py`; don't
+reuse an older archive from `dist/`. In particular, a socket closing before the
+TLS ClientHello is not evidence of certificate rejection. The offline TLS check
+requires a handshake attempt and a trust failure, not a panic or a retry. See
+the [packaging guide](packaging.md) for build and validation commands.
+
+## Earlier Cordis acceptance runs
+
+The earlier [acceptance CI](https://github.com/qinains/i/actions/runs/44225806048)
 passed all eight jobs on `f233dbcfc30ae7cbeba233284bfba49e1faaa3f1`:
 six native targets plus 144/144 tests each in Chromium and WebKit.
 
@@ -11,7 +45,7 @@ The verification branch is `ci/cordis-acceptance-20261118T003215Z`.
 That run was red overall: all native jobs and Chromium passed, but both
 WebKit attempts failed one test each. See the browser section for follow-up runs.
 
-## Native matrix
+### Native matrix
 
 These are native-architecture GitHub-hosted runners, not local ARM-to-x64
 emulation. They are not a bare-metal performance benchmark.
@@ -32,7 +66,7 @@ documentation tests, upstream globset tests, and Python script regressions.
 Unix runners also pass real PTY editing/setup restoration and offline TLS
 rejection checks; those dedicated checks are not run by Windows CI.
 
-## Packages
+### Packages
 
 All six targets build optimized `min-size` packages. Each gzip/xz package, plus
 each Windows ZIP, passes offline integration checks on its corresponding runner:
@@ -54,7 +88,7 @@ and unrelated failures still fail the check; installation is not replayed.
 The specific owner of the transient access denial seen in an earlier run
 was not identified.
 
-## Browser and Cordis
+### Browser and Cordis
 
 CI rebuilds WASM and Cordis assets from committed source; locally ignored
 generated bindings are not included in the verification snapshot.

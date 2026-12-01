@@ -1,0 +1,20 @@
+{
+  "description": "僅修改單一分頁至指定模型 API URL 的 CORS 回應標頭。不讀取 API 金鑰。",
+  "endpoint": "完整的 API 請求 URL",
+  "help": "複製工作區設定中的「請求 URL」，包括實際的端點路徑。請勿輸入金鑰。",
+  "enable": "授權並啟用此分頁",
+  "disable": "停用此分頁",
+  "scope": "範圍與限制",
+  "limits": "預設停用。只修改此分頁前往指定 URL 的 CORS 回應標頭。不讀取金鑰、請求內容或回覆，也不變更實際 HTTP 狀態。重新啟動瀏覽器後，須再次啟用。",
+  "failures": "僅在可信任的 Harness 頁面使用，並保持直接連線。擴充功能無法修正遭拒的 OPTIONS、TLS 錯誤、401/403 或額度問題。不支援 file://。",
+  "current": "目前頁面：",
+  "missing": "請先在一般分頁開啟可信任的 Harness 頁面，再開啟擴充功能。",
+  "enabled": "已啟用",
+  "disabled": "已停用",
+  "enabled_retry": "已啟用。回到工作區手動重試。",
+  "invalid_url": "請檢查完整 API URL。請使用 HTTPS 或 localhost 的 HTTP，不要包含憑證或片段。",
+  "denied": "未授予網站權限。",
+  "active_rule": "此分頁仍有規則生效。",
+  "failed": "無法啟用擴充功能，請檢查 URL 和瀏覽器權限。",
+  "disable_failed": "無法停用規則，請先確認目前狀態。"
+}

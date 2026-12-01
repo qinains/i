@@ -1,0 +1,20 @@
+{
+  "description": "Tek bir sekme ve tam API URL’si için CORS başlıklarını ayarlar. API anahtarlarını okumaz.",
+  "endpoint": "Tam API isteği URL’si",
+  "help": "Çalışma alanı ayarlarında gösterilen istek URL’sini, uç noktanın yolu da dahil, kopyalayın. Anahtar girmeyin.",
+  "enable": "İzin ver ve bu sekmede etkinleştir",
+  "disable": "Bu sekmede devre dışı bırak",
+  "scope": "Kapsam ve sınırlar",
+  "limits": "Varsayılan olarak kapalıdır. Yalnızca bu sekme ve tam URL için CORS yanıt başlıklarını değiştirir. Anahtarları, istek gövdelerini veya yanıtları okumaz; HTTP durumunu değiştirmez. Tarayıcıyı yeniden başlattığınızda tekrar etkinleştirin.",
+  "failures": "Güvenilir bir Harness sayfasını doğrudan bağlantı modunda kullanın. Reddedilen OPTIONS istekleri, TLS hataları, 401/403 ve kota sorunları giderilmez. file:// desteklenmez.",
+  "current": "Geçerli sayfa:",
+  "missing": "Normal bir sekmede güvenilir bir Harness sayfası açın, ardından uzantıyı açın.",
+  "enabled": "Etkin",
+  "disabled": "Devre dışı",
+  "enabled_retry": "Etkinleştirildi. Çalışma alanına dönüp yeniden deneyin.",
+  "invalid_url": "Tam API URL’sini kontrol edin. HTTPS veya localhost için HTTP kullanın; kimlik bilgisi ya da parça eklemeyin.",
+  "denied": "Web sitesi izni verilmedi.",
+  "active_rule": "Bu sekmede hâlâ etkin bir kural var.",
+  "failed": "Etkinleştirilemedi. URL’yi ve tarayıcı izinlerini kontrol edin.",
+  "disable_failed": "Kural devre dışı bırakılamadı. Devam etmeden önce durumunu kontrol edin."
+}

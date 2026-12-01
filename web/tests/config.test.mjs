@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {saveConfiguration, loadConfiguration, clearConfiguration, CONFIG_KEY,saveProfile,loadProfile,PROFILES_KEY,modelMaximum,modelSuggestions} from '../config.js';
+import {saveConfiguration, loadConfiguration, clearConfiguration, CONFIG_KEY,saveProfile,loadProfile,deleteProfile,migrateToProfiles,PROFILES_KEY,modelMaximum,modelSuggestions} from '../config.js';
 const settings = {base_url:'https://model.example/v1',model:'fixture',api_key:'SECRET',protocol:'openai',max_tokens:4000,use_max_tokens:false,reasoning_effort:'default',language:'zh-CN',transport:'direct',stream:true,relay_token:''};
 function storage() {
     const values = new Map();
@@ -34,6 +34,17 @@ test('legacy configuration migrates to direct streaming without sending or chang
 test('clearing credentials includes saved profiles, not unrelated workspace metadata',()=>{
     const store=storage(); saveProfile(store,'default',settings);store.setItem('i_workspaces','keep');
     clearConfiguration(store);assert.equal(store.getItem(PROFILES_KEY),null);assert.equal(store.getItem('i_workspaces'),'keep');
+});
+test('legacy migration cannot resurrect a deleted default connection',()=>{
+    const store=storage();
+    saveConfiguration(store,settings);
+    migrateToProfiles(store);
+    assert.equal(loadProfile(store,'default').api_key,settings.api_key);
+    assert.equal(store.getItem(CONFIG_KEY),null);
+    saveConfiguration(store,{...settings,api_key:'STALE'});
+    deleteProfile(store,'default');
+    migrateToProfiles(store);
+    assert.equal(loadProfile(store,'default'),null);
 });
 test('profile loading validates stored data',()=>{
     const store=storage();store.setItem(PROFILES_KEY,JSON.stringify({profiles:{bad:{...settings,max_tokens:0}}}));

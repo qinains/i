@@ -16,8 +16,7 @@
 请求/响应的内部回合结构沿用既有 messages/tool_calls/choices 字段，属于宿主与 provider 的内部协议，不意味着远端必须使用 OpenAI API。
 
 **核心不是不带任何适配器也能调用模型的完整客户端。** bundled 包含官方 provider worker；非 bundled 构建需要显式 provider 绑定，或旁置 `i-plugins`。
-服务商适配是可替换依赖，不是删除了这部分功能。当前核心为1024行（main 873 + net 73 + worker 78）；六个 provider 源文件另外1076行，Responses 及运行时支持另外计数。
-核心加六个 provider 文件已是2100行，不能宣传“完整客户端所有必需代码都不超过1024行”。HTTP/重试/worker 传输没有移出核心。安装、向导和可选的进程内 OS 凭据桥接另计运行时代码；选用 OS 凭据模式时必须包含这些额外代码，Key 仍不经过 provider RPC，见 [deployment.md](deployment.md)。
+HTTP、重试和 worker 传输仍由核心处理。系统凭据由宿主读取，不通过 provider RPC；见[部署与凭据](deployment.md)。
 
 ## 选择内置适配器
 

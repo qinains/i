@@ -1,0 +1,20 @@
+{
+  "description": "Ajusta cabeceras CORS para una pestaña y una URL exacta de la API. No lee claves de API.",
+  "endpoint": "URL completa de la solicitud a la API",
+  "help": "Copia la URL de la solicitud de los ajustes del espacio de trabajo, incluida la ruta. No introduzcas una clave.",
+  "enable": "Autorizar y activar en esta pestaña",
+  "disable": "Desactivar en esta pestaña",
+  "scope": "Alcance y límites",
+  "limits": "Desactivada por defecto. Solo cambia las cabeceras CORS de respuesta para esta pestaña y la URL exacta. No lee claves, cuerpos de solicitud ni respuestas, ni modifica el estado HTTP. Actívala de nuevo al reiniciar el navegador.",
+  "failures": "Usa una página de Harness de confianza en modo directo. No corrige rechazos OPTIONS, errores TLS, 401/403 ni problemas de cuota. file:// no es compatible.",
+  "current": "Página actual:",
+  "missing": "Abre una página de Harness de confianza en una pestaña normal y luego abre la extensión.",
+  "enabled": "Activada",
+  "disabled": "Desactivada",
+  "enabled_retry": "Activada. Vuelve al espacio de trabajo e inténtalo de nuevo.",
+  "invalid_url": "Comprueba la URL completa de la API. Usa HTTPS o HTTP en localhost, sin credenciales ni fragmentos.",
+  "denied": "No se concedió permiso para el sitio.",
+  "active_rule": "Todavía hay una regla activa para esta pestaña.",
+  "failed": "No se ha podido activar. Comprueba la URL y los permisos del navegador.",
+  "disable_failed": "No se ha podido desactivar la regla. Comprueba su estado antes de continuar."
+}

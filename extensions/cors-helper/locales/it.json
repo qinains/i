@@ -1,0 +1,20 @@
+{
+  "description": "Modifica le intestazioni CORS per una scheda e un URL API esatto. Non legge le chiavi API.",
+  "endpoint": "URL completo della richiesta API",
+  "help": "Copia l’URL della richiesta dalle impostazioni dell’area di lavoro, incluso il percorso. Non inserire chiavi.",
+  "enable": "Autorizza e attiva in questa scheda",
+  "disable": "Disattiva in questa scheda",
+  "scope": "Ambito e limiti",
+  "limits": "Disattivata per impostazione predefinita. L’estensione modifica solo le intestazioni di risposta CORS per questa scheda e questo URL. Non legge chiavi, richieste o risposte e non cambia lo stato HTTP. Riattivala dopo aver riavviato il browser.",
+  "failures": "Usa una pagina Harness attendibile in modalità diretta. Non corregge rifiuti OPTIONS, errori TLS, risposte 401/403 o problemi di quota. file:// non è supportato.",
+  "current": "Pagina corrente:",
+  "missing": "Apri una pagina Harness attendibile in una scheda normale, quindi apri l’estensione.",
+  "enabled": "Attiva",
+  "disabled": "Disattivata",
+  "enabled_retry": "Attivata. Torna all’area di lavoro e riprova manualmente.",
+  "invalid_url": "Controlla l’URL completo dell’API. Usa HTTPS o HTTP su localhost, senza credenziali né frammento.",
+  "denied": "Non hai concesso l’autorizzazione per il sito.",
+  "active_rule": "C’è ancora una regola attiva per questa scheda.",
+  "failed": "Attivazione non riuscita. Controlla l’URL e i permessi del browser.",
+  "disable_failed": "Impossibile disattivare la regola. Controlla lo stato prima di proseguire."
+}

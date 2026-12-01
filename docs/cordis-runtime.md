@@ -88,10 +88,22 @@ is a semantic mismatch, not a request to preserve either API's syntax. Its upstr
    reversal of emitted model requests or user file edits. An application-level terminal shutdown must
    also be distinguished from the upstream root Fiber's reusable restart/dispose behavior.
 
-The audit originally changed documentation only. Implementation has since started under the approved
-design (`docs/superpowers/specs/2026-11-14-upstream-cordis-alignment-design.md`) and
-plan (`docs/superpowers/plans/2026-11-14-upstream-cordis-alignment.md`). The gap table and trace above describe
-the pre-migration implementation, not a claim that the newly staged kernel has the same behavior.
+The gap table and trace above describe the pre-migration implementation. The migration chose
+the pinned upstream JavaScript core for the browser and a native Rust implementation of the
+shared contracts. Maintaining two handwritten kernels would duplicate subtle binding and
+transition behavior; embedding a JavaScript runtime in the native CLI would add a runtime
+dependency without improving the application's ownership model. Neither TypeScript API parity
+in Rust nor parity with every optional upstream package was a goal.
+
+When reviewing changes, check these boundaries before relying on a green happy-path test:
+
+- Superseded or partially failed setup must roll back acquired effects exactly once, including late acquisitions.
+- An unregistered consumer may still pin a retired binding until its teardown finishes.
+- Shutdown must drain or close a late-initialized session adapter without dropping its checkpoints.
+- Replacing a model connection must not move pending approval to a new connection or replay tools with unknown outcomes.
+- Exported source and offline subpaths must build and load the pinned browser bundle without a reference checkout.
+
+See the [verification record](verification.md) for the checks run on the integrated source.
 
 ## Implemented composition contracts
 

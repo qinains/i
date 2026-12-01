@@ -22,11 +22,17 @@ try{
     const manifest=JSON.parse(await readFile(join(source,'manifest.json'),'utf8'));
     // Only the isolated fixture gets pregranted hosts; shipped ZIP stays optional.
     manifest.host_permissions=['http://127.0.0.1/*'];await writeFile(join(source,'manifest.json'),JSON.stringify(manifest));
-    context=await chromium.launchPersistentContext(join(temporary,'profile'),{channel:'chromium',headless:true,args:[`--disable-extensions-except=${source}`,`--load-extension=${source}`]});
+    context=await chromium.launchPersistentContext(join(temporary,'profile'),{channel:'chromium',headless:true,locale:'ar-SA',args:[`--disable-extensions-except=${source}`,`--load-extension=${source}`]});
     const worker=context.serviceWorkers()[0]??await context.waitForEvent('serviceworker');
     const page=await context.newPage();await page.goto(origin);
     const other=await context.newPage();await other.goto(origin);
     const extension=worker.url().split('/')[2],control=await context.newPage();await control.goto(`chrome-extension://${extension}/popup.html`);
+    await control.locator('html[lang=ar][dir=rtl]').waitFor();
+    const copy=JSON.parse(await readFile(new URL('./locales/ar.json',import.meta.url),'utf8'));
+    assert.equal(await control.locator('#enable').textContent(),copy.enable);
+    assert.equal(await control.locator('#endpoint').getAttribute('dir'),'ltr');
+    const description=await control.evaluate(()=>[chrome.runtime.getManifest().description,chrome.i18n.getMessage('extensionDescription')]);
+    assert.ok(description[1]);assert.equal(description[0],description[1]);
     const tabId=await worker.evaluate(async origin=>(await chrome.tabs.query({url:origin+'/*'}))[0].id,origin);
     const tabs=await worker.evaluate(async origin=>chrome.tabs.query({url:origin+'/*'}),origin);
     const pageIds=await page.evaluate(()=>location.href);assert.equal(pageIds,origin+'/');

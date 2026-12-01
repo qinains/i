@@ -1,0 +1,20 @@
+{
+  "description": "Điều chỉnh tiêu đề CORS cho một thẻ và URL API chính xác. Không đọc khóa API.",
+  "endpoint": "URL yêu cầu API đầy đủ",
+  "help": "Sao chép URL yêu cầu trong cài đặt không gian làm việc, gồm cả đường dẫn điểm cuối. Không nhập khóa.",
+  "enable": "Cấp quyền và bật cho thẻ này",
+  "disable": "Tắt cho thẻ này",
+  "scope": "Phạm vi và giới hạn",
+  "limits": "Mặc định tắt. Tiện ích chỉ thay đổi tiêu đề phản hồi CORS cho thẻ này và đúng URL đã nhập. Tiện ích không đọc khóa, nội dung yêu cầu hay phản hồi và không đổi mã trạng thái HTTP. Hãy bật lại sau khi khởi động lại trình duyệt.",
+  "failures": "Dùng trang Harness đáng tin cậy ở chế độ trực tiếp. Tiện ích không khắc phục được OPTIONS bị từ chối, lỗi TLS, 401/403 hay vượt hạn mức. Không hỗ trợ file://.",
+  "current": "Trang hiện tại:",
+  "missing": "Mở trang Harness đáng tin cậy trong thẻ thông thường, rồi mở tiện ích.",
+  "enabled": "Đã bật",
+  "disabled": "Đã tắt",
+  "enabled_retry": "Đã bật. Quay lại không gian làm việc rồi thử lại.",
+  "invalid_url": "Kiểm tra URL API đầy đủ. Dùng HTTPS hoặc HTTP trên localhost, không kèm thông tin xác thực hay phần sau dấu thăng.",
+  "denied": "Chưa cấp quyền truy cập trang web.",
+  "active_rule": "Vẫn có quy tắc đang bật cho thẻ này.",
+  "failed": "Không bật được. Hãy kiểm tra URL và quyền của trình duyệt.",
+  "disable_failed": "Không tắt được quy tắc. Hãy kiểm tra trạng thái trước khi tiếp tục."
+}

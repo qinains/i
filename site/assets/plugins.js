@@ -12,17 +12,20 @@ function link(label,url){
 function card(entry){
     const result=document.createElement('article');
     const links=document.createElement('p');
-    links.append(link('查看固定版本源码',`${entry.repository}/tree/${entry.source_revision}`),' · ',link('下载插件包',entry.package.url));
+    links.append(link(list.dataset.source,`${entry.repository}/tree/${entry.source_revision}`),' · ',link(list.dataset.download,entry.package.url));
+    const workspace={none:list.dataset.none,read:list.dataset.read,'read-write':list.dataset.readWrite}[entry.permissions.workspace];
+    const storage=entry.permissions.storage?list.dataset.storage:list.dataset.noStorage;
     result.append(node('h2',entry.name),node('p',`${entry.id} · ${entry.version} · ${entry.license}`),
-        node('p',entry.description),node('p',`workspace: ${entry.permissions.workspace}; storage: ${entry.permissions.storage}`),links);
+        node('p',entry.description),node('p',`${workspace} · ${storage}`),links);
     return result;
 }
 load.addEventListener('click',async()=>{
-    load.disabled=true;status.textContent='正在加载目录…';list.replaceChildren();
+    load.disabled=true;status.textContent=status.dataset.loading;list.replaceChildren();
     try{
         const {plugins}=await fetchCatalog();
         list.replaceChildren(...plugins.map(card));
-        status.textContent=plugins.length?`已加载 ${plugins.length} 个插件。`:'目录暂时没有插件。';
-    }catch{status.textContent='目录加载失败。请重试，或在工作台导入已有插件包。';}
+        const count=new Intl.NumberFormat(document.documentElement.lang).format(plugins.length);
+        status.textContent=plugins.length?status.dataset.loaded.replace('{count}',count):status.dataset.empty;
+    }catch{status.textContent=status.dataset.error;}
     finally{load.disabled=false;}
 });

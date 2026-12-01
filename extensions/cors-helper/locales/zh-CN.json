@@ -1,0 +1,20 @@
+{
+  "description": "仅调整单个标签页和指定模型 API URL 的 CORS 响应头。不读取 API 密钥。",
+  "endpoint": "API 请求完整 URL",
+  "help": "复制工作台设置里的「请求 URL」，包括实际接口路径。不要填写密钥。",
+  "enable": "授权并启用此标签页",
+  "disable": "关闭此标签页",
+  "scope": "范围与限制",
+  "limits": "默认关闭。仅修改此标签页到指定 URL 的 CORS 响应头。不读取密钥、请求正文或回复，不修改真实 HTTP 状态。浏览器重启后需要重新启用。",
+  "failures": "仅用于可信的 Harness 页面，请保持直连。扩展无法修复 OPTIONS 被拒、TLS 错误、401/403 或额度问题。不支持 file://。",
+  "current": "当前页面：",
+  "missing": "先在普通标签页打开可信的 Harness 页面，再打开扩展。",
+  "enabled": "已启用",
+  "disabled": "未启用",
+  "enabled_retry": "已启用。返回工作台手动重试。",
+  "invalid_url": "请检查完整 API URL。仅支持 HTTPS 或 localhost 上的 HTTP，不要包含凭据或片段。",
+  "denied": "未授予网站权限。",
+  "active_rule": "此标签页仍有规则生效。",
+  "failed": "无法启用。请检查 URL 和浏览器权限。",
+  "disable_failed": "无法关闭规则，请先确认当前状态。"
+}

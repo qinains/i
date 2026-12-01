@@ -7,13 +7,13 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: pages-${{ github.event_name }}-${{ github.ref }}
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -23,12 +23,29 @@ jobs:
         with:
           toolchain: '1.95.0'
           targets: wasm32-unknown-unknown
-      - run: cargo install wasm-pack --version 0.15.0 --locked
+      - run: cargo install wasm-pack --version 0.15.1 --locked
       - run: npm ci --prefix web
       - run: sh scripts/build_web.sh
+      - run: git diff --exit-code -- Cargo.lock plugins/wasm-prompts/Cargo.lock
       - run: node --test scripts/test_build_cordis.mjs
       - run: npm test --prefix web
+      - run: node --test extensions/cors-helper/test-i18n.mjs
       - run: python3 -m unittest discover -s site -p test_build.py
+      - name: Install Chromium for Pages smoke tests
+        run: npx playwright install --with-deps chromium
+        working-directory: web
+      - name: Smoke-test the exact Pages artifact before publishing
+        timeout-minutes: 5
+        env:
+          SITE_TEST_ORIGIN: http://127.0.0.1:8090
+          # Standalone installation is covered on macOS in CI.
+          SITE_TEST_SKIP_PWA: '1'
+        run: |
+          python3 -m http.server 8090 --bind 127.0.0.1 --directory dist/site &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --retry 5 --retry-connrefused --fail --silent "$SITE_TEST_ORIGIN/" > /dev/null
+          node site/test-browser.mjs chromium
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: dist/site

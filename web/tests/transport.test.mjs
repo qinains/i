@@ -11,6 +11,10 @@ test('custom headers validate and cannot replace credentials or routing',()=>{
     assert.deepEqual(validateCustomHeaders('{"X-Client":"test"}'),{'x-client':'test'});
     for(const raw of ['oops','[]','{"Authorization":"bad"}','{"X-Harness-Upstream":"bad"}','{"Origin":"bad"}','{"x":1}']) assert.throws(()=>validateCustomHeaders(raw));
 });
+test('malformed custom-header JSON does not expose draft credentials',()=>{
+    assert.throws(()=>validateCustomHeaders('{"X-Gateway":"DUMMY_SECRET",oops}'),error=>
+        error.message==='Custom headers must be a JSON object.'&&!error.message.includes('DUMMY_SECRET'));
+});
 test('Anthropic endpoints and auth header reservations',()=>{
     for(const base of ['https://api.example','https://api.example/v1/','https://api.example/v1/messages']) assert.equal(normalizeEndpoint(base,'anthropic'),'https://api.example/v1/messages');
     assert.throws(()=>normalizeEndpoint('https://api.example','unknown'));

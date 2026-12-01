@@ -1,19 +1,19 @@
-# Gerenciar plug-ins de login com i
+# Gerenciar plugins de login com i
 
 > **O uso do Claude é cobrado pela API do Console e não consome a franquia da assinatura Pro ou Max.**
 > Entrar sem informar uma chave de API não torna as solicitações gratuitas. Antes de autorizar o acesso, confira a organização, o espaço de trabalho e as permissões de cobrança no Console.
 
-Use o `i` para gerenciar as conexões sem precisar memorizar os nomes dos executáveis auxiliares ou escrever as configurações de conexão manualmente. Os plugins de login nativos funcionam com as permissões do usuário do seu sistema operacional. Eles não são plugins de ferramentas WASM para o workspace; use o pacote de instalação correto.
+Use o `i` para gerenciar conexões sem editar arquivos de configuração. Os plugins nativos de login usam as permissões da sua conta no sistema operacional e são diferentes dos plugins WASM do espaço de trabalho.
 
 ## Configurar pelo terminal
 
-Inicie o `i` e insira o comando de gerenciamento local, mesmo que você ainda não tenha configurado um modelo:
+Abra o `i` e execute o comando abaixo. Não é preciso ter um modelo configurado:
 
 ```text
 /plugins
 ```
 
-Escolha o ChatGPT ou o Claude, revise as permissões, e então instale e habilite o plugin. Digite `/login`, selecione um plugin de login e autorize-o no seu navegador do sistema. Escolha um modelo da lista ou insira um ID de modelo que você possa usar. Ao sucesso, o `i` salva a conexão para sua próxima tarefa. Você também pode inserir os comandos diretamente:
+Escolha ChatGPT ou Claude, confira as permissões e instale e ative o plugin. Execute `/login`, selecione o plugin e autorize o acesso no navegador padrão. Escolha um modelo ou informe o ID. Ao confirmar, o `i` salva a conexão. Você também pode executar os comandos diretamente:
 
 ```text
 /plugins install chatgpt
@@ -23,7 +23,7 @@ Escolha o ChatGPT ou o Claude, revise as permissões, e então instale e habilit
 
 Use `/cancel` para fechar o menu. Você não pode alterar plugins ou conexões enquanto uma tarefa estiver em execução. As solicitações de autorização e listagem de modelos não enviam solicitações de geração. A alteração da conexão só ocorre após o sucesso tanto do login quanto da seleção do modelo. Falhas e cancelamentos mantêm a conexão anterior intacta, e o `i` salva uma cópia de backup da configuração privada antes de alternar.
 
-## Gerenciar plug-ins pela linha de comando
+## Gerenciar plugins pela linha de comando
 
 ### Alterar o modelo e o esforço de raciocínio
 

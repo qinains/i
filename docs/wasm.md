@@ -5,7 +5,7 @@
 
 ## 构建与启动
 
-需要 Rust 1.91+、`wasm32-unknown-unknown`、wasm-pack 和 Node.js 24+（构建静态 PWA）；纯直连的 Web 运行时不需要 npm 或服务端 Agent。
+构建需要 Rust 1.91+、`wasm32-unknown-unknown`、wasm-pack、Node.js（CI 使用 22）和 Python 3。直连运行不需要服务端 Agent。
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -15,7 +15,7 @@ npm ci --prefix web
 python3 -m http.server 8080 --bind 127.0.0.1 --directory web
 ```
 
-默认对主模块和插件校验模块使用 `min-size` profile，不裁剪功能。当前实测体积及 gzip/Brotli 数据、对比命令见 [WASM 体积](wasm-size.md)；`node scripts/measure_wasm.mjs` 可复测。
+主模块和插件校验模块默认使用 `min-size` profile。历史体积基线与复测方法见 [WASM 体积](wasm-size.md)。
 
 打开 `http://127.0.0.1:8080`。必须通过 localhost 或 HTTPS 加载，不支持双击 `file://`。构建输出为 `web/pkg/`、`web/assets.json`、`web/service-worker.js` 和 PNG 图标（均不提交生成文件）；脚本禁用额外 wasm-opt 步骤，避免隐式下载优化器，Rust release 优化仍启用。静态发布应只部署 assets.json 中的 assets 加 assets.json，不暴露 tests/node_modules 或仓库文件；支持根路径或 `/harness/` 等子路径，必须原子发布整个构建，不能混用不同版本的 JS/WASM。
 
@@ -33,7 +33,7 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory web
 
 Responses 使用原生 JSON 或 SSE、`max_output_tokens` 和 `store: false`。完整验证通过后才发送工具调用给审批流程；兼容会话会在后续请求中重用不透明推理项，而不会显示其加密内容。
 
-也支持自定义服务的路径前缀，不根据域名或模型名称猜测协议。Anthropic 使用原生 Messages 请求、system/content blocks、tool_use/tool_result 和图片格式，支持 JSON 和流式响应；续聊保留 thinking/signature 原始块。切换协议或账号仍需新建会话或明确换绑，不自动发送旧历史。浏览器不支持 Responses 或原生进程 provider/plugin；原生已有协议不变。
+可使用自定义路径前缀；协议由用户选择，不按域名或模型猜测。Anthropic 支持原生 Messages 的 JSON/SSE 与 thinking 签名回放。切换协议或账号须新建会话或显式换绑。浏览器不执行原生 worker；可通过[连接助手配对](native-connection-helpers.md)使用本地连接。
 
 服务需要允许页面 origin 的 CORS、POST 和 `Content-Type`。OpenAI-compatible 使用 `Authorization: Bearer ...`；Anthropic 使用 `x-api-key`、固定的 `anthropic-version: 2023-06-01`，直连另带 `anthropic-dangerous-direct-browser-access: true`，服务也必须允许这些请求头。HTTPS 页面不能请求被浏览器混合内容规则禁止的 HTTP endpoint。没有自动代理或 CORS 绕过。网络失败显示错误，不自动重试整个回合。
 
@@ -45,9 +45,9 @@ OpenAI-compatible 默认使用 `max_tokens`；服务要求 `max_completion_token
 
 默认 API key 仅在页面内存中使用，刷新后重新输入。Settings 按 Model connection、Workspace & recovery、Appearance、Advanced 分组；修改后点击 Save changes 应用。勾选 **Remember credentials on this device** 后，整套连接配置保存到当前 origin 的 localStorage `i_harness_profiles`：API URL、模型、API key、协议、思考档位、token 上限、token 参数选项、语言、transport、stream、relay token 和 custom headers。旧 `i_harness_config` v1/v2 自动迁移，丢弃已移除的 max_steps，缺失思考档位补“接口默认”，保留原有密钥及显式 token 额度，不自动发请求或更换 key 接收方。连接测试和正式请求共用端点归一化及传输实现；测试会发小额模型请求。
 
-取消勾选会删除保存的连接凭据，当前页面的值仍可继续使用；Advanced → Danger zone → **Clear all credentials** 删除旧配置及所有 profiles，并清空活动凭据，但不删除会话历史或 OPFS 文件。删除连接后，旧会话不能静默使用其他连接；在设置中明确 Attach selected connection 才能换绑。修改已有会话的账号/租户凭据需确认。浏览器阻止存储、配额不足、JSON 损坏或版本不兼容时显示状态，不伪称保存成功。
+取消勾选会删除已保存的凭据，但保留当前页面的值。**Clear all credentials** 清除已保存和当前使用的凭据，不删除会话历史或 OPFS 文件。新连接不复用已删除的 ID；旧会话须通过 **Attach selected connection** 显式换绑。修改已有会话的账号或租户凭据需确认。存储失败会显示状态。
 
-localStorage 不是加密保险箱，同源脚本可以读取已保存 key，不应在共享设备上开启。清除站点数据也会删除配置。凭据不写 OPFS、会话或 ZIP；不要自行把密钥写入上传文件或任务文本。服务 URL 不允许内嵌用户名/密码、query 或 fragment。已有上下文切换 URL/model 时需要新建会话或显式换绑。
+同源脚本可读取 localStorage 中的凭据，不要在共享设备上保存。凭据不写入 OPFS、会话或 ZIP；连接测试和正式请求的错误正文会在截断前脱敏自定义请求头的值，不清理已有记录。服务 URL 不允许内嵌用户名、密码、查询参数或片段；切换 URL 或模型须新建会话或显式换绑。
 
 界面语言选择立即生效，不要求先填写连接；仅语言偏好独立保存为 `i_lang`，不因此保存 API key。清除凭据保留语言。设置页与主要控件提供中英文文案，模型输出、文件名、连接名称和上游技术错误保留原文；其他语言未补齐的新文案回退为英文。
 
@@ -55,7 +55,7 @@ localStorage 不是加密保险箱，同源脚本可以读取已保存 key，不
 
 AI 运行时可在输入框继续编辑消息并点击“追加”，待发送列表支持编辑、取消和暂停/继续。当前任务成功后按顺序发送；停止、错误或刷新会暂停，需手动继续。队列归属于会话，切换标签页不转移消息；发送队列不清空正在输入的其他草稿。详见[输入与待发送队列](composer.md)。
 
-默认开启 Stream，首段到达即显示；不兼容 SSE 的接口可手动关闭后重试，不自动重复请求。完整结束标记、结束原因与参数通过校验前不执行任何工具；取消或断流保留文字并标记 incomplete，但不把半截回复作为完成历史。请求最多 180 秒。默认 ask 模式下 write/edit 需要点击 Allow；Deny 会作为工具错误返回模型。Stop 中止请求及后续工具，已完成的文件写入不回滚。New conversation 新开独立模型历史而不删除旧会话或文件；Clear 只清显示。
+默认启用 Stream；不支持 SSE 时可关闭后手动重试。浏览器端空闲超时／总上限：直连 3／30 分钟，Relay 和本地连接助手均为 30／60 分钟；服务端可更早断开。响应完整校验后才审批和执行工具；取消或断流保留已显示文字，但不记为完成历史，也不回滚已完成写入。New conversation 不删除旧会话或文件；Clear 只清显示。
 
 流式接口返回可读 `reasoning_content`（OpenAI 兼容）或 `thinking`（Anthropic）时，终端显示默认折叠的“思考中…”区域，点击展开后实时更新，完成后保留为“思考内容”，与正式回复分开。只按纯文本展示，不展示签名、隐藏思考块或未完成的工具参数。持久会话保存这些已脱敏文本及展开状态；显示“已保存”后刷新可恢复。接口未返回可读思考内容时不创建空区域。
 
@@ -121,7 +121,7 @@ Clear 仅清终端显示；Reset conversation 需确认并清当前模型上下�
 
 点击文件可切换 **源码 / 预览 / 分栏**。源码为只读 UTF-8 文本；代码和普通文本安全显示，JSON 预览格式化但源码保留原文。Markdown 提供标题、加粗、行内代码、代码块与简单列表的基础渲染，原始 HTML 转义、链接保持文本，不加载外部图片或脚本；不是完整 CommonMark 实现。图片可预览，未知二进制明确提示不支持源码，不尝试执行。分栏在桌面左右排列，手机上下排列并允许滚动。
 
-单文件读取保持 8 MiB 限制，所有读取使用工作区锁。预览状态恢复不会发送模型请求或恢复脚本授权；切换文件或预览模式也会清除脚本开关，需要重新确认。
+预览读取使用工作区锁，单文件上限为 8 MiB。恢复预览不发送模型请求，也不恢复脚本授权。切换工作区、文件或预览模式后，运行脚本须重新确认。
 
 如果恢复的预览文件不存在，只在预览区显示明确路径及“可能尚未创建或已被移走”的提示，不将可预期的缺失文件报成全局初始化故障。不创建空文件，也不删除文件；失败预览不再作为已打开预览保存，下次刷新不会重复自动打开它。
 
@@ -145,37 +145,13 @@ iframe 使用独立 opaque origin，不授予 `allow-same-origin`、forms、popu
 
 ## 验证与边界
 
-本轮完整 Chromium/WebKit 回归 **136/136**、Web Node **54/54** 通过；可选 Relay 最近一次独立套件 **7/7** 通过。新增覆盖会话模式隔离与恢复、auto 不绕过旧审批或禁用工具、文件树与挂载隔离、手机抽屉返回、源码/渲染/分栏、JSON/图片/二进制、Markdown 转义、临时预览状态不落盘、斜杠菜单键盘/手机/输入法交互、真实路径与会话补全执行、底栏快捷键、首句标题及手动锁定、旧标题脱敏迁移及其持久化。
-
 ```sh
-cargo build -p i-plugins
-cargo test --workspace
-cargo check --lib --target wasm32-unknown-unknown --no-default-features --features wasm
+npm ci --prefix web
 ./scripts/build_web.sh
-npm --prefix web ci
-npm --prefix web exec -- playwright install chromium webkit
+(cd web && npx playwright install chromium webkit)
 npm --prefix web test
 npm --prefix web run test:browser
 npm --prefix server test
 ```
 
-Web 测试启动 localhost 静态服务与 mock API，不依赖付费模型。指定 Native/共享 Rust 套件共 113 项通过、1 项历史约束 ignored，WASM check/build 通过。覆盖模型工具审批/拒绝、OPFS 持久化及隔离、会话 Tab/历史/草稿恢复、连接换绑、损坏会话隔离、事务失败/多窗口冲突、未知工具结果恢复、保存失败仍可备份、二进制上传、ZIP 独立 unzip 解压、取消晚到响应、IME、截断批次、CORS 失败、OPFS 不可用以及 PWA 离线/更新。另覆盖临时工作区不落盘、/tmp 生命周期、聚合内存配额及清理、虚拟挂载 ZIP 重名拒绝、真实 WASM 工具临时写入、预览 HTML/CSS/脚本/fetch、默认脚本禁用/可信确认、父存储隔离、HTTP 外跳阻止、挂载快照隔离和工作区锁争用。Anthropic 测试覆盖原生鉴权、流式/非流式工具循环、thinking/signature 续聊、空参数工具、初始文本与多文本块、截断拒绝、混合 shell 批次拒绝、中继、刷新无请求和协议切换元数据隔离；设置测试覆盖桌面控件对齐、手机宽度、中英文切换及输入节点保留、语言独立持久化、API URL 归一化和测试失败文案。桌面 WebKit 与手机 viewport 不等同于真实 iPhone 实测。
-
-原生继承代码的 `tests/network.rs` 仍有 4 项失败，全部已在本次修改前保存的源码中复现：
-
-- `disconnect_after_tool_retries_identical_request_without_replaying_tool_or_hiding_usage`
-- `empty_proxy_overrides_environment`
-- `invalid_proxy_fails_without_sending_the_model_request`
-- `socks5h_and_http_connect_proxies_route_without_local_target_dns`
-
-因此不宣称 `cargo test --workspace` 全绿。旧 `all_core_production_rust_stays_under_1024_lines` 测试在原始代码中已经失败；新增共享核心/WASM 后不再以 1024 行为目标，保留为显式 ignored 的历史约束，不通过挪文件隐瞒代码。
-
-源码统计（包含空行/注释与文件内测试，排除独立 `src/tests.rs`，包含 packaging/completions）：
-
-```sh
-find src -name '*.rs' ! -path src/tests.rs -print0 | xargs -0 wc -l
-```
-
-源码数量会随实现变化，以上命令可复算；另有 `plugins/runtime`、vendor、JS、JSON、测试等，不能把 src 行数当完整客户端总量。旧原生发布体积测量不适用于当前重构；本次未重测原生发布体积。测试不使用真实付费模型；桌面 WebKit/手机 viewport 测试不等于真实 iPhone、Safari 安装流程或 Windows 实机验证。
-
-参考：[MDN OPFS 入口与安全上下文](https://developer.mozilla.org/en-US/docs/Web/API/StorageManager/getDirectory)、[wasm-pack Web 构建](https://wasm-bindgen.github.io/wasm-pack/book/commands/build.html)、[Anthropic Messages 流式协议](https://platform.claude.com/docs/en/build-with-claude/streaming)。
+Web 测试使用本地静态站点和 mock API，不发付费模型请求。桌面 WebKit 与手机 viewport 不等同于真实 iPhone 或 Safari 安装测试。跨平台结果与已知边界见[验证记录](verification.md)。

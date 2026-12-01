@@ -1,0 +1,20 @@
+{
+  "description": "Zmienia nagłówki CORS dla jednej karty i dokładnego adresu API. Nie odczytuje kluczy API.",
+  "endpoint": "Pełny adres URL żądania API",
+  "help": "Skopiuj adres żądania z ustawień obszaru roboczego razem ze ścieżką. Nie wpisuj klucza.",
+  "enable": "Zezwól i włącz w tej karcie",
+  "disable": "Wyłącz w tej karcie",
+  "scope": "Zakres i ograniczenia",
+  "limits": "Domyślnie wyłączone. Zmieniane są tylko nagłówki odpowiedzi CORS dla tej karty i dokładnego adresu. Rozszerzenie nie odczytuje kluczy ani treści żądań lub odpowiedzi i nie zmienia statusu HTTP. Po ponownym uruchomieniu przeglądarki trzeba włączyć je ponownie.",
+  "failures": "Użyj zaufanej strony Harness i trybu bezpośredniego. Rozszerzenie nie naprawia odrzuconych żądań OPTIONS, błędów TLS, 401/403 ani przekroczenia limitu. Nie obsługuje file://.",
+  "current": "Bieżąca strona:",
+  "missing": "Otwórz zaufaną stronę Harness w zwykłej karcie, a następnie otwórz rozszerzenie.",
+  "enabled": "Włączone",
+  "disabled": "Wyłączone",
+  "enabled_retry": "Włączone. Wróć do obszaru roboczego i ponów próbę ręcznie.",
+  "invalid_url": "Sprawdź pełny adres API. Użyj HTTPS lub HTTP na localhost, bez danych uwierzytelniających ani fragmentu.",
+  "denied": "Nie przyznano uprawnienia do witryny.",
+  "active_rule": "W tej karcie nadal działa reguła.",
+  "failed": "Nie udało się włączyć. Sprawdź adres i uprawnienia przeglądarki.",
+  "disable_failed": "Nie udało się wyłączyć reguły. Sprawdź jej stan przed kontynuowaniem."
+}

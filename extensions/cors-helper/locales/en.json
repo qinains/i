@@ -1,0 +1,20 @@
+{
+  "description": "Adjust CORS response headers for one tab and an exact model API URL. Does not read API keys.",
+  "endpoint": "Full API request URL",
+  "help": "Copy the Request URL from workspace settings, including the full endpoint path. Do not enter a key.",
+  "enable": "Authorize and enable this tab",
+  "disable": "Disable this tab",
+  "scope": "Scope and limits",
+  "limits": "Off by default. Only CORS response headers for this tab and exact URL change. The extension does not read keys, request bodies or replies, and cannot change the real HTTP status. Re-enable after restarting the browser.",
+  "failures": "Use a trusted Harness page in Direct mode. Rejected OPTIONS, TLS errors, 401/403 and quota errors are not fixed. file:// is not supported.",
+  "current": "Current page:",
+  "missing": "Open a trusted Harness page in a normal tab, then open the extension.",
+  "enabled": "Enabled",
+  "disabled": "Disabled",
+  "enabled_retry": "Enabled. Return to the workspace and retry manually.",
+  "invalid_url": "Check the full API URL. Use HTTPS, or HTTP on localhost. Do not include credentials or a fragment.",
+  "denied": "Website permission was not granted.",
+  "active_rule": "A rule is still active for this tab.",
+  "failed": "Could not enable the extension. Check the URL and browser permissions.",
+  "disable_failed": "Could not disable the rule. Check its status before continuing."
+}

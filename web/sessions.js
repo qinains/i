@@ -48,6 +48,10 @@ export class SessionController {
                 stage='attachments';
                 const prepared=await this.store.prepareSession?.(record,imageBudget);
                 if(prepared){record=prepared.record;imageBudget-=prepared.bytes;}
+                if(typeof record.step==='string'){
+                    const count=Number(/^\[step (\d+)\]$/u.exec(record.step)?.[1]);
+                    if(Number.isSafeInteger(count))record.step=count;
+                }
                 if(record.pendingMessages?.length)record.queuePaused=true;
                 // create() persists before lazy agent initialization supplies the system message.
                 let recovered=record.history;
