@@ -3,17 +3,17 @@
 > **Claude uses Console API billing, not your Pro or Max subscription allowance.**
 > Signing in without entering an API key does not make requests free. Check your Console organization, workspace, and billing permissions before authorizing access.
 
-Use `i` to manage connections without memorizing helper executable names or writing connection settings by hand. Native sign-in plugins run with your operating-system user permissions. They are not workspace WASM tool plugins; use the correct installation package.
+Use `i` to manage connections without editing configuration files. Native sign-in plugins run with your OS user permissions and are separate from workspace WASM plugins.
 
 ## Set up from the terminal
 
-Start `i` and enter the local management command, even if you have not configured a model yet:
+Start `i` and enter the following command. You don't need a configured model yet:
 
 ```text
 /plugins
 ```
 
-Choose ChatGPT or Claude, review the permissions, then install and enable the plugin. Enter `/login`, select a sign-in plugin, and authorize it in your system browser. Pick a model from the list or enter a model ID you can use. On success, `i` saves the connection for your next task. You can also enter the commands directly:
+Choose ChatGPT or Claude, review the permissions, then install and enable the plugin. Run `/login`, choose the plugin, and grant access in your default browser. Select a model or enter its ID. Once you confirm, `i` saves the connection. You can also enter the commands directly:
 
 ```text
 /plugins install chatgpt

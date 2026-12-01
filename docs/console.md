@@ -1,10 +1,7 @@
 # Console editing without new crates
 
 The optional `i --runtime console` frontend (also used by `scripts/start.sh`)
-now owns terminal input and redraws the editable row after background output.
-Approval policy and mode control are optional plugins. The old 1,024-line core constraint is historical; see `docs/wasm.md`. No third-party crate, Unicode table
-package, `stty` subprocess, or runtime Python dependency was added. The existing
-`ctrlc` dependency also handles termination signals for orderly cleanup.
+owns terminal input and redraws the editable row after background output.
 
 ## Input
 

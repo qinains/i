@@ -14,7 +14,9 @@ export function normalizeEndpoint(value,protocol='openai') {
     return url.href;
 }
 export function validateCustomHeaders(raw='') {
-    const value=raw.trim() ? JSON.parse(raw) : {};
+    let value;
+    try{value=raw.trim() ? JSON.parse(raw) : {};}
+    catch{throw new Error('Custom headers must be a JSON object.');}
     if(!value || typeof value!=='object' || Array.isArray(value)) throw new Error('Custom headers must be a JSON object.');
     const result={};
     for(const [name,text] of Object.entries(value)) {

@@ -1,6 +1,7 @@
 /* Build script prefixes the verified static asset list into service-worker.js. */
 const {version,precache} = self.HARNESS_BUILD;
 const scope = self.registration.scope;
+const scopeUrl = new URL(scope);
 const prefix = `harness-pwa:${scope}:`;
 const cacheName = prefix+version;
 const urls = new Set(precache.map(asset => new URL(asset.url,scope).href));
@@ -25,8 +26,17 @@ self.addEventListener('activate',event => event.waitUntil((async () => {
 self.addEventListener('fetch',event => {
     if (event.request.method !== 'GET') return;
     const url = new URL(event.request.url);
-    if (url.search || url.origin !== new URL(scope).origin) return;
-    const target = url.href === scope ? new URL('index.html',scope).href : url.href;
+    if (url.origin !== scopeUrl.origin) return;
+    const atScope = url.pathname === scopeUrl.pathname;
+    if (url.search) {
+        if (!atScope || event.request.mode !== 'navigate') return;
+        const params = [...url.searchParams];
+        if (new Set(params.map(([key])=>key)).size !== params.length || params.some(([key,value])=>
+            !((key === 'lang' && /^[a-z]{2}(?:-[A-Z]{2})?$/u.test(value)) ||
+                (key === 'settings' && value === 'plugins')))) return;
+    }
+    // UI hints do not enter the cache key or allow other query requests.
+    const target = atScope ? new URL('index.html',scope).href : url.href;
     if (!urls.has(target)) return;
     event.respondWith((async () => (await caches.open(cacheName)).match(target).then(cached => cached || fetch(event.request)))());
 });

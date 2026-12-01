@@ -1,9 +1,8 @@
 # Licenses and third-party notices
 
-The repository's first-party code is MIT licensed. Dependencies and vendored
-components retain their own licenses. Native packages ship the project license
-and third-party notices; the browser app includes both in its static manifest.
-The website also serves the [complete notice file](/third-party-licenses.txt).
+First-party code is MIT licensed. Dependencies and vendored components retain
+their own licenses. Native packages and the browser app include the project
+license and [third-party notices](https://i.lninl.com/third-party-licenses.txt).
 
 `THIRD_PARTY_LICENSES.txt` is a conservative inventory of dependencies locked
 for the root workspace and independent tools under `tools/`. It includes

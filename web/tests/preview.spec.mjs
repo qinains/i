@@ -82,6 +82,24 @@ test('preview snapshot stays unchanged until refreshed and closes when workspace
     await page.evaluate(async()=>{const fs=await import('/platform.js');await fs.opfsWrite(await fs.opfsOpen(),'index.html',new TextEncoder().encode('<h1>After</h1>'));});await expect(page.frameLocator('#preview-frame').locator('h1')).toHaveText('Before');await page.locator('#refresh-preview').click();await expect(page.frameLocator('#preview-frame').locator('h1')).toHaveText('After');
     page.once('dialog',dialog=>dialog.accept('Another'));await page.locator('#workspace-select').selectOption('__new__');await expect(page.locator('#preview-panel')).toBeHidden();
 });
+test('restoring an open preview after switching workspaces requires fresh script consent',async({page})=>{
+    await seed(page,{'index.html':'<h1>First static</h1><script>document.querySelector("h1").textContent="First script"</script>'});
+    const selector=page.locator('#workspace-select'),heading=page.frameLocator('#preview-frame').locator('h1');
+    await page.locator('#btn-preview').click();await expect(heading).toHaveText('First static');
+    page.once('dialog',dialog=>dialog.accept('Second'));await selector.selectOption('__new__');
+    await expect(selector.locator('option:checked')).toHaveText('Second');await expect(page.locator('#preview-panel')).toBeHidden();
+    await page.evaluate(async id=>{
+        const fs=await import('/platform.js');
+        const html='<h1>Second static</h1><script>document.querySelector("h1").textContent="Second script"</script>';
+        await fs.opfsWrite(await fs.opfsOpenWorkspace(id),'index.html',new TextEncoder().encode(html));
+    },await selector.inputValue());
+    await page.locator('#btn-preview').click();await expect(heading).toHaveText('Second static');
+    await enableScripts(page);await expect(heading).toHaveText('Second script');
+    await selector.selectOption('default');await expect(heading).toHaveText('First static');
+    await expect(page.locator('#preview-frame')).toHaveAttribute('sandbox','');
+    await expect(page.locator('#preview-scripts')).not.toBeChecked();
+    await enableScripts(page);await expect(heading).toHaveText('First script');
+});
 test('tmp preview cannot fetch normal workspace files',async({page})=>{
     await seed(page,{'secret.txt':'not in tmp preview','/tmp/index.html':'<p id="status"></p><script>fetch("/secret.txt").then(r=>document.querySelector("p").textContent=String(r.status))</script>'});
     await page.locator('#btn-preview').click();await page.locator('#preview-entry').fill('/tmp/index.html');await page.locator('#refresh-preview').click();await enableScripts(page);await expect(page.frameLocator('#preview-frame').locator('#status')).toHaveText('404');

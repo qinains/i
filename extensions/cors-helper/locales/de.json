@@ -1,0 +1,20 @@
+{
+  "description": "Passt CORS-Header für einen Tab und eine exakte Modell-API-URL an. Liest keine API-Schlüssel.",
+  "endpoint": "Vollständige API-Anfrage-URL",
+  "help": "Kopieren Sie die Anfrage-URL einschließlich Endpunktpfad aus den Arbeitsbereichseinstellungen. Geben Sie keinen Schlüssel ein.",
+  "enable": "Berechtigung erteilen und für diesen Tab aktivieren",
+  "disable": "Für diesen Tab deaktivieren",
+  "scope": "Geltungsbereich und Grenzen",
+  "limits": "Standardmäßig deaktiviert. Nur die CORS-Antwortheader für diesen Tab und genau diese URL ändern sich. Schlüssel, Anfragetexte und Antworten werden nicht gelesen. Der HTTP-Status bleibt unverändert. Nach einem Browserneustart erneut aktivieren.",
+  "failures": "Verwenden Sie eine vertrauenswürdige Harness-Seite im Direktmodus. Abgelehnte OPTIONS-Anfragen, TLS, 401/403 und Kontingentfehler lassen sich nicht beheben. file:// wird nicht unterstützt.",
+  "current": "Aktuelle Seite:",
+  "missing": "Öffnen Sie eine vertrauenswürdige Harness-Seite in einem normalen Tab und danach die Erweiterung.",
+  "enabled": "Aktiviert",
+  "disabled": "Deaktiviert",
+  "enabled_retry": "Aktiviert. Gehen Sie zum Arbeitsbereich zurück und versuchen Sie es erneut.",
+  "invalid_url": "Prüfen Sie die vollständige API-URL. Verwenden Sie HTTPS oder HTTP auf localhost, ohne Anmeldedaten oder Fragment.",
+  "denied": "Die Website-Berechtigung wurde nicht erteilt.",
+  "active_rule": "Eine Regel ist für diesen Tab noch aktiv.",
+  "failed": "Aktivierung fehlgeschlagen. Prüfen Sie URL und Browserberechtigungen.",
+  "disable_failed": "Die Regel ließ sich nicht deaktivieren. Prüfen Sie ihren Status, bevor Sie fortfahren."
+}

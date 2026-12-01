@@ -1,0 +1,20 @@
+{
+  "description": "Ajusta cabeçalhos CORS para uma aba e uma URL exata da API. Não lê chaves de API.",
+  "endpoint": "URL completa da solicitação à API",
+  "help": "Copie a URL da solicitação nas configurações do espaço de trabalho, incluindo o caminho. Não informe uma chave.",
+  "enable": "Autorizar e ativar nesta aba",
+  "disable": "Desativar nesta aba",
+  "scope": "Escopo e limites",
+  "limits": "Desativada por padrão. A extensão só muda os cabeçalhos CORS da resposta para esta aba e URL exata. Não lê chaves, corpos de solicitação nem respostas e não muda o status HTTP. Ative novamente após reiniciar o navegador.",
+  "failures": "Use uma página Harness confiável no modo direto. A extensão não corrige solicitações OPTIONS rejeitadas, erros TLS, 401/403 ou problemas de cota. file:// não é compatível.",
+  "current": "Página atual:",
+  "missing": "Abra uma página Harness confiável em uma aba normal e depois abra a extensão.",
+  "enabled": "Ativada",
+  "disabled": "Desativada",
+  "enabled_retry": "Ativada. Volte ao espaço de trabalho e tente novamente.",
+  "invalid_url": "Confira a URL completa da API. Use HTTPS ou HTTP no localhost, sem credenciais nem fragmento.",
+  "denied": "A permissão para o site não foi concedida.",
+  "active_rule": "Ainda há uma regra ativa para esta aba.",
+  "failed": "Não foi possível ativar. Confira a URL e as permissões do navegador.",
+  "disable_failed": "Não foi possível desativar a regra. Confira o status antes de prosseguir."
+}

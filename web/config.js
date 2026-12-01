@@ -86,14 +86,11 @@ export function getProfileNames(storage) {
     return Object.keys(loadProfiles(storage).profiles);
 }
 export function migrateToProfiles(storage) {
-    // Migrate legacy single config to default profile
+    // An empty modern registry can mean the user deleted the last connection.
+    if(storage.getItem(PROFILES_KEY)!==null)return;
     const legacyConfig = loadConfiguration(storage);
     if (legacyConfig) {
-        const {profiles, current} = loadProfiles(storage);
-        if (!current && Object.keys(profiles).length === 0) {
-            profiles['default'] = legacyConfig;
-            saveProfiles(storage, profiles, 'default');
-            storage.removeItem(CONFIG_KEY);
-        }
+        saveProfiles(storage, {default:legacyConfig}, 'default');
+        storage.removeItem(CONFIG_KEY);
     }
 }

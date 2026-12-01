@@ -27,6 +27,23 @@ test('closed tabs reopen from history with safe names and preserved drafts',asyn
     await expect.poll(()=>page.evaluate(async()=>{const {openStateStore}=await import('/state/store.js');const store=await openStateStore();const state=await store.load();store.close();return state.ui?.activeSessionId;})).toBe(id);
     await page.reload();await expect(page.locator('[role=tab][aria-selected=true]')).toHaveAttribute('data-session-id',id);await expect(page.locator('#input')).toHaveValue('draft one');
 });
+test('conversation history formats dates and interrupted status in the workspace language',async({page})=>{
+    await page.goto('/?lang=ja');await expect(page.locator('#input')).toBeEnabled();
+    const expected=await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js');
+        const store=await openStateStore();
+        try{
+            const {sessions:[record]}=await store.load();
+            await store.commitSession({...record,status:'interrupted'},record.revision);
+            const {sessions:[saved]}=await store.load();
+            return new Date(saved.updatedAt).toLocaleString('ja',{dateStyle:'medium',timeStyle:'short'});
+        }finally{store.close();}
+    });
+    await page.reload();await expect(page.locator('#input')).toBeEnabled();await page.locator('#btn-history').click();
+    const entry=page.locator('#history-list button');
+    await expect(entry).toContainText(expected);
+    await expect(entry).toContainText('中断済み');
+});
 test('background approval stays with its owning session',async({page})=>{
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');const first=await page.locator('[role=tab]').getAttribute('data-session-id');await page.locator('#btn-new-session').click();await expect(page.locator('[role=tab][aria-selected=true]')).not.toHaveAttribute('data-session-id',first);
     const second=await page.locator('[role=tab][aria-selected=true]').getAttribute('data-session-id');await page.locator('#settings-btn').click();await page.locator('#base-url').fill('http://127.0.0.1:4173/mock/v1');await page.locator('#model').fill('fixture');await page.locator('#save-config').click();await page.locator('#close-settings').click();
@@ -37,6 +54,6 @@ test('background approval stays with its owning session',async({page})=>{
 });
 test('legacy shared labels migrate once without moving or splitting old files',async({page})=>{
     await page.addInitScript(()=>{if(!localStorage.getItem('i_workspaces')){localStorage.setItem('i_workspaces',JSON.stringify({A:{},B:{}}));localStorage.setItem('i_current_workspace','B');}});
-    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#workspace-select option:checked')).toHaveText('B');await expect(page.locator('#workspace-select option:not([disabled]):not([value^="__"])')).toHaveCount(1);await expect(page.locator('#global-error')).toContainText('shared one file directory');
+    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#workspace-select option:checked')).toHaveText('B');await expect(page.locator('#workspace-select option:not([disabled]):not([value^="__"])')).toHaveCount(1);await expect(page.locator('#global-error')).toContainText('shared one directory');
     await page.reload();await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#workspace-select option:checked')).toHaveText('B');
 });

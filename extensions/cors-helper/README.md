@@ -1,4 +1,7 @@
-# Harness CORS Helper 0.1.0
+# Harness CORS Helper
+
+The popup follows your browser's preferred language, with English as the fallback.
+The browser localizes the extension manager description separately.
 
 ## Chrome / Edge (desktop)
 

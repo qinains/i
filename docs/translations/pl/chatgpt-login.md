@@ -3,17 +3,17 @@
 > **Korzystanie z Claude jest rozliczane przez Console API, a nie z limitu subskrypcji Pro lub Max.**
 > Logowanie bez podawania klucza API nie sprawia, że żądania są bezpłatne. Przed udzieleniem dostępu sprawdź w Console organizację, obszar roboczy oraz uprawnienia do rozliczeń.
 
-Użyj `i` do zarządzania połączeniami, bez konieczności zapamiętywania nazw wykonywalnych lub wpisywania ustawień połączenia ręcznie. Wtyczki do logowania działają z uprawnieniami użytkownika systemu operacyjnego. Nie są to wtyczki narzędziowe dla WASM w środowisku pracy; użyj odpowiedniego pakietu instalacyjnego.
+Polecenie `i` pozwala zarządzać połączeniami bez edytowania plików konfiguracyjnych. Natywne wtyczki logowania działają z uprawnieniami konta użytkownika systemu i nie są wtyczkami WASM obszaru roboczego.
 
 ## Konfiguracja w terminalu
 
-Uruchom `i` i wprowadź polecenie zarządzania lokalnym, nawet jeśli jeszcze nie skonfigurowałeś żadnego modelu:
+Uruchom `i` i wpisz poniższe polecenie. Nie musisz wcześniej konfigurować modelu:
 
 ```text
 /plugins
 ```
 
-Wybierz ChatGPT lub Claude, przejrzyj uprawnienia, a następnie zainstaluj i włącz wtyczkę. Wpisz `/login`, wybierz wtyczkę logowania i autoryzuj ją w przeglądarce systemu. Wybierz model z listy lub wpisz identyfikator modelu, którego możesz użyć. Po pomyślnym wykonaniu, `i` zapisuje połączenie do następnego zadania. Możesz również wprowadzać polecenia bezpośrednio:
+Wybierz ChatGPT lub Claude, sprawdź uprawnienia, a następnie zainstaluj i włącz wtyczkę. Wpisz `/login`, wybierz wtyczkę i zezwól na dostęp w domyślnej przeglądarce. Wybierz model lub wpisz jego identyfikator. Po potwierdzeniu `i` zapisze połączenie. Możesz też wpisać polecenia bezpośrednio:
 
 ```text
 /plugins install chatgpt

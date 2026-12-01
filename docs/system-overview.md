@@ -19,8 +19,8 @@ i 是面向代码和文件任务的 Rust agent，lninl 是项目品牌。它把�
 桌面：输入 → agent → provider worker → 模型 → 完整工具批次校验 → 审批 → 内置工具
 或 NDJSON worker → 保存会话。原生插件拥有当前用户权限，不是安全沙箱。
 
-浏览器：输入 → WASM agent → Direct / 自建 Relay → 模型 → 校验与审批 → OPFS 文件
-工具或独立 Worker 中的 WASM 插件 → IndexedDB 会话检查点。浏览器不执行 shell。
+浏览器：输入 → WASM agent → 直连、Relay 或本地连接助手 → 模型 → 校验与审批
+→ 文件工具或 WASM 插件 → IndexedDB 会话检查点。浏览器不执行 shell。
 
 模型返回半截参数、截断结束原因或错误批次时，不执行待处理工具。不自动重放结果
 不确定的工具调用。模型文字、文件、网页和插件输出均不能提升为宿主授权。
@@ -45,12 +45,9 @@ i 是面向代码和文件任务的 Rust agent，lninl 是项目品牌。它把�
 
 ## 配置与鉴权
 
-网页默认仅在内存中使用连接配置；勾选 Remember 后才写 localStorage。Direct 将 key
-发给所配置的 API；Relay 会经过自己的服务器。两者都不会把 key 加入模型提示词。
-模型、思考档位、输出额度是每连接配置，不代表服务商一定授予对应能力。
-
-原生配置建议使用环境变量名或系统凭据引用，不把真实 key 写入仓库。网页的同源
-脚本能读 localStorage；Remember 不是加密保险箱。详见 [安全报告与边界](../SECURITY.md)。
+默认只在内存保存浏览器凭据；Remember 使用同源脚本可读的 localStorage。直连将 key
+发给配置的 API；Relay 经用户自建服务器；[本地助手](native-connection-helpers.md)
+只向浏览器提供独立配对令牌。原生建议使用环境变量或系统凭据引用。见[安全边界](../SECURITY.md)。
 
 ## 代码地图
 

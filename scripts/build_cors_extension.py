@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "extensions/cors-helper"
 OUTPUT = ROOT / "web/downloads"
 STAGE = ROOT / "dist/cors-helper"
-FILES = ["rules.js", "actions.js", "background.js", "popup.html", "popup.css", "popup.js", "README.md"]
+FILES = ["rules.js", "actions.js", "background.js", "popup.html", "popup.css", "popup.js", "popup-i18n.js", "README.md"]
 
 
 def icon(size):
@@ -30,6 +30,22 @@ def icon(size):
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((SOURCE / "manifest.json").read_text())
+    languages = json.loads((ROOT / "locales/languages.json").read_text())
+    catalogs = {item["code"]: json.loads((SOURCE / "locales" / (item["code"] + ".json")).read_text()) for item in languages}
+    schema = catalogs["en"].keys()
+    if any(copy.keys() != schema or any(not isinstance(value, str) or not value.strip() for value in copy.values())
+           for copy in catalogs.values()):
+        raise SystemExit("Incomplete CORS Helper locale")
+    directions = {item["code"]: item["dir"] for item in languages}
+    native_locales = {
+        f"_locales/{code.replace('-', '_')}/messages.json": {
+            "extensionDescription": {"message": copy["description"]},
+        } for code, copy in catalogs.items()
+    }
+    if any(len(copy["description"]) > 132 for copy in catalogs.values()):
+        raise SystemExit("CORS Helper description exceeds 132 characters")
+    locale_module = ("export const catalogs=" + json.dumps(catalogs, ensure_ascii=False, separators=(",", ":"))
+                     + ";\nexport const directions=" + json.dumps(directions, separators=(",", ":")) + ";\n")
     packages = []
     for browser in ["chromium", "firefox", "safari"]:
         folder = STAGE / browser
@@ -42,13 +58,18 @@ def main():
             variant["browser_specific_settings"] = {"gecko": {"id": "harness-cors-helper@lninl.local", "strict_min_version": "142.0", "data_collection_permissions": {"required": ["none"]}}}
         for name in FILES:
             shutil.copyfile(SOURCE / name, folder / name)
+        for name, copy in native_locales.items():
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(copy, ensure_ascii=False) + "\n", encoding="utf-8")
+        (folder / "popup-locales.js").write_text(locale_module, encoding="utf-8")
         for size in [48, 128]:
             (folder / f"icon-{size}.png").write_bytes(icon(size))
         (folder / "manifest.json").write_text(json.dumps(variant, indent=2) + "\n")
         name = f"harness-cors-helper-{browser}-{manifest['version']}.zip"
         path = OUTPUT / name
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            for filename in sorted(FILES + ["manifest.json", "icon-48.png", "icon-128.png"]):
+            for filename in sorted(FILES + ["popup-locales.js", "manifest.json", "icon-48.png", "icon-128.png"] + list(native_locales)):
                 info = zipfile.ZipInfo(filename, (2026, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.external_attr = 0o100644 << 16

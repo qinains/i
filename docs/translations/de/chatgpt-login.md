@@ -3,17 +3,17 @@
 > **Die Nutzung von Claude wird über die Console API abgerechnet und nicht auf das Kontingent Ihres Pro- oder Max-Abos angerechnet.**
 > Eine Anmeldung ohne Eingabe eines API-Schlüssels macht Anfragen nicht kostenlos. Prüfen Sie vor der Freigabe Organisation, Arbeitsbereich und Abrechnungsberechtigungen in der Console.
 
-Verwenden Sie `i`, um Verbindungen zu verwalten, ohne die Namen von Hilfsprogrammen oder Verbindungs-Einstellungen manuell zu merken. Native Sign-in-Plugins laufen mit den Benutzerberechtigungen Ihres Betriebssystems. Sie sind keine Plugins für den Workspace-WASM-Tool; verwenden Sie das korrekte Installationspaket.
+Mit `i` verwalten Sie Verbindungen, ohne Konfigurationsdateien von Hand zu bearbeiten. Native Anmelde-Plugins laufen mit den Rechten Ihres Benutzerkontos und sind von WASM-Plugins für den Arbeitsbereich getrennt.
 
 ## Im Terminal einrichten
 
-Starten Sie `i` und geben Sie den entsprechenden Verwaltungsbefehl ein, auch wenn Sie noch kein Modell konfiguriert haben:
+Starten Sie `i` und geben Sie den folgenden Befehl ein. Ein Modell muss noch nicht eingerichtet sein:
 
 ```text
 /plugins
 ```
 
-Wählen Sie ChatGPT oder Claude, überprüfen Sie die Berechtigungen und installieren und aktivieren Sie dann den Plugin. Geben Sie `/login` ein, wählen Sie ein Anmelde-Plugin aus und autorisieren Sie es in Ihrem Systembrowser. Wählen Sie ein Modell aus der Liste oder geben Sie eine Modell-ID ein, die Sie verwenden können. Nach erfolgreicher Ausführung speichert `i` die Verbindung für Ihre nächste Aufgabe. Sie können die Befehle auch direkt eingeben:
+Wählen Sie ChatGPT oder Claude aus, prüfen Sie die Berechtigungen und installieren und aktivieren Sie das Plugin. Geben Sie `/login` ein, wählen Sie das Plugin und erteilen Sie die Freigabe im Standardbrowser. Wählen Sie ein Modell aus oder geben Sie dessen ID ein. Nach der Bestätigung speichert `i` die Verbindung. Alternativ können Sie die Befehle direkt eingeben:
 
 ```text
 /plugins install chatgpt
@@ -95,33 +95,33 @@ Im Fehlerfall identifiziert die Diagnose den Fehlerzustand: Vorbereitung der Anf
 - `<data_dir>/connections/accounts/NAME` speichert die Anmeldeinformationen des Plugins; WASM-Plugins für den Arbeitsbereich erhalten diese nicht.
 - Das Menü zur Anmeldekonfiguration füllt die Modellkonfiguration aus. Sie müssen `chatgpt.json` nicht manuell erstellen.
 - macOS und Linux verwenden private Verzeichnisse und Dateiberechtigungen. Windows erbt die ACL (Access Control List) des Benutzerverzeichnisses.
-- Die Anwendung verschlüsselt keine Anmeldedaten und speichert diese nicht in einem System-Schlüssel. Böswillige native Programme, die unter demselben Benutzerkonto ausgeführt werden, können sie dennoch lesen.
+- Die Anwendung verschlüsselt keine Anmeldedaten und speichert diese nicht in einem System-Schlüsselbund. Böswillige native Programme, die unter demselben Benutzerkonto ausgeführt werden, können sie dennoch lesen.
 
 Legen Sie diese Verzeichnisse nicht in Arbeitsbereiche, freigegebene Ordner, Versionskontrollsysteme oder öffentliche Backups. Direkte API-Schlüssel-Verbindungen funktionieren weiterhin ohne ein Anmelde-Plugin.
 
 ## Mit einem Browser koppeln
 
-Nach der Installation und Aktivierung des Plugins, führen Sie folgenden Befehl auf demselben Computer wie den Browser aus:
+Führen Sie den folgenden Befehl nach der Installation und Aktivierung auf demselben Rechner aus, auf dem der Browser läuft:
 
 ```sh
 i plugins serve chatgpt --origin https://i.lninl.com --port 0
 ```
 
-Verwenden Sie für Claude im obigen Befehl `claude` statt `chatgpt`. Behalten Sie das Terminal aktiv und öffnen Sie den ausgedruckten Pairing-Link. Bestätigen Sie den Plugin, das Konto und das Modell auf der Seite, und speichern Sie dann. Das Pairing erstellt zunächst einen unsicheren Entwurf und ersetzt nicht automatisch eine bestehende Verbindung. Verwenden Sie nach dem Neustart des Dienstes einen neuen Link. Teilen Sie keine Pairing-Links: Jeder enthält ein lokales Capability-Geheim.
+Ersetzen Sie für Claude `chatgpt` durch `claude`. Lassen Sie das Terminal geöffnet und öffnen Sie den dort angezeigten Kopplungslink. Prüfen Sie Plugin, Konto und Modell auf der Seite und speichern Sie die Verbindung. Bis dahin bleibt sie ein Entwurf; eine bestehende Verbindung wird nicht automatisch ersetzt. Verwenden Sie nach einem Neustart des Dienstes einen neuen Link. Geben Sie den Link nicht weiter: Er enthält einen lokalen Zugriffsschlüssel.
 
-Der Dienst lauscht nur auf `127.0.0.1`, ist an die angegebene Seitenquelle gebunden und leitet keine beliebigen URLs weiter. HTTPS-Seiten, die auf die lokale Netzwerkverbindung zugreifen, benötigen möglicherweise die Erlaubnis für das lokale Netzwerk. Das Koppeln umgeht keine Browser-Berechtigungen oder CORS. Ein Telefon kann das native Plugin nicht eigenständig ausführen, und das Löschen einer Browser-Verbindung führt nicht zur Abmeldung vom nativen Konto.
+Der Dienst lauscht nur auf `127.0.0.1`, akzeptiert nur den angegebenen Seitenursprung und leitet keine beliebigen URLs weiter. Der Browser kann für HTTPS-Zugriffe auf Loopback eine Berechtigung für das lokale Netzwerk verlangen. Die Kopplung umgeht weder Browserberechtigungen noch CORS. Ein Smartphone kann das native Plugin nicht eigenständig ausführen. Wenn Sie die Browserverbindung löschen, bleiben Sie beim nativen Konto angemeldet.
 
 ## Einschränkungen und Fehlerbehebung bei ChatGPT
 
 Das Plugin verwendet die offizielle OAuth-Dynamik für die Client-Registrierung, PKCE, eine separate Host-Identität und eine separate Speicherung von Anmeldeinformationen. Es liest Ihre persönlichen Dateien `~/.codex/auth.json` nicht und verwendet keine proprietären Client-IDs. Sehen Sie sich die [offizielle Dokumentation zur Anmeldung](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) und die Informationen zu [Profilen und Sitzungen](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions) an.
 
-Inference verwendet die öffentliche Responses API, nicht die private `backend-api`. OpenAI legt die Voraussetzungen, die Richtlinien für den Arbeitsbereich und die Zugriffsbeschränkungen fest. Die Anmeldung garantiert keinen Zugriff auf Inference. Die autorisierung auf Abonnementbasis verwendet feste Einstellungen von `store: false` und `stream: true`. Die aktuelle Vorschau berücksichtigt die maximale Anzahl von Ausgabe-Token nicht; siehe [Einschränkungen der Vorschau](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
+Inference verwendet die öffentliche Responses API, nicht die private `backend-api`. OpenAI legt die Voraussetzungen, die Richtlinien für den Arbeitsbereich und die Zugriffsbeschränkungen fest. Die Anmeldung garantiert keinen Zugriff auf Inference. Die Autorisierung auf Abonnementbasis verwendet feste Einstellungen von `store: false` und `stream: true`. Die aktuelle Vorschau berücksichtigt die maximale Anzahl von Ausgabe-Token nicht; siehe [Einschränkungen der Vorschau](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
 
 Fehler treten bei der Austausch von Autorisierungs-Codes, dem Aktualisieren von Sitzungen und Netzwerkfehlern auf. Die Diagnose zeigt HTTP-Statuscodes, ohne die rohen Antworten des Token-Endpunkts, Anmeldeinformationen oder Autorisierungs-Codes anzuzeigen. Fehlgeschlagene Autorisierungen oder Modellanfragen werden nicht automatisch erneut versucht. Wenn ein Codeaustausch abgelehnt wird, starten Sie den Anmeldevorgang erneut und überprüfen Sie die Version, die Systemuhr, die Netzwerkeinstellungen und die Proxy-Einstellungen. Der Statuscode allein erklärt nicht, warum er abgelehnt wurde.
 
 ## Einschränkungen von Claude Console
 
-Befolgen Sie die Anweisungen unter [official installation guide](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart), um `ant` zu installieren und sicherzustellen, dass es im PATH-Verzeichnis vorhanden ist. Das Verbindungspaket enthält weder `ant` noch führt es dessen Installationsskript für Sie aus. Verwenden Sie dann `i login claude`.
+Installieren Sie `ant` nach der [offiziellen Installationsanleitung](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart) und prüfen Sie, ob der Befehl über `PATH` erreichbar ist. Das Verbindungspaket liefert `ant` nicht mit und führt das Installationsskript nicht aus. Führen Sie anschließend `i login claude` aus.
 
 Das Plugin verwendet ein isoliertes HOME, `ANTHROPIC_CONFIG_DIR`, und sein eigenes Profil. Es liest keine vorhandenen Claude Code- oder persönlichen Ant-Profile. Es unterstützt derzeit nur ein Konsolenprofil. Eine erneute Autorisierung kann den Arbeitsbereich ändern, und nachfolgende Anfragen können den neuen Arbeitsbereich verwenden; starten Sie bei Bedarf eine neue Sitzung. **Die Nutzung von Claude wird über die Console API abgerechnet und nicht auf das Kontingent Ihres Pro- oder Max-Abos angerechnet.**
 

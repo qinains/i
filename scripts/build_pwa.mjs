@@ -9,6 +9,19 @@ const localeRoot=new URL('../locales/',import.meta.url);
 const languages=JSON.parse(await readFile(new URL('languages.json',localeRoot),'utf8'));
 const catalogs=Object.fromEntries(await Promise.all(languages.map(async ({code})=>[code,JSON.parse(await readFile(new URL(`web/${code}.json`,localeRoot),'utf8'))])));
 await writeFile(new URL('locale-catalog.js',root),`export const languages=${JSON.stringify(languages)};\nexport const catalogs=${JSON.stringify(catalogs)};\n`);
+const manifest=JSON.parse(await readFile(new URL('manifest.webmanifest',root),'utf8'));
+const localizedManifests=[];
+for(const {code,dir} of languages){
+    if(code==='en')continue;
+    const name=catalogs[code]['Harness Browser Workspace'];
+    if(!name||name===manifest.name)throw new Error(`Missing PWA name for ${code}`);
+    const file=`manifest.${code}.webmanifest`;
+    await writeFile(new URL(file,root),JSON.stringify({...manifest,name,lang:code,dir},null,2)+'\n');
+    localizedManifests.push(file);
+}
+const corsMetadata=JSON.parse(await readFile(new URL('downloads/cors-helper.json',root),'utf8'));
+const corsDownloads=Object.fromEntries(corsMetadata.packages.map(({browser,file})=>[browser,`downloads/${file}`]));
+await writeFile(new URL('cors-downloads.js',root),`export const corsDownloads=${JSON.stringify(corsDownloads)};\n`);
 await copyFile(new URL('../LICENSE',import.meta.url),new URL('LICENSE.txt',root));
 await copyFile(new URL('../THIRD_PARTY_LICENSES.txt',import.meta.url),new URL('THIRD_PARTY_LICENSES.txt',root));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -53,9 +66,9 @@ async function walk(dir) {
 const pkg = await walk('pkg/');
 for (const bridge of pkg.filter(p => p.endsWith('/web/platform.js'))) for(const dependency of ['sse.js','anthropic-sse.js','responses-sse.js','model-deadline.js','connection-plugin.js','transport.js','workspaces.js','memory-fs.js','opfs-locks.js']) await copyFile(new URL(dependency,root),new URL(bridge.replace(/platform.js$/u,dependency),root));
 const modules=(await readdir(root)).filter(name=>name.endsWith('.js')&&!['sw.js','service-worker.js'].includes(name));
-const downloads=(await readdir(new URL('downloads/',root))).filter(name=>/^harness-cors-helper-(chromium|firefox|safari)-[\d.]+\.zip$/u.test(name)||name==='cors-helper.json').map(name=>'downloads/'+name);
+const downloads=['downloads/cors-helper.json',...Object.values(corsDownloads)];
 const assets = ['index.html','commands.json','LICENSE.txt','THIRD_PARTY_LICENSES.txt','module-lexer.LICENSE','module-lexer.NOTICE','plugins/vendor/NOTICE',...modules,...await walk('state/'),...await walk('plugins/'),...await walk('plugin-pkg/'),'style.css','manifest.webmanifest','icons/icon.svg','icons/wordmark.svg','icons/icon-192.png','icons/icon-512.png',...await walk('pkg/')].sort();
-assets.push(...downloads);assets.sort();
+assets.push(...downloads,...localizedManifests);assets.sort();
 assets.push(promptPackage);assets.sort();
 const precache = await Promise.all(assets.map(async url => ({url,sha256:hash(await readFile(new URL(url,root)))})));
 const source = await readFile(new URL('sw.js',root),'utf8');

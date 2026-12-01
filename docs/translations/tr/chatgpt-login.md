@@ -3,17 +3,17 @@
 > **Claude kullanımı Console API üzerinden ücretlendirilir; Pro veya Max abonelik kotasından düşmez.**
 > API anahtarı girmeden oturum açmak istekleri ücretsiz yapmaz. Erişim izni vermeden önce Console’daki kuruluşu, çalışma alanını ve faturalandırma izinlerini kontrol edin.
 
-`i` komutunu kullanarak bağlantıları yönetebilir, yardımcı programların adlarını veya bağlantı ayarlarını elle yazmak zorunda kalmadan. Yerel giriş eklentileri, işletim sisteminizin kullanıcı izinleriyle birlikte çalışır. Bunlar, çalışma alanı WASM araç eklentileri değildir; doğru kurulum paketini kullanın.
+`i` ile yapılandırma dosyalarını elle düzenlemeden bağlantıları yönetebilirsiniz. Yerel oturum açma eklentileri, işletim sistemi hesabınızın izinleriyle çalışır. Bunlar çalışma alanındaki WASM eklentilerinden ayrıdır.
 
 ## Terminalden kurulum
 
-`i` ile başlayın ve yerel yönetim komutunu girin, henüz bir model yapılandırmadıysanız bile:
+`i` aracını başlatıp aşağıdaki komutu girin. Önceden model yapılandırmanız gerekmez:
 
 ```text
 /plugins
 ```
 
-ChatGPT veya Claude'ı seçin, izinleri kontrol edin, ardından eklentiyi yükleyin ve etkinleştirin. `/login` komutunu girin, bir giriş eklentisi seçin ve sistem tarayıcınızda yetkilendirin. Liste içinden bir model seçin veya kullanabileceğiniz bir model kimliği girin. Başarılı bir şekilde bağlandığında, `i` komutu, bir sonraki göreviniz için bağlantıyı kaydeder. Ayrıca komutları doğrudan da girebilirsiniz:
+ChatGPT veya Claude'u seçin, izinleri inceleyin, ardından eklentiyi yükleyip etkinleştirin. `/login` komutuyla eklentiyi seçin ve varsayılan tarayıcınızda erişime izin verin. Bir model seçin veya model kimliğini girin. Onaydan sonra `i` bağlantıyı kaydeder. Komutları doğrudan da girebilirsiniz:
 
 ```text
 /plugins install chatgpt

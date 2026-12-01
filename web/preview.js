@@ -170,7 +170,7 @@ export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}
         }}
         finally{if(id===generation){refresh.disabled=isBusy();scripts.disabled=isBusy();entry.disabled=isBusy();mode.disabled=isBusy();}}
     }
-    function hide(notify=true){++generation;workspaceId=null;panel.hidden=true;frame.hidden=true;source.hidden=true;source.textContent='';frame.removeAttribute('srcdoc');refresh.disabled=false;scripts.disabled=false;entry.disabled=false;mode.disabled=false;if(notify)onChange({open:false});}
+    function hide(notify=true){++generation;workspaceId=null;panel.hidden=true;frame.hidden=true;source.hidden=true;source.textContent='';frame.removeAttribute('srcdoc');frame.setAttribute('sandbox','');refresh.disabled=false;scripts.checked=false;scripts.disabled=false;entry.disabled=false;mode.disabled=false;if(notify)onChange({open:false});}
     scripts.addEventListener('change',()=>{
         if(scripts.checked&&!confirm(uiText('Run trusted JavaScript? Scripts can read ALL files in this preview snapshot. The opaque frame protects Harness storage, but browser CSP is not complete network isolation. Only enable for code you trust.'))){scripts.checked=false;return;}
         show().catch(onError);

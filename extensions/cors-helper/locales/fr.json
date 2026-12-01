@@ -1,0 +1,20 @@
+{
+  "description": "Ajuste les en-têtes CORS pour un onglet et une URL d’API précise. Ne lit pas les clés API.",
+  "endpoint": "URL complète de la requête API",
+  "help": "Copiez l’URL de la requête dans les paramètres de l’espace de travail, chemin compris. Ne saisissez pas de clé.",
+  "enable": "Autoriser et activer pour cet onglet",
+  "disable": "Désactiver pour cet onglet",
+  "scope": "Périmètre et limites",
+  "limits": "Désactivée par défaut. L’extension ne modifie que les en-têtes de réponse CORS pour cet onglet et l’URL exacte. Elle ne lit ni clés, ni corps de requête, ni réponses, et ne modifie pas le statut HTTP. Réactivez-la après le redémarrage du navigateur.",
+  "failures": "Utilisez une page Harness de confiance en mode direct. L’extension ne corrige pas les refus OPTIONS, les erreurs TLS, les statuts 401/403 ou les problèmes de quota. file:// n’est pas pris en charge.",
+  "current": "Page actuelle :",
+  "missing": "Ouvrez une page Harness de confiance dans un onglet normal, puis ouvrez l’extension.",
+  "enabled": "Activée",
+  "disabled": "Désactivée",
+  "enabled_retry": "Activée. Retournez dans l’espace de travail et réessayez manuellement.",
+  "invalid_url": "Vérifiez l’URL complète de l’API. Utilisez HTTPS ou HTTP sur localhost, sans identifiants ni fragment.",
+  "denied": "L’accès au site n’a pas été autorisé.",
+  "active_rule": "Une règle est toujours active pour cet onglet.",
+  "failed": "Impossible d’activer l’extension. Vérifiez l’URL et les autorisations du navigateur.",
+  "disable_failed": "Impossible de désactiver la règle. Vérifiez son état avant de continuer."
+}

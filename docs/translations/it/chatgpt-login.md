@@ -3,17 +3,17 @@
 > **Claude usa la fatturazione dell’API di Console, non la quota dell’abbonamento Pro o Max.**
 > Accedere senza inserire una chiave API non rende gratuite le richieste. Prima di autorizzare l’accesso, controlla in Console l’organizzazione, lo spazio di lavoro e i permessi di fatturazione.
 
-Utilizza `i` per gestire le connessioni senza dover ricordare i nomi degli eseguibili helper o scrivere manualmente le impostazioni di connessione. I plugin di autenticazione nativi funzionano con le stesse autorizzazioni dell'utente del sistema operativo. Non sono plugin per strumenti WASM di workspace; utilizzare il pacchetto di installazione corretto.
+Usa `i` per gestire le connessioni senza modificare i file di configurazione. I plugin di accesso nativi usano i permessi del tuo account di sistema e sono distinti dai plugin WASM dell’area di lavoro.
 
 ## Configurare dal terminale
 
-Iniziare con `i` e inserire il comando di gestione locale, anche se non hai ancora configurato un modello:
+Avvia `i` e digita il comando seguente. Non occorre aver già configurato un modello:
 
 ```text
 /plugins
 ```
 
-Scegliete ChatGPT o Claude, rivedete le autorizzazioni, quindi installate e abilitate il plugin. Digitate `/login`, selezionate un plugin di accesso e autorizzatelo nel vostro browser di sistema. Scegliete un modello dall'elenco o inserite un ID di modello che potete utilizzare. In caso di successo, `i` salva la connessione per la vostra prossima attività. Potete anche inserire i comandi direttamente:
+Scegli ChatGPT o Claude, controlla i permessi, quindi installa e attiva il plugin. Digita `/login`, seleziona il plugin e autorizza l’accesso nel browser predefinito. Scegli un modello o inserisci il relativo ID. Dopo la conferma, `i` salva la connessione. Puoi anche digitare direttamente questi comandi:
 
 ```text
 /plugins install chatgpt
@@ -101,19 +101,19 @@ Non inserire queste directory in ambienti di lavoro, cartelle condivise, sistemi
 
 ## Associare un browser
 
-Dopo aver installato e abilitato il plugin, eseguite questo comando sullo stesso computer da cui utilizzate il browser:
+Dopo aver installato e attivato il plugin, esegui il comando sullo stesso computer su cui usi il browser:
 
 ```sh
 i plugins serve chatgpt --origin https://i.lninl.com --port 0
 ```
 
-Per Claude, usa `claude` al posto di `chatgpt` nel comando precedente. Mantenere il terminale attivo e aprire il link di accoppiamento stampato. Confermare il plugin, l'account e il modello nella pagina, quindi salvare. L'accoppiamento crea prima una bozza non salvata e non sostituisce automaticamente una connessione esistente. Utilizzare un nuovo link dopo aver riavviato il servizio. Non condividere i link di accoppiamento: ognuno contiene un segreto di capacità locale.
+Per Claude, sostituisci `chatgpt` con `claude`. Lascia aperto il terminale e apri il link di associazione che appare. Controlla il plugin, l’account e il modello, quindi salva la connessione. Fino al salvataggio rimane una bozza e non sostituisce la connessione esistente. Se riavvii il servizio, usa il nuovo link. Non condividerlo: contiene una chiave di accesso locale.
 
-Il servizio ascolta solo su `127.0.0.1`, è associato all'origine della pagina specificata e non inoltra URL arbitrari. Le pagine HTTPS che accedono alla rete locale potrebbero richiedere il permesso di accesso alla rete locale. La sincronizzazione non aggira le autorizzazioni del browser o le politiche CORS. Un telefono non può eseguire il plugin nativo da solo, e la disconnessione da una connessione del browser non disconnette l'account nativo.
+Il servizio ascolta solo su `127.0.0.1`, accetta esclusivamente l’origine indicata e non fa da proxy per URL arbitrari. Per accedere alla rete locale da una pagina HTTPS, il browser può richiedere un permesso. L’associazione non aggira i permessi del browser né CORS. Uno smartphone non può eseguire il plugin nativo da solo. Rimuovere la connessione dal browser non disconnette l’account nativo.
 
 ## Limitazioni di ChatGPT e risoluzione dei problemi
 
-Il plugin utilizza la registrazione dinamica del client tramite OAuth ufficiale, PKCE, un'identità separata per l'host e un sistema di archiviazione dei credenziali separato. Non legge il tuo file `~/.codex/auth.json` personale né utilizza ID client proprietari. Consulta la [documentazione ufficiale per l'accesso](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) e le sezioni relative a [profili e sessioni](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions).
+Il plugin utilizza la registrazione dinamica del client tramite OAuth ufficiale, PKCE, un'identità separata per l'host e un sistema di archiviazione delle credenziali separato. Non legge il tuo file `~/.codex/auth.json` personale né utilizza ID client proprietari. Consulta la [documentazione ufficiale per l'accesso](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) e le sezioni relative a [profili e sessioni](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions).
 
 Inference utilizza l'API pubblica Responses, non l'API privata `backend-api`. OpenAI determina l'idoneità, le politiche dello spazio di lavoro e i limiti di autorizzazione; l'accesso tramite login non garantisce l'accesso a Inference. L'autorizzazione basata sull'abbonamento utilizza impostazioni fisse come `store: false` e `stream: true`. La versione attuale ignora l'impostazione del numero massimo di token di output; vedere [limitazioni della versione di anteprima](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
 
@@ -121,7 +121,7 @@ I fallimenti riguardano lo scambio di codici di autorizzazione, il refresh della
 
 ## Limitazioni di Claude Console
 
-Seguire le istruzioni contenute in [official installation guide](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart) per installare `ant` e assicurarsi che sia presente nella variabile d'ambiente PATH. Il pacchetto di connessione non include né `ant` né esegue automaticamente lo script di installazione per te. Quindi, utilizza `i login claude`.
+Installa `ant` seguendo la [guida ufficiale](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart) e verifica che sia disponibile in `PATH`. Il pacchetto di connessione non contiene `ant` e non esegue il suo script di installazione. Poi esegui `i login claude`.
 
 Il plugin utilizza un ambiente HOME isolato, `ANTHROPIC_CONFIG_DIR`, e il proprio profilo. Non legge i file di codice esistenti di Claude o i profili personali. Attualmente supporta un solo profilo di Console. La riautorizzazione può modificare lo spazio di lavoro, e le richieste successive potrebbero utilizzare il nuovo spazio di lavoro; avviare una nuova sessione se necessario. **Claude usa la fatturazione dell’API di Console, non la quota dell’abbonamento Pro o Max.**
 

@@ -29,7 +29,7 @@ test('browser tasks exceed 32 rounds, DeepSeek maximum and thinking controls sur
     await page.locator('#input').fill('Continue for 35 tool rounds');await page.locator('#btn-send').click();
     await expect(page.locator('#output')).toContainText('Completed after 35 tool rounds.',{timeout:60000});
     await expect(page.locator('#status')).toHaveText('Ready');
-    await expect(page.locator('#step-counter')).toHaveText('[step 36]');
+    await expect(page.locator('#step-counter')).toHaveText('Step 36');
     expect(requests).toHaveLength(36);
     for(const body of requests){expect(body.max_tokens).toBe(393216);expect(body.reasoning_effort).toBe('low');expect(body.thinking).toEqual({type:'enabled'});expect(body.max_steps).toBeUndefined();}
     await page.reload();await expect(page.locator('#status')).toHaveText('Ready');

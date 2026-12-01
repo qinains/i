@@ -1,0 +1,20 @@
+{
+  "description": "Past CORS-headers aan voor één tabblad en één exacte API-URL. Leest geen API-sleutels.",
+  "endpoint": "Volledige URL van de API-aanvraag",
+  "help": "Kopieer de aanvraag-URL uit de werkruimte-instellingen, inclusief het pad. Voer geen sleutel in.",
+  "enable": "Toestaan en inschakelen voor dit tabblad",
+  "disable": "Uitschakelen voor dit tabblad",
+  "scope": "Bereik en beperkingen",
+  "limits": "Standaard uitgeschakeld. Alleen CORS-responsheaders voor dit tabblad en deze exacte URL veranderen. De extensie leest geen sleutels, aanvraaginhoud of reacties en verandert de HTTP-status niet. Schakel haar opnieuw in na een herstart.",
+  "failures": "Gebruik een vertrouwde Harness-pagina in de directe modus. De extensie verhelpt geen geweigerde OPTIONS-verzoeken, TLS-fouten, 401/403 of quotaproblemen. file:// wordt niet ondersteund.",
+  "current": "Huidige pagina:",
+  "missing": "Open een vertrouwde Harness-pagina in een normaal tabblad en open daarna de extensie.",
+  "enabled": "Ingeschakeld",
+  "disabled": "Uitgeschakeld",
+  "enabled_retry": "Ingeschakeld. Ga terug naar je werkruimte en probeer het opnieuw.",
+  "invalid_url": "Controleer de volledige API-URL. Gebruik HTTPS of HTTP op localhost, zonder inloggegevens of fragment.",
+  "denied": "Er is geen toestemming gegeven voor de website.",
+  "active_rule": "Er is nog een regel actief voor dit tabblad.",
+  "failed": "Inschakelen mislukt. Controleer de URL en browsermachtigingen.",
+  "disable_failed": "De regel kon niet worden uitgeschakeld. Controleer de status voordat je verdergaat."
+}

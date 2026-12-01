@@ -6,6 +6,12 @@
   across native and browser clients.
 - Retain the native login helpers, browser pairing, verified plugin catalog,
   and published native download links on the Cordis line.
+- Browser: do not reuse deleted connection IDs, revoke preview script approval
+  when switching workspaces, and redact custom header values from request errors.
+- Extend 17-language coverage across the website, workbench, PWA manifest, and
+  CORS Helper. Keep the chosen language when switching model connections.
+- Smoke-test the GitHub Pages artifact before deployment, including WASM
+  content type and checksums for the CORS Helper downloads.
 
 ## 0.1.4 - 2026-11-18
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {detectLanguage,t} from '../i18n.js';
+import {languages} from '../locale-catalog.js';
 
 test('browser language matching honors locale order, script, and explicit supported languages',()=>{
     const options=['en','zh-CN','zh-TW','ja','es'];
@@ -20,4 +21,32 @@ for(const [language,labels]of Object.entries({
     de:['Senden','Einreihen','Stoppen'],
 }))test(`composer actions are translated in ${language}`,()=>{
     assert.deepEqual(['Send','Queue message','Stop'].map(key=>t(key,language)),labels);
+});
+
+test('recovery, connection and PWA copy is localized in every selectable language',()=>{
+    const keys=['Export unsent messages','Responses always uses max_output_tokens.','New workspace…','Temporary workspace…',
+        'Run a trusted connection plugin on this computer, then open its pairing link. Example:',
+        'Offline: AI unavailable; local files and ZIP export remain available.',
+        'Update postponed: state could not be saved.',
+        'Checking open app tabs before updating...','Step {count}',
+        'Workspace did not start: {reason}. Build with scripts/build_web.sh and serve over localhost or HTTPS.',
+        'Found an unlisted workspace ({id}). Restore it without changing its files?',
+        'Application is not ready.','Conversation not found.','Stop the running task before closing its tab.',
+        'Finish or stop the current task first.','Remove attachments before using /reflect.','Reflection requires a model connection.',
+        'Cannot change execution mode now.','Finish the active request first.','Model and a positive output token limit are required.',
+        'DeepSeek maximum output tokens: {count}.','Relay access token is required.',
+        'Conversation cleanup failed; saved conversations were retained.','Cannot load command catalog.',
+        'Saved configuration needs attention; files and conversations remain available.','A saved connection is invalid and was not applied.',
+        '{name} exceeds 8 MiB.','Custom headers must be a JSON object.','Invalid or reserved custom header.',
+        'In progress','Awaiting approval','Interrupted'];
+    for(const {code} of languages){
+        if(code==='en')continue;
+        for(const key of keys)assert.notEqual(t(key,code),t(key,'en'),`${code}: ${key}`);
+        assert.match(t('Step {count}',code,{count:42}),/42/);
+        assert.match(t('Workspace did not start: {reason}. Build with scripts/build_web.sh and serve over localhost or HTTPS.',code,{reason:'test-error'}),/test-error/);
+        assert.match(t('{name} is running.',code,{name:'test-conversation'}),/test-conversation/);
+        assert.match(t('{name} exceeds 8 MiB.',code,{name:'test-file'}),/test-file/);
+        assert.match(t('DeepSeek maximum output tokens: {count}.',code,{count:42}),/42/);
+        assert.match(t('{workspace} (temporary: reload discards all data) · /workspace',code,{workspace:'test-name'}),/test-name/);
+    }
 });

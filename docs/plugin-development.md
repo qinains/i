@@ -85,9 +85,9 @@ export_plugin!(crate::WordCount);
 ### 3. 在浏览器安装和验证
 
 ```sh
+npm ci --prefix web
 sh scripts/build_web.sh
 cd web
-npm ci
 node serve.mjs
 ```
 
@@ -149,8 +149,8 @@ cargo run --features bundled --bin i -- --plugins examples/rust-plugin.json -C /
 这个示例没有 hook，不修改系统提示词，不需要为验收测试配置真实模型或凭据：
 
 ```sh
-sh scripts/build_web.sh
 npm ci --prefix web
+sh scripts/build_web.sh
 (cd web && npx playwright install chromium)
 i -C "$PWD" --plugins examples/verification-plugin.json \
   '运行 verify_project_check 的 browser-session-recovery 检查。若返回 running，按 retry_after_ms 等待后用同一个 run_id 查询，不要重跑。报告实际结果和证据路径。'

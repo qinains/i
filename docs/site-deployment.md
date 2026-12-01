@@ -1,8 +1,7 @@
 # 官网构建与部署
 
-生产域名为 `https://i.lninl.com`，官网和文档位于根目录，浏览器工作台在 `/app/`。
-整个产物是静态文件，可以部署到 GitHub Pages 或 Caddy，不需要运行模型后端。
-最终采用 GitHub Pages；Caddy 服务器保留给可选 Relay，不因发布官网而修改现有站点。
+官网和文档由 GitHub Pages 托管在 `https://i.lninl.com`，工作台在 `/app/`。
+产物为静态文件，不需要模型后端；自建 Relay 独立部署。
 
 ## 本地构建
 
@@ -14,15 +13,15 @@ python3 -m unittest discover -s site -p test_build.py
 python3 -m http.server 8090 --directory dist/site
 ```
 
-打开 `http://localhost:8090/`，工作台为 `/app/`。构建器校验 app 静态资源的 SHA-256，
-只复制 `web/assets.json` 明确列出的资源，不发布 tests、node_modules、源码仓库或
-本地数据。用户文档取自顶层 `docs/*.md` 与公开贡献/许可文档，设计过程和临时验证
-记录不生成官网页面。无需外部字体、CDN、分析脚本或后端搜索服务。
+打开 `http://localhost:8090/`。构建器校验 `web/assets.json` 中的 SHA-256，
+只发布清单中的工作台资源，不复制测试、依赖目录或本地数据。
 
 ## GitHub Pages
 
 工作流 `.github/workflows/pages.yml` 在默认分支构建并发布 `dist/site`。Pull request
-可以构建检查，但不部署。配置 repository Settings → Pages → GitHub Actions。
+只检查，不部署。合并前确认浏览器 CI 通过；发布前 Pages 会在 Chromium 实测同一份产物，
+校验扩展下载和 WASM MIME。
+配置 repository Settings → Pages → GitHub Actions。
 再绑定 Custom domain 为 `i.lninl.com`，最后在 DNS 提供商配置：
 
 ```text
@@ -31,12 +30,8 @@ Name: i
 Value: qinains.github.io
 ```
 
-不要包含 `/i` 或仓库 URL。删除同名冲突的 A/AAAA 记录；不要为所有子域名使用通配
-配置。绑定域名并正确解析后启用 Enforce HTTPS。GitHub 证书签发和 DNS 缓存可能
-需要等待，不能以 Actions 构建成功代替公开 HTTPS 验证。
-
-只有仓库构建和发布所需的 GitHub Token 权限；不需要把 API key、SSH key、DNS token
-或服务器口令放入仓库。浏览器模型连接由最终使用者自行配置。
+使用主机名，不带路径。移除同名冲突的 A/AAAA 记录，解析生效后启用 Enforce HTTPS。
+构建成功不能替代公开 HTTPS 验证；发布不需要向仓库添加模型、DNS 或服务器凭据。
 
 ## 可选 Caddy 部署
 

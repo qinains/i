@@ -7,6 +7,7 @@ origin 限制。API key、正文与模型回复不会被扩展读取、记录或
 ## 下载与安装
 
 工作台：设置 → 模型连接 → 桌面浏览器 CORS 扩展。
+扩展弹窗跟随浏览器的语言偏好，不读取工作台语言设置；不支持的语言回退到英语。扩展管理页的描述由浏览器按原生规则匹配语言。
 
 - Chrome / Edge：下载 chromium ZIP，解压；扩展管理页开启开发者模式，加载已解压扩展。
 - Firefox 142+：下载 firefox ZIP，在 `about:debugging` → 此 Firefox → 临时载入附加组件。
@@ -23,7 +24,10 @@ Direct。使用后关闭；浏览器重启后默认关闭，不自动重发旧�
 ```sh
 python3 scripts/build_cors_extension.py
 python3 scripts/build_cors_safari.py --build
+npm ci --prefix web
+(cd web && npx playwright install chromium firefox)
 node extensions/cors-helper/test-browser.mjs
+node extensions/cors-helper/test-firefox.mjs
 ```
 
 第一个命令用标准库生成三套确定性源码 ZIP 和 SHA-256 metadata，输出
@@ -44,10 +48,12 @@ Safari 后会复位。发布需要遵循 Apple 签名/容器分发流程，不�
 
 - 真实 Chromium 扩展环境验证：普通请求因 CORS 失败、启用后预检通过、完整 URL / tab
   隔离、真实 401 保留、OPTIONS 拒绝仍失败、增量 SSE 和关闭后恢复阻止。
-- Firefox：web-ext lint 0 错误 / 0 警告；尚不代表 Firefox 实机跨域运行验证。
+- Firefox：在隔离 Nightly 配置临时安装，验证阿拉伯语弹窗、RTL、扩展描述解析及未预授予网站权限；未验证原生授权对话框或跨域运行。
 - Safari：Xcode macOS Release 容器构建成功；尚未验证 Safari 内实际启用后的 CORS
   行为，也未做签名分发、真实 iPhone 验证。WebKit 自动化不能代替 Safari 扩展测试。
 - Chrome / Edge 共享构建，但 Chromium 自动化不等于已验证日常 Edge 配置。
+
+Safari 手动验收：用测试环境启用容器扩展，检查弹窗译文、阿拉伯语 RTL 和权限拒绝时的提示，验收后停用扩展。
 
 官方能力参考：[Chrome DNR](https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest)、
 [Firefox 临时安装](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)、

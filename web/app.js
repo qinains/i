@@ -1,5 +1,5 @@
 import {downloadBlob,publishArchive} from './download.js';
-import {DEFAULT_CONFIGURATION,saveConfiguration,clearConfiguration,deleteProfile,modelMaximum,modelSuggestions} from './config.js';
+import {DEFAULT_CONFIGURATION,saveConfiguration,clearConfiguration,deleteProfile,getProfileNames,modelMaximum,modelSuggestions} from './config.js';
 import {loadConnections,saveConnection} from './connections.js';
 import {registerPwa} from './pwa.js';
 import {requestCompletion,normalizeEndpoint,validateCustomHeaders} from './transport.js';
@@ -25,9 +25,11 @@ import {mountPluginSettings} from './plugins/ui.js';
 import {mountComposer} from './composer.js';
 import {editMessage,removeMessage} from './pending.js';
 import {theme} from './theme.js';
+import {corsDownloads} from './cors-downloads.js';
 
 const $=id=>document.getElementById(id);
 function setText(id,key){const element=$(id);element.dataset.i18n=key;element.textContent=uiText(key);}
+const appError=(key,values)=>new Error(uiText(key,values));
 let store,controller,workspaces=new Map(),ui={key:'main',openedSessionIds:[],panels:{},scrollPositions:{}},activeId,updateLocked=false,ready=false;
 let testController,selectedConnection='',uiQueue=Promise.resolve();
 let localPluginController,pairing,pairingError,pendingPluginConnection='',localPluginActive='';
@@ -37,7 +39,7 @@ let pluginUi,pluginBusy=false;
 let application;
 const fileRefresh=new FileRefresh();
 async function ensurePluginManager(){
-    if(!application)throw new Error('Application is not ready.');
+    if(!application)throw appError('Application is not ready.');
     return (await application.plugins()).manager;
 }
 const tasks=new TaskController({
@@ -65,9 +67,14 @@ function showFiles(visible){$('file-panel').hidden=!visible;ui.panels.files=visi
 function renderFiles(){
     const record=active();if(!record)return;const state=fileView();
     renderFileTree($('file-list'),listedFiles,state,{temporary:isTemporaryWorkspace(record.workspaceId),toggle:(path,open)=>{state.expanded=state.expanded.filter(item=>item!==path);if(open)state.expanded.push(path);saveFileView(record.workspaceId);},select:path=>safe(()=>preview.show(path))()});
-    const selected=listedFiles.find(file=>file.path===state.selected&&!file.directory);$('file-details').hidden=!selected;if(selected)$('file-details').textContent=`${selected.path} · ${selected.size} bytes`;
+    const selected=listedFiles.find(file=>file.path===state.selected&&!file.directory);
+    $('file-details').hidden=!selected;
+    if(selected){
+        const size=new Intl.NumberFormat(uiLanguage,{style:'unit',unit:'byte',unitDisplay:'long'}).format(selected.size);
+        $('file-details').textContent=`${selected.path} · ${size}`;
+    }
 }
-let applied={...DEFAULT_CONFIGURATION};
+let applied={...DEFAULT_CONFIGURATION},uiLanguage=DEFAULT_CONFIGURATION.language;
 const streams=new Map(),downloads=new Map(),saveStates=new Map();
 const active=()=>controller?.records.get(activeId);
 const secrets=()=>[applied.api_key,applied.relay_token,$('api-key').value,$('relay-token').value].filter(Boolean);
@@ -125,10 +132,15 @@ function renderTabs(){
         group.append(tab,close);$('session-tabs').append(group);
     }
     $('conversation-title').textContent=record.name;
-    $('current-path').textContent=`${workspaces.get(record.workspaceId)?.name ?? record.workspaceId}${isTemporaryWorkspace(record.workspaceId)?' [Temporary — reload discards all data]':''} · /workspace`;
+    const workspaceName=workspaces.get(record.workspaceId)?.name??record.workspaceId;
+    $('current-path').textContent=isTemporaryWorkspace(record.workspaceId)?uiText('{workspace} (temporary: reload discards all data) · /workspace',{workspace:workspaceName}):`${workspaceName} · /workspace`;
     $('workspace-select').value=record.workspaceId;
-    $('step-counter').textContent=record.step ?? '';
+    renderStep(record);
     updateControls();
+}
+function renderStep(record){
+    $('step-counter').textContent=Number.isSafeInteger(record.step)?
+        uiText('Step {count}',{count:new Intl.NumberFormat(document.documentElement.lang).format(record.step)}):'';
 }
 function updateComposerAction(){
     const running=!!tasks.runningId&&tasks.runningId===activeId;
@@ -157,7 +169,7 @@ function updateControls(){
     updateUnsentControl();
     $('model-name').textContent=applied.model||uiText('No model');
     $('running-notice').hidden=!tasks.runningId||tasks.runningId===activeId;
-    if(tasks.runningId)$('running-notice').querySelector('span').textContent=`${controller.records.get(tasks.runningId)?.name} is running. `;
+    if(tasks.runningId)$('running-notice').querySelector('span').textContent=uiText('{name} is running.',{name:controller.records.get(tasks.runningId)?.name??''});
     const owned=!!tasks.pendingApproval && tasks.pendingApproval.id===activeId;
     $('approval-panel').hidden=!owned;
     if(owned){$('approval-owner').textContent=`${workspaces.get(record.workspaceId)?.name} · ${record.name}`;$('approval-description').textContent=redact(tasks.pendingApproval.description);}
@@ -222,7 +234,7 @@ async function refresh(signal){
     },signal);
 }
 async function selectSession(id){
-    const next=controller.records.get(id);if(!next)throw new Error('Conversation not found.');
+    const next=controller.records.get(id);if(!next)throw appError('Conversation not found.');
     const previous=active();if(previous){previous.draft=$('input').value;previous.scroll=$('output').scrollTop;await controller.flush(previous.id);}
     activeId=id;if(!ui.openedSessionIds.includes(id))ui.openedSessionIds.push(id);
     preview?.selectWorkspace(next.workspaceId);
@@ -234,7 +246,7 @@ async function newSession(workspaceId=active()?.workspaceId ?? 'default'){
     await selectSession(record.id);return record;
 }
 async function closeSession(id){
-    if(tasks.runningId===id)throw new Error('Stop the running task before closing its tab.');
+    if(tasks.runningId===id)throw appError('Stop the running task before closing its tab.');
     await controller.flush(id);ui.openedSessionIds=ui.openedSessionIds.filter(item=>item!==id);
     if(activeId===id){const old=active();const next=ui.openedSessionIds.find(key=>controller.records.get(key)?.workspaceId===old.workspaceId);if(next)await selectSession(next);else await newSession(old.workspaceId);}
     renderTabs();await persistUi();
@@ -273,7 +285,7 @@ function onEvent(id,event){
         controller.later(record);if(id===activeId){renderTerminal(true);renderStreamStatus();}return;
     }
     if(event.type==='assistant'&&streams.get(id)?.text===event.text){streams.delete(id);return;}
-    if(event.type==='step'){record.step=`[step ${event.step}]`;if(id===activeId)$('step-counter').textContent=record.step;return;}
+    if(event.type==='step'){record.step=event.step;if(id===activeId)renderStep(record);return;}
     if(event.type==='cancelled'){tasks.adapterCancelled(id);return;}
     if(event.type==='tool'){append(record,`tool: ${event.name} ${event.arguments.slice(0,1000)}`,'tool');return;}
     append(record,event.text ?? '',event.type==='assistant'?'assistant':'tool');
@@ -284,9 +296,9 @@ async function submit(text){
     if(await tasks.submit(record,text))return;
     text=text.trim();record.draft='';$('input').value='';append(record,`> ${text}`,'user');
     commandMenu?.hide();
-    if(text.startsWith('!')){append(record,'Shell commands are disabled in browser mode.','error');return;}
+    if(text.startsWith('!')){append(record,uiText('Shell commands are disabled in browser mode.'),'error');return;}
     if(text==='/help'){append(record,commandCatalog.filter(command=>command.platforms.includes('web')).map(command=>`${command.name}${command.arguments.length?' '+command.arguments.join('|'):''} — ${uiText(command.description)}`).join('\n'));return;}
-    if(/^\/mode(?:\s|$)/u.test(text)){const value=text.split(/\s+/u);if(value.length===1||value[1]==='status'&&value.length===2)append(record,uiText('Mode: {mode}',{mode:record.mode??'ask'}));else if(value.length===2&&['ask','auto'].includes(value[1]))await changeMode(value[1]);else append(record,'Usage: /mode [ask|auto|status]','error');return;}
+    if(/^\/mode(?:\s|$)/u.test(text)){const value=text.split(/\s+/u);if(value.length===1||value[1]==='status'&&value.length===2)append(record,uiText('Mode: {mode}',{mode:record.mode??'ask'}));else if(value.length===2&&['ask','auto'].includes(value[1]))await changeMode(value[1]);else append(record,uiText('Usage: /mode [ask|auto|status]'),'error');return;}
     if(text==='/clear'){record.transcript=[];renderTerminal();await controller.save(record);return;}
     if(text==='/new'){await newSession();return;}
     if(text==='/files'){await refresh();await showFiles(true);return;}
@@ -295,14 +307,14 @@ async function submit(text){
     if(text==='/resume'){showHistory();return;}
     if(text.startsWith('/resume ')){const value=text.slice(8).trim(),matches=[...controller.records.values()].filter(item=>item.workspaceId===record.workspaceId&&(item.id===value||item.name===value));if(matches.length!==1)throw new Error(uiText('Choose a unique conversation from /resume.'));await selectSession(matches[0].id);return;}
     if(text==='/config'){openSettings();return;}
-    if(text.startsWith('/')){append(record,'Unknown command. Use /help.','error');return;}
+    if(text.startsWith('/')){append(record,uiText('Unknown command. Use /help.'),'error');return;}
 }
 async function reflectConversation(record,text){
     const parts=text.split(/\s+/u),scope=parts[1]??'all';
-    if(parts.length>2||!['all','user','assistant'].includes(scope))throw new Error('Usage: /reflect [all|user|assistant]');
-    if(tasks.runningId||record.pendingMessages?.length||updateLocked||testController||localPluginController||pluginBusy)throw new Error('Finish or stop the current task first.');
-    if(record.composerBlocks?.length)throw new Error('Remove attachments before using /reflect.');
-    if(!navigator.onLine)throw new Error('Reflection requires a model connection.');
+    if(parts.length>2||!['all','user','assistant'].includes(scope))throw appError('Usage: /reflect [all|user|assistant]');
+    if(tasks.runningId||record.pendingMessages?.length||updateLocked||testController||localPluginController||pluginBusy)throw appError('Finish or stop the current task first.');
+    if(record.composerBlocks?.length)throw appError('Remove attachments before using /reflect.');
+    if(!navigator.onLine)throw appError('Reflection requires a model connection.');
     const config=agentConfiguration(),connection=selectedConnection;validateConfig(config);
     if(!confirm(uiText('Reflection sends selected conversation text to the current model in one extra request. It does not change history, instructions or files. Continue?')))return;
     record.draft='';$('input').value='';composerUi.refresh();commandMenu?.hide();
@@ -311,12 +323,12 @@ async function reflectConversation(record,text){
         signal.throwIfAborted();
         const cancel=()=>agent.cancel();signal.addEventListener('abort',cancel,{once:true});
         try{const result=await agent.reflect(scope);signal.throwIfAborted();append(record,result,'analysis');}
-        catch(error){if(signal.aborted){append(record,'Reflection cancelled.');return;}throw error;}
+        catch(error){if(signal.aborted){append(record,uiText('Reflection cancelled.'));return;}throw error;}
         finally{signal.removeEventListener('abort',cancel);}
     },{readOnly:true});
 }
 async function changeMode(mode){
-    if(!['ask','auto'].includes(mode)||updateLocked||testController)throw new Error('Cannot change execution mode now.');
+    if(!['ask','auto'].includes(mode)||updateLocked||testController)throw appError('Cannot change execution mode now.');
     const record=active();if(!record)return;record.mode=mode;await controller.save(record);updateControls();append(record,uiText('Mode: {mode}',{mode}));
 }
 async function upload(files){
@@ -324,18 +336,18 @@ async function upload(files){
     await tasks.run(record,async(agent,signal)=>{
         for(const file of files){
             signal.throwIfAborted();
-            if(file.size>8*1024*1024)throw new Error(`${file.name} exceeds 8 MiB`);
+            if(file.size>8*1024*1024)throw appError('{name} exceeds 8 MiB.',{name:file.name});
             const path=$('upload-target').value+(file.webkitRelativePath||file.name);
             const expected=await opfsFileVersion(await opfsOpenWorkspace(record.workspaceId),path,signal);
             signal.throwIfAborted();
-            if(expected!==null&&!await tasks.approve(record.id,`Overwrite uploaded file ${path}?`)){append(record,`Skipped ${path}`);continue;}
+            if(expected!==null&&!await tasks.approve(record.id,uiText('Overwrite uploaded file {path}?',{path}))){append(record,uiText('Skipped {path}',{path}));continue;}
             const bytes=new Uint8Array(await file.arrayBuffer());signal.throwIfAborted();
-            await agent.upload(path,bytes,signal,expected);append(record,`Uploaded: ${path} (${file.size} bytes)`,'success');
+            await agent.upload(path,bytes,signal,expected);append(record,uiText('Uploaded: {path} ({count} bytes)',{path,count:new Intl.NumberFormat(uiLanguage).format(file.size)}),'success');
         }
     });
 }
 function currentConfiguration(){
-    return {base_url:$('base-url').value.trim(),model:$('model').value.trim(),api_key:$('api-key').value,protocol:$('protocol').value,max_tokens:Number($('max-tokens').value),reasoning_effort:$('reasoning-effort').value,use_max_tokens:$('use-max-tokens').checked,language:$('lang-select').value,transport:$('transport').value,stream:$('stream').checked,relay_token:$('relay-token').value,custom_headers:$('custom-headers').value.trim()};
+    return {base_url:$('base-url').value.trim(),model:$('model').value.trim(),api_key:$('api-key').value,protocol:$('protocol').value,max_tokens:Number($('max-tokens').value),reasoning_effort:$('reasoning-effort').value,use_max_tokens:$('use-max-tokens').checked,language:uiLanguage,transport:$('transport').value,stream:$('stream').checked,relay_token:$('relay-token').value,custom_headers:$('custom-headers').value.trim()};
 }
 function agentConfiguration(){const {language,...config}=applied;return config;}
 function clearLocalPluginForm(){
@@ -345,13 +357,16 @@ function clearLocalPluginForm(){
     }
 }
 function restoreConfiguration(config){
-    if(localPluginController)throw new Error('Finish the active request first.');
+    if(localPluginController)throw appError('Finish the active request first.');
     pendingPluginConnection='';clearLocalPluginForm();
-    for(const [id,key]of [['base-url','base_url'],['model','model'],['api-key','api_key'],['protocol','protocol'],['relay-token','relay_token'],['custom-headers','custom_headers'],['reasoning-effort','reasoning_effort'],['max-tokens','max_tokens'],['transport','transport'],['lang-select','language']])$(id).value=config[key] ?? DEFAULT_CONFIGURATION[key];
-    $('stream').checked=config.stream;$('use-max-tokens').checked=config.use_max_tokens;updateTransport();applyWorkspaceTranslations(config.language);updateEndpoint();
+    for(const [id,key]of [['base-url','base_url'],['model','model'],['api-key','api_key'],['protocol','protocol'],['relay-token','relay_token'],['custom-headers','custom_headers'],['reasoning-effort','reasoning_effort'],['max-tokens','max_tokens'],['transport','transport']])$(id).value=config[key] ?? DEFAULT_CONFIGURATION[key];
+    $('stream').checked=config.stream;$('use-max-tokens').checked=config.use_max_tokens;updateTransport();updateEndpoint();
+}
+function setUiLanguage(language){
+    uiLanguage=language;$('lang-select').value=language;applyWorkspaceTranslations(language);
 }
 function openPluginPairing(pair){
-    restoreConfiguration(connectionPluginDraft({...DEFAULT_CONFIGURATION,language:applied.language},pair));
+    restoreConfiguration(connectionPluginDraft(DEFAULT_CONFIGURATION,pair));
     pendingPluginConnection=crypto.randomUUID();$('profile-select').value='';$('remember-config').checked=false;
     openSettings();document.querySelector('[data-settings-tab=connection]').click();setText('config-status','New plugin connection (unsaved).');
 }
@@ -442,7 +457,15 @@ function updateEndpoint(){
     $('anthropic-tokens-note').hidden=!anthropic;$('responses-tokens-note').hidden=!responses;
     try{$('resolved-endpoint').textContent=uiText('Request URL: {url}',{url:normalizeEndpoint($('base-url').value.trim(),$('protocol').value)});}catch{$('resolved-endpoint').textContent=uiText('The request URL appears after a valid API URL is entered.');}
 }
-function validateConfig(config){if(config.transport==='plugin')validateConnectionPlugin(config);normalizeEndpoint(config.base_url,config.protocol);validateCustomHeaders(config.custom_headers);if(!config.model.trim()||!Number.isSafeInteger(config.max_tokens)||config.max_tokens<1)throw new Error('Model and a positive output token limit are required.');const maximum=modelMaximum(config);if(maximum&&config.max_tokens>maximum)throw new Error('DeepSeek maximum output tokens: 393216.');if(config.transport==='relay'&&!config.relay_token)throw new Error('Relay access token is required.');}
+function validateConfig(config){
+    if(config.transport==='plugin')validateConnectionPlugin(config);
+    normalizeEndpoint(config.base_url,config.protocol);
+    try{validateCustomHeaders(config.custom_headers);}catch(error){throw appError(error.message);}
+    if(!config.model.trim()||!Number.isSafeInteger(config.max_tokens)||config.max_tokens<1)throw appError('Model and a positive output token limit are required.');
+    const maximum=modelMaximum(config);
+    if(maximum&&config.max_tokens>maximum)throw appError('DeepSeek maximum output tokens: {count}.',{count:new Intl.NumberFormat(uiLanguage).format(maximum)});
+    if(config.transport==='relay'&&!config.relay_token)throw appError('Relay access token is required.');
+}
 function updateProfiles(){
     const connections=loadConnections(localStorage);let names={};try{names=JSON.parse(localStorage.getItem('i_harness_connection_names')??'{}');}catch{}
     const memory=node('option',uiText('This session only'));memory.dataset.i18n='This session only';$('profile-select').replaceChildren(memory);
@@ -451,16 +474,19 @@ function updateProfiles(){
     $('profile-select').value=selectedConnection;
 }
 function saveConfig(){
-    if(tasks.runningId||testController||localPluginController||updateLocked)throw new Error('Finish the active request first.');
+    if(tasks.runningId||testController||localPluginController||updateLocked)throw appError('Finish the active request first.');
     const config=currentConfiguration();validateConfig(config);
     if(!pendingPluginConnection&&(config.api_key!==applied.api_key||config.custom_headers!==applied.custom_headers) && [...controller.records.values()].some(record=>record.connectionId===selectedConnection&&record.history.some(message=>message.role==='user')) && !confirm(uiText('Changing this account or tenant may send existing conversation history to a different recipient. Apply this credential change?')))return;
-    const nextId=pendingPluginConnection||selectedConnection||($('remember-config').checked?'default':'');
-    if($('remember-config').checked){
+    const remember=$('remember-config').checked;
+    const nextId=pendingPluginConnection||(remember
+        ? (selectedConnection&&getProfileNames(localStorage).includes(selectedConnection)?selectedConnection:crypto.randomUUID())
+        : selectedConnection);
+    if(remember){
         saveConnection(localStorage,nextId,config);
         setText('config-status','Configuration saved in this browser.');
     }else setText('config-status','Applied for this session only.');
     selectedConnection=nextId;pendingPluginConnection='';updateProfiles();
-    applied={...config};$('model-name').textContent=config.model;applyWorkspaceTranslations(config.language);updateEndpoint();updateControls();
+    applied={...config};$('model-name').textContent=config.model;updateEndpoint();updateControls();
     $('base-url').removeAttribute('aria-invalid');
     if($('global-error').dataset.connectionError){$('global-error').hidden=true;delete $('global-error').dataset.connectionError;}
 }
@@ -471,8 +497,12 @@ function openConnectionSettings(){
 }
 function showHistory(){
     const record=active();$('history-list').replaceChildren();
+    const statuses={running:'In progress',approval:'Awaiting approval',interrupted:'Interrupted'};
     for(const item of [...controller.records.values()].filter(item=>item.workspaceId===record.workspaceId).sort((a,b)=>b.updatedAt-a.updatedAt)){
-        const row=node('button',`${item.name} · ${new Date(item.updatedAt).toLocaleString()} · ${item.status}`);
+        const date=new Date(item.updatedAt).toLocaleString(uiLanguage,{dateStyle:'medium',timeStyle:'short'});
+        const label=[item.name,date];
+        if(Object.hasOwn(statuses,item.status))label.push(uiText(statuses[item.status]));
+        const row=node('button',label.join(' · '));
         row.addEventListener('click',safe(async()=>{await selectSession(item.id);$('history-modal').close();}));$('history-list').append(row);
     }
     $('history-modal').showModal();
@@ -485,7 +515,7 @@ function bind(){
     preview=mountPreview({owner:active,isBusy:()=>!!tasks.runningId||!!testController||updateLocked,onError:report,onChange:patch=>{const record=active();if(!record)return;Object.assign(fileView(),patch);saveFileView(record.workspaceId);renderFiles();if(patch.open&&matchMedia('(max-width:700px)').matches)showFiles(false);},onBack:()=>showFiles(true)});
     mountScratchControls({
         create:safe(async()=>{if(tasks.runningId||updateLocked)return;const name=prompt(uiText('Temporary workspace name (all files are lost on reload; download first):'));if(!name)return;const id=`temp-${crypto.randomUUID()}`;await opfsOpenWorkspace(id);workspaces.set(id,{id,name:displayName(name),storageKind:'temporary'});renderWorkspaces();await newSession(id);}),
-        clear:safe(async()=>{if(!confirm('Clear /tmp in this workspace? Normal workspace files and conversations are retained.'))return;const record=active();await tasks.run(record,async(_agent,signal)=>{await opfsClearTmp(record.workspaceId,signal);append(record,'Cleared /tmp. Workspace files retained.');});}),
+        clear:safe(async()=>{if(!confirm(uiText('Clear /tmp in this workspace? Normal workspace files and conversations are retained.')))return;const record=active();await tasks.run(record,async(_agent,signal)=>{await opfsClearTmp(record.workspaceId,signal);append(record,uiText('Cleared /tmp. Workspace files retained.'));});}),
         download:safe(()=>{const record=active();return tasks.run(record,async(agent,signal)=>{const zip=await agent.export_zip('{"paths":["/tmp"],"filename":"tmp.zip"}',signal);signal.throwIfAborted();publish(record.id,zip).link.click();},{readOnly:true});}),
     });
     const attach=node('button','Attach selected connection to this conversation…');attach.id='attach-connection';attach.dataset.i18n='Attach selected connection to this conversation…';
@@ -504,7 +534,7 @@ function bind(){
     $('output').addEventListener('scroll',()=>{const record=active();if(record){record.scroll=$('output').scrollTop;controller.later(record);}});
     $('btn-new-session').addEventListener('click',safe(()=>newSession()));
     $('btn-clear').addEventListener('click',safe(async()=>{if(tasks.runningId===activeId)return;const record=active();record.transcript=[];await controller.save(record);renderTerminal();}));
-    $('btn-reset').addEventListener('click',safe(async()=>{if(tasks.runningId)return;if(!confirm('Reset this conversation context? Workspace files are retained.'))return;const record=active(),agent=await controller.agent(record);agent.new_session();record.history=JSON.parse(agent.export_history());record.connectionIdentity='';record.journal=null;append(record,'Conversation context reset. Workspace files retained.');await controller.save(record);}));
+    $('btn-reset').addEventListener('click',safe(async()=>{if(tasks.runningId)return;if(!confirm(uiText('Reset this conversation context? Workspace files are retained.')))return;const record=active(),agent=await controller.agent(record);agent.new_session();record.history=JSON.parse(agent.export_history());record.connectionIdentity='';record.journal=null;append(record,uiText('Conversation context reset. Workspace files retained.'));await controller.save(record);}));
     $('btn-cancel').addEventListener('click',()=>{if(tasks.runningId===activeId){fileRefresh.cancel();tasks.cancel(activeId,{pause:true});}});
     $('queue-pause').addEventListener('click',safe(()=>tasks.pause(active())));
     $('queue-resume').addEventListener('click',safe(()=>tasks.resume(active())));
@@ -547,15 +577,16 @@ function bind(){
     $('base-url').addEventListener('input',updateEndpoint);$('model').addEventListener('input',updateEndpoint);$('protocol').addEventListener('change',updateEndpoint);
     $('use-model-max').addEventListener('click',()=>{const maximum=modelMaximum(currentConfiguration());if(maximum){$('max-tokens').value=maximum;$('use-max-tokens').checked=true;setText('config-status','Unsaved changes');}});
     $('lang-select').addEventListener('change',safe(async()=>{
-        applied.language=$('lang-select').value;applyWorkspaceTranslations(applied.language);localStorage.setItem('i_lang',applied.language);updateControls();updateEndpoint();await refresh();setText('config-status','Language updated; connection changes still require Save.');
+        setUiLanguage($('lang-select').value);renderWorkspaces();if(active())renderTabs();updateControls();updateEndpoint();
+        localStorage.setItem('i_lang',uiLanguage);await refresh();setText('config-status','Language updated; connection changes still require Save.');
     }));
     $('save-config').addEventListener('click',safe(saveConfig));
     $('remember-config').addEventListener('change',safe(()=>{if(pendingPluginConnection){setText('config-status','New plugin connection (unsaved).');return;}if($('remember-config').checked)saveConfig();else{clearConfiguration(localStorage);selectedConnection='';updateProfiles();setText('config-status','Saved credentials removed; current values are memory-only.');}}));
     $('save-as-profile').addEventListener('click',safe(()=>{const name=prompt(uiText('Connection name:'));if(!name)return;const config=currentConfiguration();validateConfig(config);pendingPluginConnection||=crypto.randomUUID();let names={};try{names=JSON.parse(localStorage.getItem('i_harness_connection_names')??'{}');}catch{}names[pendingPluginConnection]=displayName(name);localStorage.setItem('i_harness_connection_names',JSON.stringify(names));$('remember-config').checked=true;saveConfig();updateProfiles();}));
     $('profile-select').addEventListener('change',safe(()=>{const found=loadConnections(localStorage).records.find(item=>item.id===$('profile-select').value);selectedConnection=found?.id??'';if(found){restoreConfiguration(found.settings);applied={...found.settings};$('remember-config').checked=true;$('model-name').textContent=applied.model;setText('config-status','Saved connection selected. Existing conversations keep their context.');updateControls();}}));
-    $('delete-profile').addEventListener('click',safe(()=>{if(pendingPluginConnection||!selectedConnection||!confirm(uiText('Delete this saved connection? Files and conversation history are retained.')))return;const removed=selectedConnection;deleteProfile(localStorage,removed);selectedConnection='';if(applied.transport==='plugin'){for(const record of controller.records.values())if(record.connectionId===removed)controller.agents.get(record.id)?.forget_credentials();applied={...DEFAULT_CONFIGURATION,language:applied.language};restoreConfiguration(applied);$('remember-config').checked=false;updateControls();}updateProfiles();setText('config-status','Connection deleted; current values remain in memory.');}));
-    $('clear-config').addEventListener('click',safe(()=>{if(tasks.runningId||!confirm(uiText('Clear ALL saved model and relay credentials? Files and conversations will remain.')))return;clearConfiguration(localStorage);for(const agent of controller.agents.values())agent.forget_credentials();applied={...DEFAULT_CONFIGURATION,language:applied.language};restoreConfiguration(applied);selectedConnection='';$('remember-config').checked=false;updateProfiles();$('model-name').textContent=uiText('No model');setText('config-status','Saved and active credentials cleared; files and conversations retained.');}));
-    $('btn-clear-history').addEventListener('click',safe(async()=>{if(tasks.runningId||!confirm(uiText('Delete ALL saved conversations on this device? Workspace files and credentials are retained.')))return;const reports=await Promise.all([...new Set([...controller.records.keys(),...controller.agents.keys(),...controller.agentStarts.keys()])].map(id=>controller.close(id)));if(reports.some(report=>!report.closed||report.errors.length))throw new Error('Conversation cleanup failed; saved conversations were retained.');for(const id of controller.records.keys())await store.deleteSession(id);controller.records.clear();ui.openedSessionIds=[];activeId=null;await newSession(ui.activeWorkspaceId??'default');}));
+    $('delete-profile').addEventListener('click',safe(()=>{if(pendingPluginConnection||!selectedConnection||!confirm(uiText('Delete this saved connection? Files and conversation history are retained.')))return;const removed=selectedConnection;deleteProfile(localStorage,removed);selectedConnection='';if(applied.transport==='plugin'){for(const record of controller.records.values())if(record.connectionId===removed)controller.agents.get(record.id)?.forget_credentials();applied={...DEFAULT_CONFIGURATION};restoreConfiguration(applied);$('remember-config').checked=false;updateControls();}updateProfiles();setText('config-status','Connection deleted; current values remain in memory.');}));
+    $('clear-config').addEventListener('click',safe(()=>{if(tasks.runningId||!confirm(uiText('Clear ALL saved model and relay credentials? Files and conversations will remain.')))return;clearConfiguration(localStorage);for(const agent of controller.agents.values())agent.forget_credentials();applied={...DEFAULT_CONFIGURATION};restoreConfiguration(applied);selectedConnection='';$('remember-config').checked=false;updateProfiles();$('model-name').textContent=uiText('No model');setText('config-status','Saved and active credentials cleared; files and conversations retained.');}));
+    $('btn-clear-history').addEventListener('click',safe(async()=>{if(tasks.runningId||!confirm(uiText('Delete ALL saved conversations on this device? Workspace files and credentials are retained.')))return;const reports=await Promise.all([...new Set([...controller.records.keys(),...controller.agents.keys(),...controller.agentStarts.keys()])].map(id=>controller.close(id)));if(reports.some(report=>!report.closed||report.errors.length))throw appError('Conversation cleanup failed; saved conversations were retained.');for(const id of controller.records.keys())await store.deleteSession(id);controller.records.clear();ui.openedSessionIds=[];activeId=null;await newSession(ui.activeWorkspaceId??'default');}));
     $('test-connection').addEventListener('click',safe(async()=>{
         if(tasks.runningId||testController||localPluginController)return;const config=currentConfiguration();validateConfig(config);testController=new AbortController();$('cancel-test').hidden=false;updateControls();setText('test-result','Testing…');
         const responses=config.protocol==='responses';
@@ -569,14 +600,25 @@ function bind(){
     window.addEventListener('pagehide',event=>{tasks.cancel(tasks.runningId);controller?.cancelAll();testController?.abort();localPluginController?.abort();for(const map of downloads.values())for(const artifact of map.values())artifact.dispose();if(!event.persisted)application?.requestShutdown();});
 }
 function renderWorkspaces(){
-    const options=[...workspaces.values()].map(record=>{const option=node('option',record.name+(isTemporaryWorkspace(record.id)?' [Temporary]':''));option.value=record.id;return option;});
+    const options=[...workspaces.values()].map(record=>{const option=node('option',isTemporaryWorkspace(record.id)?uiText('{name} (temporary)',{name:record.name}):record.name);option.value=record.id;return option;});
     const divider=node('option','────────────────');divider.disabled=true;options.push(divider);
-    const newOption=node('option','+ New Workspace…');newOption.value='__new__';options.push(newOption);
-    const scratchOption=node('option',' Scratch Workspace…');scratchOption.value='__scratch__';options.push(scratchOption);
+    const newOption=node('option',uiText('New workspace…'));newOption.value='__new__';options.push(newOption);
+    const scratchOption=node('option',uiText('Temporary workspace…'));scratchOption.value='__scratch__';options.push(scratchOption);
     $('workspace-select').replaceChildren(...options);
+    if(active()?.workspaceId)$('workspace-select').value=active().workspaceId;
 }
 async function main(){
-    populateLanguageSelect($('lang-select'));bind();restoreConfiguration(DEFAULT_CONFIGURATION);
+    for(const link of document.querySelectorAll('[data-cors-download]')){
+        const path=corsDownloads[link.dataset.corsDownload];
+        if(path)link.href=new URL(path,import.meta.url);
+    }
+    populateLanguageSelect($('lang-select'));bind();
+    const languages=[...$('lang-select').options].map(option=>option.value);
+    let savedLanguage;try{savedLanguage=localStorage.getItem('i_lang');}catch{}
+    const requestedLanguage=new URLSearchParams(location.search).get('lang');
+    const preference=[savedLanguage,requestedLanguage].find(code=>languages.includes(code));
+    const browserLanguage=detectLanguage(navigator.languages?.length?navigator.languages:[navigator.language],languages);
+    setUiLanguage(preference??browserLanguage);restoreConfiguration(DEFAULT_CONFIGURATION);
     try{
         await opfsOpenWorkspace('default');store=await openStateStore();const saved=await store.load();workspaces=new Map(saved.workspaces.map(record=>[record.id,record]));
         if(!workspaces.has('default')){const record={id:'default',name:'Default',createdAt:Date.now(),storageKind:'persistent'};await store.createWorkspace(record);workspaces.set('default',record);}
@@ -584,31 +626,35 @@ async function main(){
             try{const migration=legacyWorkspace(localStorage);if(migration){
                 const record={...workspaces.get('default'),name:migration.name};await store.commitWorkspace(record);workspaces.set('default',record);
                 saved.ui={...(saved.ui??{}),key:'main',legacyMigration:migration};await store.commitUi(saved.ui);
-                report(new Error('Legacy workspace labels shared one file directory. Its files remain in the default workspace; create new workspaces for real isolation. Original labels were retained.'));
-            }}catch{report(new Error('Legacy workspace labels could not be migrated; original data and files were retained.'));}
+                report(new Error(uiText('Legacy workspace labels shared one directory. Files and labels were kept; create separate workspaces to isolate files.')));
+            }}catch{report(new Error(uiText('Could not migrate legacy workspace labels. Existing data and files were kept.')));}
         }
         for(const id of await listWorkspaceDirectories())if(!workspaces.has(id)){
-            if(confirm(`Found an unlisted workspace (${id.slice(0,8)}). Restore it without changing its files?`)){const record={id,name:`Recovered ${id.slice(0,8)}`,createdAt:Date.now(),storageKind:'persistent'};await store.createWorkspace(record);workspaces.set(id,record);}
+            const shortId=id.slice(0,8);
+            if(confirm(uiText('Found an unlisted workspace ({id}). Restore it without changing its files?',{id:shortId}))){
+                const record={id,name:uiText('Recovered {id}',{id:shortId}),createdAt:Date.now(),storageKind:'persistent'};
+                await store.createWorkspace(record);workspaces.set(id,record);
+            }
         }
-        const response=await fetch(new URL('./commands.json',import.meta.url),{credentials:'omit'});if(!response.ok)throw new Error('Cannot load command catalog.');commandCatalog=await response.json();
+        const response=await fetch(new URL('./commands.json',import.meta.url),{credentials:'omit'});if(!response.ok)throw appError('Cannot load command catalog.');commandCatalog=await response.json();
         commandMenu=mountCommands($('input'),commandCatalog,()=>({files:listedFiles,sessions:[...controller.records.values()].filter(item=>item.workspaceId===active()?.workspaceId)}));
         const {default:init,BrowserAgent}=await import('./pkg/i.js');await init();
         application=createBrowserApplication({Agent:BrowserAgent,store,openPluginStore,inspectPackage:inspectPluginPackage,hooks:{event:onEvent,approve:(id,description)=>tasks.approve(id,description),download:publish,error:report,committed:record=>{if(updateTitle(record,'compact',redact(compactTitleFromHistory(record.history))))renderTabs();},saving:(id,state)=>{saveStates.set(id,state);if(id===activeId){setText('save-status',state);updateUnsentControl();}}}});
         controller=application.controller;
-        const connections=loadConnections(localStorage);for(const warning of connections.warnings)report(new Error(warning));
-        const selected=connections.records.find(record=>record.id===connections.current);if(selected){selectedConnection=selected.id;applied={...selected.settings};restoreConfiguration(applied);$('remember-config').checked=true;$('model-name').textContent=applied.model;}
+        const connections=loadConnections(localStorage);
+        const selected=connections.records.find(record=>record.id===connections.current);
+        const language=preference??selected?.settings.language??browserLanguage;
+        setUiLanguage(language);
+        for(const warning of connections.warnings)report(appError(warning));
+        if(selected){selectedConnection=selected.id;applied={...selected.settings};restoreConfiguration(applied);$('remember-config').checked=true;$('model-name').textContent=applied.model;}
         await controller.restore(saved.sessions.filter(record=>workspaces.has(record.workspaceId)),(text,record)=>{
             const bound=connections.records.find(connection=>connection.id===record.connectionId)?.settings;
             return [bound?.api_key,bound?.relay_token].filter(Boolean).reduce((text,key)=>text.split(key).join('[redacted]'),redact(text));
         });
-        const languages=[...$('lang-select').options].map(option=>option.value);
-        let language;try{language=localStorage.getItem('i_lang');}catch{}
-        if(!languages.includes(language))language=selected?.settings.language??detectLanguage(navigator.languages?.length?navigator.languages:[navigator.language],languages);
-        applied.language=language;$('lang-select').value=language;applyWorkspaceTranslations(language);updateEndpoint();
         updateProfiles();if(saved.ui)ui={...ui,...saved.ui,panels:{...ui.panels,...saved.ui.panels}};
         ui.openedSessionIds=(ui.openedSessionIds??[]).filter(id=>controller.records.has(id));renderWorkspaces();
         const chosen=controller.records.get(ui.activeSessionId)??[...controller.records.values()][0];
-        if(chosen){await selectSession(chosen.id);}else{await newSession('default');append(active(),'i — browser workspace. Shell is disabled; file tools use persistent OPFS.\nConversations save automatically. Use /help for commands.');}
+        if(chosen){await selectSession(chosen.id);}else{await newSession('default');append(active(),uiText('Welcome to the browser workspace. Files and conversations are saved locally. Shell is disabled. Type /help for commands.'));}
         await controller.flush();ready=true;
         $('file-panel').hidden=!ui.panels.files;$('btn-files').setAttribute('aria-expanded',String(!!ui.panels.files));updateControls();
         if(new URLSearchParams(location.search).get('settings')==='plugins'){
@@ -616,7 +662,10 @@ async function main(){
         }
         if(pairing){openPluginPairing(pairing);pairing=null;}
         if(pairingError){report(pairingError);pairingError=null;}
-        registerPwa({isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||pluginBusy,onLock:value=>{updateLocked=value;updateControls();},onStatus:text=>{$('pwa-status').textContent=text;},beforeUpdate:async()=>{await controller.flush();await uiQueue;await viewQueue;}}).catch(error=>report(new Error(`PWA unavailable: ${error.message}`)));
-    }catch(error){ready=false;updateControls();report(error);$('status').textContent='Unavailable';$('output').append(node('div',`Initialization failed: ${redact(error.message)}. Build with scripts/build_web.sh and serve over localhost/HTTPS.`,'line error'));}
+        registerPwa({isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||pluginBusy,onLock:value=>{updateLocked=value;updateControls();},onStatus:key=>setText('pwa-status',key),beforeUpdate:async()=>{await controller.flush();await uiQueue;await viewQueue;}}).catch(error=>{setText('pwa-status','PWA registration unavailable; local workspace remains usable.');report(error);});
+    }catch(error){
+        ready=false;updateControls();report(error);setText('status','Unavailable');
+        $('output').append(node('div',uiText('Workspace did not start: {reason}. Build with scripts/build_web.sh and serve over localhost or HTTPS.',{reason:redact(error.message??error)}),'line error'));
+    }
 }
 main();

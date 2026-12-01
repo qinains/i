@@ -8,12 +8,93 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY = "https://github.com/qinains/i"
+PUBLIC_ORIGIN = "https://i.lninl.com"
 EXCLUDED = {"tools-composer-verification.md", "dependency-size-history.md", "dependency-audit.md", "dependency-size.md", "size-report.md"}
 FEATURED = ["index", "system-overview", "plugin-development", "wasm-plugin-reference", "plugins", "wasm", "deployment", "chatgpt-login", "providers", "file-tools", "cors-extension", "site-deployment", "opfs-concurrency"]
+DEFAULT_LOCALE = "zh-CN"
+LOGIN_URL = "/docs/chatgpt-login/"
+LANDINGS = {"/", "/plugins/", "/downloads/"}
+GUIDES = {
+    "/docs/deployment/": ("home.install", "desktop", "i setup\ni start -C /path/to/project"),
+    "/docs/wasm/": ("home.browser_guide", "browser", ""),
+    "/docs/plugin-development/": ("site.develop", "plugin", "rustup target add wasm32-unknown-unknown\nsh scripts/build_wasm_plugin.sh examples/wasm-word-count dist/plugins"),
+    "/docs/cors-extension/": ("home.cors", "cors", ""),
+}
+ENGLISH_DOCS = {
+    "compaction.md", "composer.md", "console.md", "CORDIS_ARCHITECTURE.md", "cordis-runtime.md",
+    "file-tools.md", "licenses.md", "native-connection-helpers.md", "network.md",
+    "opfs-concurrency.md", "verification.md", "wasm-size.md",
+}
+
+
+def localized_url(url, code):
+    if code == DEFAULT_LOCALE:
+        return url
+    if url == LOGIN_URL:
+        return f"{url}{code}/"
+    return f"/{code}{url}"
+
+
+def localize_links(text, routes, code, origin):
+    def replace(match):
+        parsed = urlsplit(html.unescape(match[1]))
+        if parsed.netloc and f"{parsed.scheme}://{parsed.netloc}" not in (origin, PUBLIC_ORIGIN):
+            return match[0]
+        if parsed.path == "/app/":
+            params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            params["lang"] = code
+            path, query = parsed.path, urlencode(params)
+        elif parsed.path in routes:
+            path, query = localized_url(parsed.path, code), parsed.query
+        else:
+            return match[0]
+        url = urlunsplit(("", "", path, query, parsed.fragment))
+        return f'href="{html.escape(url, quote=True)}"'
+    return re.sub(r'(?<![\w-])href="((?:/(?!/)|https://)[^"]*)"', replace, text)
+
+
+def render(template, copy, **markup):
+    return re.sub(r"\{\{([\w.]+)\}\}", lambda match: markup[match[1]] if match[1] in markup
+                  else html.escape(copy[match[1]], quote=True), template)
+
+
+def read_site_copy(languages):
+    catalogs = {}
+    for language in languages:
+        code = language["code"]
+        groups = json.loads((ROOT / "site/locales" / f"{code}.json").read_text())
+        catalogs[code] = {f"{group}.{key}": value for group, messages in groups.items() for key, value in messages.items()}
+    schema = catalogs[DEFAULT_LOCALE].keys()
+    for code, copy in catalogs.items():
+        if copy.keys() != schema or any(not isinstance(value, str) or not value.strip() for value in copy.values()):
+            raise SystemExit(f"Incomplete website messages: {code}")
+        if copy["plugins.loaded"].count("{count}") != 1 or copy["downloads.version"].count("{version}") != 1:
+            raise SystemExit(f"Invalid website message placeholders: {code}")
+    return catalogs
+
+
+def starter(page, copy):
+    title_key, guide_key, commands = GUIDES[page]
+    key = f"quickstart.{guide_key}"
+    command_block = f'<pre dir="ltr"><code>{html.escape(commands)}</code></pre>' if commands else ""
+    return render('<aside class="quickstart" aria-label="{{quickstart.title}}"><p><strong>{{TITLE}}</strong></p>'
+                  f'<p>{{{{{key}}}}}</p>{{{{COMMANDS}}}}'
+                  '<p><a href="#main-source">{{quickstart.reference}}</a></p></aside>',
+                  copy, TITLE=html.escape(copy[title_key]), COMMANDS=command_block)
+
+
+def docs_hub(copy, login_title):
+    listing = []
+    for base, (title, key, _) in GUIDES.items():
+        listing.append(render(f'<li><a href="{base}">{{{{LABEL}}}}</a><p>{{{{quickstart.{key}}}}}</p></li>',
+                              copy, LABEL=html.escape(copy[title])))
+    listing.append(f'<li><a href="{LOGIN_URL}">{html.escape(login_title)}</a></li>')
+    return render('<article><h1>{{site.docs}}</h1><h2>{{quickstart.title}}</h2><ul>{{GUIDES}}</ul></article>',
+                  copy, GUIDES="".join(listing))
 
 
 def slug(text):
@@ -71,7 +152,7 @@ def inline(text, source):
     return "".join(result)
 
 
-def markdown(text, source):
+def markdown(text, source, copy):
     lines = text.splitlines(); result = []; toc = []; index = 0; identifiers = {}
     while index < len(lines):
         line = lines[index]
@@ -88,7 +169,7 @@ def markdown(text, source):
             identifiers[identifier] = identifiers.get(identifier, 0) + 1
             if identifiers[identifier] > 1:
                 identifier += "-" + str(identifiers[identifier])
-            result.append(f'<h{level} id="{html.escape(identifier)}">{inline(title, source)}<a class="anchor" href="#{html.escape(identifier)}" aria-label="链接到此节">#</a></h{level}>')
+            result.append(f'<h{level} id="{html.escape(identifier)}">{inline(title, source)}<a class="anchor" href="#{html.escape(identifier)}" aria-label="{html.escape(copy["site.section_link"])}">#</a></h{level}>')
             if 2 <= level <= 3:
                 toc.append((level, title, identifier))
             index += 1; continue
@@ -125,12 +206,13 @@ def copy_downloads(destination):
         raise SystemExit("Download metadata must not be a symbolic link")
     manifest = json.loads(metadata.read_text())
     version = manifest["version"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        raise SystemExit("Invalid extension version")
+    declared = json.loads((ROOT / "extensions/cors-helper/manifest.json").read_text())["version"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or version != declared:
+        raise SystemExit("Invalid or stale extension version; rebuild the browser assets")
     packages = manifest["packages"]
     if len(packages) != 3 or {item["browser"] for item in packages} != {"chromium", "firefox", "safari"}:
         raise SystemExit("Invalid extension package list")
-    destination.mkdir(parents=True)
+    destination.mkdir(parents=True, exist_ok=True)
     for item in packages:
         name = f'harness-cors-helper-{item["browser"]}-{version}.zip'
         if item["file"] != name:
@@ -143,9 +225,10 @@ def copy_downloads(destination):
             raise SystemExit("Extension package checksum mismatch: " + name)
         (destination / name).write_bytes(data)
     shutil.copyfile(metadata, destination / metadata.name)
+    return {f'{item["browser"].upper()}_EXTENSION_URL': f'/downloads/{item["file"]}' for item in packages}
 
 
-def client_downloads(release):
+def client_downloads(release, copy):
     version = release["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("Invalid client release version")
@@ -164,68 +247,148 @@ def client_downloads(release):
         if client["target"] != target or client["file"] != filename or not re.fullmatch(r"[0-9a-f]{64}", sha):
             raise ValueError("Invalid client release asset")
         url = f"{REPOSITORY}/releases/download/v{version}/{filename}"
-        rows.append(f'<li><a href="{url}">{label}</a><p><code>{filename}</code></p><p>SHA-256: <code>{sha}</code></p></li>')
-    return (
-        f'<article><h1>下载原生客户端</h1><p>已发布版本：v{version}。'
-        '也可以直接<a href="/app/">打开浏览器工作台</a>。</p><ul>'
-        + "".join(rows)
-        + '</ul><p>macOS 安装包已签名并公证。其他格式、安装方式及校验说明见'
-        f'<a href="{REPOSITORY}/releases/tag/v{version}">发布页</a>和'
-        '<a href="/docs/deployment/">部署指南</a>。</p></article>'
-    )
+        rows.append(f'<li><a href="{url}" dir="ltr">{label}</a><p dir="ltr"><code>{filename}</code></p><p dir="ltr">SHA-256: <code>{sha}</code></p></li>')
+    template = ('<article class="client-downloads"><h1>{{downloads.title}}</h1><p>{{VERSION}}</p>'
+                '<p><a href="/app/">{{site.app}}</a></p><ul>{{ROWS}}</ul><p>{{downloads.note}}</p>'
+                '<p><a href="{{RELEASE}}">{{downloads.release}}</a> · '
+                '<a href="/docs/deployment/">{{home.install}}</a></p></article>')
+    return render(template, copy, VERSION=html.escape(copy["downloads.version"].format(version=f"v{version}")),
+                  ROWS="".join(rows), RELEASE=f"{REPOSITORY}/releases/tag/v{version}")
 
 
 def main():
-    parser = argparse.ArgumentParser(); parser.add_argument("--origin", default="https://i.lninl.com"); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("--origin", default=PUBLIC_ORIGIN); args = parser.parse_args()
     origin = args.origin.rstrip("/")
     if not origin.startswith("https://"):
         raise SystemExit("Public origin must use HTTPS")
     documents = sorted(path for path in (ROOT / "docs").glob("*.md") if path.name not in EXCLUDED)
     documents += [ROOT / "README.md", ROOT / "README.zh-CN.md", ROOT / "CONTRIBUTING.md", ROOT / "SECURITY.md", ROOT / "LICENSE"]
-    pages = []
     languages = json.loads((ROOT / "locales/languages.json").read_text())
-    default_language = next(language for language in languages if language["code"] == "zh-CN")
-    login_source = ROOT / "docs/chatgpt-login.md"
-    login_pages = []
+    names = {language["code"]: language for language in languages}
+    catalogs = read_site_copy(languages)
+    pages = {}
     for path in documents:
         text = path.read_text(); title = next((line.lstrip("# ") for line in text.splitlines() if line.startswith("# ")), path.stem)
-        pages.append({"source": path, "title": title, "url": route(path), "text": text})
+        code = "en" if path.name in ENGLISH_DOCS or path in (ROOT / "README.md", ROOT / "CONTRIBUTING.md", ROOT / "SECURITY.md", ROOT / "LICENSE") else DEFAULT_LOCALE
+        pages[route(path)] = {"source": path, "title": title, "text": text, "lang": code}
+    translated_docs = {base: {pages[base]["lang"]: pages[base]} for base in [LOGIN_URL, *GUIDES]}
     for language in languages:
         code = language["code"]
-        if language == default_language:
-            login_pages.append({**next(page for page in pages if page["source"] == login_source), "language": language})
+        if code == DEFAULT_LOCALE:
             continue
-        source = ROOT / "docs/translations" / code / login_source.name
-        text = source.read_text()
-        title = next(line.removeprefix("# ") for line in text.splitlines() if line.startswith("# "))
-        login_pages.append({"source": source, "title": title, "url": f"/docs/chatgpt-login/{code}/", "text": text, "language": language})
-    by_slug = {page["source"].stem.lower(): page for page in pages}
-    featured = [by_slug[key] for key in FEATURED if key in by_slug]
-    sidebar = '<details class="docs-menu" open><summary>文档目录</summary><nav aria-label="文档">' + "".join(f'<a href="{page["url"]}">{html.escape(page["title"])}</a>' for page in featured) + '<details><summary>全部参考文档</summary>' + "".join(f'<a href="{page["url"]}">{html.escape(page["title"])}</a>' for page in pages if page not in featured) + "</details></nav></details>"
+        for base, variants in translated_docs.items():
+            source = ROOT / "docs/translations" / code / pages[base]["source"].name
+            if base != LOGIN_URL and not source.is_file():
+                continue
+            text = source.read_text()
+            title = next(line.removeprefix("# ") for line in text.splitlines() if line.startswith("# "))
+            variants[code] = {"source": source, "title": title, "text": text, "lang": code}
+    by_slug = {page["source"].stem.lower(): url for url, page in pages.items()}
+    featured = [by_slug[key] for key in FEATURED]
+    routes = pages.keys() | LANDINGS
     template = (ROOT / "site/template.html").read_text()
+    home_template = (ROOT / "site/home.html").read_text()
+    plugins_template = (ROOT / "site/plugins.html").read_text()
+    releases = json.loads((ROOT / "site/releases.json").read_text())
     staging = Path(tempfile.mkdtemp(prefix="site-", dir=ROOT / "dist")); output = ROOT / "dist/site"
-    def emit(url, title, body, toc="", docs=False, catalog=False, language=default_language):
-        canonical = origin + url; destination = staging / url.lstrip("/") / "index.html"; destination.parent.mkdir(parents=True, exist_ok=True)
-        values = {"TITLE": html.escape(title), "CANONICAL": html.escape(canonical, quote=True), "BODY": body, "SIDEBAR": sidebar if docs else "", "TOC": toc, "LAYOUT": "documentation" if docs else "landing", "CATALOG_CONNECT": " https://qinains.github.io" if catalog else "", "LANGUAGE": html.escape(language["code"]), "DIRECTION": html.escape(language["dir"])}
-        rendered = template
-        for key, value in values.items():
-            rendered = rendered.replace("{{" + key + "}}", value)
-        destination.write_text(rendered)
-    emit("/", "i · lninl — Your tools. Your model.", (ROOT / "site/home.html").read_text())
-    emit("/plugins/", "插件目录 · i", (ROOT / "site/plugins.html").read_text(), catalog=True)
-    login_languages = '<nav class="doc-languages" aria-label="Languages">' + " ".join(
-        f'<a href="{html.escape(item["url"])}" hreflang="{html.escape(item["language"]["code"])}" lang="{html.escape(item["language"]["code"])}" dir="{html.escape(item["language"]["dir"])}">{html.escape(item["language"]["name"])}</a>' for item in login_pages
-    ) + "</nav>"
-    published = [page for page in pages if page["source"] != login_source] + login_pages
-    for page in published:
-        body, sections = markdown(page["text"], page["source"])
-        toc = '<nav aria-label="本页目录"><strong>本页内容</strong>' + "".join(f'<a class="level-{level}" href="#{html.escape(identifier)}">{html.escape(title)}</a>' for level, title, identifier in sections) + "</nav>"
-        links = login_languages if "language" in page else ""
-        emit(page["url"], page["title"] + " · i 文档", links + '<article>' + body + '<p class="source-link"><a href="' + REPOSITORY + '/edit/main/' + str(page["source"].relative_to(ROOT)) + '">在 GitHub 改进本页</a></p></article>', toc, True, language=page.get("language", default_language))
+    extension_urls = copy_downloads(staging / "downloads")
+    urls = ["/app/"]
+    rendered_docs = {}
+    for language in languages:
+        code, direction = language["code"], language["dir"]
+        copy = catalogs[code]
+        selected_pages = {**pages, **{base: variants[code] for base, variants in translated_docs.items() if code in variants}}
+        index_url = localized_url("/search-index.json", code)
+        locale_template = localize_links(template, routes, code, origin)
+
+        def language_menu(base):
+            links = []
+            for other in languages:
+                locale = other["code"]
+                current = ' aria-current="true"' if locale == code else ""
+                links.append(f'<a href="{localized_url(base, locale)}" hreflang="{locale}" '
+                             f'lang="{locale}" dir="{other["dir"]}"{current}>{html.escape(other["name"])}</a>')
+            return (f'<details class="language-menu"><summary>{html.escape(copy["site.language"])}</summary>'
+                    f'<nav aria-label="{html.escape(copy["site.language"])}">{"".join(links)}</nav></details>')
+
+        def emit(base, title, body, sidebar="", toc=""):
+            url = localized_url(base, code)
+            locales = names if base in LANDINGS or base == "/docs/" else translated_docs.get(base, {})
+            translated = code in locales
+            canonical = url if translated else base
+            alternates = ""
+            if translated:
+                alternates = "".join(
+                    f'<link rel="alternate" hreflang="{locale}" href="{html.escape(origin + localized_url(base, locale))}">'
+                    for locale in locales
+                ) + f'<link rel="alternate" hreflang="x-default" href="{html.escape(origin + base)}">'
+            if translated or code == DEFAULT_LOCALE:
+                urls.append(url)
+            destination = staging / url.lstrip("/") / "index.html"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(render(
+                locale_template, copy, TITLE=html.escape(title), CANONICAL=html.escape(origin + canonical),
+                ALTERNATES=alternates, BODY=localize_links(body, routes, code, origin), SIDEBAR=sidebar, TOC=toc,
+                LAYOUT="documentation" if sidebar else "landing",
+                CATALOG_CONNECT=" https://qinains.github.io" if base == "/plugins/" else "",
+                LANGUAGE=code, DIRECTION=direction, LANGUAGE_MENU=language_menu(base), SEARCH_INDEX=index_url,
+            ))
+
+        def sidebar_link(base):
+            page = selected_pages[base]
+            if code != DEFAULT_LOCALE and (base == "/docs/" or base in GUIDES and page["lang"] != code):
+                locale, title = code, copy[GUIDES[base][0]] if base in GUIDES else copy["site.docs"]
+            else:
+                locale, title = page["lang"], page["title"]
+            return (f'<a href="{localized_url(base, code)}" lang="{locale}" dir="{names[locale]["dir"]}">'
+                    f'{html.escape(title)}</a>')
+
+        sidebar = (f'<details class="docs-menu" open><summary>{html.escape(copy["site.contents"])}</summary>'
+                   f'<nav aria-label="{html.escape(copy["site.docs"])}">'
+                   + "".join(map(sidebar_link, featured))
+                   + f'<details><summary>{html.escape(copy["site.all_docs"])}</summary>'
+                   + "".join(sidebar_link(base) for base in selected_pages if base not in featured)
+                   + "</details></nav></details>")
+        emit("/", "i · lninl — " + copy["home.hero"], render(home_template, copy, **extension_urls))
+        emit("/plugins/", copy["plugins.title"] + " · i", render(plugins_template, copy))
+        emit("/downloads/", copy["downloads.title"] + " · i", client_downloads(releases, copy))
+        for base, page in selected_pages.items():
+            if base == "/docs/" and code != DEFAULT_LOCALE:
+                emit(base, copy["site.docs"] + " · i", docs_hub(copy, selected_pages[LOGIN_URL]["title"]), sidebar)
+                continue
+            locale = page["lang"]
+            source = page["source"]
+            if source not in rendered_docs:
+                rendered_docs[source] = markdown(page["text"], source, catalogs[locale])
+            body, sections = rendered_docs[source]
+            toc = (f'<nav aria-label="{html.escape(copy["site.on_page"])}"><strong>{html.escape(copy["site.on_page"])}</strong>'
+                   + "".join(f'<a class="level-{level}" href="#{html.escape(identifier)}" lang="{locale}" '
+                             f'dir="{names[locale]["dir"]}">{html.escape(title)}</a>' for level, title, identifier in sections)
+                   + "</nav>")
+            note = (f'<p class="translation-note">{html.escape(copy["site.original"])} '
+                    f'<bdi lang="{locale}">{html.escape(names[locale]["name"])}</bdi></p>') if locale != code else ""
+            edit_url = f'{REPOSITORY}/edit/main/{quote(str(source.relative_to(ROOT)))}'
+            summary = starter(base, copy) if base in GUIDES and locale != code else ""
+            title = copy[GUIDES[base][0]] if summary else page["title"]
+            emit(base, title + " · i", summary + note + f'<article id="main-source" lang="{locale}" dir="{names[locale]["dir"]}">{body}</article>'
+                 + f'<p class="source-link"><a href="{edit_url}">{html.escape(copy["site.edit"])}</a></p>', sidebar, toc)
+        index = [
+            {"title": page["title"], "text": page["text"], "url": localized_url(base, code),
+             "lang": page["lang"], "dir": names[page["lang"]]["dir"]}
+            for base, page in selected_pages.items()
+        ]
+        if code != DEFAULT_LOCALE:
+            for entry, base in zip(index, selected_pages):
+                if base == "/docs/":
+                    entry.update(title=copy["site.docs"], text=" ".join(copy[f"quickstart.{g[1]}"] for g in GUIDES.values()),
+                                 lang=code, dir=direction)
+                elif base in GUIDES and entry["lang"] != code:
+                    title, key, _ = GUIDES[base]
+                    entry.update(title=copy[title], text=f'{copy[f"quickstart.{key}"]}\n{entry["text"]}', lang=code, dir=direction)
+        index.sort(key=lambda page: page["lang"] != code)
+        (staging / index_url.lstrip("/")).write_text(json.dumps(index, ensure_ascii=False))
     shutil.copytree(ROOT / "site/assets", staging / "assets")
     shutil.copyfile(ROOT / "THIRD_PARTY_LICENSES.txt", staging / "third-party-licenses.txt")
-    (staging / "search-index.json").write_text(json.dumps([{key: page[key] for key in ["title", "url", "text"]} for page in pages], ensure_ascii=False))
-    urls = ["/", "/plugins/", "/downloads/"] + [page["url"] for page in published] + ["/app/"]
     (staging / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join("<url><loc>" + html.escape(origin + url) + "</loc></url>" for url in urls) + "</urlset>")
     (staging / "robots.txt").write_text("User-agent: *\nAllow: /\nSitemap: " + origin + "/sitemap.xml\n")
     (staging / "CNAME").write_text(urlsplit(origin).hostname + "\n"); (staging / ".nojekyll").write_text("")
@@ -238,16 +401,13 @@ def main():
         if name in expected and hashlib.sha256(source.read_bytes()).hexdigest() != expected[name]:
             raise SystemExit("Stale application build; rebuild before publishing: " + name)
         target = staging / "app" / name; target.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(source, target)
-    copy_downloads(staging / "downloads")
-    releases = json.loads((ROOT / "site/releases.json").read_text())
-    emit("/downloads/", "下载原生客户端 · i", client_downloads(releases))
     (staging / ".harness-site-build").write_text("generated\n")
     if output.exists():
         if not (output / ".harness-site-build").is_file():
             raise SystemExit("Refusing to replace an unrecognized output directory")
         shutil.rmtree(output)
     staging.rename(output)
-    print(f"Built {len(published)} documentation pages and verified /app/ assets into {output}")
+    print(f"Built site in {len(languages)} languages and verified /app/ assets into {output}")
 
 
 if __name__ == "__main__":

@@ -57,6 +57,30 @@ jobs:
       - run: npm test --prefix web
       - run: npx playwright install ${{ matrix.browser }}
         working-directory: web
+      - name: Smoke-test the built website
+        timeout-minutes: 5
+        env:
+          BROWSER: ${{ matrix.browser }}
+          SITE_TEST_ORIGIN: http://127.0.0.1:8090
+        run: |
+          python3 scripts/build_site.py
+          python3 -m http.server 8090 --bind 127.0.0.1 --directory dist/site &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --retry 5 --retry-connrefused --fail --silent "$SITE_TEST_ORIGIN/" > /dev/null
+          node site/test-browser.mjs "$BROWSER"
+      - name: Smoke-test the packaged Chromium and Firefox extensions
+        if: matrix.browser == 'chromium'
+        timeout-minutes: 10
+        run: |
+          npm exec --prefix web -- playwright install firefox
+          node --test extensions/cors-helper/test-i18n.mjs
+          node extensions/cors-helper/test-browser.mjs
+          node extensions/cors-helper/test-firefox.mjs
+      - name: Build the unsigned Safari extension container
+        if: matrix.browser == 'chromium'
+        timeout-minutes: 10
+        run: python3 scripts/build_cors_safari.py --build
       - run: npx playwright test --project=${{ matrix.browser }} --workers=1
         working-directory: web
         env:
@@ -65,7 +89,9 @@ jobs:
         if: failure()
         with:
           name: browser-failures-${{ matrix.browser }}
-          path: web/test-results
+          path: |
+            web/test-results
+            dist/site-screenshots
   check:
     env:
       # Linux DWARF can push debug executables beyond the installer's 64 MiB cap.

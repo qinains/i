@@ -35,9 +35,8 @@ cd web
 npm run test:browser -- tests/plugin-agent.spec.mjs tests/plugin-broker.spec.mjs
 ```
 
-The complete browser suite has historical failing expectations documented in
-[browser verification notes](docs/wasm.md). Report exact commands and failures;
-do not hide failures or claim that a targeted run is the full suite.
+Report exact commands, failures and skipped tests. Distinguish targeted runs
+from the full suite; see [verification history](docs/verification.md).
 
 ## Pull requests
 
