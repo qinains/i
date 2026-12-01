@@ -86,5 +86,9 @@ export async function checkWorkspacePluginTheme(page){
         await readable(page.locator(selector).first(),`workspace dark ${selector}`);
     }
     await keyboardFocus(page,page.locator('#plugin-catalog-load'),'workspace dark catalog keyboard focus');
+    await page.locator('#close-plugins').click();
+    const composer=page.locator('#input');
+    await readable(composer,'workspace dark task placeholder','::placeholder');
+    await keyboardFocus(page,composer,'workspace dark task keyboard focus');
     await page.emulateMedia({colorScheme:null});
 }
