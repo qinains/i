@@ -67,6 +67,6 @@ export function applyWorkspaceTranslations(language){
     const manifestUrl=new URL(filename,import.meta.url).href;
     if(manifest&&manifest.href!==manifestUrl)manifest.href=manifestUrl;
     document.title=t('Harness Browser Workspace',language);
-    const groups={connection:'Model connection',recovery:'Workspace & recovery',appearance:'Appearance',advanced:'Advanced',plugins:'Plugins'};
+    const groups={connection:'Model connection',recovery:'Workspace & recovery',appearance:'Appearance',advanced:'Advanced'};
     document.querySelectorAll('[data-settings-tab]').forEach(element=>element.textContent=t(groups[element.dataset.settingsTab]??element.dataset.settingsTab,language));
 }

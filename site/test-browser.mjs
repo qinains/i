@@ -114,6 +114,10 @@ try{
             assert.equal(await page.locator('html').getAttribute('lang'),'ar');
             await page.locator('#settings-btn').click();await page.locator('#cors-help summary').click();
             await checkPublishedAssets(page);
+            await page.goto(origin+'/ar/plugins/');
+            await page.locator('a[href^="/app/?view=plugins"]').click();
+            await page.locator('#plugins-modal[open]').waitFor();
+            assert.equal(await page.locator('html').getAttribute('lang'),'ar');
             assert.deepEqual(errors,[]);console.log(`PASS ${name}: localized navigation, search, catalog, RTL, WASM MIME and extension download checksums`);
             if(checkPwa)await checkInstalledWorkspace(context,page);
         }finally{await context.close();}

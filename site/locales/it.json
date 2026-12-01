@@ -4,7 +4,7 @@
     "reference": "Leggi la guida completa nella lingua originale",
     "desktop": "Scarica il client nativo o installalo dal codice sorgente. Configura fornitore, modello e credenziali, poi avvia dalla cartella del progetto.",
     "browser": "Apri l’area di lavoro, scegli il protocollo API, inserisci l’endpoint e il modello e salva. Verifica e approva le modifiche ai file quando richiesto. Usa HTTPS o localhost. La modalità diretta richiede CORS.",
-    "plugin": "Compila il pacchetto di esempio dal repository. In Impostazioni → Plugin, controllalo, installalo e attivalo per l’area di lavoro. L’installazione non concede permessi.",
+    "plugin": "Compila il pacchetto di esempio dal repository. Nel menu Plugin, controllalo, installalo e attivalo per l’area di lavoro. L’installazione non concede permessi.",
     "cors": "Carica il pacchetto CORS adatto al browser desktop, copia l’URL esatto della richiesta e autorizza la scheda. Mantieni la modalità diretta. Safari richiede un contenitore Xcode. Il pacchetto di sviluppo Firefox è temporaneo."
   },
   "site": {

@@ -4,7 +4,7 @@
     "reference": "Read the full guide in its original language",
     "desktop": "Download the native client or install from source. Run setup to configure your provider, model and credentials, then start in your project folder.",
     "browser": "Open the workspace, choose the API protocol, enter the endpoint and model, and save the connection. Approve file changes when prompted. Use HTTPS or localhost; Direct requires CORS support.",
-    "plugin": "From the checkout, build the sample package. In Workspace → Settings → Plugins, inspect it, install it, then enable it for that workspace. Installation alone does not grant tool permissions.",
+    "plugin": "From the checkout, build the sample package. From Plugins in the workspace toolbar, inspect it, install it, then enable it for that workspace. Installation alone does not grant tool permissions.",
     "cors": "On desktop, load the matching CORS Helper package, copy the exact Request URL from the workspace, then authorize that tab. Keep Direct mode. Safari requires an Xcode container; the Firefox development build is temporary."
   },
   "site": {

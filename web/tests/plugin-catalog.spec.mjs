@@ -12,7 +12,7 @@ async function fixture(page,{corrupt=false}={}){
     return {entry,requests};
 }
 test('catalog inspect, install and workspace enable remain three separate user actions',async({page})=>{
-    const {entry,requests}=await fixture(page);await page.goto('/?settings=plugins');await expect(page.locator('#settings-modal')).toBeVisible();await expect(page.locator('#plugin-catalog-load')).toBeVisible();
+    const {entry,requests}=await fixture(page);await page.goto('/?settings=plugins');await expect(page.locator('#plugins-modal')).toBeVisible();await expect(page.locator('#settings-modal')).not.toBeVisible();await expect(page.locator('#plugin-catalog-load')).toBeVisible();
     expect(requests).toHaveLength(0);await page.locator('#plugin-catalog-load').click();
     const item=page.locator(`[data-catalog-plugin="${entry.id}"]`);await expect(item).toContainText(entry.description);await expect(item.locator('img')).toHaveCount(0);
     expect(await page.evaluate(()=>window.catalogXSS)).toBeUndefined();await expect(page.locator(`[data-plugin-id="${entry.id}"]`)).toHaveCount(0);
@@ -23,14 +23,19 @@ test('catalog inspect, install and workspace enable remain three separate user a
     page.once('dialog',dialog=>dialog.accept());await installed.locator('[data-plugin-action=enable]').click();await expect(installed).toContainText('Enabled');
     expect(requests).toHaveLength(2);for(const request of requests){expect(request.headers().authorization).toBeUndefined();expect(request.headers().cookie).toBeUndefined();expect(request.headers().referer).toBeUndefined();}
     await page.reload();await expect(installed).toContainText('Enabled');expect(requests).toHaveLength(2);
+    await page.locator('#plugin-catalog-load').click();await expect(item).toBeVisible();
+    await page.route(CATALOG_URL,route=>route.fulfill({status:503,headers:{'access-control-allow-origin':'*'}}));
+    await page.locator('#plugin-catalog-load').click();
+    await expect(page.locator('#plugin-catalog-status')).toContainText('Plugin operation failed');
+    await expect(item).toBeVisible();await expect(installed).toContainText('Enabled');
 });
 test('catalog tampering is rejected before installation',async({page})=>{
-    const {entry}=await fixture(page,{corrupt:true});await page.goto('/?settings=plugins');await expect(page.locator('#plugin-catalog-load')).toBeEnabled();await page.locator('#plugin-catalog-load').click();
-    await page.locator(`[data-catalog-inspect="${entry.id}"]`).click();await expect(page.locator('#plugin-status')).toContainText('digest mismatch');await expect(page.locator('#plugin-preview')).toBeHidden();await expect(page.locator(`[data-plugin-id="${entry.id}"]`)).toHaveCount(0);
+    const {entry}=await fixture(page,{corrupt:true});await page.goto('/?view=plugins');await expect(page.locator('#plugin-catalog-load')).toBeEnabled();await page.locator('#plugin-catalog-load').click();
+    await page.locator(`[data-catalog-inspect="${entry.id}"]`).click();await expect(page.locator('#plugin-catalog-status')).toContainText('digest mismatch');await expect(page.locator('#plugin-preview')).toBeHidden();await expect(page.locator(`[data-plugin-id="${entry.id}"]`)).toHaveCount(0);
 });
 test('live published registry installs both example packages without enabling them',async({page})=>{
     test.skip(process.env.LIVE_PLUGIN_CATALOG!=='1','Explicit opt-in: downloads public registry packages.');
-    await page.goto('/?settings=plugins');await expect(page.locator('#plugin-catalog-load')).toBeEnabled();await page.locator('#plugin-catalog-load').click();
+    await page.goto('/?view=plugins');await expect(page.locator('#plugin-catalog-load')).toBeEnabled();await page.locator('#plugin-catalog-load').click();
     for(const id of ['example.word-count','example.json-format']){
         await page.locator(`[data-catalog-inspect="${id}"]`).click();await expect(page.locator('#plugin-preview')).toContainText(id);await page.locator('#plugin-install').click();await expect(page.locator(`[data-plugin-id="${id}"]`)).toContainText('Disabled');
     }

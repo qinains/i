@@ -4,7 +4,7 @@
     "reference": "Przeczytaj pełną instrukcję w języku oryginału",
     "desktop": "Pobierz klienta natywnego lub zainstaluj go z kodu źródłowego. Skonfiguruj dostawcę, model i dane uwierzytelniające, a potem uruchom klienta z katalogu projektu.",
     "browser": "Otwórz obszar roboczy, wybierz protokół API, podaj adres końcowy i model, po czym zapisz połączenie. Sprawdzaj i zatwierdzaj zmiany plików po wyświetleniu monitu. Użyj HTTPS lub localhost. Tryb bezpośredni wymaga CORS.",
-    "plugin": "Zbuduj przykładowy pakiet z repozytorium. W menu Ustawienia → Wtyczki sprawdź go, zainstaluj i włącz dla obszaru roboczego. Instalacja nie nadaje uprawnień.",
+    "plugin": "Zbuduj przykładowy pakiet z repozytorium. W menu Wtyczki sprawdź go, zainstaluj i włącz dla obszaru roboczego. Instalacja nie nadaje uprawnień.",
     "cors": "Wczytaj pakiet CORS dla przeglądarki komputerowej, skopiuj dokładny adres żądania i zezwól na działanie w tej karcie. Pozostań w trybie bezpośrednim. Safari wymaga kontenera Xcode, a pakiet deweloperski Firefoksa działa tymczasowo."
   },
   "site": {

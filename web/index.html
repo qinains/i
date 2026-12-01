@@ -22,6 +22,7 @@
     <button id="btn-new-session" aria-label="New conversation" title="New conversation; shares workspace files" data-i18n-aria-label="New conversation" data-i18n-title="New conversation; shares workspace files">
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 1v12M1 7h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
     </button>
+    <button id="plugins-btn" type="button" aria-haspopup="dialog" aria-controls="plugins-modal" data-i18n="Plugins" disabled>Plugins</button>
     <button id="settings-btn" data-i18n="Settings">Settings</button>
   </header>
   <div id="context-bar">
@@ -80,10 +81,9 @@
   <div class="dialog-heading"><h1 id="settings-title" data-i18n="Settings">Settings</h1><button id="close-settings" aria-label="Close settings" data-i18n-aria-label="Close settings">×</button></div>
   <nav class="settings-nav" aria-label="Settings groups" data-i18n-aria-label="Settings groups">
     <button data-settings-tab="connection" aria-selected="true">Model connection</button><button data-settings-tab="recovery">Workspace & recovery</button>
-    <button data-settings-tab="appearance">Appearance</button><button data-settings-tab="advanced">Advanced</button><button data-settings-tab="plugins">Plugins</button>
+    <button data-settings-tab="appearance">Appearance</button><button data-settings-tab="advanced">Advanced</button>
   </nav>
   <div class="settings-body">
-    <section data-settings-panel="plugins" hidden></section>
     <section data-settings-panel="connection">
       <div class="connection-actions">
         <div class="form-field"><label for="profile-select" data-i18n="Connection">Connection</label><select id="profile-select"><option value="" data-i18n="This session only">This session only</option></select></div>
@@ -163,6 +163,10 @@
     </section>
   </div>
   <div class="dialog-footer"><span id="config-status" role="status" data-i18n="Applied for this session only.">Applied for this session only.</span><button id="save-config" data-i18n="Save changes">Save changes</button></div>
+</dialog>
+<dialog id="plugins-modal" aria-labelledby="plugins-title">
+  <div class="dialog-heading"><h1 id="plugins-title" data-i18n="Plugins">Plugins</h1><button id="close-plugins" type="button" aria-label="Close" data-i18n-aria-label="Close">×</button></div>
+  <div id="plugin-panel" class="plugins-body"></div>
 </dialog>
 <dialog id="history-modal" aria-labelledby="history-title"><div class="dialog-heading"><h1 id="history-title" data-i18n="Conversation history">Conversation history</h1><button id="close-history" aria-label="Close history" data-i18n-aria-label="Close history">×</button></div><div id="history-list"></div></dialog>
 <script type="module" src="app.js"></script>

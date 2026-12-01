@@ -4,7 +4,7 @@
     "reference": "Kılavuzun tamamını özgün dilinde okuyun",
     "desktop": "Yerel istemciyi indirin veya kaynak koddan kurun. Sağlayıcıyı, modeli ve kimlik bilgilerini ayarlayın, ardından istemciyi proje klasöründen başlatın.",
     "browser": "Çalışma alanını açın, API protokolünü seçin, uç nokta ve modeli girip bağlantıyı kaydedin. İstendiğinde dosya değişikliklerini inceleyip onaylayın. HTTPS veya localhost kullanın. Doğrudan bağlantı için CORS gerekir.",
-    "plugin": "Depodan örnek paketi derleyin. Ayarlar → Eklentiler bölümünde inceleyip kurun ve çalışma alanı için etkinleştirin. Kurulum tek başına araç izni vermez.",
+    "plugin": "Depodan örnek paketi derleyin. Eklentiler bölümünde inceleyip kurun ve çalışma alanı için etkinleştirin. Kurulum tek başına araç izni vermez.",
     "cors": "Masaüstü tarayıcınıza uygun CORS paketini yükleyin, tam istek URL’sini kopyalayın ve sekmeye izin verin. Doğrudan bağlantıyı açık tutun. Safari için Xcode kapsayıcısı gerekir; Firefox geliştirme paketi geçicidir."
   },
   "site": {
