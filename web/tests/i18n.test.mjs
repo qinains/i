@@ -1,7 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {detectLanguage,t} from '../i18n.js';
-import {languages} from '../locale-catalog.js';
+import {catalogs,languages} from '../locale-catalog.js';
+
+test('all workspace catalogs have the same keys and placeholders as English',()=>{
+    const keys=Object.keys(catalogs.en).sort();
+    const placeholders=text=>[...text.matchAll(/\{\w+\}/gu)].map(match=>match[0]).sort();
+    for(const {code} of languages){
+        const catalog=catalogs[code];
+        assert.deepEqual(Object.keys(catalog).sort(),keys,code);
+        for(const key of keys){
+            assert.equal(typeof catalog[key],'string',`${code}: ${key}`);
+            assert.deepEqual(placeholders(catalog[key]),placeholders(catalogs.en[key]),`${code}: ${key}`);
+        }
+    }
+});
 
 test('browser language matching honors locale order, script, and explicit supported languages',()=>{
     const options=['en','zh-CN','zh-TW','ja','es'];

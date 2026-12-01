@@ -1,4 +1,7 @@
 {
+  "Cancel": "Отмена",
+  "Open connection settings": "Открыть настройки подключения",
+  "No direct access to app credentials, browser storage, network or shell.": "У плагинов нет прямого доступа к учётным данным приложения, хранилищу браузера, сети или командной оболочке.",
   "In progress": "Выполняется",
   "Awaiting approval": "Ожидает подтверждения",
   "Interrupted": "Прервано",

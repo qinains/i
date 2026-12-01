@@ -3,6 +3,11 @@
 The popup follows your browser's preferred language, with English as the fallback.
 The browser localizes the extension manager description separately.
 
+For development, run `python3 scripts/build_cors_extension.py` from the repository
+root. Load `dist/cors-helper/chromium/` in Chromium or select the manifest in
+`dist/cors-helper/firefox/` in Firefox. For Safari, convert `dist/cors-helper/safari/`.
+Do not load this source directory directly: the build generates the required locale files.
+
 ## Chrome / Edge (desktop)
 
 1. Unzip the chromium ZIP into a permanent directory.

@@ -1,4 +1,7 @@
 {
+  "Cancel": "Hủy",
+  "Open connection settings": "Mở cài đặt kết nối",
+  "No direct access to app credentials, browser storage, network or shell.": "Plugin không thể truy cập trực tiếp thông tin xác thực của ứng dụng, bộ nhớ trình duyệt, mạng hoặc shell.",
   "In progress": "Đang thực hiện",
   "Awaiting approval": "Đang chờ phê duyệt",
   "Interrupted": "Đã gián đoạn",

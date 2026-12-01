@@ -1,4 +1,7 @@
 {
+  "Cancel": "ยกเลิก",
+  "Open connection settings": "เปิดการตั้งค่าการเชื่อมต่อ",
+  "No direct access to app credentials, browser storage, network or shell.": "ปลั๊กอินไม่สามารถเข้าถึงข้อมูลยืนยันตัวตนของแอป พื้นที่จัดเก็บของเบราว์เซอร์ เครือข่าย หรือเชลล์ได้โดยตรง",
   "In progress": "กำลังดำเนินการ",
   "Awaiting approval": "รออนุมัติ",
   "Interrupted": "หยุดกลางคัน",

@@ -1,4 +1,7 @@
 {
+  "Cancel": "Cancelar",
+  "Open connection settings": "Abrir los ajustes de conexión",
+  "No direct access to app credentials, browser storage, network or shell.": "Los complementos no pueden acceder directamente a las credenciales de la aplicación, al almacenamiento del navegador, a la red ni al shell.",
   "In progress": "En curso",
   "Awaiting approval": "Pendiente de aprobación",
   "Interrupted": "Interrumpida",

@@ -1,4 +1,7 @@
 {
+  "Cancel": "Annuleren",
+  "Open connection settings": "Verbindingsinstellingen openen",
+  "No direct access to app credentials, browser storage, network or shell.": "Plug-ins hebben geen directe toegang tot aanmeldgegevens van de app, browseropslag, het netwerk of de shell.",
   "In progress": "Bezig",
   "Awaiting approval": "Wacht op goedkeuring",
   "Interrupted": "Onderbroken",

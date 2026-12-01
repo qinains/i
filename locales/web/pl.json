@@ -1,4 +1,7 @@
 {
+  "Cancel": "Anuluj",
+  "Open connection settings": "Otwórz ustawienia połączenia",
+  "No direct access to app credentials, browser storage, network or shell.": "Wtyczki nie mają bezpośredniego dostępu do danych uwierzytelniających aplikacji, pamięci przeglądarki, sieci ani powłoki.",
   "In progress": "W toku",
   "Awaiting approval": "Oczekuje na zatwierdzenie",
   "Interrupted": "Przerwano",

@@ -1,4 +1,7 @@
 {
+  "Cancel": "Annulla",
+  "Open connection settings": "Apri le impostazioni di connessione",
+  "No direct access to app credentials, browser storage, network or shell.": "I plugin non possono accedere direttamente alle credenziali dell’app, alla memoria del browser, alla rete o alla shell.",
   "In progress": "In corso",
   "Awaiting approval": "In attesa di approvazione",
   "Interrupted": "Interrotta",

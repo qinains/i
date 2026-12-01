@@ -1,4 +1,7 @@
 {
+  "Cancel": "İptal",
+  "Open connection settings": "Bağlantı ayarlarını aç",
+  "No direct access to app credentials, browser storage, network or shell.": "Eklentiler uygulamanın kimlik bilgilerine, tarayıcı depolama alanına, ağa veya kabuğa doğrudan erişemez.",
   "In progress": "Devam ediyor",
   "Awaiting approval": "Onay bekliyor",
   "Interrupted": "Kesintiye uğradı",

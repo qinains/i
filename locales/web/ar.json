@@ -1,4 +1,7 @@
 {
+  "Cancel": "إلغاء",
+  "Open connection settings": "فتح إعدادات الاتصال",
+  "No direct access to app credentials, browser storage, network or shell.": "لا يمكن للإضافات الوصول مباشرةً إلى بيانات اعتماد التطبيق أو مساحة تخزين المتصفح أو الشبكة أو واجهة الأوامر.",
   "In progress": "قيد التنفيذ",
   "Awaiting approval": "بانتظار الموافقة",
   "Interrupted": "توقّف التنفيذ",
