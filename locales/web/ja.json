@@ -195,6 +195,7 @@
   "Receiving response…": "応答を受信中…",
   "Plugins": "プラグイン",
   "Installed plugins": "インストール済みプラグイン",
+  "Inspect bundled prompt manager": "同梱のプロンプト管理ツールを確認",
   "Choose plugin package": "プラグインパッケージを選択",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "Rust でビルドされた WASM プラグインパッケージをインポートします。インストールだけでは有効になりません。",
   "No plugins installed.": "プラグインはインストールされていません。",

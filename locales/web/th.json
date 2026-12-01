@@ -195,6 +195,7 @@
   "Receiving response…": "กำลังรับคำตอบ…",
   "Plugins": "ปลั๊กอิน",
   "Installed plugins": "ปลั๊กอินที่ติดตั้ง",
+  "Inspect bundled prompt manager": "ตรวจสอบตัวจัดการพรอมต์ที่มาพร้อมแอป",
   "Choose plugin package": "เลือกแพ็กเกจปลั๊กอิน",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "นำเข้าแพ็กเกจปลั๊กอิน WASM ที่บิลด์ด้วย Rust การติดตั้งไม่ได้เปิดใช้งานปลั๊กอิน",
   "No plugins installed.": "ยังไม่ได้ติดตั้งปลั๊กอิน",

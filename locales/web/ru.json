@@ -195,6 +195,7 @@
   "Receiving response…": "Получение ответа…",
   "Plugins": "Плагины",
   "Installed plugins": "Установленные плагины",
+  "Inspect bundled prompt manager": "Проверить встроенный менеджер промптов",
   "Choose plugin package": "Выбрать пакет плагина",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "Импортируйте пакет плагина WASM, собранный на Rust. Установка не включает его.",
   "No plugins installed.": "Плагины не установлены.",

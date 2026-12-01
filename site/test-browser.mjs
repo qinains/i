@@ -4,6 +4,7 @@ import {mkdtemp,rm,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {chromium,webkit} from '../web/node_modules/playwright/index.mjs';
+import {checkSiteThemes,checkWorkspacePluginTheme} from './theme-check.mjs';
 
 const browsers={chromium,webkit},requested=process.argv[2];
 if(requested&&!Object.hasOwn(browsers,requested))throw new Error('Expected chromium or webkit');
@@ -66,6 +67,7 @@ try{
         const context=await browser.launchPersistentContext(join(profile,name),{...(checkPwa?{channel:'chromium'}:{}),headless:true,viewport:{width:1440,height:1000}}),page=await context.newPage(),errors=[];
         page.on('pageerror',error=>errors.push(error.message));
         try{
+            await checkSiteThemes(page,origin);
             await page.goto(origin+'/');await page.getByRole('heading',{name:/你的工具/}).waitFor();
             await page.screenshot({path:new URL(`../dist/site-screenshots/${name}-home.png`,import.meta.url).pathname,fullPage:true});
             await page.locator('#search').fill('harness-wasm-v1');await page.locator('#search-results a').first().waitFor();
@@ -118,6 +120,7 @@ try{
             await page.locator('a[href^="/app/?view=plugins"]').click();
             await page.locator('#plugins-modal[open]').waitFor();
             assert.equal(await page.locator('html').getAttribute('lang'),'ar');
+            await checkWorkspacePluginTheme(page);
             assert.deepEqual(errors,[]);console.log(`PASS ${name}: localized navigation, search, catalog, RTL, WASM MIME and extension download checksums`);
             if(checkPwa)await checkInstalledWorkspace(context,page);
         }finally{await context.close();}

@@ -195,6 +195,7 @@
   "Receiving response…": "جار تلقي الاستجابة…",
   "Plugins": "الإضافات",
   "Installed plugins": "الإضافات المثبتة",
+  "Inspect bundled prompt manager": "فحص مدير المطالبات المضمّن",
   "Choose plugin package": "اختيار حزمة إضافة",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "استورد حزمة إضافة WASM مبنية باستخدام Rust. التثبيت لا يفعلها.",
   "No plugins installed.": "لا توجد إضافات مثبتة.",

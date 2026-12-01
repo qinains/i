@@ -195,6 +195,7 @@
   "Receiving response…": "接收回應中…",
   "Plugins": "外掛",
   "Installed plugins": "已安裝的外掛",
+  "Inspect bundled prompt manager": "檢視內建提示詞管理器",
   "Choose plugin package": "選擇外掛套件",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "匯入使用 Rust 建置的 WASM 外掛套件。安裝不會啟用外掛。",
   "No plugins installed.": "尚未安裝外掛。",

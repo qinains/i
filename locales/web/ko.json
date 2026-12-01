@@ -195,6 +195,7 @@
   "Receiving response…": "응답 수신 중...",
   "Plugins": "플러그인",
   "Installed plugins": "설치된 플러그인",
+  "Inspect bundled prompt manager": "기본 제공 프롬프트 관리자 살펴보기",
   "Choose plugin package": "플러그인 패키지 선택",
   "Import a Rust-built WASM plugin package. Installation does not enable it.": "Rust로 빌드한 WASM 플러그인 패키지를 가져옵니다. 설치만으로 활성화되지는 않습니다.",
   "No plugins installed.": "설치된 플러그인이 없습니다.",

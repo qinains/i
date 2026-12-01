@@ -1,12 +1,21 @@
 import {test,expect} from './fixtures.mjs';
 import {pluginPackage} from './plugin-fixtures.mjs';
-test('plugin PWA persists Rust packages grants and OPFS through offline subpath reload',async({page,context})=>{
+test('plugin PWA preserves installed packages and grants through an update and offline subpath reload',async({page,context})=>{
     await page.goto('/sub/');await expect(page.locator('#status')).toHaveText('Ready');await page.evaluate(async()=>{await navigator.serviceWorker.ready;if(!navigator.serviceWorker.controller)await new Promise(r=>navigator.serviceWorker.addEventListener('controllerchange',r,{once:true}));});
     await page.evaluate(async bytes=>{
         const {openPluginStore}=await import('./plugins/store.js'),{PluginManager}=await import('./plugins/manager.js'),{inspectPluginPackage}=await import('./plugins/runner.js'),fs=await import('./platform.js');
         await fs.opfsWrite(await fs.opfsOpen(),'offline.txt',new TextEncoder().encode('offline plugin'));
         const s=await openPluginStore(),m=new PluginManager({store:s,inspectPackage:inspectPluginPackage}),p=await m.install(await m.preview(new Uint8Array(bytes)));await m.enable('default',p.id,{workspace:'read',storage:false});s.close();
     },await pluginPackage());
+    const cachePrefix=`harness-pwa:${new URL('/sub/',page.url()).href}:`;
+    try {
+        await page.request.get('/test-pwa-state?version=plugin-storage');
+        await page.evaluate(async()=>{await (await navigator.serviceWorker.getRegistration()).update();});
+        await expect(page.locator('#btn-update')).toBeVisible();
+        // Leaving the scope releases the old worker without changing the origin's storage.
+        await page.goto('/commands.json');
+        await expect.poll(()=>page.evaluate(async prefix=>(await self.caches.keys()).filter(name=>name.startsWith(prefix)),cachePrefix)).toEqual([cachePrefix+'fixture-plugin-storage']);
+    } finally {await page.request.get('/test-pwa-state');}
     await context.setOffline(true);await page.goto('/sub/?view=plugins&lang=en');
     await expect(page.locator('#plugins-modal')).toBeVisible();
     await expect(page.locator('[data-plugin-id="example.word-count"]')).toContainText('Enabled');
