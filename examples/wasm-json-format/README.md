@@ -11,7 +11,7 @@ Outputs:
 - `dist/plugins/example.word-count-1.0.0.hplugin.zip`
 - `dist/plugins/example.json-format-1.0.0.hplugin.zip`
 
-In the browser, open Settings > Plugins. Choose each ZIP, review its tool and
+In the browser, open Plugins from the top bar. Choose each ZIP, review its tool and
 permissions, install, then explicitly enable it for the current persistent
 workspace. Installation alone does not grant access.
 

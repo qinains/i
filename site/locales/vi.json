@@ -4,7 +4,7 @@
     "reference": "Đọc hướng dẫn đầy đủ bằng ngôn ngữ gốc",
     "desktop": "Tải ứng dụng gốc hoặc cài từ mã nguồn. Thiết lập nhà cung cấp, mô hình và thông tin xác thực, rồi khởi động trong thư mục dự án.",
     "browser": "Mở không gian làm việc, chọn giao thức API, nhập điểm cuối và mô hình, rồi lưu kết nối. Kiểm tra và duyệt thay đổi tệp khi được hỏi. Dùng HTTPS hoặc localhost. Kết nối trực tiếp cần CORS.",
-    "plugin": "Tạo gói mẫu từ kho mã nguồn. Trong Cài đặt → Trình bổ trợ, kiểm tra, cài đặt rồi bật cho không gian làm việc. Cài đặt không tự cấp quyền cho công cụ.",
+    "plugin": "Tạo gói mẫu từ kho mã nguồn. Trong menu Tiện ích, kiểm tra, cài đặt rồi bật cho không gian làm việc. Cài đặt không tự cấp quyền cho công cụ.",
     "cors": "Nạp gói CORS phù hợp với trình duyệt máy tính, sao chép URL yêu cầu đầy đủ rồi cấp quyền cho thẻ đó. Giữ kết nối trực tiếp. Safari cần ứng dụng chứa từ Xcode; gói phát triển cho Firefox chỉ hoạt động tạm thời."
   },
   "site": {

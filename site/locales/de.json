@@ -4,7 +4,7 @@
     "reference": "Vollständige Anleitung im Original lesen",
     "desktop": "Laden Sie den nativen Client herunter oder installieren Sie ihn aus dem Quellcode. Richten Sie Anbieter, Modell und Zugangsdaten ein und starten Sie den Client im Projektordner.",
     "browser": "Öffnen Sie den Arbeitsbereich, wählen Sie das API-Protokoll, tragen Sie Endpunkt und Modell ein und speichern Sie die Verbindung. Geben Sie Dateiänderungen bei Bedarf frei. Verwenden Sie HTTPS oder localhost. Im Direktmodus muss die API CORS unterstützen.",
-    "plugin": "Erstellen Sie das Beispielpaket aus dem Repository. Prüfen und installieren Sie es unter Einstellungen → Plugins und aktivieren Sie es dann für den Arbeitsbereich. Durch die Installation erhält das Plugin noch keine Tool-Berechtigungen.",
+    "plugin": "Erstellen Sie das Beispielpaket aus dem Repository. Prüfen und installieren Sie es im Menü Plugins und aktivieren Sie es dann für den Arbeitsbereich. Durch die Installation erhält das Plugin noch keine Tool-Berechtigungen.",
     "cors": "Laden Sie das passende CORS-Helferpaket im Desktop-Browser, kopieren Sie die vollständige Anfrage-URL aus dem Arbeitsbereich und erteilen Sie die Berechtigung für den Tab. Bleiben Sie im Direktmodus. Safari benötigt einen Xcode-Container, das Firefox-Entwicklungspaket ist nur vorübergehend aktiv."
   },
   "site": {

@@ -4,7 +4,7 @@
     "reference": "Lire le guide complet dans sa langue d’origine",
     "desktop": "Téléchargez le client natif ou installez-le à partir du code source. Lancez l’assistant pour choisir le fournisseur, le modèle et les identifiants, puis démarrez dans le dossier du projet.",
     "browser": "Ouvrez l’espace de travail, choisissez le protocole API, indiquez le point de terminaison et le modèle, puis enregistrez. Approuvez les modifications de fichiers quand elles sont proposées. Utilisez HTTPS ou localhost. En mode direct, l’API doit prendre en charge CORS.",
-    "plugin": "Compilez le paquet d’exemple depuis le dépôt. Dans Paramètres → Extensions, vérifiez-le, installez-le, puis activez-le dans l’espace de travail. L’installation ne confère pas d’autorisations aux outils.",
+    "plugin": "Compilez le paquet d’exemple depuis le dépôt. Dans le menu Plugins, vérifiez-le, installez-le, puis activez-le pour l’espace de travail. L’installation ne confère pas d’autorisations aux outils.",
     "cors": "Installez le paquet CORS adapté à votre navigateur de bureau. Copiez l’URL exacte affichée dans l’espace de travail et autorisez cet onglet. Gardez le mode direct. Safari exige une app conteneur Xcode et le paquet Firefox n’est chargé que temporairement."
   },
   "site": {

@@ -42,7 +42,7 @@ class WebsiteTests(unittest.TestCase):
                     target /= "index.html"
                 self.assertTrue(target.is_file(), f"{page.relative_to(output)} -> {path}")
         plugin_page = (output / "plugins/index.html").read_text()
-        self.assertIn("/app/?settings=plugins", plugin_page)
+        self.assertIn("/app/?view=plugins", plugin_page)
         self.assertIn("connect-src 'self' https://qinains.github.io;", plugin_page)
         self.assertIn("connect-src 'self';", (output / "index.html").read_text())
         self.assertTrue((output / "app/plugins/catalog.js").is_file())

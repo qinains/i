@@ -95,7 +95,7 @@ cd web
 node serve.mjs
 ```
 
-Open the localhost URL printed by the server. In **Settings → Plugins**,
+Open the localhost URL printed by the server. From **Plugins** in the top bar,
 choose the package, review its permissions, install it, and enable it for
 the current persistent workspace. Upload `notes.txt` containing
 `hello world`. With a configured model, ask it to count the words; expect

@@ -7,7 +7,9 @@ test('plugin PWA persists Rust packages grants and OPFS through offline subpath 
         await fs.opfsWrite(await fs.opfsOpen(),'offline.txt',new TextEncoder().encode('offline plugin'));
         const s=await openPluginStore(),m=new PluginManager({store:s,inspectPackage:inspectPluginPackage}),p=await m.install(await m.preview(new Uint8Array(bytes)));await m.enable('default',p.id,{workspace:'read',storage:false});s.close();
     },await pluginPackage());
-    await context.setOffline(true);await page.reload();await expect(page.locator('#status')).toHaveText('Ready');
+    await context.setOffline(true);await page.goto('/sub/?view=plugins&lang=en');
+    await expect(page.locator('#plugins-modal')).toBeVisible();
+    await expect(page.locator('[data-plugin-id="example.word-count"]')).toContainText('Enabled');
     const result=await page.evaluate(async()=>{
         const {openPluginStore}=await import('./plugins/store.js'),{PluginManager}=await import('./plugins/manager.js'),{inspectPluginPackage,createPluginRun}=await import('./plugins/runner.js'),{createPluginBroker}=await import('./plugins/broker.js');
         const s=await openPluginStore(),m=new PluginManager({store:s,inspectPackage:inspectPluginPackage});

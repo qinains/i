@@ -4,7 +4,7 @@
     "reference": "Lees de volledige handleiding in de oorspronkelijke taal",
     "desktop": "Download de native client of installeer vanuit de broncode. Stel provider, model en inloggegevens in en start de client vanuit je projectmap.",
     "browser": "Open de werkruimte, kies het API-protocol, vul het endpoint en model in en sla de verbinding op. Controleer en keur bestandswijzigingen goed wanneer daarom wordt gevraagd. Gebruik HTTPS of localhost. Directe verbindingen vereisen CORS.",
-    "plugin": "Bouw het voorbeeldpakket in de repository. Controleer en installeer het via Instellingen → Plug-ins en activeer het voor je werkruimte. Alleen installeren verleent geen rechten.",
+    "plugin": "Bouw het voorbeeldpakket in de repository. Controleer en installeer het via het menu Plug-ins en activeer het voor je werkruimte. Alleen installeren verleent geen rechten.",
     "cors": "Laad het CORS-pakket voor je desktopbrowser, kopieer de exacte aanvraag-URL en geef dit tabblad toestemming. Gebruik de directe verbinding. Safari heeft een Xcode-container nodig en het Firefox-ontwikkelpakket werkt tijdelijk."
   },
   "site": {

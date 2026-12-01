@@ -8,6 +8,8 @@
   and published native download links on the Cordis line.
 - Browser: do not reuse deleted connection IDs, revoke preview script approval
   when switching workspaces, and redact custom header values from request errors.
+- Move plugin management to the browser workbench top bar and list installed
+  plugins first. Both new and existing plugin links open the dedicated panel.
 - Extend 17-language coverage across the website, workbench, PWA manifest, and
   CORS Helper. Keep the chosen language when switching model connections.
 - Smoke-test the GitHub Pages artifact before deployment, including WASM

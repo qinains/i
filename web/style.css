@@ -664,7 +664,7 @@ font-size:12px
 .settings-nav button[aria-selected=true] {
 border-color:var(--accent)
 }
-.settings-body {
+.settings-body,.plugins-body {
 padding:20px 24px;
 max-height:60dvh;
 overflow:auto
@@ -877,7 +877,7 @@ dialog {
 width:calc(100vw - 16px);
 max-height:94dvh
 }
-.settings-body {
+.settings-body,.plugins-body {
 padding:15px;
 max-height:64dvh
 }

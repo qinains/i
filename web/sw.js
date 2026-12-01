@@ -33,7 +33,7 @@ self.addEventListener('fetch',event => {
         const params = [...url.searchParams];
         if (new Set(params.map(([key])=>key)).size !== params.length || params.some(([key,value])=>
             !((key === 'lang' && /^[a-z]{2}(?:-[A-Z]{2})?$/u.test(value)) ||
-                (key === 'settings' && value === 'plugins')))) return;
+                ((key === 'view' || key === 'settings') && value === 'plugins')))) return;
     }
     // UI hints do not enter the cache key or allow other query requests.
     const target = atScope ? new URL('index.html',scope).href : url.href;

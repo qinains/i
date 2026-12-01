@@ -13,21 +13,23 @@ function securityReport(checks){
     return details;
 }
 export function mountPluginSettings({manager,currentWorkspace,isBusy,onError,onBusy=()=>{},promptStore,defaultPrompt}){
-    const panel=document.querySelector('[data-settings-panel=plugins]');let busy=false,idle=Promise.resolve();
+    const panel=document.getElementById('plugin-panel');let busy=false,idle=Promise.resolve();
     const abort=new AbortController();
     const file=node('input');file.id='plugin-file';file.type='file';file.accept='.hplugin.zip,application/zip';file.setAttribute('aria-label',uiText('Choose plugin package'));file.dataset.i18nAriaLabel='Choose plugin package';
     const status=node('p','','note');status.id='plugin-status';status.role='status';
     const previewBox=node('section','','plugin-card');previewBox.id='plugin-preview';previewBox.hidden=true;
     const list=node('div');list.id='plugin-list';
     const catalog=node('section'),catalogList=node('div');catalog.id='plugin-catalog';catalogList.id='plugin-catalog-list';
-    panel.append(catalog,text('h2','Installed plugins'),text('p','Import a Rust-built WASM plugin package. Installation does not enable it.','note'),file,status,previewBox,list);
+    const catalogStatus=node('p','','note');catalogStatus.id='plugin-catalog-status';catalogStatus.role='status';
+    panel.append(text('h2','Installed plugins'),text('p','Import a Rust-built WASM plugin package. Installation does not enable it.','note'),file,status,previewBox,list,catalog);
     const getManager=()=>typeof manager==='function'?manager():Promise.resolve(manager);
     function controls(){for(const element of panel.querySelectorAll('input,button'))element.disabled=busy||isBusy();}
-    function action(fn){if(busy||isBusy())return idle;busy=true;onBusy(true);controls();idle=(async()=>{try{await fn();}catch(error){status.textContent=uiText('Plugin operation failed: {reason}',{reason:String(error?.message??error)});onError(error);}finally{busy=false;onBusy(false);controls();}})();return idle;}
-    function button(key,fn){const element=text('button',key);element.type='button';element.addEventListener('click',()=>action(fn));return element;}
+    function action(fn,feedback=status){if(busy||isBusy())return idle;busy=true;onBusy(true);controls();idle=(async()=>{try{await fn();}catch(error){feedback.textContent=uiText('Plugin operation failed: {reason}',{reason:String(error?.message??error)});onError(error);}finally{busy=false;onBusy(false);controls();}})();return idle;}
+    function button(key,fn,feedback){const element=text('button',key);element.type='button';element.addEventListener('click',()=>action(fn,feedback));return element;}
     const load=button('Load catalog',async()=>{
-        catalogList.replaceChildren();clearPreview();
+        catalogStatus.textContent='';clearPreview();
         const result=await fetchCatalog({signal:abort.signal});
+        catalogList.replaceChildren();
         if(!result.plugins.length)catalogList.append(text('p','No plugins available.','note'));
         for(const entry of result.plugins){
             const card=node('article','','plugin-card');card.dataset.catalogPlugin=entry.id;
@@ -36,17 +38,17 @@ export function mountPluginSettings({manager,currentWorkspace,isBusy,onError,onB
             const source=text('a','Source');source.href=`${entry.repository}/tree/${entry.source_revision}`;
             source.target='_blank';source.rel='noopener noreferrer';
             const inspect=button('Download and inspect',async()=>{
-                clearPreview();
+                catalogStatus.textContent='';clearPreview();
                 const m=await getManager();
                 showPreview(await previewCatalogPlugin(m,entry,{signal:abort.signal}),m);
-            });inspect.dataset.catalogInspect=entry.id;
+            },catalogStatus);inspect.dataset.catalogInspect=entry.id;
             const actions=node('div','','actions');actions.append(source,inspect);card.append(actions);catalogList.append(card);
         }
-        status.textContent=uiText('Catalog updated. Choose a package to inspect before installing.');
-    });load.id='plugin-catalog-load';
+        catalogStatus.textContent=uiText('Catalog updated. Choose a package to inspect before installing.');
+    },catalogStatus);load.id='plugin-catalog-load';
     const submit=text('a','Submit a plugin');submit.href='https://github.com/qinains/i-plugins';submit.target='_blank';submit.rel='noopener noreferrer';
     const catalogActions=node('div','','actions');catalogActions.append(load,submit);
-    catalog.append(text('h2','Plugin catalog'),text('p','Catalog listing does not grant permissions or verify publisher identity.','note'),catalogActions,catalogList);
+    catalog.append(text('h2','Plugin catalog'),text('p','Catalog listing does not grant permissions or verify publisher identity.','note'),catalogActions,catalogStatus,catalogList);
     function clearPreview(){previewBox.replaceChildren();previewBox.hidden=true;}
     function showPreview(p,m,{bundled=false}={}){
         clearPreview();
@@ -54,6 +56,7 @@ export function mountPluginSettings({manager,currentWorkspace,isBusy,onError,onB
         const tools=node('ul');for(const tool of p.manifest.tools)tools.append(node('li',`${tool.name} — ${tool.description}`));previewBox.append(tools,securityReport(p.securityChecks));
         const install=button('Install / update',async()=>{await m.install(p);clearPreview();file.value='';status.textContent=uiText('Installed. Enable it for a workspace. Updates require re-enabling.');await refresh();});install.id='plugin-install';
         const cancel=button('Cancel',async()=>{clearPreview();file.value='';});previewBox.append(install,cancel);previewBox.hidden=false;
+        previewBox.scrollIntoView({block:'nearest'});
     }
     async function refresh(){
         const workspace=currentWorkspace();if(!workspace)return;
