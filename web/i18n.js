@@ -1,9 +1,17 @@
-import {languages,catalogs} from './locale-catalog.js';
+import {languages,englishOverrides} from './locale-index.js';
 
-// Fallback to English for missing translations
+const catalogs=new Map([['en',englishOverrides]]);
+export async function loadLanguage(code){
+    if(catalogs.has(code))return;
+    if(!languages.some(item=>item.code===code))throw new Error('Unsupported language.');
+    const response=await fetch(new URL(`locale-packs/${code}.json`,import.meta.url),{credentials:'omit'});
+    if(!response.ok)throw new Error('Language pack unavailable.');
+    catalogs.set(code,await response.json());
+}
+
 function t(key, lang, values={}) {
-    const local=catalogs[lang];
-    const text=local&&Object.hasOwn(local,key)?local[key]:Object.hasOwn(catalogs.en,key)?catalogs.en[key]:key;
+    const local=catalogs.get(lang);
+    const text=local&&Object.hasOwn(local,key)?local[key]:Object.hasOwn(englishOverrides,key)?englishOverrides[key]:key;
     return text.replace(/\{(\w+)\}/gu,(match,name)=>Object.hasOwn(values,name)?String(values[name]):match);
 }
 export function uiText(key,values={}){return t(key,document.documentElement.lang,values);}

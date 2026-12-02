@@ -17,6 +17,7 @@ SKIP_PATHS = {"examples/plugins.json", "docs/tools-composer-verification.md", "d
 SKIP_PATHS |= {"docs/dependency-audit.md", "docs/dependency-size.md", "docs/size-report.md"}
 SKIP_PATHS.add("web/plugins/vendor")
 SKIP_PATHS.add("plugins/wasm-protocol/pkg")
+SKIP_PATHS |= {"web/locale-catalog.js", "web/locale-index.js", "web/locale-packs"}
 
 
 def included(relative):

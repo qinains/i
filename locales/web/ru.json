@@ -307,6 +307,7 @@
   "Clear saved conversations…": "Очистить сохранённые разговоры…",
   "Install / offline use": "Установка / работа без сети",
   "On iPhone, open in Safari, Share → Add to Home Screen. Open once online to cache. AI still needs the network; files and ZIP work offline. Keep this app foregrounded during generation.": "На iPhone откройте в Safari: Поделиться → На экран «Домой». Откройте один раз с сетью для кеширования. ИИ всё равно нужна сеть; файлы и ZIP работают без неё. Во время генерации держите приложение на переднем плане.",
+  "This language is unavailable.": "Этот язык недоступен.",
   "Language": "Язык",
   "Task and model text retain their original language.": "Тексты задач и модели сохраняют исходный язык.",
   "Connection method": "Способ подключения",

@@ -21,6 +21,8 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory web
 
 原生入口仍为 `cargo run --bin i -- ...`。普通 `cargo build` 只构建根 package；需要 worker 时先 `cargo build -p i-plugins`，或 `cargo build --workspace`。WASM 通过 library 的 `cdylib` 导出，不再使用占位的 i-wasm binary。
 
+PWA 只预缓存核心工作台。语言包、插件校验器、下载包和许可证按需加载；首次使用某个语言包或校验器时需要联网。安装插件时会向浏览器申请持久存储；手动清除站点数据仍会删除本地插件。
+
 ## 模型配置与任务
 
 在设置的模型连接中选择接口协议，填写 **API URL**、模型名称和 API key。API URL 可填写根地址或完整请求端点，页面显示实际请求地址，路径只补一次：

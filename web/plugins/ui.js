@@ -13,7 +13,7 @@ function securityReport(checks){
     return details;
 }
 export function mountPluginSettings({manager,currentWorkspace,isBusy,onError,onBusy=()=>{},promptStore,defaultPrompt}){
-    const panel=document.getElementById('plugin-panel');let busy=false,idle=Promise.resolve();
+    const panel=document.getElementById('plugin-panel');let busy=false,idle=Promise.resolve(),storageRequested=false;
     const abort=new AbortController();
     const file=node('input');file.id='plugin-file';file.type='file';file.accept='.hplugin.zip,application/zip';file.setAttribute('aria-label',uiText('Choose plugin package'));file.dataset.i18nAriaLabel='Choose plugin package';
     const status=node('p','','note');status.id='plugin-status';status.role='status';
@@ -37,12 +37,15 @@ export function mountPluginSettings({manager,currentWorkspace,isBusy,onError,onB
                 node('p',`${entry.id} · ${entry.license}`,'note'),node('p',permissions(entry.permissions),'note'));
             const source=text('a','Source');source.href=`${entry.repository}/tree/${entry.source_revision}`;
             source.target='_blank';source.rel='noopener noreferrer';
+            const feedback=node('div','','note');feedback.role='status';
             const inspect=button('Download and inspect',async()=>{
-                catalogStatus.textContent='';clearPreview();
+                for(const status of catalogList.querySelectorAll('[role=status]'))status.textContent='';
+                feedback.textContent=uiText('Loading…');clearPreview();
                 const m=await getManager();
                 showPreview(await previewCatalogPlugin(m,entry,{signal:abort.signal}),m);
-            },catalogStatus);inspect.dataset.catalogInspect=entry.id;
-            const actions=node('div','','actions');actions.append(source,inspect);card.append(actions);catalogList.append(card);
+                feedback.textContent='';
+            },feedback);inspect.dataset.catalogInspect=entry.id;
+            const actions=node('div','','actions');actions.append(source,inspect);card.append(actions,feedback);catalogList.append(card);
         }
         catalogStatus.textContent=uiText('Catalog updated. Choose a package to inspect before installing.');
     },catalogStatus);load.id='plugin-catalog-load';
@@ -50,11 +53,17 @@ export function mountPluginSettings({manager,currentWorkspace,isBusy,onError,onB
     const catalogActions=node('div','','actions');catalogActions.append(load,submit);
     catalog.append(text('h2','Plugin catalog'),text('p','Catalog listing does not grant permissions or verify publisher identity.','note'),catalogActions,catalogStatus,catalogList);
     function clearPreview(){previewBox.replaceChildren();previewBox.hidden=true;}
+    function requestPersistentStorage(){
+        if(storageRequested)return;
+        storageRequested=true;
+        // Request during the install gesture, without making installation depend on permission.
+        try{void navigator.storage?.persist?.().catch(()=>{});}catch{}
+    }
     function showPreview(p,m,{bundled=false}={}){
         clearPreview();
         previewBox.append(node('h3',`${p.manifest.name} · ${p.manifest.version}`),text('p',bundled?'Bundled with i':'Unverified publisher',bundled?'note':'plugin-warning'),node('p',p.manifest.id,'note'),node('p',permissions(p.manifest.permissions),'note'),node('p',p.digest,'plugin-digest note'));
         const tools=node('ul');for(const tool of p.manifest.tools)tools.append(node('li',`${tool.name} — ${tool.description}`));previewBox.append(tools,securityReport(p.securityChecks));
-        const install=button('Install / update',async()=>{await m.install(p);clearPreview();file.value='';status.textContent=uiText('Installed. Enable it for a workspace. Updates require re-enabling.');await refresh();});install.id='plugin-install';
+        const install=button('Install / update',async()=>{requestPersistentStorage();await m.install(p);clearPreview();file.value='';status.textContent=uiText('Installed. Enable it for a workspace. Updates require re-enabling.');await refresh();});install.id='plugin-install';
         const cancel=button('Cancel',async()=>{clearPreview();file.value='';});previewBox.append(install,cancel);previewBox.hidden=false;
         previewBox.scrollIntoView({block:'nearest'});
     }

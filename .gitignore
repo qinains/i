@@ -18,6 +18,8 @@ __pycache__/
 /web/THIRD_PARTY_LICENSES.txt
 /web/service-worker.js
 /web/locale-catalog.js
+/web/locale-index.js
+/web/locale-packs/
 /web/cors-downloads.js
 /web/manifest.*.webmanifest
 /web/icons/icon-192.png

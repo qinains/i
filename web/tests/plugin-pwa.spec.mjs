@@ -14,7 +14,7 @@ test('plugin PWA preserves installed packages and grants through an update and o
         await expect(page.locator('#btn-update')).toBeVisible();
         // Leaving the scope releases the old worker without changing the origin's storage.
         await page.goto('/commands.json');
-        await expect.poll(()=>page.evaluate(async prefix=>(await self.caches.keys()).filter(name=>name.startsWith(prefix)),cachePrefix)).toEqual([cachePrefix+'fixture-plugin-storage']);
+        await expect.poll(()=>page.evaluate(async prefix=>(await self.caches.keys()).filter(name=>name.startsWith(prefix)&&!name.endsWith(':lazy')),cachePrefix)).toEqual([cachePrefix+'fixture-plugin-storage']);
     } finally {await page.request.get('/test-pwa-state');}
     await context.setOffline(true);await page.goto('/sub/?view=plugins&lang=en');
     await expect(page.locator('#plugins-modal')).toBeVisible();
@@ -27,6 +27,15 @@ test('plugin PWA preserves installed packages and grants through an update and o
     expect(result).toEqual({characters:14,words:2});
     const urls=await page.evaluate(async()=>(await Promise.all((await caches.keys()).map(async name=>(await(await caches.open(name)).keys()).map(r=>new URL(r.url).pathname)))).flat());
     const packages=[...new Set(urls.filter(path=>path.endsWith('.hplugin.zip')))];
-    expect(packages).toEqual(['/sub/plugin-pkg/builtin.prompts-1.0.0.hplugin.zip']);
+    expect(packages).toEqual([]);
+    expect(urls).toContain('/sub/plugin-pkg/validator_bg.wasm');
     expect(urls.some(path=>path.endsWith('/offline.txt'))).toBe(false);
+    await context.setOffline(false);
+    await page.locator('#inspect-builtin-prompts').click();
+    await expect(page.locator('#plugin-preview')).toContainText('builtin.prompts');
+    const lazy=await page.evaluate(async prefix=>{
+        const cache=await caches.open(prefix+'fixture-plugin-storage:lazy');
+        return (await cache.keys()).map(request=>new URL(request.url).pathname);
+    },cachePrefix);
+    expect(lazy).toContain('/sub/plugin-pkg/builtin.prompts-1.0.0.hplugin.zip');
 });

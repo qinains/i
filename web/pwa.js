@@ -1,4 +1,4 @@
-export async function registerPwa({isBusy,onLock,onStatus,beforeUpdate=async()=>{}}) {
+export async function registerPwa({language,isBusy,onLock,onStatus,beforeUpdate=async()=>{}}) {
     if (!navigator.serviceWorker || !isSecureContext) {onStatus('PWA requires HTTPS and Service Worker support.'); return;}
     const root = new URL('./',import.meta.url);
     const workerUrl = new URL('service-worker.js',root).href;
@@ -32,7 +32,11 @@ export async function registerPwa({isBusy,onLock,onStatus,beforeUpdate=async()=>
             clearTimeout(lockTimer); locked = false; onLock(false); onStatus('Update postponed: another tab is busy or unavailable.');
         }
     });
-    navigator.serviceWorker.addEventListener('controllerchange',() => {if (locked) location.reload();});
+    const cacheLocale=()=>{
+        const worker=navigator.serviceWorker.controller, code=language();
+        if(worker?.scriptURL===workerUrl&&code!=='en')worker.postMessage({type:'pwa_locale',code});
+    };
+    navigator.serviceWorker.addEventListener('controllerchange',() => {if (locked) location.reload();else cacheLocale();});
     registration = await navigator.serviceWorker.register(workerUrl,{scope:root.pathname,updateViaCache:'none'});
     if(!registration){onStatus('PWA registration unavailable; local workspace remains usable.');return;}
     function waiting() {
