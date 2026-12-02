@@ -133,11 +133,11 @@ Clear 仅清终端显示；Reset conversation 需确认并清当前模型上下�
 
 iframe 使用独立 opaque origin，不授予 `allow-same-origin`、forms、popups、下载或顶层导航权限。子文档 CSP 限制普通外部资源/网络，父页面 `frame-src about:` 阻止预览自行导航到 HTTP 页面。Harness 配置、API key、会话数据库从不传入预览。**CSP 不等于完整网络沙箱**，尤其不能保证可信脚本模式下所有浏览器特有通信通道都被禁用；不要将此模式用于执行敌对代码。
 
-本地 ES Module 支持内联或 `src` 入口、相对/根路径 `import`、`export ... from`、默认/命名导出、循环依赖、共享模块状态、顶层 await，以及固定字符串的动态 `import('./lib.js')`。`import.meta` 提供虚拟工作区 `url`（不是页面真实地址），可通过 `fetch(new URL('./data.json', import.meta.url))` 读取本地数据；不提供 `import.meta.resolve` 等其他能力。模块图由随站点缓存的 es-module-lexer 1.7.0 定位依赖，再通过 import map 交给浏览器原生模块引擎运行，不使用正则转译 import/export，不依赖运行时 Node 或 CDN。第三方原始文件、许可证与校验值见 `web/module-lexer.*`。
+ES 模块支持内联或 `src` 入口、相对或根路径导入、循环依赖、顶层 await，以及字符串字面量的动态导入。支持一个内联 JSON import map，可用 `imports` 和 `scopes` 声明精确别名和目录前缀。本地模块的 `import.meta.url` 是虚拟工作区地址，可用于读取本地数据；不支持 `import.meta.resolve`。依赖由 es-module-lexer 识别，再交给浏览器原生模块引擎运行；来源和许可证见 `web/module-lexer.*`。
 
-不支持 npm 裸包名、外部 CDN、计算式动态导入、自定义 import map、JSON/CSS 模块导入属性或 source/defer 阶段导入；需要先将这类项目构建为本地 JavaScript 文件。缺失模块或不支持的导入在执行脚本前报错，中文界面显示中文原因。关闭脚本时不解析或加载模块依赖。模块预加载提示移除，依赖从本次快照提供；模块 URL（含查询参数）最多 1000 个，展开后的模块资源最多 48 MiB。
+jsDelivr 和 UNPKG 上指定了完整版本号、且不带查询参数的 `.js` / `.mjs` 文件，可在点击「下载依赖并预览」后连同引用的模块一起保存。下载不携带凭据、不跟随重定向；每次最多 32 个文件、共 4 MiB。文件在当前挂载的 `preview-dependencies/` 下，工作台下次直接复用；普通工作区的副本也会随 ZIP 导出。原始 HTML 不改写，因此 ZIP 在工作台外运行时仍遵循原来的 import map。
 
-不支持动态资源路由、XHR、本地服务端 API、跨页面链接跳转或外部 CDN。未找到资源、CSS URL 转义、过深导入会明确报错，不虚构运行成功。静态 `srcset` 被移除，保留 `src` 资源。快照上限 16 MiB / 1000 条目，展开后 HTML 上限 48 MiB；预览读取与文件写入共用工作区锁。快照不进入 PWA Cache Storage 或数据库，离线也可重新预览已保存文件及本地模块。
+不支持未映射的 npm 包名、计算式动态导入、完整性声明、JSON/CSS 模块导入属性或 source/defer 导入。关闭脚本时不解析依赖；开启后若解析失败，任何脚本都不会运行。预览页本身不从 CDN 加载，不支持跨页跳转、本地后端或 XHR。只读快照上限为 16 MiB、1000 个文件和目录；最多解析 1000 个模块 URL，展开后的 HTML 上限为 48 MiB。
 
 按钮 Download 与模型工具 `download({paths?, filename?})` 共用 Rust ZIP 实现。默认递归导出全部 workspace；paths 可选择文件或目录；filename 默认 `workspace.zip`，必须是无路径的 `.zip` 名称。保留目录、空目录和二进制字节；stored ZIP 不压缩内容。单次最多 64 MiB 文件内容、10000 个条目，超限失败而不是生成截断 ZIP。
 

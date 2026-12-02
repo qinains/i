@@ -20,6 +20,8 @@
 - Load language packs, plugin validation, downloads, and licenses on demand.
   Show plugin download progress and request persistent storage on install.
 - Rename the browser extension to lninl helper without changing its permissions.
+- Preview HTML with inline import maps. Download version-pinned modules from
+  jsDelivr or UNPKG on approval and reuse the saved copies offline.
 - Smoke-test the GitHub Pages artifact before deployment, including WASM
   content type and checksums for the CORS Helper downloads.
 

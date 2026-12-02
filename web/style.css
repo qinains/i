@@ -152,6 +152,7 @@ font-size:13px
 .preview-actions #preview-mode {width:94px;height:32px;min-height:32px;font-size:12px;padding:5px 27px 5px 8px;background-position:calc(100% - 14px) 50%,calc(100% - 9px) 50%;border-color:transparent;background-color:transparent}
 .preview-options {display:flex;flex-wrap:wrap;align-items:center;gap:5px 12px;min-width:0}
 #preview-status {flex:1 1 180px;font-size:11px;line-height:1.5;margin:0;min-width:0;overflow-wrap:anywhere}
+#preview-dependency-sources {flex:1 0 100%;font-size:11px;margin:0;padding-inline-start:1.5em;max-height:6em;overflow:auto;overflow-wrap:anywhere}
 .icon-action {display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .icon-action svg {width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
 .preview-actions .icon-action {width:32px;height:32px;min-height:32px;padding:0;border-color:transparent;background:transparent;color:var(--muted)}

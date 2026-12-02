@@ -351,25 +351,25 @@ Settings, credentials, and sessions never enter the snapshot. **CSP is not
 a complete network sandbox.** Do not run hostile code in trusted script
 mode.
 
-Local modules support inline or `src` entry points, relative/rooted imports,
-re-exports, named/default exports, cycles, shared state, top-level await,
-and literal dynamic imports. `import.meta.url` is a virtual workspace URL
-usable for local data; `import.meta.resolve` is unavailable. The bundled
-es-module-lexer 1.7.0 discovers dependencies, then the native module engine
-loads them through an import map; no regex transpilation, Node, or CDN is
-used. See `web/module-lexer.*` for provenance and license.
+Modules support inline or `src` entry points, relative and root paths, cycles,
+top-level await, and literal dynamic imports. One inline JSON import map can
+define exact and prefix aliases in `imports` and `scopes`. Local
+`import.meta.url` is a virtual URL usable for loading local data; there is no
+`import.meta.resolve`. See `web/module-lexer.*` for lexer provenance and license.
 
-Bare npm names, CDN modules, computed dynamic imports, custom import maps,
-JSON/CSS import attributes, and source/defer imports require a local build
-first. Missing or unsupported imports fail before execution. With scripts
-off, dependencies are not resolved. Module preload hints are removed;
-dependencies come from the snapshot. Limits are 1,000 module URLs
-(including queries) and 48 MiB expanded modules. Dynamic routes, XHR, local
-server APIs, cross-page links, and CDNs are not supported. Missing resources,
-invalid CSS URLs, and excessive import depth are reported. Static
-`srcset` is removed; `src` is retained. Snapshots are limited to 16 MiB and
-1,000 entries, with up to 48 MiB expanded HTML. They are not written to
-Cache Storage or the database. Saved local files can be previewed offline.
+For version-pinned `.js` or `.mjs` URLs without queries on jsDelivr and UNPKG, choose
+**Download dependencies and preview**. The app fetches modules and their
+imports without credentials or redirects (up to 32 files and 4 MiB per
+download). They are saved under `preview-dependencies/` in the same mount
+for offline reuse. Workspace ZIPs include these files but do not rewrite the
+original HTML; outside the workbench, the original import map still applies.
+
+Unmapped npm names, computed dynamic imports, integrity declarations,
+JSON/CSS import attributes, and source/defer imports are unsupported.
+No module is resolved with scripts off, and a resolution failure prevents
+all scripts from running. The iframe does not load from CDNs or support
+XHR, cross-page navigation, or a backend. Snapshots are limited to 16 MiB
+and 1,000 entries, with up to 1,000 module URLs and 48 MiB expanded HTML.
 
 ### ZIP export
 

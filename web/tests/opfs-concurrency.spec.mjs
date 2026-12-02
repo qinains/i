@@ -1,7 +1,9 @@
 import {test,expect} from './fixtures.mjs';
 async function ready(page){await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');}
 test('an older directory refresh cannot replace the latest file tree',async({page})=>{
-    await ready(page);if(!await page.locator('#file-panel').isVisible())await page.locator('#btn-files').click();
+    await ready(page);
+    // Opening the panel starts its own refresh; observe the tree without adding a third request.
+    const tree=page.locator('#file-list');
     await page.evaluate(async()=>{
         const {BrowserAgent}=await import('/pkg/i.js');window.refreshCalls=[];
         BrowserAgent.prototype.list_files=function(){return new Promise(resolve=>window.refreshCalls.push(resolve));};
@@ -11,9 +13,9 @@ test('an older directory refresh cannot replace the latest file tree',async({pag
     await page.evaluate(()=>{const language=document.getElementById('lang-select');language.value='en';language.dispatchEvent(new Event('change'));});
     await expect.poll(()=>page.evaluate(()=>window.refreshCalls.length)).toBe(2);
     await page.evaluate(()=>window.refreshCalls[1]([{path:'new.txt',size:1,directory:false}]));
-    await expect(page.locator('#file-panel')).toContainText('new.txt');
+    await expect(tree).toContainText('new.txt');
     await page.evaluate(async()=>{window.refreshCalls[0]([{path:'old.txt',size:1,directory:false}]);await new Promise(resolve=>setTimeout(resolve,0));});
-    await expect(page.locator('#file-panel')).toContainText('new.txt');await expect(page.locator('#file-panel')).not.toContainText('old.txt');
+    await expect(tree).toContainText('new.txt');await expect(tree).not.toContainText('old.txt');
 });
 test('stopping a queued ZIP returns Ready before unlock and never downloads later',async({page,context})=>{
     await ready(page);const other=await context.newPage();await ready(other);let downloads=0;page.on('download',()=>downloads++);
