@@ -1,5 +1,10 @@
 import {test,expect} from './fixtures.mjs';
-async function seed(page,files){await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await page.evaluate(async files=>{const fs=await import('/platform.js'),root=await fs.opfsOpen();for(const [path,text]of Object.entries(files))await fs.opfsWrite(root,path,new TextEncoder().encode(text));},files);}
+async function seed(page,files,language='en'){
+    await page.goto(`/?lang=${language}`);
+    await expect(page.locator('html')).toHaveAttribute('lang',language);
+    await expect(page.locator('#input')).toBeEnabled();
+    await page.evaluate(async files=>{const fs=await import('/platform.js'),root=await fs.opfsOpen();for(const [path,text]of Object.entries(files))await fs.opfsWrite(root,path,new TextEncoder().encode(text));},files);
+}
 async function enableScripts(page){page.once('dialog',dialog=>dialog.accept());await page.locator('#preview-scripts').check();}
 test('snapshot hash links stay inside the preview without navigating to the virtual workspace origin',async({page})=>{
     await seed(page,{'index.html':'<a href="#target">Jump</a><div style="height:1200px"></div><h2 id="target">Target</h2>'});
@@ -64,12 +69,12 @@ test('inline modules keep independent identity and share imported module singlet
     await page.locator('#btn-preview').click();await enableScripts(page);await expect(page.frameLocator('#preview-frame').locator('p')).toHaveText('sharedinlineinline');
 });
 test('disabled modules do not resolve dependencies; Chinese diagnostics identify missing local modules',async({page})=>{
-    await seed(page,{'index.html':'<h1>Static only</h1><link rel="modulepreload" href="missing.js"><script type="module">import "./missing.js"</script>'});
+    await seed(page,{'index.html':'<h1>Static only</h1><link rel="modulepreload" href="missing.js"><script type="module">import "./missing.js"</script>'},'zh-CN');
     await page.locator('#btn-preview').click();await expect(page.frameLocator('#preview-frame').locator('h1')).toHaveText('Static only');
-    await page.evaluate(()=>document.documentElement.lang='zh-CN');await enableScripts(page);await expect(page.locator('#preview-status')).toContainText('找不到模块文件：/missing.js');await expect(page.locator('#preview-frame')).toBeHidden();
+    await enableScripts(page);await expect(page.locator('#preview-status')).toContainText('找不到模块文件：/missing.js');await expect(page.locator('#preview-frame')).toBeHidden();
 });
 test('module preflight blocks external and computed imports before scripts or requests execute',async({page})=>{
-    await seed(page,{'index.html':'<h1>Safe</h1>'});let hits=0;await page.route('https://outside.invalid/**',route=>{hits++;return route.abort();});await page.evaluate(()=>{document.documentElement.lang='zh-CN';window.moduleSignals=[];window.addEventListener('message',event=>window.moduleSignals.push(event.data));});
+    await seed(page,{'index.html':'<h1>Safe</h1>'},'zh-CN');let hits=0;await page.route('https://outside.invalid/**',route=>{hits++;return route.abort();});await page.evaluate(()=>{window.moduleSignals=[];window.addEventListener('message',event=>window.moduleSignals.push(event.data));});
     for(const [code,message]of [[`import 'https://outside.invalid/leak.js'`,'外部 CDN'],[`import('./'+name)`,'计算式动态导入'],[`import 'react'`,'npm 包名'],[`import x from './a.js' with {type:'json'}`,'导入属性']]){
         await page.evaluate(async code=>{const fs=await import('/platform.js');await fs.opfsWrite(await fs.opfsOpen(),'index.html',new TextEncoder().encode(`<h1>Safe</h1><script>parent.postMessage('unwanted','*')</script><script type="module">${code}</script>`));},code);
         await page.locator('#btn-preview').click();await enableScripts(page);await expect(page.locator('#preview-status')).toContainText(message);await expect(page.locator('#preview-frame')).toBeHidden();await page.locator('#close-preview').click();
