@@ -32,7 +32,7 @@ i handoff inbox review
 
 ## 可选原生适配器
 
-`i handoff register-adapter codex` 生成一个仅显示一次的令牌；由受信适配器进程通过 `I_HANDOFF_TOKEN` 持有，不写进任务提示词或仓库。需要允许该适配器向某个本机会话派新任务时，注册时显式追加该本地别名，如 `register-adapter codex review`。默认只能接收、提交状态和回复自己的任务。令牌可用 `rotate-adapter` 轮换。
+在 `review` 所属工作区运行 `i handoff register-adapter codex review`，生成仅显示一次的令牌。由受信适配器进程通过 `I_HANDOFF_TOKEN` 持有，不写进提示词或仓库。默认只能接收、提交状态和回复自己的任务。若还要允许它向 `review` 派新任务，注册时追加接收别名：`i handoff register-adapter codex review review`。注册时只能指定同一工作区的接收者，后续也只有所属工作区能用 `rotate-adapter` 轮换。工作区限制不是 OS 沙箱；同一 OS 用户仍可直接访问自己的应用数据。
 
 适配器通过 `i handoff adapter PEER` 在 stdin 写一个 JSON 请求，stdout 读 JSON 回执：
 

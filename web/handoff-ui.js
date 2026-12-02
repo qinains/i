@@ -1,4 +1,4 @@
-import {acceptHandoff,handoffOutcomes,listHandoffs,replyToHandoff,sendHandoff} from './handoffs.js';
+import {acceptHandoff,closeHandoffStore,handoffOutcomes,listHandoffs,replyToHandoff,sendHandoff} from './handoffs.js';
 import {uiText} from './i18n.js';
 
 const labels={queued:'Queued',accepted:'Accepted',completed:'Completed',blocked:'Blocked',failed:'Failed',cancelled:'Cancelled'};
@@ -94,6 +94,7 @@ export function mountHandoffs({owner,targets,workspaceName,redact,prepare}){
     dialog.addEventListener('close',()=>{++generation;actor=null;channel?.close();channel=null;});
     $('close-handoffs').addEventListener('click',()=>dialog.close());
     window.addEventListener('focus',sync);
+    window.addEventListener('pagehide',closeHandoffStore);
     return {open(){
         if(dialog.open)return;
         actor=owner()?.id;if(!actor)return;

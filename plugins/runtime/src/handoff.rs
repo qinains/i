@@ -15,7 +15,7 @@ use uuid::Uuid;
 const LIMIT: usize = 16 * 1024 * 1024;
 const TEXT_LIMIT: usize = 8192;
 const HELP: &str = "i handoff register PEER SESSION (in the recipient workspace)
-i handoff register-adapter PEER [ALLOWED-INBOUND-RECIPIENT...]
+i handoff register-adapter PEER OWNER [ALLOWED-INBOUND-RECIPIENT...]
 i handoff rotate-adapter PEER
 i handoff send FROM TO TEXT [ID]
 i handoff inbox PEER
@@ -26,8 +26,16 @@ i handoff adapter PEER (reads one JSON request from stdin; needs I_HANDOFF_TOKEN
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Peer {
-    Local { workspace: PathBuf, session: String },
-    Adapter { digest: String, inbound: Vec<String> },
+    Local {
+        workspace: PathBuf,
+        session: String,
+    },
+    Adapter {
+        digest: String,
+        inbound: Vec<String>,
+        #[serde(default)]
+        owner: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +134,11 @@ impl Mailbox {
     fn actor(&self, name: &str, cwd: &Path, token: Option<&str>) -> Result<bool> {
         match (self.peers.get(name), token) {
             (Some(Peer::Local { workspace, .. }), None) if workspace == cwd => Ok(false),
-            (Some(Peer::Adapter { digest, .. }), Some(token)) if token_matches(digest, token) => Ok(true),
+            (Some(Peer::Adapter { digest, owner: Some(owner), .. }), Some(token))
+                if matches!(self.peers.get(owner), Some(Peer::Local { .. })) && token_matches(digest, token) =>
+            {
+                Ok(true)
+            }
             _ => bail!("handoff peer is not authorized by this workspace or adapter token"),
         }
     }
@@ -256,19 +268,30 @@ fn call(args: &[&str], mailbox: &mut Mailbox, cwd: &Path, request: Option<Reques
             mailbox.register(name, Peer::Local { workspace: cwd.to_owned(), session: (*session).into() })?;
             Ok((json!({"peer":name,"workspace":cwd,"session":session}), true))
         }
-        ["register-adapter", name, targets @ ..] => {
+        ["register-adapter", name, owner, targets @ ..] => {
+            mailbox.actor(owner, cwd, None).context("register from the owner workspace")?;
             ensure!(targets.len() <= 32, "too many inbound grants");
             for target in targets {
-                ensure!(matches!(mailbox.peers.get(*target), Some(Peer::Local { .. })), "unknown local peer: {target}");
+                mailbox
+                    .actor(target, cwd, None)
+                    .with_context(|| format!("inbound grant requires an owner-workspace peer: {target}"))?;
             }
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             mailbox.register(
                 name,
-                Peer::Adapter { digest: hash(&token), inbound: targets.iter().map(|s| (*s).into()).collect() },
+                Peer::Adapter {
+                    digest: hash(&token),
+                    inbound: targets.iter().map(|s| (*s).into()).collect(),
+                    owner: Some((*owner).into()),
+                },
             )?;
-            Ok((json!({"peer":name,"token":token}), true))
+            Ok((json!({"peer":name,"owner":owner,"token":token}), true))
         }
         ["rotate-adapter", name] => {
+            let Some(Peer::Adapter { owner: Some(owner), .. }) = mailbox.peers.get(*name) else {
+                bail!("unknown adapter or adapter has no owner")
+            };
+            mailbox.actor(owner, cwd, None).context("rotate from the owner workspace")?;
             let Some(Peer::Adapter { digest, .. }) = mailbox.peers.get_mut(*name) else { bail!("unknown adapter") };
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             *digest = hash(&token);

@@ -90,7 +90,7 @@ fn handoff_round_trip_persists_both_receipts_and_deduplicates_between_processes(
 #[test]
 fn adapter_tokens_scope_dispatch_and_replies_and_do_not_implicitly_grant_inbound_tasks() {
     let m = TestMailbox::new();
-    let registered = m.run(&m.alpha, &["register-adapter", "codex"]);
+    let registered = m.run(&m.alpha, &["register-adapter", "codex", "alpha"]);
     let token = registered["token"].as_str().unwrap();
     assert!(!m.adapter("codex", "bad", json!({"op":"inbox"})).status.success());
     assert!(!m.adapter("codex", token, json!({"op":"send","to":"alpha","text":"not granted"})).status.success());
@@ -108,11 +108,30 @@ fn adapter_tokens_scope_dispatch_and_replies_and_do_not_implicitly_grant_inbound
     let rotated = m.run(&m.alpha, &["rotate-adapter", "codex"]);
     assert!(!m.adapter("codex", token, json!({"op":"inbox"})).status.success());
     assert!(m.adapter("codex", rotated["token"].as_str().unwrap(), json!({"op":"inbox"})).status.success());
-    let allowed = m.run(&m.alpha, &["register-adapter", "external", "alpha"]);
+    let allowed = m.run(&m.alpha, &["register-adapter", "external", "alpha", "alpha"]);
     let token = allowed["token"].as_str().unwrap();
     assert!(!m.adapter("external", token, json!({"op":"send","to":"beta","text":"not granted"})).status.success());
     let sent = result(m.adapter("external", token, json!({"op":"send","to":"alpha","text":"Please review"})));
     m.run(&m.alpha, &["accept", "alpha", sent["id"].as_str().unwrap()]);
     m.run(&m.alpha, &["reply", "alpha", sent["id"].as_str().unwrap(), "blocked", "Waiting for artifacts"]);
     assert_eq!(result(m.adapter("external", token, json!({"op":"inbox"})))[0]["reply"]["outcome"], "blocked");
+}
+
+#[test]
+fn adapter_administration_is_limited_to_its_owner_workspace() {
+    let m = TestMailbox::new();
+    let denied = |dir: &Path, args: &[&str]| {
+        let output = m.command(dir).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "administration must not return a token on denial");
+    };
+    denied(m.home.path(), &["register-adapter", "outsider", "alpha"]);
+    denied(&m.beta, &["register-adapter", "outsider", "alpha", "alpha"]);
+    denied(&m.beta, &["register-adapter", "outsider", "beta", "alpha"]);
+    let registered = m.run(&m.alpha, &["register-adapter", "codex", "alpha"]);
+    assert_eq!(registered["owner"], "alpha");
+    denied(m.home.path(), &["rotate-adapter", "codex"]);
+    denied(&m.beta, &["rotate-adapter", "codex"]);
+    assert!(m.adapter("codex", registered["token"].as_str().unwrap(), json!({"op":"inbox"})).status.success());
+    assert_eq!(m.run(&m.alpha, &["rotate-adapter", "codex"])["peer"], "codex");
 }

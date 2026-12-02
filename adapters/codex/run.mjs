@@ -75,14 +75,16 @@ async function main(){
     if(!process.env.I_HANDOFF_TOKEN)throw new Error('Set I_HANDOFF_TOKEN for the registered adapter.');
     const workspace=realpathSync(directory);
     if(!statSync(workspace).isDirectory())throw new Error('Choose a workspace directory.');
-    const request=body=>JSON.parse(execFileSync('i',['handoff','adapter',peer],{
-        input:JSON.stringify(body),encoding:'utf8',timeout:10000,maxBuffer:128*1024,stdio:['pipe','pipe','pipe'],
-    }));
+    const request=body=>{
+        try{return JSON.parse(execFileSync('i',['handoff','adapter',peer],{
+            input:JSON.stringify(body),encoding:'utf8',timeout:10000,maxBuffer:128*1024,stdio:['pipe','pipe','pipe'],
+        }));}catch(error){throw new Error('Handoff adapter request failed.',{cause:error});}
+    };
     const result=await runHandoff(id,request,text=>execute(workspace,text));
     process.stdout.write(JSON.stringify(result)+'\n');
     if(result.status==='failed')process.exitCode=1;
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url)main().catch(error=>{
-    process.stderr.write((error.code?'Handoff adapter request failed.':error.message)+'\n');process.exitCode=1;
+    process.stderr.write(error.message+'\n');process.exitCode=1;
 });

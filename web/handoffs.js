@@ -1,24 +1,39 @@
 export const handoffOutcomes=['completed','blocked','failed','cancelled'];
 const encoder=new TextEncoder(),limit=8192;
 const address=value=>typeof value==='string'&&value.length>0&&value.length<=128;
+let connection;
 function validateText(text){
     if(typeof text!=='string'||!text.trim()||text.includes('\0')||encoder.encode(text).length>limit)throw new Error('Invalid handoff text.');
 }
 function open(){
-    return new Promise((resolve,reject)=>{
+    if(connection)return connection;
+    const pending=new Promise((resolve,reject)=>{
         const request=indexedDB.open('harness_handoff',1);
         request.onupgradeneeded=()=>{
             const store=request.result.createObjectStore('tasks',{keyPath:'id'});
             store.createIndex('members','members',{multiEntry:true});
         };
-        request.onsuccess=()=>{const db=request.result;db.onversionchange=()=>db.close();resolve(db);};
+        request.onsuccess=()=>{
+            const db=request.result;
+            if(connection!==pending){db.close();reject(new Error('Handoff storage is unavailable.'));return;}
+            const reset=()=>{if(connection===pending)connection=undefined;};
+            db.onversionchange=()=>{db.close();reset();};db.onclose=reset;
+            resolve(db);
+        };
         request.onerror=()=>reject(request.error);
         request.onblocked=()=>reject(new Error('Handoff storage is unavailable.'));
     });
+    connection=pending;
+    pending.catch(()=>{if(connection===pending)connection=undefined;});
+    return pending;
+}
+export function closeHandoffStore(){
+    const pending=connection;connection=undefined;
+    return pending?.then(db=>db.close(),()=>{});
 }
 async function transaction(mode,operation){
     const db=await open();
-    try{return await new Promise((resolve,reject)=>{
+    return new Promise((resolve,reject)=>{
         const tx=db.transaction('tasks',mode),store=tx.objectStore('tasks');
         let value,failure;
         const result=result=>{value=result;};
@@ -27,7 +42,7 @@ async function transaction(mode,operation){
         };
         tx.oncomplete=()=>resolve(value);tx.onabort=()=>reject(failure??tx.error);
         try{operation(store,result,perform);}catch(error){failure=error;tx.abort();}
-    });}finally{db.close();}
+    });
 }
 export function sendHandoff({from,to,text,id=crypto.randomUUID()}){
     validateText(text);

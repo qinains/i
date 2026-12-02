@@ -53,6 +53,7 @@ test('mailbox storage serializes duplicate sends, rejects a third party, and doe
         await Promise.all([api.acceptHandoff(id,'target'),api.acceptHandoff(id,'target')]);
         await Promise.all([api.replyToHandoff(id,'target','completed','done'),api.replyToHandoff(id,'target','completed','done')]);
         const overwrite=await rejects(()=>api.replyToHandoff(id,'target','failed','different'));
+        await api.closeHandoffStore();
         const sent=await api.listHandoffs('source');
         return {outsider,premature,overwrite,sent,unrelated:await api.listHandoffs('other')};
     });
