@@ -1,7 +1,7 @@
 import {downloadBlob,publishArchive} from './download.js';
 import {DEFAULT_CONFIGURATION,saveConfiguration,clearConfiguration,deleteProfile,getProfileNames,modelMaximum,modelSuggestions} from './config.js';
 import {loadConnections,saveConnection} from './connections.js';
-import {registerPwa} from './pwa.js';
+import {cachePwaLocale,registerPwa} from './pwa.js';
 import {requestCompletion,normalizeEndpoint,validateCustomHeaders} from './transport.js';
 import {consumePairingFragment,connectionPluginDraft,configurationForManifest,validateConnectionPlugin,validateConnectionManifest,localHelperRequest,visiblePluginModels,loginAccount} from './connection-plugin.js';
 import {openStateStore} from './state/store.js';
@@ -365,6 +365,7 @@ function restoreConfiguration(config){
 }
 function setUiLanguage(language){
     uiLanguage=language;$('lang-select').value=language;applyWorkspaceTranslations(language);
+    cachePwaLocale(language);
 }
 function openPluginPairing(pair){
     restoreConfiguration(connectionPluginDraft(DEFAULT_CONFIGURATION,pair));

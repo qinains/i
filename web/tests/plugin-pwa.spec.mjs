@@ -1,5 +1,6 @@
 import {test,expect} from './fixtures.mjs';
 import {pluginPackage} from './plugin-fixtures.mjs';
+import {corsDownloads} from '../cors-downloads.js';
 test('plugin PWA preserves installed packages and grants through an update and offline subpath reload',async({page,context})=>{
     await page.goto('/sub/');await expect(page.locator('#status')).toHaveText('Ready');await page.evaluate(async()=>{await navigator.serviceWorker.ready;if(!navigator.serviceWorker.controller)await new Promise(r=>navigator.serviceWorker.addEventListener('controllerchange',r,{once:true}));});
     await page.evaluate(async bytes=>{
@@ -8,6 +9,20 @@ test('plugin PWA preserves installed packages and grants through an update and o
         const s=await openPluginStore(),m=new PluginManager({store:s,inspectPackage:inspectPluginPackage}),p=await m.install(await m.preview(new Uint8Array(bytes)));await m.enable('default',p.id,{workspace:'read',storage:false});s.close();
     },await pluginPackage());
     const cachePrefix=`harness-pwa:${new URL('/sub/',page.url()).href}:`;
+    const prompt='plugin-pkg/builtin.prompts-1.0.0.hplugin.zip',license='THIRD_PARTY_LICENSES.txt';
+    const retained=[prompt,corsDownloads.chromium];
+    await page.evaluate(async({prefix,retained,license})=>{
+        const names=(await caches.keys()).filter(name=>name.startsWith(prefix)),core=await caches.open(names.find(name=>!name.endsWith(':lazy')));
+        const lazy=await caches.open(names.find(name=>name.endsWith(':lazy')));
+        for(const path of retained){
+            const url=new URL(path,location.href);
+            if(await core.match(url.href)||await lazy.match(url.href))throw new Error('Unused asset cached on first load');
+            // Move a verified response into the core cache to simulate an older release.
+            await core.put(url.href,await fetch(url));
+            await lazy.delete(url.href);
+        }
+        await core.put(new URL(license,location.href).href,new Response('old bytes'));
+    },{prefix:cachePrefix,retained,license});
     try {
         await page.request.get('/test-pwa-state?version=plugin-storage');
         await page.evaluate(async()=>{await (await navigator.serviceWorker.getRegistration()).update();});
@@ -26,16 +41,15 @@ test('plugin PWA preserves installed packages and grants through an update and o
     });
     expect(result).toEqual({characters:14,words:2});
     const urls=await page.evaluate(async()=>(await Promise.all((await caches.keys()).map(async name=>(await(await caches.open(name)).keys()).map(r=>new URL(r.url).pathname)))).flat());
-    const packages=[...new Set(urls.filter(path=>path.endsWith('.hplugin.zip')))];
-    expect(packages).toEqual([]);
+    for(const path of retained)expect(urls).toContain('/sub/'+path);
+    expect(urls).not.toContain('/sub/'+license);
     expect(urls).toContain('/sub/plugin-pkg/validator_bg.wasm');
     expect(urls.some(path=>path.endsWith('/offline.txt'))).toBe(false);
-    await context.setOffline(false);
     await page.locator('#inspect-builtin-prompts').click();
     await expect(page.locator('#plugin-preview')).toContainText('builtin.prompts');
     const lazy=await page.evaluate(async prefix=>{
         const cache=await caches.open(prefix+'fixture-plugin-storage:lazy');
         return (await cache.keys()).map(request=>new URL(request.url).pathname);
     },cachePrefix);
-    expect(lazy).toContain('/sub/plugin-pkg/builtin.prompts-1.0.0.hplugin.zip');
+    for(const path of retained)expect(lazy).toContain('/sub/'+path);
 });

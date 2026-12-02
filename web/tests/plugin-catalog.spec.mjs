@@ -32,9 +32,10 @@ test('catalog inspect, install and workspace enable remain three separate user a
 test('catalog tampering is rejected before installation',async({page})=>{
     let release;const packageGate=new Promise(resolve=>{release=resolve;});
     const {entry}=await fixture(page,{corrupt:true,packageGate});await page.goto('/?view=plugins');await expect(page.locator('#plugin-catalog-load')).toBeEnabled();await page.locator('#plugin-catalog-load').click();
-    const item=page.locator(`[data-catalog-plugin="${entry.id}"]`),feedback=item.getByRole('status');
-    try {await item.locator('[data-catalog-inspect]').click();await expect(feedback).toHaveText('Loading…');}
+    const item=page.locator(`[data-catalog-plugin="${entry.id}"]`),feedback=item.getByRole('status'),progress=item.locator('progress');
+    try {await item.locator('[data-catalog-inspect]').click();await expect(feedback).toHaveText('Loading…');await expect(progress).toBeVisible();await expect(progress).toHaveJSProperty('value',0);}
     finally {release();}
+    await expect(progress).toBeHidden();
     await expect(feedback).toContainText('digest mismatch');await expect(page.locator('#plugin-preview')).toBeHidden();await expect(page.locator(`[data-plugin-id="${entry.id}"]`)).toHaveCount(0);
 });
 test('live published registry installs both example packages without enabling them',async({page})=>{

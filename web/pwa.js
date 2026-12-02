@@ -1,7 +1,13 @@
+const root = new URL('./',import.meta.url);
+const workerUrl = new URL('service-worker.js',root).href;
+export function cachePwaLocale(code){
+    const worker=navigator.serviceWorker?.controller;
+    if(worker?.scriptURL===workerUrl&&code!=='en'){
+        try{worker.postMessage({type:'pwa_locale',code});}catch{} // The controller can change during activation.
+    }
+}
 export async function registerPwa({language,isBusy,onLock,onStatus,beforeUpdate=async()=>{}}) {
     if (!navigator.serviceWorker || !isSecureContext) {onStatus('PWA requires HTTPS and Service Worker support.'); return;}
-    const root = new URL('./',import.meta.url);
-    const workerUrl = new URL('service-worker.js',root).href;
     const button = document.getElementById('btn-install');
     const update = document.getElementById('btn-update');
     let prompt, locked = false, lockId, lockTimer, requestTimer;
@@ -32,11 +38,7 @@ export async function registerPwa({language,isBusy,onLock,onStatus,beforeUpdate=
             clearTimeout(lockTimer); locked = false; onLock(false); onStatus('Update postponed: another tab is busy or unavailable.');
         }
     });
-    const cacheLocale=()=>{
-        const worker=navigator.serviceWorker.controller, code=language();
-        if(worker?.scriptURL===workerUrl&&code!=='en')worker.postMessage({type:'pwa_locale',code});
-    };
-    navigator.serviceWorker.addEventListener('controllerchange',() => {if (locked) location.reload();else cacheLocale();});
+    navigator.serviceWorker.addEventListener('controllerchange',() => {if (locked) location.reload();else cachePwaLocale(language());});
     registration = await navigator.serviceWorker.register(workerUrl,{scope:root.pathname,updateViaCache:'none'});
     if(!registration){onStatus('PWA registration unavailable; local workspace remains usable.');return;}
     function waiting() {

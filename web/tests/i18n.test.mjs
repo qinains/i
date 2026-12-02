@@ -39,6 +39,18 @@ for(const [language,labels]of Object.entries({
     assert.deepEqual(['Send','Queue message','Stop'].map(key=>catalogs[language][key]),labels);
 });
 
+test('failed language downloads fall back to English without caching the failure',async({mock})=>{
+    const fetch=mock.method(globalThis,'fetch',async()=>{throw new TypeError('offline');});
+    await assert.rejects(loadLanguage('fr'),/offline/);
+    assert.equal(t('Send','fr'),t('Send','en'));
+    fetch.mock.mockImplementation(async()=>new Response('',{status:404}));
+    await assert.rejects(loadLanguage('fr'),/unavailable/);
+    assert.equal(t('Send','fr'),t('Send','en'));
+    fetch.mock.mockImplementation(async url=>new Response(await readFile(url)));
+    await loadLanguage('fr');
+    assert.equal(t('Send','fr'),catalogs.fr.Send);
+});
+
 test('recovery, connection and PWA copy is localized in every selectable language',async({mock})=>{
     mock.method(globalThis,'fetch',async url=>new Response(await readFile(url)));
     const keys=['Export unsent messages','Responses always uses max_output_tokens.','New workspace…','Temporary workspace…',

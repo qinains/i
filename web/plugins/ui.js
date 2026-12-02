@@ -38,14 +38,19 @@ export function mountPluginSettings({manager,currentWorkspace,isBusy,onError,onB
             const source=text('a','Source');source.href=`${entry.repository}/tree/${entry.source_revision}`;
             source.target='_blank';source.rel='noopener noreferrer';
             const feedback=node('div','','note');feedback.role='status';
+            const progress=node('progress');progress.hidden=true;progress.max=entry.package.size;
+            progress.setAttribute('aria-label',uiText('Download and inspect'));progress.dataset.i18nAriaLabel='Download and inspect';
             const inspect=button('Download and inspect',async()=>{
                 for(const status of catalogList.querySelectorAll('[role=status]'))status.textContent='';
                 feedback.textContent=uiText('Loading…');clearPreview();
-                const m=await getManager();
-                showPreview(await previewCatalogPlugin(m,entry,{signal:abort.signal}),m);
-                feedback.textContent='';
+                progress.value=0;progress.hidden=false;
+                try {
+                    const m=await getManager();
+                    showPreview(await previewCatalogPlugin(m,entry,{signal:abort.signal,onProgress:received=>{progress.value=received;}}),m);
+                    feedback.textContent='';
+                } finally {progress.hidden=true;}
             },feedback);inspect.dataset.catalogInspect=entry.id;
-            const actions=node('div','','actions');actions.append(source,inspect);card.append(actions,feedback);catalogList.append(card);
+            const actions=node('div','','actions');actions.append(source,inspect);card.append(actions,progress,feedback);catalogList.append(card);
         }
         catalogStatus.textContent=uiText('Catalog updated. Choose a package to inspect before installing.');
     },catalogStatus);load.id='plugin-catalog-load';

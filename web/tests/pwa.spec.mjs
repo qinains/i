@@ -12,10 +12,12 @@ test('only used languages are cached and available for offline switching',async(
     await expect(page.locator('#input')).toBeEnabled();
     await page.evaluate(async()=>{await navigator.serviceWorker.ready;if(!navigator.serviceWorker.controller)await new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));});
     await expect.poll(async()=>(await optionalPaths(page)).filter(path=>path.includes('/locale-packs/'))).toEqual(['/locale-packs/ja.json']);
+    await expect.poll(async()=>(await optionalPaths(page)).filter(path=>path.endsWith('.webmanifest'))).toEqual(['/manifest.ja.webmanifest']);
     await context.setOffline(true);
     await page.reload();
     await expect(page.locator('#input')).toBeEnabled();
     await expect(page.locator('#pwa-status')).toContainText('オフライン');
+    expect(await page.evaluate(async()=>(await (await fetch(document.querySelector('link[rel=manifest]').href)).json()).lang)).toBe('ja');
     await page.locator('#settings-btn').click();
     await page.locator('[data-settings-tab=appearance]').click();
     await page.locator('#lang-select').selectOption('fr');
@@ -25,6 +27,7 @@ test('only used languages are cached and available for offline switching',async(
     await page.locator('#lang-select').selectOption('fr');
     await expect(page.locator('html')).toHaveAttribute('lang','fr');
     await expect.poll(async()=>(await optionalPaths(page)).filter(path=>path.includes('/locale-packs/')).sort()).toEqual(['/locale-packs/fr.json','/locale-packs/ja.json']);
+    await expect.poll(async()=>(await optionalPaths(page)).filter(path=>path.endsWith('.webmanifest')).sort()).toEqual(['/manifest.fr.webmanifest','/manifest.ja.webmanifest']);
     await context.setOffline(true);
     await page.locator('#lang-select').selectOption('ja');
     await expect(page.locator('#pwa-status')).toContainText('オフライン');

@@ -7,7 +7,6 @@ const cacheName = prefix+version;
 const lazyCacheName = cacheName+':lazy';
 const urls = new Set(precache.map(asset => new URL(asset.url,scope).href));
 const optional = new Map(lazy.map(asset => [new URL(asset.url,scope).href,asset.sha256]));
-const legacyValidator = ['plugins/worker.js','plugin-pkg/validator.js','plugin-pkg/validator_bg.wasm'].map(path=>new URL(path,scope).href);
 async function matches(response,sha256) {
     if (!response.ok) return false;
     const bytes = await response.clone().arrayBuffer();
@@ -49,13 +48,10 @@ self.addEventListener('activate',event => event.waitUntil((async () => {
         if (!name.startsWith(prefix) || name === cacheName || name === lazyCacheName) continue;
         try {
             const old = await caches.open(name);
-            // Older releases stored the validator in the core cache. Leave other
-            // previously precached downloads behind.
-            const candidates = name.endsWith(':lazy') ? (await old.keys()).map(request=>request.url) : legacyValidator;
-            for (const url of candidates) {
-                if (!optional.has(url)) continue;
-                const response = await old.match(url);
-                if (response && await matches(response,optional.get(url))) await (await caches.open(lazyCacheName)).put(url,response);
+            for (const request of await old.keys()) {
+                if (!optional.has(request.url)) continue;
+                const response = await old.match(request);
+                if (response && await matches(response,optional.get(request.url))) await (await caches.open(lazyCacheName)).put(request,response);
             }
         } catch {} // Optional assets must not prevent activation.
         await caches.delete(name);
@@ -108,10 +104,11 @@ async function activateSafely() {
 }
 self.addEventListener('message',event => {
     if (!event.source?.url?.startsWith(scope)) return;
-    // The first page may have loaded its language before it was controlled.
+    // The first page may have loaded its pack and manifest before it was controlled.
     if (event.data?.type === 'pwa_locale' && typeof event.data.code === 'string' && /^[a-z]{2}(?:-[A-Z]{2})?$/u.test(event.data.code)) {
-        const url = new URL(`locale-packs/${event.data.code}.json`,scope).href;
-        if (optional.has(url)) event.waitUntil(loadOptional(url).catch(()=>{}));
+        const code=event.data.code;
+        const urls=[`locale-packs/${code}.json`,`manifest.${code}.webmanifest`].map(path=>new URL(path,scope).href);
+        event.waitUntil(Promise.allSettled(urls.filter(url=>optional.has(url)).map(loadOptional)));
     }
     if (event.data?.type === 'pwa_update') event.waitUntil(activateSafely());
     if (event.data?.type === 'pwa_idle') {
