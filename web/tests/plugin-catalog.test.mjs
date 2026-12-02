@@ -46,6 +46,15 @@ test('catalog and package requests omit ambient credentials and never install',a
 test('catalog rejects HTTP, MIME, malformed JSON, redirect and fetch failures',async()=>{
     for(const fetchImpl of [async()=>new Response('',{status:403}),async()=>response('{}','text/html'),async()=>response('{}','application/jsonx'),async()=>response('broken'),async()=>({ok:true,redirected:true,headers:new Headers(),body:null}),async()=>{throw new Error('offline');}])await assert.rejects(fetchCatalog({fetchImpl}));
 });
+test('download reports received bytes without bypassing package validation',async()=>{
+    const updates=[];
+    const stream=new ReadableStream({start(controller){
+        controller.enqueue(bytes.slice(0,5));controller.enqueue(bytes.slice(5));controller.close();
+    }});
+    const m=manager(),inspect=m.preview;
+    m.preview=value=>{assert.deepEqual(updates,[[5,bytes.length],[bytes.length,bytes.length]]);return inspect(value);};
+    await previewCatalogPlugin(m,entry(),{fetchImpl:async()=>response(stream,'application/zip'),onProgress:(...sizes)=>updates.push(sizes)});
+});
 test('catalog rejects oversized declared and streamed bodies',async()=>{
     await assert.rejects(fetchCatalog({fetchImpl:async()=>response('{}','application/json',{'content-length':String(512*1024+1)})}));
     let cancelled=false;const body=new ReadableStream({start(controller){controller.enqueue(new Uint8Array(512*1024+1));},cancel(){cancelled=true;}});

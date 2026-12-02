@@ -307,6 +307,7 @@
   "Clear saved conversations…": "Limpar conversas salvas…",
   "Install / offline use": "Instalação / uso offline",
   "On iPhone, open in Safari, Share → Add to Home Screen. Open once online to cache. AI still needs the network; files and ZIP work offline. Keep this app foregrounded during generation.": "No iPhone, abra no Safari, Compartilhar → Adicionar à Tela de Início. Abra uma vez online para criar o cache. A IA ainda precisa de rede; arquivos e ZIP funcionam offline. Mantenha este aplicativo em primeiro plano durante a geração.",
+  "This language is unavailable.": "Este idioma não está disponível.",
   "Language": "Idioma",
   "Task and model text retain their original language.": "O texto das tarefas e do modelo mantém o idioma original.",
   "Connection method": "Método de conexão",

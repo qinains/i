@@ -307,6 +307,7 @@
   "Clear saved conversations…": "Kaydedilmiş konuşmaları temizle…",
   "Install / offline use": "Yükleme / çevrimdışı kullanım",
   "On iPhone, open in Safari, Share → Add to Home Screen. Open once online to cache. AI still needs the network; files and ZIP work offline. Keep this app foregrounded during generation.": "iPhone'da Safari ile açın, Paylaş → Ana Ekrana Ekle'yi seçin. Önbelleğe almak için bir kez çevrimiçi açın. Yapay zeka yine ağ gerektirir; dosyalar ve ZIP çevrimdışı çalışır. Üretim sırasında bu uygulamayı ön planda tutun.",
+  "This language is unavailable.": "Bu dil kullanılamıyor.",
   "Language": "Dil",
   "Task and model text retain their original language.": "Görev ve model metinleri özgün dillerinde kalır.",
   "Connection method": "Bağlantı yöntemi",

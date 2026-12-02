@@ -13,11 +13,18 @@ test('a package selected while the initial registry refresh is pending is not di
     await page.evaluate(()=>window.releasePluginList());
     await expect(page.locator('#plugin-preview')).toContainText('Unverified publisher');
 });
-test('plugin UI installs without enabling and restores workspace authorization after reload',async({page})=>{
+test('plugin UI requests persistent storage without blocking installation or grant restoration',async({page})=>{
+    await page.addInitScript(()=>{
+        window.storageRequests=0;
+        Object.defineProperty(Object.getPrototypeOf(navigator.storage),'persist',{value:async()=>{window.storageRequests++;throw new Error('test permission failure');}});
+    });
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await page.locator('#plugins-btn').click();
     await page.locator('#plugin-file').setInputFiles({name:'count.hplugin.zip',mimeType:'application/zip',buffer:Buffer.from(await pluginPackage())});
-    await expect(page.locator('#plugin-preview')).toContainText('Unverified publisher');await page.locator('#plugin-install').click();
+    await expect(page.locator('#plugin-preview')).toContainText('Unverified publisher');
+    expect(await page.evaluate(()=>window.storageRequests)).toBe(0);
+    await page.locator('#plugin-install').click();
     const card=page.locator('[data-plugin-id="example.word-count"]');await expect(card).toContainText('Disabled');
+    expect(await page.evaluate(()=>window.storageRequests)).toBe(1);
     page.once('dialog',d=>d.accept());await card.locator('[data-plugin-action=enable]').click();await expect(card).toContainText('Enabled');
     await page.reload();await expect(page.locator('#status')).toHaveText('Ready');await page.locator('#plugins-btn').click();await expect(card).toContainText('Enabled');
     page.once('dialog',d=>d.accept());await card.locator('[data-plugin-action=uninstall]').click();await expect(card).toHaveCount(0);

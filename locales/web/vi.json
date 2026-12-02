@@ -307,6 +307,7 @@
   "Clear saved conversations…": "Xóa hội thoại đã lưu…",
   "Install / offline use": "Cài đặt / dùng ngoại tuyến",
   "On iPhone, open in Safari, Share → Add to Home Screen. Open once online to cache. AI still needs the network; files and ZIP work offline. Keep this app foregrounded during generation.": "Trên iPhone, mở bằng Safari, chọn Chia sẻ → Thêm vào Màn hình chính. Mở một lần khi trực tuyến để lưu bộ nhớ đệm. AI vẫn cần mạng; tệp và ZIP dùng được ngoại tuyến. Giữ ứng dụng ở phía trước trong khi tạo nội dung.",
+  "This language is unavailable.": "Hiện không thể sử dụng ngôn ngữ này.",
   "Language": "Ngôn ngữ",
   "Task and model text retain their original language.": "Văn bản tác vụ và mô hình giữ nguyên ngôn ngữ gốc.",
   "Connection method": "Phương thức kết nối",

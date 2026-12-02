@@ -307,6 +307,7 @@
   "Clear saved conversations…": "保存済みの会話を消去…",
   "Install / offline use": "インストール / オフライン利用",
   "On iPhone, open in Safari, Share → Add to Home Screen. Open once online to cache. AI still needs the network; files and ZIP work offline. Keep this app foregrounded during generation.": "iPhone では Safari で開き、「共有 → ホーム画面に追加」を選択します。オンラインで一度開いてキャッシュしてください。AI には引き続きネット接続が必要ですが、ファイルと ZIP はオフラインで利用できます。生成中はこのアプリを前面に保ってください。",
+  "This language is unavailable.": "この言語は現在利用できません。",
   "Language": "言語",
   "Task and model text retain their original language.": "タスクとモデルのテキストは元の言語を保持します。",
   "Connection method": "接続方法",

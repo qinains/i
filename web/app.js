@@ -1,7 +1,7 @@
 import {downloadBlob,publishArchive} from './download.js';
 import {DEFAULT_CONFIGURATION,saveConfiguration,clearConfiguration,deleteProfile,getProfileNames,modelMaximum,modelSuggestions} from './config.js';
 import {loadConnections,saveConnection} from './connections.js';
-import {registerPwa} from './pwa.js';
+import {cachePwaLocale,registerPwa} from './pwa.js';
 import {requestCompletion,normalizeEndpoint,validateCustomHeaders} from './transport.js';
 import {consumePairingFragment,connectionPluginDraft,configurationForManifest,validateConnectionPlugin,validateConnectionManifest,localHelperRequest,visiblePluginModels,loginAccount} from './connection-plugin.js';
 import {openStateStore} from './state/store.js';
@@ -18,7 +18,7 @@ import {TaskController} from './task-controller.js';
 import {createBrowserApplication} from './application.js';
 import {node,renderMessage} from './render.js';
 import {legacyWorkspace} from './state/migration.js';
-import {applyWorkspaceTranslations,detectLanguage,populateLanguageSelect,uiText} from './i18n.js';
+import {applyWorkspaceTranslations,detectLanguage,loadLanguage,populateLanguageSelect,uiText} from './i18n.js';
 import {openPluginStore} from './plugins/store.js';
 import {inspectPluginPackage} from './plugins/runner.js';
 import {mountPluginSettings} from './plugins/ui.js';
@@ -365,6 +365,7 @@ function restoreConfiguration(config){
 }
 function setUiLanguage(language){
     uiLanguage=language;$('lang-select').value=language;applyWorkspaceTranslations(language);
+    cachePwaLocale(language);
 }
 function openPluginPairing(pair){
     restoreConfiguration(connectionPluginDraft(DEFAULT_CONFIGURATION,pair));
@@ -589,7 +590,12 @@ function bind(){
     $('base-url').addEventListener('input',updateEndpoint);$('model').addEventListener('input',updateEndpoint);$('protocol').addEventListener('change',updateEndpoint);
     $('use-model-max').addEventListener('click',()=>{const maximum=modelMaximum(currentConfiguration());if(maximum){$('max-tokens').value=maximum;$('use-max-tokens').checked=true;setText('config-status','Unsaved changes');}});
     $('lang-select').addEventListener('change',safe(async()=>{
-        setUiLanguage($('lang-select').value);renderWorkspaces();if(active())renderTabs();updateControls();updateEndpoint();
+        const select=$('lang-select'),language=select.value;
+        select.disabled=true;
+        try{await loadLanguage(language);}
+        catch{select.value=uiLanguage;setText('config-status','This language is unavailable.');return;}
+        finally{select.disabled=false;}
+        setUiLanguage(language);renderWorkspaces();if(active())renderTabs();updateControls();updateEndpoint();
         localStorage.setItem('i_lang',uiLanguage);await refresh();setText('config-status','Language updated; connection changes still require Save.');
     }));
     $('save-config').addEventListener('click',safe(saveConfig));
@@ -630,8 +636,14 @@ async function main(){
     const requestedLanguage=new URLSearchParams(location.search).get('lang');
     const preference=[savedLanguage,requestedLanguage].find(code=>languages.includes(code));
     const browserLanguage=detectLanguage(navigator.languages?.length?navigator.languages:[navigator.language],languages);
-    setUiLanguage(preference??browserLanguage);restoreConfiguration(DEFAULT_CONFIGURATION);
     try{
+        const connections=loadConnections(localStorage);
+        const selected=connections.records.find(record=>record.id===connections.current);
+        const language=preference??selected?.settings.language??browserLanguage;
+        const runtime=import('./pkg/i.js').then(async({default:init,BrowserAgent})=>{await init();return BrowserAgent;});
+        runtime.catch(()=>{}); // Startup reports this error when it reaches the runtime.
+        await loadLanguage(language).then(()=>setUiLanguage(language),()=>setUiLanguage('en'));
+        restoreConfiguration(DEFAULT_CONFIGURATION);
         await opfsOpenWorkspace('default');store=await openStateStore();const saved=await store.load();workspaces=new Map(saved.workspaces.map(record=>[record.id,record]));
         if(!workspaces.has('default')){const record={id:'default',name:'Default',createdAt:Date.now(),storageKind:'persistent'};await store.createWorkspace(record);workspaces.set('default',record);}
         if(!saved.ui?.legacyMigration){
@@ -650,13 +662,9 @@ async function main(){
         }
         const response=await fetch(new URL('./commands.json',import.meta.url),{credentials:'omit'});if(!response.ok)throw appError('Cannot load command catalog.');commandCatalog=await response.json();
         commandMenu=mountCommands($('input'),commandCatalog,()=>({files:listedFiles,sessions:[...controller.records.values()].filter(item=>item.workspaceId===active()?.workspaceId)}));
-        const {default:init,BrowserAgent}=await import('./pkg/i.js');await init();
+        const BrowserAgent=await runtime;
         application=createBrowserApplication({Agent:BrowserAgent,store,openPluginStore,inspectPackage:inspectPluginPackage,hooks:{event:onEvent,approve:(id,description)=>tasks.approve(id,description),download:publish,error:report,committed:record=>{if(updateTitle(record,'compact',redact(compactTitleFromHistory(record.history))))renderTabs();},saving:(id,state)=>{saveStates.set(id,state);if(id===activeId){setText('save-status',state);updateUnsentControl();}}}});
         controller=application.controller;
-        const connections=loadConnections(localStorage);
-        const selected=connections.records.find(record=>record.id===connections.current);
-        const language=preference??selected?.settings.language??browserLanguage;
-        setUiLanguage(language);
         for(const warning of connections.warnings)report(appError(warning));
         if(selected){selectedConnection=selected.id;applied={...selected.settings};restoreConfiguration(applied);$('remember-config').checked=true;$('model-name').textContent=applied.model;}
         await controller.restore(saved.sessions.filter(record=>workspaces.has(record.workspaceId)),(text,record)=>{
@@ -673,7 +681,7 @@ async function main(){
         if(pairing){openPluginPairing(pairing);pairing=null;}
         else if(params.get('view')==='plugins'||params.get('settings')==='plugins')openPlugins();
         if(pairingError){report(pairingError);pairingError=null;}
-        registerPwa({isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||pluginBusy,onLock:value=>{updateLocked=value;updateControls();},onStatus:key=>setText('pwa-status',key),beforeUpdate:async()=>{await controller.flush();await uiQueue;await viewQueue;}}).catch(error=>{setText('pwa-status','PWA registration unavailable; local workspace remains usable.');report(error);});
+        registerPwa({language:()=>uiLanguage,isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||pluginBusy,onLock:value=>{updateLocked=value;updateControls();},onStatus:key=>setText('pwa-status',key),beforeUpdate:async()=>{await controller.flush();await uiQueue;await viewQueue;}}).catch(error=>{setText('pwa-status','PWA registration unavailable; local workspace remains usable.');report(error);});
     }catch(error){
         ready=false;updateControls();report(error);setText('status','Unavailable');
         $('output').append(node('div',uiText('Workspace did not start: {reason}. Build with scripts/build_web.sh and serve over localhost or HTTPS.',{reason:redact(error.message??error)}),'line error'));

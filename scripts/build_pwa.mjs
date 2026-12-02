@@ -8,7 +8,16 @@ const root = new URL('../web/',import.meta.url);
 const localeRoot=new URL('../locales/',import.meta.url);
 const languages=JSON.parse(await readFile(new URL('languages.json',localeRoot),'utf8'));
 const catalogs=Object.fromEntries(await Promise.all(languages.map(async ({code})=>[code,JSON.parse(await readFile(new URL(`web/${code}.json`,localeRoot),'utf8'))])));
-await writeFile(new URL('locale-catalog.js',root),`export const languages=${JSON.stringify(languages)};\nexport const catalogs=${JSON.stringify(catalogs)};\n`);
+const englishOverrides=Object.fromEntries(Object.entries(catalogs.en).filter(([key,text])=>key!==text));
+await writeFile(new URL('locale-index.js',root),`export const languages=${JSON.stringify(languages)};\nexport const englishOverrides=${JSON.stringify(englishOverrides)};\n`);
+await mkdir(new URL('locale-packs/',root),{recursive:true});
+const localePacks=[];
+for(const {code} of languages){
+    if(code==='en')continue;
+    const file=`locale-packs/${code}.json`;
+    await writeFile(new URL(file,root),JSON.stringify(catalogs[code]));
+    localePacks.push(file);
+}
 const manifest=JSON.parse(await readFile(new URL('manifest.webmanifest',root),'utf8'));
 const localizedManifests=[];
 for(const {code,dir} of languages){
@@ -65,14 +74,18 @@ async function walk(dir) {
 }
 const pkg = await walk('pkg/');
 for (const bridge of pkg.filter(p => p.endsWith('/web/platform.js'))) for(const dependency of ['sse.js','anthropic-sse.js','responses-sse.js','model-deadline.js','connection-plugin.js','transport.js','workspaces.js','memory-fs.js','opfs-locks.js']) await copyFile(new URL(dependency,root),new URL(bridge.replace(/platform.js$/u,dependency),root));
-const modules=(await readdir(root)).filter(name=>name.endsWith('.js')&&!['sw.js','service-worker.js'].includes(name));
+const modules=(await readdir(root)).filter(name=>name.endsWith('.js')&&!['sw.js','service-worker.js','locale-catalog.js'].includes(name));
 const downloads=['downloads/cors-helper.json',...Object.values(corsDownloads)];
-const assets = ['index.html','commands.json','LICENSE.txt','THIRD_PARTY_LICENSES.txt','module-lexer.LICENSE','module-lexer.NOTICE','plugins/vendor/NOTICE',...modules,...await walk('state/'),...await walk('plugins/'),...await walk('plugin-pkg/'),'style.css','manifest.webmanifest','icons/icon.svg','icons/wordmark.svg','icons/icon-192.png','icons/icon-512.png',...await walk('pkg/')].sort();
-assets.push(...downloads,...localizedManifests);assets.sort();
-assets.push(promptPackage);assets.sort();
-const precache = await Promise.all(assets.map(async url => ({url,sha256:hash(await readFile(new URL(url,root)))})));
+const pluginAssets=[...await walk('plugin-pkg/'), 'plugins/worker.js', promptPackage];
+const lazyPaths=new Set([...localePacks,...localizedManifests,...downloads,...pluginAssets.filter(path=>path!=='plugin-pkg/builtin-prompts.js'),
+    'LICENSE.txt','THIRD_PARTY_LICENSES.txt','module-lexer.LICENSE','module-lexer.NOTICE','plugins/vendor/NOTICE']);
+const corePaths=['index.html','commands.json',...modules,...await walk('state/'),...await walk('plugins/'),
+    'plugin-pkg/builtin-prompts.js','style.css','manifest.webmanifest','icons/icon.svg','icons/wordmark.svg','icons/icon-192.png','icons/icon-512.png',...await walk('pkg/')];
+const assets=[...new Set([...corePaths,...lazyPaths])].sort();
+const inventory=await Promise.all(assets.map(async url=>({url,sha256:hash(await readFile(new URL(url,root)))})));
+const precache=inventory.filter(asset=>!lazyPaths.has(asset.url)), lazy=inventory.filter(asset=>lazyPaths.has(asset.url));
 const source = await readFile(new URL('sw.js',root),'utf8');
-const version = hash(JSON.stringify(precache)+source).slice(0,24);
-await writeFile(new URL('service-worker.js',root),`self.HARNESS_BUILD = ${JSON.stringify({version,precache})};\n${source}`);
-await writeFile(new URL('assets.json',root),JSON.stringify({version,precache,assets:[...assets,'service-worker.js']},null,2)+'\n');
-process.stdout.write(`PWA ${version}: ${assets.length} verified static resources\n`);
+const version = hash(JSON.stringify({precache,lazy})+source).slice(0,24);
+await writeFile(new URL('service-worker.js',root),`self.HARNESS_BUILD = ${JSON.stringify({version,precache,lazy})};\n${source}`);
+await writeFile(new URL('assets.json',root),JSON.stringify({version,precache,lazy,assets:[...assets,'service-worker.js']},null,2)+'\n');
+process.stdout.write(`PWA ${version}: ${precache.length} core, ${lazy.length} on-demand static resources\n`);

@@ -393,7 +393,7 @@ def main():
     (staging / "robots.txt").write_text("User-agent: *\nAllow: /\nSitemap: " + origin + "/sitemap.xml\n")
     (staging / "CNAME").write_text(urlsplit(origin).hostname + "\n"); (staging / ".nojekyll").write_text("")
     manifest = json.loads((ROOT / "web/assets.json").read_text())
-    expected = {item["url"]: item["sha256"] for item in manifest["precache"]}
+    expected = {item["url"]: item["sha256"] for item in manifest["precache"] + manifest["lazy"]}
     for name in manifest["assets"] + ["assets.json"]:
         source = (ROOT / "web" / name).resolve()
         if not source.is_relative_to(ROOT / "web") or not source.is_file():

@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {detectLanguage,t} from '../i18n.js';
-import {catalogs,languages} from '../locale-catalog.js';
+import {readFile} from 'node:fs/promises';
+import {detectLanguage,loadLanguage,t} from '../i18n.js';
+import {languages} from '../locale-index.js';
+const catalogs=Object.fromEntries(await Promise.all(languages.map(async({code})=>[code,
+    JSON.parse(await readFile(new URL(`../../locales/web/${code}.json`,import.meta.url))) ])));
 
 test('all workspace catalogs have the same keys and placeholders as English',()=>{
     const keys=Object.keys(catalogs.en).sort();
@@ -33,10 +36,23 @@ for(const [language,labels]of Object.entries({
     fr:['Envoyer','Ajouter à la file','Arrêter'],
     de:['Senden','Einreihen','Stoppen'],
 }))test(`composer actions are translated in ${language}`,()=>{
-    assert.deepEqual(['Send','Queue message','Stop'].map(key=>t(key,language)),labels);
+    assert.deepEqual(['Send','Queue message','Stop'].map(key=>catalogs[language][key]),labels);
 });
 
-test('recovery, connection and PWA copy is localized in every selectable language',()=>{
+test('failed language downloads fall back to English without caching the failure',async({mock})=>{
+    const fetch=mock.method(globalThis,'fetch',async()=>{throw new TypeError('offline');});
+    await assert.rejects(loadLanguage('fr'),/offline/);
+    assert.equal(t('Send','fr'),t('Send','en'));
+    fetch.mock.mockImplementation(async()=>new Response('',{status:404}));
+    await assert.rejects(loadLanguage('fr'),/unavailable/);
+    assert.equal(t('Send','fr'),t('Send','en'));
+    fetch.mock.mockImplementation(async url=>new Response(await readFile(url)));
+    await loadLanguage('fr');
+    assert.equal(t('Send','fr'),catalogs.fr.Send);
+});
+
+test('recovery, connection and PWA copy is localized in every selectable language',async({mock})=>{
+    mock.method(globalThis,'fetch',async url=>new Response(await readFile(url)));
     const keys=['Export unsent messages','Responses always uses max_output_tokens.','New workspace…','Temporary workspace…',
         'Run a trusted connection plugin on this computer, then open its pairing link. Example:',
         'Offline: AI unavailable; local files and ZIP export remain available.',
@@ -54,6 +70,7 @@ test('recovery, connection and PWA copy is localized in every selectable languag
         'In progress','Awaiting approval','Interrupted'];
     for(const {code} of languages){
         if(code==='en')continue;
+        await loadLanguage(code);
         for(const key of keys)assert.notEqual(t(key,code),t(key,'en'),`${code}: ${key}`);
         assert.match(t('Step {count}',code,{count:42}),/42/);
         assert.match(t('Workspace did not start: {reason}. Build with scripts/build_web.sh and serve over localhost or HTTPS.',code,{reason:'test-error'}),/test-error/);
@@ -62,4 +79,8 @@ test('recovery, connection and PWA copy is localized in every selectable languag
         assert.match(t('DeepSeek maximum output tokens: {count}.',code,{count:42}),/42/);
         assert.match(t('{workspace} (temporary: reload discards all data) · /workspace',code,{workspace:'test-name'}),/test-name/);
     }
+});
+test('English fallback preserves overrides and interpolates without fetching a pack',()=>{
+    for(const [key,text] of Object.entries(catalogs.en))assert.equal(t(key,'en'),text);
+    assert.equal(t('Step {count}','en',{count:42}),'Step 42');
 });

@@ -54,7 +54,7 @@ async function operation(caller,fn){
     }
     try{signal.throwIfAborted();return await fn(signal,wait);}finally{clearTimeout(timer);caller?.removeEventListener('abort',abort);}
 }
-async function download(url,{fetchImpl,signal,wait,limit,expected,json=false}){
+async function download(url,{fetchImpl,signal,wait,limit,expected,onProgress,json=false}){
     const response=await wait(fetchImpl(url,{signal,credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',redirect:'error',mode:'cors'}));
     let reader;
     try{
@@ -74,6 +74,7 @@ async function download(url,{fetchImpl,signal,wait,limit,expected,json=false}){
             if(!(value instanceof Uint8Array))throw new Error('Invalid plugin download stream.');
             length+=value.length;if(length>limit||(expected!==undefined&&length>expected))throw new Error('Plugin download exceeds registered size or limit.');
             buffer.set(value,length-value.length);
+            onProgress?.(length,expected);
         }
         if(expected!==undefined&&length!==expected)throw new Error('Plugin download size mismatch.');
         return buffer.slice(0,length);
@@ -89,11 +90,11 @@ export function fetchCatalog({fetchImpl=fetch,signal}={}){
         return validateCatalog(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
     });
 }
-export async function previewCatalogPlugin(manager,entry,{fetchImpl=fetch,signal}={}){
+export async function previewCatalogPlugin(manager,entry,{fetchImpl=fetch,signal,onProgress}={}){
     // Snapshot before the first await: a caller may mutate its original entry.
     const selected=plugin(entry);
     return operation(signal,async(combined,wait)=>{
-        const bytes=await download(selected.package.url,{fetchImpl,signal:combined,wait,limit:PACKAGE_LIMIT,expected:selected.package.size});
+        const bytes=await download(selected.package.url,{fetchImpl,signal:combined,wait,limit:PACKAGE_LIMIT,expected:selected.package.size,onProgress});
         const hash=[...new Uint8Array(await wait(crypto.subtle.digest('SHA-256',bytes)))].map(value=>value.toString(16).padStart(2,'0')).join('');
         if(hash!==selected.package.sha256)throw new Error('Catalog plugin package digest mismatch.');
         const preview=await wait(manager.preview(bytes)),manifest=preview?.manifest;

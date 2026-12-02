@@ -35,11 +35,14 @@ async function checkInstalledWorkspace(context,page){
     await page.locator('#settings-btn').click();
     await page.locator('[data-settings-tab=appearance]').click();
     await page.locator('#lang-select').selectOption('fr');
+    // Selecting an option does not wait for its on-demand language pack.
+    await page.locator('html[lang=fr] link[rel=manifest][href$="/manifest.fr.webmanifest"]').waitFor({state:'attached'});
     const cdp=await context.newCDPSession(page);
     const {manifest,data}=await cdp.send('Page.getAppManifest');
     const manifestId=manifest.id;
     assert.equal(JSON.parse(data).name,'Espace de travail Harness');
-    await cdp.send('PWA.install',{manifestId,installUrlOrBundleUrl:page.url()});
+    // Install from the page whose localized manifest was just verified.
+    await cdp.send('PWA.install',{manifestId});
     try{
         await cdp.send('PWA.changeAppUserSettings',{manifestId,displayMode:'standalone'});
         for(let launch=0;launch<2;launch++){

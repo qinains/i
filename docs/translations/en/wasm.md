@@ -28,6 +28,11 @@ only the asset allowlist plus `assets.json`, not test files, node_modules, or
 the repository. Root or subpath deployments are supported; publish the
 entire build together rather than mixing JS and WASM versions.
 
+The PWA precaches only the workbench core. Language packs, the plugin
+validator, downloads, and license files load on demand.
+Installing a plugin requests persistent storage; clearing site data still
+deletes local plugins.
+
 For native development use `cargo run --bin i -- ...`. A regular Cargo build
 only builds the root package; use `cargo build -p i-plugins` or build the
 workspace if you need native workers. WASM is a library `cdylib`, not an

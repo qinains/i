@@ -3,27 +3,51 @@ async function ready(page,url='/') {
     await page.goto(url); await expect(page.locator('#status')).toHaveText('Ready');
     await page.evaluate(async () => {await navigator.serviceWorker.ready; if (!navigator.serviceWorker.controller) await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));});
 }
-test('an existing offline status changes language without reloading',async({page,context})=>{
+async function optionalPaths(page){
+    return page.evaluate(async () => (await Promise.all((await caches.keys()).filter(name=>name.endsWith(':lazy'))
+        .map(async name=>(await(await caches.open(name)).keys()).map(request=>new URL(request.url).pathname)))).flat());
+}
+test('only used languages are cached and available for offline switching',async({page,context})=>{
     await page.goto('/?lang=ja');
     await expect(page.locator('#input')).toBeEnabled();
     await page.evaluate(async()=>{await navigator.serviceWorker.ready;if(!navigator.serviceWorker.controller)await new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));});
+    await expect.poll(async()=>(await optionalPaths(page)).filter(path=>path.includes('/locale-packs/'))).toEqual(['/locale-packs/ja.json']);
+    await expect.poll(async()=>(await optionalPaths(page)).filter(path=>path.endsWith('.webmanifest'))).toEqual(['/manifest.ja.webmanifest']);
     await context.setOffline(true);
     await page.reload();
     await expect(page.locator('#input')).toBeEnabled();
     await expect(page.locator('#pwa-status')).toContainText('オフライン');
+    expect(await page.evaluate(async()=>(await (await fetch(document.querySelector('link[rel=manifest]').href)).json()).lang)).toBe('ja');
     await page.locator('#settings-btn').click();
     await page.locator('[data-settings-tab=appearance]').click();
+    await page.locator('#lang-select').selectOption('fr');
+    await expect(page.locator('#config-status')).toHaveText('この言語は現在利用できません。');
+    await expect(page.locator('#lang-select')).toHaveValue('ja');
+    await context.setOffline(false);
+    await page.locator('#lang-select').selectOption('fr');
+    await expect(page.locator('html')).toHaveAttribute('lang','fr');
+    await expect.poll(async()=>(await optionalPaths(page)).filter(path=>path.includes('/locale-packs/')).sort()).toEqual(['/locale-packs/fr.json','/locale-packs/ja.json']);
+    await expect.poll(async()=>(await optionalPaths(page)).filter(path=>path.endsWith('.webmanifest')).sort()).toEqual(['/manifest.fr.webmanifest','/manifest.ja.webmanifest']);
+    await context.setOffline(true);
+    await page.locator('#lang-select').selectOption('ja');
+    await expect(page.locator('#pwa-status')).toContainText('オフライン');
     await page.locator('#lang-select').selectOption('fr');
     await expect(page.locator('#pwa-status')).toContainText('Hors ligne');
 });
 test('PWA caches only static resources; offline WASM, OPFS and ZIP work at a subpath', async ({page,context}) => {
+    const optional=/locale-packs|THIRD_PARTY_LICENSES|plugins\/vendor\/NOTICE|harness-cors-helper-.*\.zip|validator|\.hplugin\.zip/u;
+    const startupRequests=[];
+    page.on('request',request=>startupRequests.push(new URL(request.url()).pathname));
     await ready(page,'/sub/');
     await page.locator('#file-input').setInputFiles({name:'offline.txt',mimeType:'text/plain',buffer:Buffer.from('offline workspace')});
     await expect(page.locator('#file-list')).toContainText('offline.txt');
     await page.locator('#settings-btn').click();await page.locator('#base-url').fill('http://127.0.0.1:4173/mock/v1');await page.locator('#model').fill('fixture');await page.locator('#api-key').fill('PRIVATE_KEY'); await page.locator('#remember-config').check();await page.locator('#save-config').click();await page.locator('#close-settings').click();
     const urls = await page.evaluate(async () => (await Promise.all((await caches.keys()).map(async name => (await (await caches.open(name)).keys()).map(r => r.url)))).flat());
     expect(urls.length).toBeGreaterThan(10); expect(urls.every(url => !/api\/|PRIVATE_KEY|test-pwa|mock/u.test(url))).toBeTruthy();
-    for(const path of ['/sub/plugins/vendor/cordis.js','/sub/plugins/vendor/NOTICE'])expect(urls.some(url=>new URL(url).pathname===path)).toBe(true);
+    expect(startupRequests.filter(path=>optional.test(path))).toEqual([]);
+    expect(urls.filter(url=>optional.test(url))).toEqual([]);
+    expect(urls.some(url=>new URL(url).pathname==='/sub/plugins/vendor/cordis.js')).toBe(true);
+    expect(await page.evaluate(async ()=>(await fetch('./plugins/vendor/NOTICE')).ok)).toBe(true);
     await context.setOffline(true); await page.reload();
     await expect(page.locator('#status')).toHaveText('Ready'); await expect(page.locator('#file-list')).toContainText('offline.txt');
     const core=await page.evaluate(async()=>{
