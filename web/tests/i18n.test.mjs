@@ -67,7 +67,9 @@ test('recovery, connection and PWA copy is localized in every selectable languag
         'Conversation cleanup failed; saved conversations were retained.','Cannot load command catalog.',
         'Saved configuration needs attention; files and conversations remain available.','A saved connection is invalid and was not applied.',
         '{name} exceeds 8 MiB.','Custom headers must be a JSON object.','Invalid or reserved custom header.',
-        'In progress','Awaiting approval','Interrupted'];
+        'In progress','Awaiting approval','Interrupted','Download dependencies and preview',
+        'Download the modules and their dependencies from {hosts} into this workspace?',
+        'Could not download preview module: {path}'];
     for(const {code} of languages){
         if(code==='en')continue;
         await loadLanguage(code);

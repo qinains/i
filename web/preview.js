@@ -1,11 +1,12 @@
-import {opfsOpenWorkspace,opfsList,opfsMetadata,opfsRead,opfsWithTransaction} from './platform.js';
+import {opfsOpenWorkspace,opfsList,opfsMetadata,opfsRead,opfsWithTransaction,opfsWrite} from './platform.js';
 import {browserPath} from './workspaces.js';
 import {node} from './render.js';
 import {withWorkspaceLock} from './state/store.js';
 import {uiText} from './i18n.js';
 import {fileKind} from './file-browser.js';
 import {markdownHtml,staticDocument,textDocument} from './file-content.js';
-import {moduleGraph} from './preview-modules.js';
+import {moduleGraph,PreviewDependenciesRequired} from './preview-modules.js';
+import {previewCdnHosts,previewCacheDir,previewDownloader} from './preview-dependencies.js';
 import {highlightSource} from './highlight.js';
 const ORIGIN='https://workspace.invalid';
 const SNAPSHOT_LIMIT=16*1024*1024,OUTPUT_LIMIT=48*1024*1024;
@@ -32,7 +33,23 @@ async function readSnapshot(root,entry){
         }
     }
     if(!Object.hasOwn(files,'/'+location.path))throw new Error('HTML entry file not found.');
-    return {files,entry:'/'+location.path};
+    return {files,entry:'/'+location.path,total,count};
+}
+async function savePreviewDependencies(workspaceId,entry,files,signal){
+    const mount=browserPath(entry).mount;
+    await withWorkspaceLock(workspaceId,async()=>{
+        signal.throwIfAborted();
+        await opfsWithTransaction(await opfsOpenWorkspace(workspaceId),'exclusive',async root=>{
+            const missing=[];
+            for(const [path,{bytes}]of files){
+                const target='/'+mount+path,metadata=await opfsMetadata(root,target);
+                if(!metadata){missing.push([target,bytes]);continue;}
+                const existing=metadata.is_file&&metadata.len===bytes.length?await opfsRead(root,target,bytes.length):null;
+                if(!existing||!existing.every((byte,index)=>byte===bytes[index]))throw new Error(uiText('Preview dependency path already exists: {path}',{path:target}));
+            }
+            for(const [target,bytes]of missing){signal.throwIfAborted();await opfsWrite(root,target,bytes);}
+        },signal);
+    });
 }
 // Runs only inside the opaque iframe. All responses come from its own snapshot.
 function virtualServer(files,entry){
@@ -50,15 +67,25 @@ function virtualServer(files,entry){
         Object.defineProperty(response,'url',{value:url.href});return response;
     };
 }
-export async function compilePreview({files,entry},{scripts=false}={}){
+export async function compilePreview({files:initialFiles,entry},{scripts=false,download}={}){
+    const files=download?{...initialFiles}:initialFiles;
     const document=new DOMParser().parseFromString(new TextDecoder('utf-8',{fatal:true}).decode(files[entry].bytes),'text/html');
     if(!scripts){for(const element of document.querySelectorAll('script'))element.remove();for(const element of document.querySelectorAll('*'))for(const attribute of [...element.attributes])if(attribute.name.toLowerCase().startsWith('on'))element.removeAttribute(attribute.name);}
     for(const element of document.querySelectorAll('link[rel="modulepreload"]'))element.remove();
-    if(document.querySelector('script[type="importmap"]'))throw new Error(uiText('Custom import maps are not supported. Use local relative module paths.'));
-    const modules=[...document.querySelectorAll('script[type="module"]')];
+    const scriptsOfType=type=>[...document.scripts].filter(element=>element.type.trim().toLowerCase()===type);
+    const maps=scriptsOfType('importmap');let importMap;
+    if(maps.length){
+        try{
+            if(maps.length!==1||maps[0].hasAttribute('src')||maps[0].textContent.length>64*1024)throw new Error();
+            importMap=JSON.parse(maps[0].textContent);
+        }catch{throw new Error(uiText('Invalid import map. Use one inline JSON map with imports or scopes.'));}
+        maps[0].remove();
+    }
+    const modules=scriptsOfType('module');
     if(modules.length&&!HTMLScriptElement.supports?.('importmap'))throw new Error(uiText('This browser does not support import maps. Update your browser or use a bundled build.'));
-    const graph=modules.length?await moduleGraph(files,modules.map(element=>element.hasAttribute('src')?{src:element.getAttribute('src')}:{text:element.textContent}),entry,uiText):null;
-    for(const [index,element]of modules.entries()){element.removeAttribute('integrity');element.textContent='';element.src=graph.scripts[index];}
+    if(modules.some(element=>element.hasAttribute('src')&&element.getAttribute('integrity')?.trim()))throw new Error(uiText('Preview does not support module integrity declarations.'));
+    const graph=modules.length?await moduleGraph(files,modules.map(element=>element.hasAttribute('src')?{src:element.getAttribute('src')}:{text:element.textContent}),entry,uiText,{importMap,download}):null;
+    for(const [index,element]of modules.entries()){element.type='module';element.removeAttribute('integrity');element.textContent='';element.src=graph.scripts[index];}
     const base=ORIGIN+entry,cache=new Map();let expanded=0;
     const charge=text=>{expanded+=text.length;if(expanded>OUTPUT_LIMIT)throw new Error('Expanded preview exceeds 48 MiB.');return text;};
     function local(value,relative){
@@ -106,7 +133,7 @@ export async function compilePreview({files,entry},{scripts=false}={}){
     if(new TextEncoder().encode(html).length>OUTPUT_LIMIT)throw new Error('Expanded preview exceeds 48 MiB.');
     return html;
 }
-export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}}){
+export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{},onDependenciesSaved=()=>{}}){
     function iconButton(id,label,path){
         const button=node('button','','icon-action');button.id=id;button.type='button';
         button.setAttribute('aria-label',uiText(label));button.title=uiText(label);button.dataset.i18nAriaLabel=label;button.dataset.i18nTitle=label;
@@ -126,19 +153,32 @@ export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}
     const content=node('div','','preview-content');content.append(source,frame);
     const trust=node('label','','preview-scripts-label');const caption=node('span','允许JS');caption.dataset.i18n=caption.textContent;const scripts=node('input');scripts.id='preview-scripts';scripts.type='checkbox';scripts.checked=false;trust.append(scripts,caption);
     const actions=node('div','','preview-actions');actions.append(mode,refresh,fullscreen,close);
-    const options=node('div','','preview-options');options.append(trust,status);
+    const dependencyKey='Download dependencies and preview',dependencyButton=node('button',uiText(dependencyKey));
+    dependencyButton.id='preview-download-dependencies';dependencyButton.type='button';dependencyButton.dataset.i18n=dependencyKey;dependencyButton.hidden=true;
+    const dependencySources=node('ul');dependencySources.id='preview-dependency-sources';dependencySources.hidden=true;
+    const options=node('div','','preview-options');options.append(trust,status,dependencyButton,dependencySources);
     tools.append(back,entry,actions);panel.append(tools,options,content);document.getElementById('main-content').append(panel);
     const button=node('button','Preview HTML');button.id='btn-preview';document.getElementById('btn-download').before(button);
     button.dataset.i18n=button.textContent;
     entry.dataset.i18nAriaLabel='HTML entry path';
-    let generation=0,workspaceId;
-    async function show(path){
+    let generation=0,workspaceId,downloadController,pendingDownload;
+    function clearDependencies(){pendingDownload=null;dependencyButton.hidden=true;dependencySources.hidden=true;dependencySources.replaceChildren();}
+    async function show(path,{approved}={}){
         if(isBusy())throw new Error('Finish the active task before taking a preview snapshot.');
         if(path)entry.value=path;const current=owner();if(!current)return;
-        const id=++generation,selectedEntry=entry.value,kind=fileKind(selectedEntry),selectedMode=mode.value,execute=kind==='html'&&scripts.checked;workspaceId=current.workspaceId;panel.hidden=false;frame.hidden=true;source.hidden=true;frame.removeAttribute('srcdoc');source.textContent='';refresh.disabled=true;scripts.disabled=true;entry.disabled=true;mode.disabled=true;trust.hidden=kind!=='html'||selectedMode==='source';status.textContent=uiText('Building snapshot…');content.dataset.mode=selectedMode;
+        const selectedEntry=entry.value,kind=fileKind(selectedEntry),selectedMode=mode.value,execute=kind==='html'&&scripts.checked;
+        if(approved&&(!execute||selectedMode==='source'||approved.workspaceId!==current.workspaceId||approved.entry!==selectedEntry))return;
+        const id=++generation;
+        downloadController?.abort();
+        const controller=approved?new AbortController():null;
+        downloadController=controller;
+        workspaceId=current.workspaceId;panel.hidden=false;frame.hidden=true;source.hidden=true;frame.removeAttribute('srcdoc');source.textContent='';refresh.disabled=true;scripts.disabled=true;entry.disabled=true;mode.disabled=true;trust.hidden=kind!=='html'||selectedMode==='source';status.textContent=uiText(controller?'Downloading preview dependencies…':'Building snapshot…');content.dataset.mode=selectedMode;
+        clearDependencies();
         onChange({selected:selectedEntry,mode:selectedMode,open:true});
+        let result;
         try{
-            const result=await withWorkspaceLock(current.workspaceId,async()=>{
+            // Consent applies to the snapshot that produced the displayed URLs.
+            result=approved?{...approved.result}:await withWorkspaceLock(current.workspaceId,async()=>{
                 browserPath(selectedEntry);return opfsWithTransaction(await opfsOpenWorkspace(current.workspaceId),'shared',async root=>{
                     const bytes=await opfsRead(root,selectedEntry,8*1024*1024);
                     const textual=!['image','binary'].includes(kind);let text=textual?new TextDecoder('utf-8',{fatal:true}).decode(bytes):uiText('Binary file; source view is unavailable.');
@@ -153,7 +193,21 @@ export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}
             });
             if(id!==generation)return;
             // Rendering uses immutable snapshot bytes, not live OPFS handles.
-            if(result.snapshot){result.html=await compilePreview(result.snapshot,{scripts:execute});delete result.snapshot;}
+            if(result.snapshot){
+                const snapshot=result.snapshot;
+                const dependencies=controller?previewDownloader(controller.signal,{
+                    maxBytes:SNAPSHOT_LIMIT-snapshot.total,
+                    maxFiles:1000-snapshot.count-(Object.keys(snapshot.files).some(path=>path.startsWith('/'+previewCacheDir+'/'))?0:1),
+                },uiText):null;
+                result.html=await compilePreview(snapshot,{scripts:execute,download:dependencies?.download});
+                if(id!==generation)return;
+                if(dependencies?.files.size){
+                    if(isBusy())throw new Error('Finish the active task before taking a preview snapshot.');
+                    await savePreviewDependencies(current.workspaceId,selectedEntry,dependencies.files,controller.signal);
+                    if(id!==generation)return;
+                    await onDependenciesSaved();
+                }
+            }
             if(id!==generation)return;
             const ext=selectedEntry.split('.').at(-1)?.toLowerCase()||'';
             source.innerHTML=highlightSource(result.text,ext);source.hidden=selectedMode==='preview'&&!!result.html;
@@ -162,21 +216,33 @@ export function mountPreview({owner,isBusy,onError,onChange=()=>{},onBack=()=>{}
             status.textContent=uiText(kind==='html'&&selectedMode!=='source'?(execute?'Read-only snapshot. Trusted JS, local ES modules and fetch enabled. No backend or CDN. CSP is not a complete network sandbox.':'Read-only snapshot. Scripts disabled. Local HTML / CSS / images supported; no backend.'):'Read-only file preview.');
         }
         catch(error){if(id===generation){
-            if(error?.name==='NotFoundError'){
+            if(!approved&&error?.name==='NotFoundError'){
                 const location=browserPath(selectedEntry),path=`/${location.mount}/${location.path}`;
                 status.textContent=uiText('Preview file not found: {path}. It may not have been created or may have been moved. Select an existing file; no file was created or deleted.',{path});
                 onChange({open:false});
-            }else{status.textContent=String(error.message??error);onError(error);}
+            }else if(error instanceof PreviewDependenciesRequired){
+                pendingDownload={workspaceId:current.workspaceId,entry:selectedEntry,result};
+                status.textContent=uiText('Download the modules and their dependencies from {hosts} into this workspace?',{hosts:previewCdnHosts.join(', ')});
+                dependencySources.replaceChildren(...error.urls.slice(0,8).map(url=>{const item=node('li',url);item.dir='ltr';return item;}));
+                dependencySources.hidden=false;dependencyButton.hidden=false;
+            }else{
+                status.textContent=String(error.message??error);
+                if(approved){pendingDownload=approved;dependencyButton.hidden=false;}
+                else onError(error);
+            }
         }}
-        finally{if(id===generation){refresh.disabled=isBusy();scripts.disabled=isBusy();entry.disabled=isBusy();mode.disabled=isBusy();}}
+        finally{if(id===generation){downloadController=null;refresh.disabled=isBusy();scripts.disabled=isBusy();entry.disabled=isBusy();mode.disabled=isBusy();}}
     }
-    function hide(notify=true){++generation;workspaceId=null;panel.hidden=true;frame.hidden=true;source.hidden=true;source.textContent='';frame.removeAttribute('srcdoc');frame.setAttribute('sandbox','');refresh.disabled=false;scripts.checked=false;scripts.disabled=false;entry.disabled=false;mode.disabled=false;if(notify)onChange({open:false});}
+    function hide(notify=true){++generation;downloadController?.abort();downloadController=null;clearDependencies();workspaceId=null;panel.hidden=true;frame.hidden=true;source.hidden=true;source.textContent='';frame.removeAttribute('srcdoc');frame.setAttribute('sandbox','');refresh.disabled=false;scripts.checked=false;scripts.disabled=false;entry.disabled=false;mode.disabled=false;if(notify)onChange({open:false});}
     scripts.addEventListener('change',()=>{
         if(scripts.checked&&!confirm(uiText('Run trusted JavaScript? Scripts can read ALL files in this preview snapshot. The opaque frame protects Harness storage, but browser CSP is not complete network isolation. Only enable for code you trust.'))){scripts.checked=false;return;}
         show().catch(onError);
     });
     mode.addEventListener('change',()=>{show().catch(onError);});back.addEventListener('click',()=>{hide();onBack();});
     button.addEventListener('click',()=>show().catch(onError));refresh.addEventListener('click',()=>show().catch(onError));close.addEventListener('click',()=>hide());
+    dependencyButton.addEventListener('click',()=>{if(pendingDownload)show(undefined,{approved:pendingDownload}).catch(onError);});
+    entry.addEventListener('input',clearDependencies);
+    window.addEventListener('pagehide',()=>downloadController?.abort());
     fullscreen.addEventListener('click',()=>{panel.classList.toggle('fullscreen');});
-    return {show,hide,restore:async state=>{hide(false);mode.value=state.mode;if(state.selected)entry.value=state.selected;else entry.value='index.html';if(state.open&&state.selected)await show(state.selected);},selectWorkspace:id=>{if(workspaceId&&workspaceId!==id)hide(false);}};
+    return {show,hide,downloading:()=>!!downloadController,restore:async state=>{hide(false);mode.value=state.mode;if(state.selected)entry.value=state.selected;else entry.value='index.html';if(state.open&&state.selected)await show(state.selected);},selectWorkspace:id=>{if(workspaceId&&workspaceId!==id)hide(false);}};
 }
