@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add durable task handoffs with acceptance and result receipts, plus a native
+  adapter interface and a read-only Codex reference adapter.
+
 - Use the Cordis runtime for typed services, component lifecycles, and shutdown
   across native and browser clients.
 - Retain the native login helpers, browser pairing, verified plugin catalog,

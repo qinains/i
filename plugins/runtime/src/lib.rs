@@ -24,6 +24,7 @@ mod context;
 mod credentials;
 mod deployment;
 mod desktop;
+mod handoff;
 mod installation;
 mod model_settings;
 mod proxy;
@@ -33,7 +34,7 @@ pub fn entry(args: Vec<String>) -> Result<()> {
     HOSTED.store(true, std::sync::atomic::Ordering::Relaxed);
     match args.first().map(String::as_str) {
         Some("--runtime") => main(args.into_iter().skip(1).collect()),
-        Some("install" | "setup" | "start" | "plugins" | "login") => main(args),
+        Some("install" | "setup" | "start" | "plugins" | "login" | "handoff") => main(args),
         None if io::stdin().is_terminal() && io::stdout().is_terminal() => main(vec!["start".into()]),
         _ => Ok(()),
     }
@@ -190,7 +191,10 @@ pub(crate) fn executable() -> Result<Vec<String>> {
 fn run(args: Vec<String>) -> Result<i32> {
     let command = args
         .first()
-        .context("usage: i-plugins console|init|setup|install|start|plugins|login|paths|logo|manifest|cache-report|provider-files; worker modules: provider|approval|budget|compact|reflection|cache|responses|memory|prompts|search|web|skills|steering|brand|smoke")?;
+        .context("usage: i-plugins console|init|setup|install|start|plugins|login|handoff|paths|logo|manifest|cache-report|provider-files; worker modules: provider|approval|budget|compact|reflection|cache|responses|memory|prompts|search|web|skills|steering|brand|smoke")?;
+    if command == "handoff" {
+        return handoff::cli(&args[1..]);
+    }
     if matches!(command.as_str(), "plugins" | "login") {
         return connections::run_cli(command, &args[1..]);
     }

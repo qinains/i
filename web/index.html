@@ -176,7 +176,20 @@
   <div class="dialog-heading"><h1 id="plugins-title" data-i18n="Plugins">Plugins</h1><button id="close-plugins" type="button" aria-label="Close" data-i18n-aria-label="Close">×</button></div>
   <div id="plugin-panel" class="plugins-body"></div>
 </dialog>
-<dialog id="history-modal" aria-labelledby="history-title"><div class="dialog-heading"><h1 id="history-title" data-i18n="Conversation history">Conversation history</h1><button id="close-history" aria-label="Close history" data-i18n-aria-label="Close history">×</button></div><div id="history-list"></div></dialog>
+<dialog id="history-modal" aria-labelledby="history-title"><div class="dialog-heading"><h1 id="history-title" data-i18n="Conversation history">Conversation history</h1><button id="close-history" aria-label="Close history" data-i18n-aria-label="Close history">×</button></div><div id="history-list"></div><div class="dialog-footer"><button id="history-handoffs" type="button" data-i18n="Task handoffs">Task handoffs</button></div></dialog>
+<dialog id="handoff-modal" aria-labelledby="handoff-title">
+  <div class="dialog-heading"><h1 id="handoff-title" data-i18n="Task handoffs">Task handoffs</h1><button id="close-handoffs" type="button" aria-label="Close" data-i18n-aria-label="Close">×</button></div>
+  <div class="handoff-body">
+    <form id="handoff-compose" hidden>
+      <label for="handoff-to" data-i18n="Recipient">Recipient</label><select id="handoff-to" required></select>
+      <label for="handoff-message" data-i18n="Task message">Task message</label><textarea id="handoff-message" rows="3" maxlength="8192" required></textarea>
+      <button id="handoff-send" type="submit" data-i18n="Send">Send</button>
+    </form>
+    <p id="handoff-status" class="note" role="status"></p>
+    <p id="handoff-empty" class="note" data-i18n="No task handoffs yet." hidden>No task handoffs yet.</p>
+    <ul id="handoff-list"></ul>
+  </div>
+</dialog>
 <script type="module" src="app.js"></script>
 </body>
 </html>

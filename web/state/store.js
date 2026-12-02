@@ -66,6 +66,13 @@ export async function openStateStore() {
     return {
         async load(){const [workspaces,sessions,ui]=await Promise.all(['workspaces','sessions','ui'].map(all));return {workspaces,sessions,ui:ui.find(r=>r.key==='main') ?? null};},
         readSession,
+        listSessionTargets(){
+            return new Promise((resolve,reject)=>{
+                const tx=db.transaction('sessions'),request=tx.objectStore('sessions').openCursor(),targets=[];
+                request.onsuccess=()=>{const cursor=request.result;if(cursor){const {id,name,workspaceId}=cursor.value;targets.push({id,name,workspaceId});cursor.continue();}};
+                tx.oncomplete=()=>resolve(targets);tx.onabort=()=>reject(tx.error);
+            });
+        },
         async prepareSession(record,budget){
             try{return await prepareImages(record,budget);}
             catch(error){

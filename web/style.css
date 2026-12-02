@@ -803,6 +803,12 @@ padding:20px;
 max-height:65dvh;
 overflow:auto
 }
+.handoff-body {padding:16px;overflow:auto;min-width:0}
+#handoff-compose,.handoff-reply {display:grid;gap:8px;align-items:start}
+#handoff-compose[hidden]{display:none}
+#handoff-list {display:grid;padding:0;gap:10px;list-style:none}
+#handoff-list li {border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+.handoff-text {white-space:pre-wrap;overflow-wrap:anywhere}
 #history-list button {
 display:block;
 width:100%;
