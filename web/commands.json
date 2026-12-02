@@ -6,6 +6,7 @@
   {"name":"/files","description":"Open workspace files","platforms":["web"],"arguments":[]},
   {"name":"/download","description":"Download workspace or selected path as ZIP","platforms":["web"],"arguments":[]},
   {"name":"/resume","description":"Show saved conversations","platforms":["web","readline"],"arguments":[]},
+  {"name":"/handoff","description":"Task handoffs","platforms":["web"],"arguments":[]},
   {"name":"/config","description":"Open settings","platforms":["web"],"arguments":[]},
   {"name":"/reflect","description":"Reflect on this conversation (one extra model request)","platforms":["web","console"],"arguments":["all","user","assistant"]},
   {"name":"/queue","description":"Queue a follow-up task","platforms":["console"],"arguments":[]},

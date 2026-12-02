@@ -23,7 +23,8 @@ import {applyWorkspaceTranslations,detectLanguage,loadLanguage,populateLanguageS
 import {openPluginStore} from './plugins/store.js';
 import {inspectPluginPackage} from './plugins/runner.js';
 import {mountPluginSettings} from './plugins/ui.js';
-import {mountComposer} from './composer.js';
+import {mountComposer,stageText} from './composer.js';
+import {mountHandoffs} from './handoff-ui.js';
 import {editMessage,removeMessage} from './pending.js';
 import {theme} from './theme.js';
 import {corsDownloads} from './cors-downloads.js';
@@ -35,7 +36,7 @@ let store,controller,workspaces=new Map(),ui={key:'main',openedSessionIds:[],pan
 let testController,selectedConnection='',uiQueue=Promise.resolve();
 let localPluginController,pairing,pairingError,pendingPluginConnection='',localPluginActive='';
 try{pairing=consumePairingFragment(location,history);}catch(error){pairingError=error;}
-let preview,composerUi;
+let preview,composerUi,handoffs;
 let pluginUi,pluginBusy=false;
 let recoveryBusy=false,recoveryScan=0;
 let application;
@@ -305,6 +306,9 @@ function onEvent(id,event){
 }
 async function submit(text){
     const record=active();if(!record||!text.trim())return;
+    if(text.trim()==='/handoff'||text.trim()==='/inbox'){
+        $('input').value='';$('input').dispatchEvent(new Event('input',{bubbles:true}));commandMenu?.hide();handoffs?.open();return;
+    }
     if(/^\/reflect(?:\s|$)/u.test(text.trimStart()))return reflectConversation(record,text.trim());
     if(await tasks.submit(record,text))return;
     text=text.trim();record.draft='';$('input').value='';append(record,`> ${text}`,'user');
@@ -579,6 +583,14 @@ function bind(){
     theme.subscribe(mode=>{$('theme-select').value=mode;});
     $('theme-select').addEventListener('change',()=>{const saved=theme.setMode($('theme-select').value);setText('config-status',saved?'Theme saved locally; connection changes still require Save.':'Theme applied for this page; browser storage is unavailable.');});
     composerUi=mountComposer({input:$('input'),list:$('composer-attachments'),getRecord:active,isDisabled:()=>tasks.composerBlocked(activeId)||!!testController||!!localPluginController||pluginBusy||updateLocked||!ready,onError:report,onChange:(record,value)=>{record.draft=value;controller.later(record);commandMenu?.hide();updateComposerAction();}});
+    handoffs=mountHandoffs({owner:()=>ready?active():null,targets:()=>store.listSessionTargets(),
+        workspaceName:id=>workspaces.get(id)?.name??id,redact,prepare:text=>{
+            const input=$('input'),record=active();
+            if(tasks.runningId||input.disabled)return 'Finish or stop the current task first.';
+            if(input.value||record.composerBlocks?.length)return 'Keep or clear your draft before loading this task.';
+            input.value=stageText(record,text);input.dispatchEvent(new Event('input',{bubbles:true}));
+        }});
+    $('history-handoffs').addEventListener('click',()=>{$('history-modal').close();handoffs.open();});
     pluginUi=mountPluginSettings({manager:ensurePluginManager,promptStore:async()=>(await application.plugins()).store,defaultPrompt:async()=>(await import('./pkg/i.js')).BrowserAgent.default_system_prompt(),currentWorkspace:()=>active()?.workspaceId,isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||updateLocked||!ready,onError:report,onBusy:value=>{pluginBusy=value;updateControls();}});
     preview=mountPreview({owner:active,isBusy:()=>!!tasks.runningId||!!testController||updateLocked,onError:report,onChange:patch=>{const record=active();if(!record)return;Object.assign(fileView(),patch);saveFileView(record.workspaceId);renderFiles();if(patch.open&&matchMedia('(max-width:700px)').matches)showFiles(false);},onBack:()=>showFiles(true)});
     mountScratchControls({

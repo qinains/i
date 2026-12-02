@@ -17,6 +17,7 @@ Web/console 支持待发送图片与长文本折叠标记，图片可补充说�
 ## 当前能力
 
 - [浏览器 WASM PWA](docs/wasm.md)：工作区、会话恢复、文件预览、流式 Chat Completions/Responses/Messages 和离线启动。默认直连，可选[自建同源 Relay](server/README.md)。浏览器安装 `.hplugin.zip`，不执行 Shell 或原生 worker。
+- [任务交接](docs/handoff.md)：原生和网页会话的持久收件箱、接收与结果回执；外部适配器仅用于原生端。
 
 - 可替换的 OpenAI Chat/Responses、DeepSeek、Anthropic provider worker；核心不再包含服务商 wire-format 分支。详见[provider 契约与边界](docs/providers.md)。
 - 可显式启用 [DeepSeek Files 上传和作用域内 file_id 复用](docs/provider-files.md)；密钥与 HTTP 留在核心，上传失败不自动重试，默认仍用 Base64。[远端管理](docs/provider-files-management.md)支持列表、查询、强制确认删除和显式恢复映射，不调用模型。另支持 [OpenAI Responses/Anthropic Files 与可选生命周期管理](docs/files-lifecycle.md)，自动清理需单独授权。

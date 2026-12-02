@@ -50,7 +50,7 @@ jobs:
       - run: sh scripts/build_web.sh
       - if: matrix.browser == 'chromium'
         run: |
-          node --test scripts/test_build_cordis.mjs
+          node --test scripts/test_build_cordis.mjs adapters/codex/run.test.mjs
           python3 -m unittest discover -s site -p test_build.py
           node --test examples/verification-plugin.test.mjs
           cargo test --locked -p i-wasm-package --features cli --bin i-plugin-check
