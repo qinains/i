@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "这条会话没有可恢复的文件。",
   "Download recovered copy": "下载恢复副本",
   "Restore missing file": "恢复缺失文件",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "模型 API 余额不足（HTTP 402）。请到模型服务商或中转平台检查余额或额度，处理后再试。",
+  "Request ID": "请求编号",
   "In progress": "进行中",
   "Awaiting approval": "等待批准",
   "Interrupted": "已中断",

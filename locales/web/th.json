@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "ไม่มีไฟล์ที่กู้คืนได้ในการสนทนานี้",
   "Download recovered copy": "ดาวน์โหลดสำเนาที่กู้คืน",
   "Restore missing file": "กู้คืนไฟล์ที่หายไป",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "ยอดคงเหลือสำหรับ API ของโมเดลไม่เพียงพอ (HTTP 402) ตรวจสอบยอดคงเหลือหรือโควตากับผู้ให้บริการโมเดลหรือบริการรีเลย์ แล้วลองอีกครั้ง",
+  "Request ID": "รหัสคำขอ",
   "Cancel": "ยกเลิก",
   "Open connection settings": "เปิดการตั้งค่าการเชื่อมต่อ",
   "No direct access to app credentials, browser storage, network or shell.": "ปลั๊กอินไม่สามารถเข้าถึงข้อมูลยืนยันตัวตนของแอป พื้นที่จัดเก็บของเบราว์เซอร์ เครือข่าย หรือเชลล์ได้โดยตรง",

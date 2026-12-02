@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "이 대화에는 복구할 수 있는 파일이 없습니다.",
   "Download recovered copy": "복구 사본 다운로드",
   "Restore missing file": "누락된 파일 복구",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "모델 API 잔액이 부족합니다(HTTP 402). 모델 제공업체 또는 릴레이 서비스에서 잔액이나 사용 한도를 확인한 후 다시 시도하세요.",
+  "Request ID": "요청 ID",
   "Open connection settings": "연결 설정 열기",
   "No direct access to app credentials, browser storage, network or shell.": "플러그인은 앱 인증 정보, 브라우저 저장소, 네트워크 또는 셸에 직접 접근할 수 없습니다.",
   "In progress": "진행 중",

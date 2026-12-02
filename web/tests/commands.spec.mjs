@@ -5,6 +5,13 @@ test('slash menu filters, completes without executing, and supports Escape, IME 
     await input.fill('/');await input.press('Escape');await expect(menu).toBeHidden();await input.fill('explain /mode');await expect(menu).toBeHidden();await input.dispatchEvent('compositionstart');await input.fill('/mo');await expect(menu).toBeHidden();await input.dispatchEvent('compositionend');await expect(menu).toBeVisible();
     await page.setViewportSize({width:390,height:844});await input.fill('/new');await input.press('Backspace');await menu.locator('button').first().click();await expect(input).toHaveValue('/new');await expect(page.locator('[role=tab]')).toHaveCount(1);expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
 });
+test('slash command names use the composer font without changing descriptions',async({page})=>{
+    await start(page);const input=page.locator('#input');await input.fill('/');
+    const option=page.getByRole('option',{name:/^\/help\b/});
+    const font=await input.evaluate(element=>getComputedStyle(element).fontFamily);
+    await expect(option.locator('strong')).toHaveCSS('font-family',font);
+    expect(await option.locator('span').evaluate(element=>getComputedStyle(element).fontFamily)).not.toBe(font);
+});
 test('mode control is below input, shortcut is local and auto still needs explicit confirmation',async({page})=>{
     await start(page);const input=await page.locator('#input-line').boundingBox(),mode=await page.locator('#mode-control').boundingBox();expect(mode.y).toBeGreaterThanOrEqual(input.y+input.height);page.once('dialog',dialog=>dialog.accept());await page.locator('#input').press('Shift+Tab');await expect(page.locator('#execution-mode')).toHaveValue('auto');await expect(page.locator('#mode-control')).toHaveAttribute('data-mode','auto');await page.locator('#input').press('Shift+Tab');await expect(page.locator('#execution-mode')).toHaveValue('ask');
 });

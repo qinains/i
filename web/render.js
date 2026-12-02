@@ -1,5 +1,6 @@
 import {uiText} from './i18n.js';
 import {downloadBlob} from './download.js';
+import {modelBalanceError} from './model-errors.js';
 const MAX_DISPLAY_LENGTH=16*1024;
 function messagePreview(text){
     return text.length<=MAX_DISPLAY_LENGTH?text:text.slice(0,MAX_DISPLAY_LENGTH).replace(/[\uD800-\uDBFF]$/u,'')+'\n\u2026';
@@ -14,7 +15,22 @@ function offerFullMessage(container,record){
 export function node(tag,text='',className='') {
     const el=document.createElement(tag);el.textContent=text;el.className=className;return el;
 }
+export function renderModelBalanceError(text){
+    const error=modelBalanceError(text);if(!error)return null;
+    const container=node('span'),key='Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.';
+    const summary=node('span',uiText(key));summary.dataset.i18n=key;container.append(summary);
+    if(error.requestId){
+        const label=node('span',uiText('Request ID'));label.dataset.i18n='Request ID';
+        const id=node('code',error.requestId);id.dir='ltr';
+        container.append(node('br'),label,' · ',id);
+    }
+    return container;
+}
 export function renderMessage(record,{onChange=()=>{},onConfigure}={}) {
+    if(record.type==='error'){
+        const summary=renderModelBalanceError(record.text);
+        if(summary){const el=node('div','','line error');el.dir='auto';el.append(summary);return el;}
+    }
     if(record.type==='error'&&record.text.trim()==="Error: Failed to construct 'URL': Invalid URL"){
         const key='A previous attempt could not read the API URL. Open settings to check your API URL, API key and model.';
         const el=node('div',uiText(key),'line error');el.dataset.i18n=key;

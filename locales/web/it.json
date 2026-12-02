@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "Nessun file recuperabile in questa conversazione.",
   "Download recovered copy": "Scarica la copia recuperata",
   "Restore missing file": "Ripristina il file mancante",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Il saldo per l’API del modello è insufficiente (HTTP 402). Controlla il saldo o la quota presso il fornitore del modello o il relay, quindi riprova.",
+  "Request ID": "ID richiesta",
   "Cancel": "Annulla",
   "Open connection settings": "Apri le impostazioni di connessione",
   "No direct access to app credentials, browser storage, network or shell.": "I plugin non possono accedere direttamente alle credenziali dell’app, alla memoria del browser, alla rete o alla shell.",

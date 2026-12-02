@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "Diese Unterhaltung enthält keine wiederherstellbaren Dateien.",
   "Download recovered copy": "Wiederhergestellte Kopie herunterladen",
   "Restore missing file": "Fehlende Datei wiederherstellen",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Das Guthaben für die Modell-API reicht nicht aus (HTTP 402). Prüfen Sie Ihr Guthaben oder Kontingent beim Modellanbieter oder Relay und versuchen Sie es erneut.",
+  "Request ID": "Anfrage-ID",
   "Open connection settings": "Verbindungseinstellungen öffnen",
   "No direct access to app credentials, browser storage, network or shell.": "Plug-ins haben keinen direkten Zugriff auf App-Zugangsdaten, Browserspeicher, Netzwerk oder Shell.",
   "In progress": "Läuft",

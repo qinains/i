@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "W tej rozmowie nie ma plików do odzyskania.",
   "Download recovered copy": "Pobierz odzyskaną kopię",
   "Restore missing file": "Przywróć brakujący plik",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Za mało środków na korzystanie z API modelu (HTTP 402). Sprawdź saldo lub limit u dostawcy modelu albo w usłudze pośredniczącej i spróbuj ponownie.",
+  "Request ID": "Identyfikator żądania",
   "Cancel": "Anuluj",
   "Open connection settings": "Otwórz ustawienia połączenia",
   "No direct access to app credentials, browser storage, network or shell.": "Wtyczki nie mają bezpośredniego dostępu do danych uwierzytelniających aplikacji, pamięci przeglądarki, sieci ani powłoki.",

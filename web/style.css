@@ -295,7 +295,7 @@ flex-direction:column;
 min-height:360px;
 overflow:hidden
 }
-#output,#input,.file-item {
+#output,#input,.file-item,.command-menu strong {
 font-family:ui-monospace,SFMono-Regular,Consolas,monospace
 }
 header {

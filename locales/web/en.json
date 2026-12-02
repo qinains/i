@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "No recoverable files in this conversation.",
   "Download recovered copy": "Download recovered copy",
   "Restore missing file": "Restore missing file",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.",
+  "Request ID": "Request ID",
   "Open connection settings": "Open connection settings",
   "No direct access to app credentials, browser storage, network or shell.": "No direct access to app credentials, browser storage, network or shell.",
   "In progress": "In progress",

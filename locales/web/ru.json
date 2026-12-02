@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "В этом диалоге нет файлов для восстановления.",
   "Download recovered copy": "Скачать восстановленную копию",
   "Restore missing file": "Восстановить отсутствующий файл",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Недостаточно средств для вызова API модели (HTTP 402). Проверьте баланс или квоту у поставщика модели либо в сервисе-посреднике и повторите попытку.",
+  "Request ID": "Идентификатор запроса",
   "Cancel": "Отмена",
   "Open connection settings": "Открыть настройки подключения",
   "No direct access to app credentials, browser storage, network or shell.": "У плагинов нет прямого доступа к учётным данным приложения, хранилищу браузера, сети или командной оболочке.",

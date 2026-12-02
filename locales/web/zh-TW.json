@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "這段對話沒有可還原的檔案。",
   "Download recovered copy": "下載還原副本",
   "Restore missing file": "還原缺少的檔案",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "模型 API 餘額不足（HTTP 402）。請向模型供應商或轉接服務確認餘額或額度，處理後再試。",
+  "Request ID": "請求編號",
   "Open connection settings": "開啟連線設定",
   "No direct access to app credentials, browser storage, network or shell.": "外掛無法直接存取應用程式憑證、瀏覽器儲存空間、網路或 Shell。",
   "In progress": "進行中",

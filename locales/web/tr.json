@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "Bu konuşmada kurtarılabilir dosya yok.",
   "Download recovered copy": "Kurtarılan kopyayı indir",
   "Restore missing file": "Eksik dosyayı geri yükle",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Model API bakiyesi yetersiz (HTTP 402). Model sağlayıcınızdaki veya aracı hizmetteki bakiyenizi ya da kotanızı kontrol edip yeniden deneyin.",
+  "Request ID": "İstek kimliği",
   "Cancel": "İptal",
   "Open connection settings": "Bağlantı ayarlarını aç",
   "No direct access to app credentials, browser storage, network or shell.": "Eklentiler uygulamanın kimlik bilgilerine, tarayıcı depolama alanına, ağa veya kabuğa doğrudan erişemez.",

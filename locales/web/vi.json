@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "Không có tệp nào có thể khôi phục trong cuộc trò chuyện này.",
   "Download recovered copy": "Tải bản đã khôi phục xuống",
   "Restore missing file": "Khôi phục tệp bị thiếu",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Số dư API của mô hình không đủ (HTTP 402). Hãy kiểm tra số dư hoặc hạn mức với nhà cung cấp mô hình hay dịch vụ trung chuyển, rồi thử lại.",
+  "Request ID": "Mã yêu cầu",
   "Cancel": "Hủy",
   "Open connection settings": "Mở cài đặt kết nối",
   "No direct access to app credentials, browser storage, network or shell.": "Plugin không thể truy cập trực tiếp thông tin xác thực của ứng dụng, bộ nhớ trình duyệt, mạng hoặc shell.",

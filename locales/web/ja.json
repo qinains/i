@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "この会話に復元可能なファイルはありません。",
   "Download recovered copy": "復元したコピーをダウンロード",
   "Restore missing file": "欠落したファイルを復元",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "モデル API の残高が不足しています（HTTP 402）。モデル提供元または中継サービスで残高や利用枠を確認してから、もう一度お試しください。",
+  "Request ID": "リクエスト ID",
   "Open connection settings": "接続設定を開く",
   "No direct access to app credentials, browser storage, network or shell.": "プラグインはアプリの認証情報、ブラウザーのストレージ、ネットワーク、シェルに直接アクセスできません。",
   "In progress": "実行中",

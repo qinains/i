@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "Aucun fichier récupérable dans cette conversation.",
   "Download recovered copy": "Télécharger la copie récupérée",
   "Restore missing file": "Restaurer le fichier manquant",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Le solde de l’API du modèle est insuffisant (HTTP 402). Vérifiez votre solde ou votre quota auprès du fournisseur du modèle ou du relais, puis réessayez.",
+  "Request ID": "Identifiant de la requête",
   "Open connection settings": "Ouvrir les paramètres de connexion",
   "No direct access to app credentials, browser storage, network or shell.": "Les extensions n’ont pas d’accès direct aux identifiants de l’application, au stockage du navigateur, au réseau ni au shell.",
   "In progress": "En cours",

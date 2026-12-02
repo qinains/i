@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "لا توجد ملفات قابلة للاستعادة في هذه المحادثة.",
   "Download recovered copy": "تنزيل النسخة المستعادة",
   "Restore missing file": "استعادة الملف المفقود",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "رصيد واجهة برمجة تطبيقات النموذج غير كافٍ (HTTP 402). تحقّق من الرصيد أو الحصّة لدى مزوّد النموذج أو خدمة الترحيل، ثم أعد المحاولة.",
+  "Request ID": "معرّف الطلب",
   "Cancel": "إلغاء",
   "Open connection settings": "فتح إعدادات الاتصال",
   "No direct access to app credentials, browser storage, network or shell.": "لا يمكن للإضافات الوصول مباشرةً إلى بيانات اعتماد التطبيق أو مساحة تخزين المتصفح أو الشبكة أو واجهة الأوامر.",

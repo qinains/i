@@ -1,9 +1,11 @@
 import {test, expect} from './fixtures.mjs';
 import {readFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
-async function configure(page) {
-    await page.goto('/');
-    await expect(page.locator('#status')).toHaveText('Ready');
+import {pluginPackage} from './plugin-fixtures.mjs';
+async function configure(page,language) {
+    await page.goto(language?`/?lang=${language}`:'/');
+    if(language)await expect(page.locator('html')).toHaveAttribute('lang',language);
+    await expect(page.locator('#input')).toBeEnabled();
     await page.locator('#settings-btn').click();
     await page.locator('#base-url').fill('http://127.0.0.1:4173/mock/v1');
     await page.locator('#model').fill('fixture');
@@ -11,6 +13,52 @@ async function configure(page) {
     await page.locator('#save-config').click();await page.locator('#close-settings').click();
 }
 async function submit(page, task) { await page.locator('#input').fill(task); await page.locator('#input').press('Enter'); }
+test('a second tab sees committed workspace files and installed plugins after the writer closes',async({page,context})=>{
+    await configure(page);
+    const other=await context.newPage();await other.goto('/');await expect(other.locator('#status')).toHaveText('Ready');
+    await page.locator('#plugins-btn').click();
+    await page.locator('#plugin-file').setInputFiles({name:'word-count.hplugin.zip',mimeType:'application/zip',buffer:Buffer.from(await pluginPackage())});
+    await page.locator('#plugin-install').click();
+    const plugin='[data-plugin-id="example.word-count"]';
+    await expect(page.locator(plugin)).toContainText('Disabled');await page.locator('#close-plugins').click();
+    await page.route('**/mock/v1/chat/completions',route=>{
+        const first=route.request().postDataJSON().messages.at(-1).role==='user';
+        const delta=first?{tool_calls:[{index:0,id:'two-tabs',type:'function',function:{name:'write',arguments:JSON.stringify({path:'/workspace/tab-reload.txt',content:'committed'})}}]}:{content:'Saved in the workspace'};
+        return route.fulfill({contentType:'text/event-stream',body:`data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:first?'tool_calls':'stop'}]})}\n\ndata: [DONE]\n\n`});
+    });
+    await submit(page,'Write a file to the workspace');await page.locator('#approve').click();
+    await expect(page.locator('#output')).toContainText('Saved in the workspace');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const file='[data-file="tab-reload.txt"]';
+    await expect(page.locator(file)).toHaveCount(1);await expect(other.locator(file)).toHaveCount(0);
+    await page.close();
+    if(!await other.locator('#file-panel').isVisible())await other.locator('#btn-files').click();
+    await expect(other.locator(file)).toBeVisible();
+    await other.reload();await expect(other.locator('#status')).toHaveText('Ready');
+    await expect(other.locator(file)).toBeVisible();
+    const content=await other.evaluate(async()=>{const fs=await import('/platform.js');return new TextDecoder().decode(await fs.opfsRead(await fs.opfsOpen(),'tab-reload.txt',100));});
+    expect(content).toBe('committed');
+    await other.locator('#plugins-btn').click();await expect(other.locator(plugin)).toContainText('Disabled');
+});
+test('DeepSeek balance errors are localized in the connection test and the transcript',async({page})=>{
+    await configure(page,'zh-CN');
+    const requestId='65c2229e-6e85-401a-aae0-a5ab374121bb';
+    const body={error:{message:`Insufficient Balance (request_id: ${requestId})`,type:'insufficient_balance_error',code:'insufficient_balance_error'}};
+    let requests=0;
+    await page.route('**/mock/v1/chat/completions',route=>{requests++;return route.fulfill({status:402,json:body});});
+    await page.locator('#settings-btn').click();await page.locator('#test-connection').click();
+    const check=async status=>{
+        await expect(status).toContainText('模型 API 余额不足（HTTP 402）');
+        await expect(status).toContainText('模型服务商或中转平台');
+        await expect(status).toContainText('请求编号');
+        await expect(status).toContainText(requestId);
+        await expect(status).not.toContainText('insufficient_balance_error');
+    };
+    await check(page.locator('#test-result'));await page.locator('#close-settings').click();
+    await submit(page,'Test billing');await check(page.locator('#output .line.error'));
+    await expect(page.locator('#input')).toBeEnabled();expect(requests).toBe(2);
+    await page.reload();await check(page.locator('#output .line.error'));
+});
 test('model files survive a 402 and can be recovered without overwriting newer files',async({page})=>{
     await configure(page);
     await page.locator('#file-input').setInputFiles({name:'upload-control.txt',mimeType:'text/plain',buffer:Buffer.from('upload')});

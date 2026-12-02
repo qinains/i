@@ -7,6 +7,8 @@
   "No recoverable files in this conversation.": "Dit gesprek bevat geen herstelbare bestanden.",
   "Download recovered copy": "Herstelde kopie downloaden",
   "Restore missing file": "Ontbrekend bestand herstellen",
+  "Model API balance is insufficient (HTTP 402). Check your balance or quota with the model provider or relay, then retry.": "Onvoldoende tegoed voor de model-API (HTTP 402). Controleer je tegoed of quotum bij de modelaanbieder of relay en probeer het opnieuw.",
+  "Request ID": "Aanvraag-ID",
   "Cancel": "Annuleren",
   "Open connection settings": "Verbindingsinstellingen openen",
   "No direct access to app credentials, browser storage, network or shell.": "Plug-ins hebben geen directe toegang tot aanmeldgegevens van de app, browseropslag, het netwerk of de shell.",

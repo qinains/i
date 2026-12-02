@@ -17,7 +17,7 @@ import {mountCommands} from './commands.js';
 import {updateTitle,compactTitleFromHistory} from './titles.js';
 import {TaskController} from './task-controller.js';
 import {createBrowserApplication} from './application.js';
-import {node,renderMessage} from './render.js';
+import {node,renderMessage,renderModelBalanceError} from './render.js';
 import {legacyWorkspace} from './state/migration.js';
 import {applyWorkspaceTranslations,detectLanguage,loadLanguage,populateLanguageSelect,uiText} from './i18n.js';
 import {openPluginStore} from './plugins/store.js';
@@ -65,7 +65,11 @@ function saveFileView(id){
     record.fileView=persistentView(fileView(id));const snapshot=structuredClone(record);
     viewQueue=viewQueue.catch(()=>{}).then(()=>store.commitWorkspace(snapshot));viewQueue.catch(report);return viewQueue;
 }
-function showFiles(visible){$('file-panel').hidden=!visible;ui.panels.files=visible;$('btn-files').setAttribute('aria-expanded',String(visible));return persistUi();}
+async function showFiles(visible){
+    $('file-panel').hidden=!visible;ui.panels.files=visible;$('btn-files').setAttribute('aria-expanded',String(visible));
+    await persistUi();
+    if(visible)await refresh();
+}
 function renderFiles(){
     const record=active();if(!record)return;const state=fileView();
     renderFileTree($('file-list'),listedFiles,state,{temporary:isTemporaryWorkspace(record.workspaceId),toggle:(path,open)=>{state.expanded=state.expanded.filter(item=>item!==path);if(open)state.expanded.push(path);saveFileView(record.workspaceId);},select:path=>safe(()=>preview.show(path))()});
@@ -310,7 +314,7 @@ async function submit(text){
     if(/^\/mode(?:\s|$)/u.test(text)){const value=text.split(/\s+/u);if(value.length===1||value[1]==='status'&&value.length===2)append(record,uiText('Mode: {mode}',{mode:record.mode??'ask'}));else if(value.length===2&&['ask','auto'].includes(value[1]))await changeMode(value[1]);else append(record,uiText('Usage: /mode [ask|auto|status]'),'error');return;}
     if(text==='/clear'){record.transcript=[];renderTerminal();await controller.save(record);return;}
     if(text==='/new'){await newSession();return;}
-    if(text==='/files'){await refresh();await showFiles(true);return;}
+    if(text==='/files'){await showFiles(true);return;}
     if(text==='/download'){await tasks.run(record,async(agent,signal)=>{const zip=await agent.export_zip('{}',signal);signal.throwIfAborted();publish(record.id,zip);},{readOnly:true});return;}
     if(text.startsWith('/download ')){await tasks.run(record,async(agent,signal)=>{const zip=await agent.export_zip(JSON.stringify({paths:[text.slice(10).trim()]}),signal);signal.throwIfAborted();publish(record.id,zip);},{readOnly:true});return;}
     if(text==='/resume'){showHistory();return;}
@@ -672,7 +676,10 @@ function bind(){
         if(config.protocol==='anthropic'){body.system=[];body.messages[0].content=[{type:'text',text:'Hi'}];}
         if(config.transport==='plugin'){body.stream=true;if(responses)body.max_output_tokens=64;}
         try{const result=JSON.parse(await requestCompletion({endpoint:config.base_url,protocol:config.protocol,body,apiKey:config.api_key,transport:config.transport,relayToken:config.relay_token,customHeaders:config.custom_headers,controller:testController}));if(responses?result.object!=='response'||!['completed','incomplete'].includes(result.status)||!Array.isArray(result.output):config.protocol==='anthropic'?result.type!=='message'||result.role!=='assistant'||!Array.isArray(result.content):!result.choices?.[0]?.message)throw new Error(uiText('Unexpected response; model connection not verified.'));setText('test-result','Connection verified.');}
-        catch(error){delete $('test-result').dataset.i18n;$('test-result').textContent=redact(error.message??error);}finally{testController=null;$('cancel-test').hidden=true;updateControls();}
+        catch(error){
+            const result=$('test-result'),detail=redact(error.message??error);delete result.dataset.i18n;
+            result.replaceChildren(renderModelBalanceError(detail)??detail);
+        }finally{testController=null;$('cancel-test').hidden=true;updateControls();}
     }));
     $('cancel-test').addEventListener('click',()=>testController?.abort());
     window.addEventListener('pagehide',event=>{tasks.cancel(tasks.runningId);controller?.cancelAll();testController?.abort();localPluginController?.abort();for(const map of downloads.values())for(const artifact of map.values())artifact.dispose();if(!event.persisted)application?.requestShutdown();});
