@@ -1,4 +1,12 @@
 {
+  "Recover files": "استعادة الملفات",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "استعد آخر النسخ الكاملة المحفوظة بنجاح في محادثة محفوظة. قد لا تتضمن التعديلات اللاحقة. لن تُستبدل الملفات الموجودة.",
+  "Find recoverable files": "البحث عن ملفات قابلة للاستعادة",
+  "File restored.": "تمت استعادة الملف.",
+  "This path already exists. Download the recovered copy instead.": "هذا المسار موجود بالفعل. نزّل النسخة المستعادة بدلاً من ذلك.",
+  "No recoverable files in this conversation.": "لا توجد ملفات قابلة للاستعادة في هذه المحادثة.",
+  "Download recovered copy": "تنزيل النسخة المستعادة",
+  "Restore missing file": "استعادة الملف المفقود",
   "Cancel": "إلغاء",
   "Open connection settings": "فتح إعدادات الاتصال",
   "No direct access to app credentials, browser storage, network or shell.": "لا يمكن للإضافات الوصول مباشرةً إلى بيانات اعتماد التطبيق أو مساحة تخزين المتصفح أو الشبكة أو واجهة الأوامر.",

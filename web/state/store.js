@@ -57,16 +57,20 @@ export async function openStateStore() {
     async function all(name) {
         return new Promise((resolve,reject)=>{const tx=db.transaction(name);const request=tx.objectStore(name).getAll();tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);});
     }
+    function readSession(id){
+        return new Promise((resolve,reject)=>{
+            const tx=db.transaction('sessions'),request=tx.objectStore('sessions').get(id);
+            tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);
+        });
+    }
     return {
         async load(){const [workspaces,sessions,ui]=await Promise.all(['workspaces','sessions','ui'].map(all));return {workspaces,sessions,ui:ui.find(r=>r.key==='main') ?? null};},
+        readSession,
         async prepareSession(record,budget){
             try{return await prepareImages(record,budget);}
             catch(error){
                 if(error.name!=='NotFoundError')throw error;
-                const fresh=await new Promise((resolve,reject)=>{
-                    const tx=db.transaction('sessions'),request=tx.objectStore('sessions').get(record.id);
-                    tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);
-                });
+                const fresh=await readSession(record.id);
                 if(!fresh||fresh.revision!==record.revision)throw error;
                 return prepareImages(fresh,budget);
             }

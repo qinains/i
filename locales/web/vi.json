@@ -1,4 +1,12 @@
 {
+  "Recover files": "Khôi phục tệp",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "Khôi phục bản đầy đủ gần nhất đã được ghi thành công trong một cuộc trò chuyện đã lưu. Có thể thiếu các chỉnh sửa sau đó. Không ghi đè tệp hiện có.",
+  "Find recoverable files": "Tìm tệp có thể khôi phục",
+  "File restored.": "Đã khôi phục tệp.",
+  "This path already exists. Download the recovered copy instead.": "Đường dẫn này đã tồn tại. Hãy tải bản đã khôi phục xuống.",
+  "No recoverable files in this conversation.": "Không có tệp nào có thể khôi phục trong cuộc trò chuyện này.",
+  "Download recovered copy": "Tải bản đã khôi phục xuống",
+  "Restore missing file": "Khôi phục tệp bị thiếu",
   "Cancel": "Hủy",
   "Open connection settings": "Mở cài đặt kết nối",
   "No direct access to app credentials, browser storage, network or shell.": "Plugin không thể truy cập trực tiếp thông tin xác thực của ứng dụng, bộ nhớ trình duyệt, mạng hoặc shell.",

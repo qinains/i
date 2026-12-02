@@ -1,4 +1,12 @@
 {
+  "Recover files": "Recuperar arquivos",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "Recupere as últimas versões completas gravadas com sucesso em uma conversa salva. Alterações posteriores podem não estar incluídas. Arquivos existentes não são sobrescritos.",
+  "Find recoverable files": "Procurar arquivos recuperáveis",
+  "File restored.": "Arquivo restaurado.",
+  "This path already exists. Download the recovered copy instead.": "Este caminho já existe. Baixe a cópia recuperada.",
+  "No recoverable files in this conversation.": "Não há arquivos recuperáveis nesta conversa.",
+  "Download recovered copy": "Baixar cópia recuperada",
+  "Restore missing file": "Restaurar arquivo ausente",
   "Cancel": "Cancelar",
   "Open connection settings": "Abrir as configurações de conexão",
   "No direct access to app credentials, browser storage, network or shell.": "Os plugins não têm acesso direto às credenciais do aplicativo, ao armazenamento do navegador, à rede ou ao shell.",

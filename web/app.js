@@ -4,10 +4,11 @@ import {loadConnections,saveConnection} from './connections.js';
 import {cachePwaLocale,registerPwa} from './pwa.js';
 import {requestCompletion,normalizeEndpoint,validateCustomHeaders} from './transport.js';
 import {consumePairingFragment,connectionPluginDraft,configurationForManifest,validateConnectionPlugin,validateConnectionManifest,localHelperRequest,visiblePluginModels,loginAccount} from './connection-plugin.js';
-import {openStateStore} from './state/store.js';
+import {openStateStore,withWorkspaceLock} from './state/store.js';
+import {recoverableFiles} from './file-recovery.js';
 import {draftBackup} from './state/draft-backup.js';
 import {displayName,listWorkspaceDirectories,isTemporaryWorkspace} from './workspaces.js';
-import {opfsOpenWorkspace,opfsClearTmp,opfsFileVersion} from './platform.js';
+import {opfsOpenWorkspace,opfsClearTmp,opfsFileVersion,opfsMetadata,opfsWithTransaction,opfsWrite} from './platform.js';
 import {FileRefresh} from './file-refresh.js';
 import {mountScratchControls} from './scratch-ui.js';
 import {mountPreview} from './preview.js';
@@ -36,6 +37,7 @@ let localPluginController,pairing,pairingError,pendingPluginConnection='',localP
 try{pairing=consumePairingFragment(location,history);}catch(error){pairingError=error;}
 let preview,composerUi;
 let pluginUi,pluginBusy=false;
+let recoveryBusy=false,recoveryScan=0;
 let application;
 const fileRefresh=new FileRefresh();
 async function ensurePluginManager(){
@@ -43,7 +45,7 @@ async function ensurePluginManager(){
     return (await application.plugins()).manager;
 }
 const tasks=new TaskController({
-    sessions:()=>controller,blocked:()=>updateLocked||!!testController||!!localPluginController||pluginBusy||!ready,
+    sessions:()=>controller,blocked:()=>updateLocked||!!testController||!!localPluginController||pluginBusy||recoveryBusy||!ready,
     plugins:()=>application.plugins(),online:()=>navigator.onLine,
     connection:()=>({id:selectedConnection,config:agentConfiguration()}),
     validateConnection:()=>validateConfig(agentConfiguration()),
@@ -67,6 +69,10 @@ function showFiles(visible){$('file-panel').hidden=!visible;ui.panels.files=visi
 function renderFiles(){
     const record=active();if(!record)return;const state=fileView();
     renderFileTree($('file-list'),listedFiles,state,{temporary:isTemporaryWorkspace(record.workspaceId),toggle:(path,open)=>{state.expanded=state.expanded.filter(item=>item!==path);if(open)state.expanded.push(path);saveFileView(record.workspaceId);},select:path=>safe(()=>preview.show(path))()});
+    $('recover-workspace-files').hidden=isTemporaryWorkspace(record.workspaceId)||
+        listedFiles.some(file=>!file.directory&&!file.path.startsWith('/tmp/'))||
+        ![...controller.records.values()].some(session=>session.workspaceId===record.workspaceId&&
+            session.history.some(message=>message.role==='tool'&&typeof message.content==='string'&&message.content.startsWith('Wrote ')));
     const selected=listedFiles.find(file=>file.path===state.selected&&!file.directory);
     $('file-details').hidden=!selected;
     if(selected){
@@ -155,15 +161,15 @@ function updateUnsentControl(){
 }
 function updateControls(){
     renderStreamStatus();
-    const record=active(),blocked=!!tasks.runningId||!!testController||!!localPluginController||pluginBusy||updateLocked||!ready;
+    const record=active(),blocked=!!tasks.runningId||!!testController||!!localPluginController||pluginBusy||recoveryBusy||updateLocked||!ready;
     const preparing=tasks.composerBlocked(activeId);
-    $('plugins-btn').disabled=!ready||!!tasks.runningId||!!testController||!!localPluginController||updateLocked;
-    $('input').disabled=!record||updateLocked||pluginBusy||!!testController||!!localPluginController||!ready||preparing;
+    $('plugins-btn').disabled=!ready||!!tasks.runningId||!!testController||!!localPluginController||recoveryBusy||updateLocked;
+    $('input').disabled=!record||updateLocked||pluginBusy||recoveryBusy||!!testController||!!localPluginController||!ready||preparing;
     for(const id of ['btn-download','btn-upload','file-input','btn-new-session','btn-reset','btn-clear-tmp','btn-download-tmp','upload-target','btn-preview','refresh-preview','preview-scripts','preview-entry','preview-mode']){const el=$(id);if(el)el.disabled=blocked;}
     $('execution-mode').value=record?.mode??'ask';$('execution-mode').disabled=!record||updateLocked||pluginBusy||!!testController||!!localPluginController||!ready;
     $('mode-control').dataset.mode=record?.mode??'ask';setText('mode-hint',record?.mode==='auto'?'File changes without asking · Shift+Tab':'Shift+Tab to switch');
     $('btn-clear').disabled=!record||updateLocked||tasks.runningId===activeId;
-    $('btn-send').disabled=!record||updateLocked||pluginBusy||!!testController||!!localPluginController||!ready||preparing||!!tasks.runningId&&tasks.runningId!==activeId;
+    $('btn-send').disabled=!record||updateLocked||pluginBusy||recoveryBusy||!!testController||!!localPluginController||!ready||preparing||!!tasks.runningId&&tasks.runningId!==activeId;
     updateComposerAction();
     setText('status',!ready?'Unavailable':tasks.runningId?'Processing...':'Ready');
     setText('save-status',saveStates.get(activeId) ?? (ready?'Saved':'Opening storage…'));
@@ -177,6 +183,8 @@ function updateControls(){
     for(const el of $('settings-modal').querySelectorAll('input,select,textarea,button')){
         if(!['close-settings','cancel-test','local-plugin-cancel','theme-select'].includes(el.id) && !el.dataset.settingsTab)el.disabled=blocked;
     }
+    $('file-recovery').hidden=!record||isTemporaryWorkspace(record.workspaceId);
+    $('find-recoverable-files').disabled||=!$('recovery-session').value;
     pluginUi?.updateControls();
     composerUi?.refresh();
     renderPending();
@@ -492,7 +500,54 @@ function saveConfig(){
     $('base-url').removeAttribute('aria-invalid');
     if($('global-error').dataset.connectionError){$('global-error').hidden=true;delete $('global-error').dataset.connectionError;}
 }
-function openSettings(){if(!$('settings-modal').open)$('settings-modal').showModal();updateControls();}
+function clearFileRecovery(){
+    recoveryScan++;
+    $('file-recovery-list').replaceChildren();
+    const status=$('file-recovery-status');delete status.dataset.i18n;status.textContent='';
+}
+function populateRecoverySessions(){
+    clearFileRecovery();const select=$('recovery-session');
+    const records=[...(controller?.records.values()??[])].filter(record=>record.workspaceId===active()?.workspaceId&&!isTemporaryWorkspace(record.workspaceId));
+    records.sort((a,b)=>b.updatedAt-a.updatedAt);
+    select.replaceChildren(...records.map(record=>{const option=node('option',record.name);option.value=record.id;return option;}));
+    if(activeId&&records.some(record=>record.id===activeId))select.value=activeId;
+}
+async function restoreRecoveredFile(workspaceId,path,bytes){
+    if(recoveryBusy||tasks.runningId||updateLocked||pluginBusy||testController||localPluginController||active()?.workspaceId!==workspaceId)return;
+    recoveryBusy=true;updateControls();
+    try{
+        const restored=await withWorkspaceLock(workspaceId,async()=>{
+            const root=await opfsOpenWorkspace(workspaceId);
+            return opfsWithTransaction(root,'exclusive',async lease=>{
+                if(await opfsMetadata(lease,path))return false;
+                await opfsWrite(lease,path,bytes);return true;
+            });
+        });
+        setText('file-recovery-status',restored?'File restored.':'This path already exists. Download the recovered copy instead.');
+        if(restored)await refresh();
+    }catch(error){
+        const status=$('file-recovery-status');delete status.dataset.i18n;status.textContent=redact(error.message??error);
+    }finally{recoveryBusy=false;updateControls();}
+}
+async function findRecoverableFiles(){
+    clearFileRecovery();
+    const scan=recoveryScan,id=$('recovery-session').value,workspaceId=active()?.workspaceId;
+    const session=id&&await store.readSession(id);
+    if(scan!==recoveryScan||workspaceId!==active()?.workspaceId)return;
+    const files=session?.workspaceId===workspaceId&&!isTemporaryWorkspace(workspaceId)?recoverableFiles(session.history):[];
+    if(!files.length){setText('file-recovery-status','No recoverable files in this conversation.');return;}
+    const button=(key,action)=>{const el=node('button',uiText(key));el.type='button';el.dataset.i18n=key;el.addEventListener('click',action);return el;};
+    for(const {path,content,size} of files){
+        const row=node('li'),label=node('code',`/workspace/${path}`);label.dir='ltr';
+        const actions=node('div','','actions');
+        actions.append(button('Download recovered copy',()=>downloadBlob(new Blob([content],{type:'application/octet-stream'}),path.split('/').at(-1))),
+            button('Restore missing file',()=>restoreRecoveredFile(workspaceId,path,new TextEncoder().encode(content))));
+        row.append(label,' · ',new Intl.NumberFormat(uiLanguage,{style:'unit',unit:'byte'}).format(size),actions);
+        $('file-recovery-list').append(row);
+    }
+    updateControls();
+}
+function openSettings(){if(!$('settings-modal').open){populateRecoverySessions();$('settings-modal').showModal();}updateControls();}
 function openPlugins(){
     const dialog=$('plugins-modal');
     if(dialog.open)return;
@@ -563,10 +618,15 @@ function bind(){
     $('workspace-select').addEventListener('change',safe(async()=>{const value=$('workspace-select').value;if(value==='__new__'){const name=prompt(uiText('New workspace name:'));if(!name)return;$('workspace-select').value='';const record={id:crypto.randomUUID(),name:displayName(name),createdAt:Date.now(),storageKind:'persistent'};await opfsOpenWorkspace(record.id);await store.createWorkspace(record);workspaces.set(record.id,record);renderWorkspaces();await newSession(record.id);return;}if(value==='__scratch__'){$('workspace-select').value='';if(tasks.runningId||updateLocked)return;const name=prompt(uiText('Temporary workspace name (all files are lost on reload; download first):'));if(!name)return;const id=`temp-${crypto.randomUUID()}`;await opfsOpenWorkspace(id);workspaces.set(id,{id,name:displayName(name),storageKind:'temporary'});renderWorkspaces();await newSession(id);return;}const found=ui.openedSessionIds.map(id=>controller.records.get(id)).find(record=>record?.workspaceId===value)??[...controller.records.values()].find(record=>record.workspaceId===value);if(found)await selectSession(found.id);else await newSession(value);}));
     $('btn-history').addEventListener('click',showHistory);$('close-history').addEventListener('click',()=>$('history-modal').close());
     $('settings-btn').addEventListener('click',openSettings);$('plugins-btn').addEventListener('click',openPlugins);
+    $('recovery-session').addEventListener('change',clearFileRecovery);
+    $('find-recoverable-files').addEventListener('click',safe(findRecoverableFiles));
+    $('recover-workspace-files').addEventListener('click',()=>{
+        openSettings();document.querySelector('[data-settings-tab=recovery]').click();$('file-recovery').open=true;
+    });
     for(const name of ['settings','plugins']){
         const dialog=$(`${name}-modal`);
         $(`close-${name}`).addEventListener('click',()=>dialog.close());
-        dialog.addEventListener('close',()=>{const focused=document.activeElement;if(!dialog.open&&(focused===document.body||dialog.contains(focused)))$(`${name}-btn`).focus();});
+        dialog.addEventListener('close',()=>{if(name==='settings')clearFileRecovery();const focused=document.activeElement;if(!dialog.open&&(focused===document.body||dialog.contains(focused)))$(`${name}-btn`).focus();});
     }
     for(const button of document.querySelectorAll('[data-settings-tab]'))button.addEventListener('click',()=>{for(const panel of document.querySelectorAll('[data-settings-panel]'))panel.hidden=panel.dataset.settingsPanel!==button.dataset.settingsTab;for(const item of document.querySelectorAll('[data-settings-tab]'))item.setAttribute('aria-selected',String(item===button));});
     $('transport').addEventListener('change',changeTransport);
@@ -681,7 +741,7 @@ async function main(){
         if(pairing){openPluginPairing(pairing);pairing=null;}
         else if(params.get('view')==='plugins'||params.get('settings')==='plugins')openPlugins();
         if(pairingError){report(pairingError);pairingError=null;}
-        registerPwa({language:()=>uiLanguage,isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||pluginBusy,onLock:value=>{updateLocked=value;updateControls();},onStatus:key=>setText('pwa-status',key),beforeUpdate:async()=>{await controller.flush();await uiQueue;await viewQueue;}}).catch(error=>{setText('pwa-status','PWA registration unavailable; local workspace remains usable.');report(error);});
+        registerPwa({language:()=>uiLanguage,isBusy:()=>!!tasks.runningId||!!testController||!!localPluginController||pluginBusy||recoveryBusy,onLock:value=>{updateLocked=value;updateControls();},onStatus:key=>setText('pwa-status',key),beforeUpdate:async()=>{await controller.flush();await uiQueue;await viewQueue;}}).catch(error=>{setText('pwa-status','PWA registration unavailable; local workspace remains usable.');report(error);});
     }catch(error){
         ready=false;updateControls();report(error);setText('status','Unavailable');
         $('output').append(node('div',uiText('Workspace did not start: {reason}. Build with scripts/build_web.sh and serve over localhost or HTTPS.',{reason:redact(error.message??error)}),'line error'));

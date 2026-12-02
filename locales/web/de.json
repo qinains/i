@@ -1,4 +1,12 @@
 {
+  "Recover files": "Dateien wiederherstellen",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "Stellen Sie die zuletzt vollständig geschriebenen Dateiversionen aus einer gespeicherten Unterhaltung wieder her. Spätere Änderungen können fehlen. Vorhandene Dateien werden nicht überschrieben.",
+  "Find recoverable files": "Wiederherstellbare Dateien suchen",
+  "File restored.": "Datei wiederhergestellt.",
+  "This path already exists. Download the recovered copy instead.": "Dieser Pfad ist bereits vorhanden. Laden Sie stattdessen die wiederhergestellte Kopie herunter.",
+  "No recoverable files in this conversation.": "Diese Unterhaltung enthält keine wiederherstellbaren Dateien.",
+  "Download recovered copy": "Wiederhergestellte Kopie herunterladen",
+  "Restore missing file": "Fehlende Datei wiederherstellen",
   "Open connection settings": "Verbindungseinstellungen öffnen",
   "No direct access to app credentials, browser storage, network or shell.": "Plug-ins haben keinen direkten Zugriff auf App-Zugangsdaten, Browserspeicher, Netzwerk oder Shell.",
   "In progress": "Läuft",

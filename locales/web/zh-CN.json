@@ -1,4 +1,12 @@
 {
+  "Recover files": "尝试恢复文件",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "从已保存的会话中找回最后一次完整写入成功的版本。后续局部编辑可能不在其中，不会覆盖现有文件。",
+  "Find recoverable files": "查找可恢复文件",
+  "File restored.": "文件已恢复。",
+  "This path already exists. Download the recovered copy instead.": "此路径已有文件或目录，请下载恢复副本。",
+  "No recoverable files in this conversation.": "这条会话没有可恢复的文件。",
+  "Download recovered copy": "下载恢复副本",
+  "Restore missing file": "恢复缺失文件",
   "In progress": "进行中",
   "Awaiting approval": "等待批准",
   "Interrupted": "已中断",

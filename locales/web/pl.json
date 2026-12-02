@@ -1,4 +1,12 @@
 {
+  "Recover files": "Odzyskiwanie plików",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "Odzyskaj ostatnie w całości zapisane wersje plików z zapisanej rozmowy. Późniejsze zmiany mogą nie być uwzględnione. Istniejące pliki nie są nadpisywane.",
+  "Find recoverable files": "Znajdź pliki do odzyskania",
+  "File restored.": "Plik przywrócony.",
+  "This path already exists. Download the recovered copy instead.": "Ta ścieżka już istnieje. Pobierz odzyskaną kopię.",
+  "No recoverable files in this conversation.": "W tej rozmowie nie ma plików do odzyskania.",
+  "Download recovered copy": "Pobierz odzyskaną kopię",
+  "Restore missing file": "Przywróć brakujący plik",
   "Cancel": "Anuluj",
   "Open connection settings": "Otwórz ustawienia połączenia",
   "No direct access to app credentials, browser storage, network or shell.": "Wtyczki nie mają bezpośredniego dostępu do danych uwierzytelniających aplikacji, pamięci przeglądarki, sieci ani powłoki.",

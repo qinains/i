@@ -41,6 +41,7 @@
     <aside id="file-panel" hidden aria-label="Workspace files" data-i18n-aria-label="Workspace files">
       <div class="file-heading"><h2 data-i18n="Workspace files">Workspace files</h2><button id="close-files" aria-label="Close files" data-i18n-aria-label="Close files">×</button></div>
       <p id="workspace-note" class="note"></p><div id="file-list"></div>
+      <button id="recover-workspace-files" type="button" data-i18n="Recover files" hidden>Recover files</button>
       <p id="file-details" class="note" hidden></p>
       <details id="file-actions"><summary data-i18n="File actions">File actions</summary><div class="file-actions-body">
         <button id="btn-upload" data-i18n="Upload files">Upload files</button><input id="file-input" type="file" multiple hidden>
@@ -149,6 +150,13 @@
       <p id="unlimited-rounds-note" class="note" data-i18n="No task round limit. Runs until the model finishes, you stop it, or an error occurs. Keep this page foregrounded; provider and browser limits still apply.">No task round limit. Runs until the model finishes, you stop it, or an error occurs. Keep this page foregrounded; provider and browser limits still apply.</p>
       <p id="storage-origin" class="note"></p>
       <p class="note" data-i18n="Site-data clearing or storage eviction can delete data. ZIP backs up files, not conversations. A sudden termination may lose the last unsaved display fragment.">Site-data clearing or storage eviction can delete data. ZIP backs up files, not conversations. A sudden termination may lose the last unsaved display fragment.</p>
+      <details id="file-recovery"><summary data-i18n="Recover files">Recover files</summary>
+        <p class="note" data-i18n="Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.">Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.</p>
+        <div class="form-field"><label for="recovery-session" data-i18n="Conversations">Conversations</label><select id="recovery-session"></select></div>
+        <button id="find-recoverable-files" type="button" data-i18n="Find recoverable files">Find recoverable files</button>
+        <p id="file-recovery-status" role="status" class="note"></p>
+        <ul id="file-recovery-list"></ul>
+      </details>
       <button id="btn-clear-history" data-i18n="Clear saved conversations…">Clear saved conversations…</button>
       <details><summary data-i18n="Install / offline use">Install / offline use</summary><p data-i18n="On iPhone, open in Safari, Share → Add to Home Screen. Open once online to cache. AI still needs the network; files and ZIP work offline. Keep this app foregrounded during generation.">On iPhone, open in Safari, Share → Add to Home Screen. Open once online to cache. AI still needs the network; files and ZIP work offline. Keep this app foregrounded during generation.</p></details>
     </section>

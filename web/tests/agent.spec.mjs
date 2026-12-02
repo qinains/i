@@ -11,6 +11,51 @@ async function configure(page) {
     await page.locator('#save-config').click();await page.locator('#close-settings').click();
 }
 async function submit(page, task) { await page.locator('#input').fill(task); await page.locator('#input').press('Enter'); }
+test('model files survive a 402 and can be recovered without overwriting newer files',async({page})=>{
+    await configure(page);
+    await page.locator('#file-input').setInputFiles({name:'upload-control.txt',mimeType:'text/plain',buffer:Buffer.from('upload')});
+    await expect(page.locator('[data-file="upload-control.txt"]')).toHaveCount(1);
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const text='x'.repeat(42717),path='site/index.html';
+    await page.route('**/mock/v1/chat/completions',route=>{
+        if(route.request().postDataJSON().messages.at(-1).role==='tool'){
+            return route.fulfill({status:402,json:{error:{message:'Insufficient Balance',code:'insufficient_balance_error'}}});
+        }
+        const delta={tool_calls:[{index:0,id:'commit-before-balance-error',type:'function',function:{name:'write',arguments:JSON.stringify({path:'/workspace/'+path,content:text})}}]};
+        return route.fulfill({contentType:'text/event-stream',body:`data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:'tool_calls'}]})}\n\ndata: [DONE]\n\n`});
+    });
+    await submit(page,'Write a file');await page.locator('#approve').click();
+    await expect(page.locator('#output')).toContainText('Wrote 42717 bytes');
+    await expect(page.locator('#output .line.error')).toContainText('402');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator(`[data-file="${path}"]`)).toHaveCount(1);
+    await page.reload();await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator(`[data-file="${path}"]`)).toHaveCount(1);
+    const bytes=await page.evaluate(async path=>{
+        const fs=await import('/platform.js'),root=await fs.opfsOpen();
+        return Promise.all(['upload-control.txt',path].map(async name=>new TextDecoder().decode(await fs.opfsRead(root,name,50000))));
+    },path);
+    expect(bytes).toEqual(['upload',text]);
+    // Simulate file loss without removing the saved conversation.
+    await page.evaluate(async path=>{
+        const fs=await import('/platform.js'),root=await fs.opfsOpen();
+        await fs.opfsRemove(root,path);await fs.opfsRemove(root,'upload-control.txt');
+    },path);
+    await page.reload();await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator(`[data-file="${path}"]`)).toHaveCount(0);
+    if(!await page.locator('#file-panel').isVisible())await page.locator('#btn-files').click();
+    await page.locator('#recover-workspace-files').click();
+    await expect(page.locator('#file-recovery')).toHaveJSProperty('open',true);
+    await page.locator('#find-recoverable-files').click();
+    const row=page.locator('#file-recovery-list li');await expect(row).toContainText('/workspace/'+path);
+    const download=page.waitForEvent('download');await row.getByRole('button',{name:'Download recovered copy'}).click();
+    const file=await download;expect(file.suggestedFilename()).toBe('index.html');expect(await readFile(await file.path(),'utf8')).toBe(text);
+    const restore=row.getByRole('button',{name:'Restore missing file'});
+    await restore.click();await expect(page.locator('#file-recovery-status')).toHaveText('File restored.');
+    await page.evaluate(async path=>{const fs=await import('/platform.js');await fs.opfsWrite(await fs.opfsOpen(),path,new TextEncoder().encode('newer file'));},path);
+    await restore.click();await expect(page.locator('#file-recovery-status')).toContainText('already exists');
+    expect(await page.evaluate(async path=>{const fs=await import('/platform.js');return new TextDecoder().decode(await fs.opfsRead(await fs.opfsOpen(),path,50000));},path)).toBe('newer file');
+});
 test('completed reasoning stays separate, redacted and collapsible after reload',async({page})=>{
     await configure(page);
     await page.route('**/mock/v1/chat/completions',route=>route.fulfill({contentType:'text/event-stream',body:

@@ -276,8 +276,10 @@ selecting a file closes the drawer; use **Files** in preview to go back.
 Persistent workspaces restore expansion, selected file, and preview mode,
 excluding `/tmp` selection and expansion. Temporary workspaces save none
 of these. **Workspace & recovery** shows the origin and active workspace.
-If files appear missing, check host, port, workspace, and the root count
-before clearing any data.
+If files appear missing, check the host, port, workspace, and root count.
+Under **Workspace & recovery → Recover files**, download the last successful
+full writes from a saved conversation or restore only missing files.
+Later edits may be missing. Export important work outside the browser.
 
 File editing, listing, ZIP export, and preview snapshots use a workspace
 multi-reader/single-writer lock. Queued writes can be cancelled; active I/O

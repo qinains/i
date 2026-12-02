@@ -1,4 +1,12 @@
 {
+  "Recover files": "파일 복구",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "저장된 대화에서 마지막으로 정상 기록된 전체 파일을 복구합니다. 이후 편집은 포함되지 않을 수 있습니다. 기존 파일은 덮어쓰지 않습니다.",
+  "Find recoverable files": "복구 가능한 파일 찾기",
+  "File restored.": "파일을 복구했습니다.",
+  "This path already exists. Download the recovered copy instead.": "이 경로가 이미 있습니다. 대신 복구 사본을 다운로드하세요.",
+  "No recoverable files in this conversation.": "이 대화에는 복구할 수 있는 파일이 없습니다.",
+  "Download recovered copy": "복구 사본 다운로드",
+  "Restore missing file": "누락된 파일 복구",
   "Open connection settings": "연결 설정 열기",
   "No direct access to app credentials, browser storage, network or shell.": "플러그인은 앱 인증 정보, 브라우저 저장소, 네트워크 또는 셸에 직접 접근할 수 없습니다.",
   "In progress": "진행 중",

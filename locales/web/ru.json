@@ -1,4 +1,12 @@
 {
+  "Recover files": "Восстановление файлов",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "Восстановите последние успешно записанные полные версии файлов из сохранённого диалога. Более поздние правки могут отсутствовать. Существующие файлы не перезаписываются.",
+  "Find recoverable files": "Найти файлы для восстановления",
+  "File restored.": "Файл восстановлен.",
+  "This path already exists. Download the recovered copy instead.": "Этот путь уже существует. Вместо этого скачайте восстановленную копию.",
+  "No recoverable files in this conversation.": "В этом диалоге нет файлов для восстановления.",
+  "Download recovered copy": "Скачать восстановленную копию",
+  "Restore missing file": "Восстановить отсутствующий файл",
   "Cancel": "Отмена",
   "Open connection settings": "Открыть настройки подключения",
   "No direct access to app credentials, browser storage, network or shell.": "У плагинов нет прямого доступа к учётным данным приложения, хранилищу браузера, сети или командной оболочке.",

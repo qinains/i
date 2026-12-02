@@ -1,4 +1,12 @@
 {
+  "Recover files": "ファイルの復元",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "保存済みの会話から、最後に正常に書き込まれた完全なファイルを復元します。その後の編集は含まれない場合があります。既存のファイルは上書きしません。",
+  "Find recoverable files": "復元可能なファイルを探す",
+  "File restored.": "ファイルを復元しました。",
+  "This path already exists. Download the recovered copy instead.": "このパスは既に存在します。復元したコピーをダウンロードしてください。",
+  "No recoverable files in this conversation.": "この会話に復元可能なファイルはありません。",
+  "Download recovered copy": "復元したコピーをダウンロード",
+  "Restore missing file": "欠落したファイルを復元",
   "Open connection settings": "接続設定を開く",
   "No direct access to app credentials, browser storage, network or shell.": "プラグインはアプリの認証情報、ブラウザーのストレージ、ネットワーク、シェルに直接アクセスできません。",
   "In progress": "実行中",

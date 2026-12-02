@@ -1,4 +1,12 @@
 {
+  "Recover files": "Bestanden herstellen",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "Herstel per bestand de laatste volledige versie die in een opgeslagen gesprek is weggeschreven. Latere wijzigingen kunnen ontbreken. Bestaande bestanden worden nooit overschreven.",
+  "Find recoverable files": "Herstelbare bestanden zoeken",
+  "File restored.": "Bestand hersteld.",
+  "This path already exists. Download the recovered copy instead.": "Dit pad bestaat al. Download in plaats daarvan de herstelde kopie.",
+  "No recoverable files in this conversation.": "Dit gesprek bevat geen herstelbare bestanden.",
+  "Download recovered copy": "Herstelde kopie downloaden",
+  "Restore missing file": "Ontbrekend bestand herstellen",
   "Cancel": "Annuleren",
   "Open connection settings": "Verbindingsinstellingen openen",
   "No direct access to app credentials, browser storage, network or shell.": "Plug-ins hebben geen directe toegang tot aanmeldgegevens van de app, browseropslag, het netwerk of de shell.",

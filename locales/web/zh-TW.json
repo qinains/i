@@ -1,4 +1,12 @@
 {
+  "Recover files": "嘗試還原檔案",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "從已儲存的對話找回最後一次完整寫入成功的版本。後續編輯可能未保留，不會覆寫現有檔案。",
+  "Find recoverable files": "尋找可還原的檔案",
+  "File restored.": "檔案已還原。",
+  "This path already exists. Download the recovered copy instead.": "這個路徑已存在，請改為下載還原副本。",
+  "No recoverable files in this conversation.": "這段對話沒有可還原的檔案。",
+  "Download recovered copy": "下載還原副本",
+  "Restore missing file": "還原缺少的檔案",
   "Open connection settings": "開啟連線設定",
   "No direct access to app credentials, browser storage, network or shell.": "外掛無法直接存取應用程式憑證、瀏覽器儲存空間、網路或 Shell。",
   "In progress": "進行中",

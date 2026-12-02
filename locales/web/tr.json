@@ -1,4 +1,12 @@
 {
+  "Recover files": "Dosyaları kurtar",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "Kayıtlı bir konuşmada başarıyla yazılan son tam dosya sürümlerini kurtar. Sonraki düzenlemeler eksik olabilir. Mevcut dosyaların üzerine yazılmaz.",
+  "Find recoverable files": "Kurtarılabilir dosyaları bul",
+  "File restored.": "Dosya geri yüklendi.",
+  "This path already exists. Download the recovered copy instead.": "Bu yol zaten var. Bunun yerine kurtarılan kopyayı indir.",
+  "No recoverable files in this conversation.": "Bu konuşmada kurtarılabilir dosya yok.",
+  "Download recovered copy": "Kurtarılan kopyayı indir",
+  "Restore missing file": "Eksik dosyayı geri yükle",
   "Cancel": "İptal",
   "Open connection settings": "Bağlantı ayarlarını aç",
   "No direct access to app credentials, browser storage, network or shell.": "Eklentiler uygulamanın kimlik bilgilerine, tarayıcı depolama alanına, ağa veya kabuğa doğrudan erişemez.",

@@ -1,4 +1,12 @@
 {
+  "Recover files": "Recover files",
+  "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.": "Recover the last successful full writes from a saved conversation. Later edits may be missing. Existing files are never overwritten.",
+  "Find recoverable files": "Find recoverable files",
+  "File restored.": "File restored.",
+  "This path already exists. Download the recovered copy instead.": "This path already exists. Download the recovered copy instead.",
+  "No recoverable files in this conversation.": "No recoverable files in this conversation.",
+  "Download recovered copy": "Download recovered copy",
+  "Restore missing file": "Restore missing file",
   "Open connection settings": "Open connection settings",
   "No direct access to app credentials, browser storage, network or shell.": "No direct access to app credentials, browser storage, network or shell.",
   "In progress": "In progress",
