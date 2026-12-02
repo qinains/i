@@ -1,8 +1,9 @@
 import {test,expect} from './fixtures.mjs';
+import {execFileSync} from 'node:child_process';
 async function seed(page,files,language='en'){
     await page.goto(`/?lang=${language}`);
     await expect(page.locator('html')).toHaveAttribute('lang',language);
-    await expect(page.locator('#input')).toBeEnabled();
+    await expect(page.locator('#input'),'workspace finishes initialization before seeding OPFS').toBeEnabled({timeout:15_000});
     await page.evaluate(async files=>{const fs=await import('/platform.js'),root=await fs.opfsOpen();for(const [path,text]of Object.entries(files))await fs.opfsWrite(root,path,new TextEncoder().encode(text));},files);
 }
 async function enableScripts(page){page.once('dialog',dialog=>dialog.accept());await page.locator('#preview-scripts').check();}
@@ -67,6 +68,89 @@ test('inline modules keep independent identity and share imported module singlet
     const inline=`import './shared.js'; document.querySelector('p').textContent+='inline';`;
     await seed(page,{'index.html':`<p></p><script type="module">${inline}</script><script type="module">${inline}</script>`,'shared.js':`document.querySelector('p').textContent+='shared';`});
     await page.locator('#btn-preview').click();await enableScripts(page);await expect(page.frameLocator('#preview-frame').locator('p')).toHaveText('sharedinlineinline');
+});
+test('local import maps resolve package aliases and scoped modules without downloads',async({page})=>{
+    await seed(page,{
+        'demo/index.html':`<p>Static</p><script type="importmap">{"imports":{"three":"./vendor/three.js","three/addons/":"./vendor/addons/"},"scopes":{"./vendor/addons/":{"three":"./vendor/compat.js"}}}</script>
+        <script type="module">import main from 'three'; const {default:addon}=await import('three/addons/control.js'); document.querySelector('p').textContent=main+'/'+addon;</script>`,
+        'demo/vendor/three.js':`export default 'three';`,
+        'demo/vendor/compat.js':`export default 'scoped';`,
+        'demo/vendor/addons/control.js':`export {default} from 'three';`,
+    });
+    await page.locator('#btn-preview').click();
+    await page.locator('#preview-entry').fill('demo/index.html');await page.locator('#refresh-preview').click();
+    const result=page.frameLocator('#preview-frame').locator('p');
+    await expect(result).toHaveText('Static');await enableScripts(page);await expect(result).toHaveText('three/scoped');
+    await expect(page.locator('#preview-download-dependencies')).toBeHidden();
+});
+test('pinned dependencies require consent, remain available without CDN access, and enter the workspace ZIP',async({page})=>{
+    const base='https://cdn.jsdelivr.net/npm/demo@1.2.3/dist/';
+    const html=`<p>Static</p><script type="importmap">{"imports":{"demo":"${base}main.js"}}</script>
+        <script type="module">import value from 'demo'; document.querySelector('p').textContent=value;</script>`;
+    await seed(page,{'index.html':html},'zh-CN');
+    const requests=[];
+    await page.route('https://cdn.jsdelivr.net/**',route=>{
+        const request=route.request(),url=request.url();requests.push([url,request.resourceType()]);
+        const body=url===base+'main.js'?`export {default} from './part.js';`:`export default 'cached';`;
+        return route.fulfill({headers:{'access-control-allow-origin':'*'},contentType:'text/javascript',body});
+    });
+    const result=page.frameLocator('#preview-frame').locator('p'),frame=page.locator('#preview-frame');
+    await page.locator('#btn-preview').click();await expect(result).toHaveText('Static');await enableScripts(page);
+    const approve=page.getByRole('button',{name:'下载依赖并预览'});
+    await expect(approve).toBeVisible();await expect(page.locator('#preview-dependency-sources')).toContainText(base+'main.js');
+    await expect(frame).toBeHidden();expect(requests).toEqual([]);
+    await approve.click();await expect(result).toHaveText('cached');
+    expect(requests).toEqual([[base+'main.js','fetch'],[base+'part.js','fetch']]);
+    await page.unroute('https://cdn.jsdelivr.net/**');
+    await page.route('https://cdn.jsdelivr.net/**',route=>{requests.push([route.request().url(),'unexpected']);return route.abort();});
+    await page.reload();await expect(result).toHaveText('Static');await enableScripts(page);
+    await expect(result).toHaveText('cached');expect(requests).toHaveLength(2);
+    const downloaded=page.waitForEvent('download');await page.locator('#btn-download').click();const zip=await (await downloaded).path();
+    const listing=execFileSync('unzip',['-Z1',zip],{encoding:'utf8'}).split('\n');
+    expect(listing.filter(name=>/^preview-dependencies\/(?:main|part)-[0-9a-f]{64}\.js$/u.test(name))).toHaveLength(2);
+    expect(execFileSync('unzip',['-p',zip,'index.html'],{encoding:'utf8'})).toBe(html);
+});
+test('an unavailable transitive dependency does not persist or execute a partial download',async({page})=>{
+    const base='https://unpkg.com/demo@1.2.3/dist/';
+    await seed(page,{'index.html':`<p>Static</p><script type="module" src="${base}main.js"></script>`});
+    let recover=false;
+    await page.route('https://unpkg.com/**',route=>{
+        const main=route.request().url()===base+'main.js';
+        return route.fulfill({status:main||recover?200:404,headers:{'access-control-allow-origin':'*'},contentType:'application/javascript',
+            body:main?`import './part.js';document.querySelector('p').textContent='complete';`:''});
+    });
+    await page.locator('#btn-preview').click();await enableScripts(page);
+    const approve=page.getByRole('button',{name:'Download dependencies and preview'});
+    await approve.click();
+    await expect(page.locator('#preview-status')).toContainText('Could not download preview module: '+base+'part.js');
+    await expect(page.locator('#preview-frame')).toBeHidden();
+    expect(await page.evaluate(async()=>{const fs=await import('/platform.js');return fs.opfsList(await fs.opfsOpen(),'');})).toEqual(['index.html']);
+    const conflicting=await page.evaluate(async url=>{
+        const {previewDependencyPath}=await import('/preview-dependencies.js'),fs=await import('/platform.js');
+        const path=(await previewDependencyPath(url)).slice(1);
+        await fs.opfsWrite(await fs.opfsOpen(),path,new TextEncoder().encode('keep'));
+        return path;
+    },base+'part.js');
+    recover=true;await approve.click();
+    await expect(page.locator('#preview-status')).toContainText('Preview dependency path already exists');
+    expect(await page.evaluate(async path=>{const fs=await import('/platform.js');return new TextDecoder().decode(await fs.opfsRead(await fs.opfsOpen(),path,8));},conflicting)).toBe('keep');
+    await page.evaluate(async path=>{const fs=await import('/platform.js');await fs.opfsRemove(await fs.opfsOpen(),path);},conflicting);
+    await approve.click();await expect(page.frameLocator('#preview-frame').locator('p')).toHaveText('complete');
+});
+test('malformed, external and integrity-bearing maps cannot request modules',async({page})=>{
+    const cdn='https://unpkg.com/demo@1.2.3/dist/main.js';
+    await seed(page,{'index.html':'<p>Static</p>'});
+    let requests=0;await page.route('https://unpkg.com/**',route=>{requests++;return route.abort();});
+    for(const [html,message]of [
+        [`<script type="importmap" src="${cdn}"></script><script type="module">import 'demo';</script>`,'Invalid import map'],
+        [`<script type="importmap">{"imports":{"demo":"${cdn}"},"integrity":{}}</script><script type="module">import 'demo';</script>`,'Invalid import map'],
+        [`<script type="module" src="${cdn}" integrity="sha256-invalid"></script>`,'module integrity declarations'],
+    ]){
+        await page.evaluate(async html=>{const fs=await import('/platform.js');await fs.opfsWrite(await fs.opfsOpen(),'index.html',new TextEncoder().encode('<p>Static</p>'+html));},html);
+        await page.locator('#btn-preview').click();await enableScripts(page);await expect(page.locator('#preview-status')).toContainText(message);
+        await expect(page.locator('#preview-download-dependencies')).toBeHidden();await page.locator('#close-preview').click();
+    }
+    expect(requests).toBe(0);
 });
 test('disabled modules do not resolve dependencies; Chinese diagnostics identify missing local modules',async({page})=>{
     await seed(page,{'index.html':'<h1>Static only</h1><link rel="modulepreload" href="missing.js"><script type="module">import "./missing.js"</script>'},'zh-CN');
