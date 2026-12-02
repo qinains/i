@@ -28,6 +28,11 @@ try{
     const other=await context.newPage();await other.goto(origin);
     const extension=worker.url().split('/')[2],control=await context.newPage();await control.goto(`chrome-extension://${extension}/popup.html`);
     await control.locator('html[lang=ar][dir=rtl]').waitFor();
+    assert.equal(await control.locator('h1').textContent(),'lninl helper');
+    for(const [colorScheme,color]of [['light','rgb(0, 107, 124)'],['dark','rgb(103, 232, 249)']]){
+        await control.emulateMedia({colorScheme});
+        assert.deepEqual(await control.locator('h1 .helper-brand-i').evaluate(element=>[element.textContent,getComputedStyle(element).color]),['i',color]);
+    }
     const copy=JSON.parse(await readFile(new URL('./locales/ar.json',import.meta.url),'utf8'));
     assert.equal(await control.locator('#enable').textContent(),copy.enable);
     assert.equal(await control.locator('#endpoint').getAttribute('dir'),'ltr');

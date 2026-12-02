@@ -5,7 +5,7 @@
     "desktop": "Téléchargez le client natif ou installez-le à partir du code source. Lancez l’assistant pour choisir le fournisseur, le modèle et les identifiants, puis démarrez dans le dossier du projet.",
     "browser": "Ouvrez l’espace de travail, choisissez le protocole API, indiquez le point de terminaison et le modèle, puis enregistrez. Approuvez les modifications de fichiers quand elles sont proposées. Utilisez HTTPS ou localhost. En mode direct, l’API doit prendre en charge CORS.",
     "plugin": "Compilez le paquet d’exemple depuis le dépôt. Dans le menu Plugins, vérifiez-le, installez-le, puis activez-le pour l’espace de travail. L’installation ne confère pas d’autorisations aux outils.",
-    "cors": "Installez le paquet CORS adapté à votre navigateur de bureau. Copiez l’URL exacte affichée dans l’espace de travail et autorisez cet onglet. Gardez le mode direct. Safari exige une app conteneur Xcode et le paquet Firefox n’est chargé que temporairement."
+    "cors": "Installez le paquet de lninl helper adapté à votre navigateur de bureau. Copiez l’URL exacte affichée dans l’espace de travail et autorisez cet onglet. Gardez le mode direct. Safari exige une app conteneur Xcode et le paquet Firefox n’est chargé que temporairement."
   },
   "site": {
     "privacy": "Ce site n’utilise pas de suivi d’audience. Vos requêtes passent par la connexion choisie. Ne publiez pas de clés dans vos commentaires.",
@@ -60,8 +60,8 @@
     "worker_api": "Référence des workers natifs",
     "worker_api_intro": "NDJSON, hooks, adaptateurs de modèles et contexte de l’espace de travail.",
     "connection": "Choisissez votre mode de connexion",
-    "connection_intro": "La connexion directe requiert la prise en charge de CORS par l’API. Vous pouvez utiliser votre propre relais ou l’extension CORS pour navigateur de bureau. L’extension ne peut pas corriger l’authentification, TLS ou un échec de la requête préliminaire.",
-    "cors": "Configurer l’assistant CORS",
+    "connection_intro": "La connexion directe requiert la prise en charge de CORS par l’API. Vous pouvez utiliser votre propre relais ou l’extension lninl helper pour navigateur de bureau. L’extension ne peut pas corriger l’authentification, TLS ou un échec de la requête préliminaire.",
+    "cors": "Configurer lninl helper",
     "firefox": "Paquet de développement Firefox",
     "safari": "ZIP du code source Safari",
     "start": "Commencez dans un espace de travail",

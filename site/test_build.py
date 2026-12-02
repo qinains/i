@@ -6,6 +6,7 @@ import unittest
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -48,15 +49,21 @@ class WebsiteTests(unittest.TestCase):
         self.assertTrue((output / "app/plugins/catalog.js").is_file())
         release = json.loads((ROOT / "site/releases.json").read_text())
         cors = json.loads((output / "downloads/cors-helper.json").read_text())
-        source_version = json.loads((ROOT / "extensions/cors-helper/manifest.json").read_text())["version"]
-        self.assertEqual(cors["version"], source_version)
+        source_manifest = json.loads((ROOT / "extensions/cors-helper/manifest.json").read_text())
+        self.assertEqual(cors["version"], source_manifest["version"])
         homepage = (output / "index.html").read_text()
         app_links = (output / "app/cors-downloads.js").read_text()
         for package in cors["packages"]:
             file = package["file"]
             self.assertIn(f'href="/downloads/{file}"', homepage)
             self.assertIn(f'"downloads/{file}"', app_links)
-            self.assertTrue((output / "downloads" / file).is_file())
+            with ZipFile(output / "downloads" / file) as archive:
+                packaged = json.loads(archive.read("manifest.json"))
+                self.assertEqual(packaged["name"], "lninl helper")
+                self.assertEqual(packaged["action"]["default_title"], packaged["name"])
+                self.assertEqual(packaged["permissions"], source_manifest["permissions"])
+                if package["browser"] == "firefox":
+                    self.assertEqual(packaged["browser_specific_settings"]["gecko"]["id"], "harness-cors-helper@lninl.local")
         downloads = (output / "downloads/index.html").read_text()
         for client in release["clients"]:
             self.assertIn(f'https://github.com/qinains/i/releases/download/v{release["version"]}/{client["file"]}', downloads)
@@ -88,6 +95,7 @@ class WebsiteTests(unittest.TestCase):
             self.assertIn(f'<html lang="{code}" dir="{direction}">', page)
             self.assertIn(f'https://i.lninl.com/{route}', page)
             copy = json.loads((ROOT / "site/locales" / f"{code}.json").read_text())
+            self.assertIn('ln<span>i</span>nl helper', (output / prefix / "index.html").read_text())
             expected = {
                 prefix: copy["home"]["hero"],
                 f"{prefix}downloads/": copy["downloads"]["title"],

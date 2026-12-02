@@ -36,7 +36,7 @@
 - [浏览器 WASM](wasm.md)
 - [浏览器 WASM 体积](wasm-size.md)
 - [OPFS 并发](opfs-concurrency.md)
-- [CORS 扩展](cors-extension.md)
+- [lninl helper 浏览器扩展](cors-extension.md)
 
 # 开发文档
 

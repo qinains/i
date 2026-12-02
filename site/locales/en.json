@@ -5,7 +5,7 @@
     "desktop": "Download the native client or install from source. Run setup to configure your provider, model and credentials, then start in your project folder.",
     "browser": "Open the workspace, choose the API protocol, enter the endpoint and model, and save the connection. Approve file changes when prompted. Use HTTPS or localhost; Direct requires CORS support.",
     "plugin": "From the checkout, build the sample package. From Plugins in the workspace toolbar, inspect it, install it, then enable it for that workspace. Installation alone does not grant tool permissions.",
-    "cors": "On desktop, load the matching CORS Helper package, copy the exact Request URL from the workspace, then authorize that tab. Keep Direct mode. Safari requires an Xcode container; the Firefox development build is temporary."
+    "cors": "On desktop, load the matching lninl helper package, copy the exact Request URL from the workspace, then authorize that tab. Keep Direct mode. Safari requires an Xcode container; the Firefox development build is temporary."
   },
   "site": {
     "privacy": "This site does not use analytics tracking. Model requests use the connection you select. Do not post keys in public feedback.",
@@ -60,8 +60,8 @@
     "worker_api": "Native worker reference",
     "worker_api_intro": "NDJSON, hooks, model adapters, and workspace context.",
     "connection": "Choose how to connect",
-    "connection_intro": "Direct mode requires API CORS support. Use your own relay or the desktop CORS helper if needed. The extension cannot fix authentication, TLS, or a rejected preflight.",
-    "cors": "CORS helper setup",
+    "connection_intro": "Direct mode requires API CORS support. Use your own relay or the lninl helper browser extension if needed. The extension cannot fix authentication, TLS, or a rejected preflight.",
+    "cors": "Set up lninl helper",
     "firefox": "Firefox development package",
     "safari": "Safari source ZIP",
     "start": "Start with a workspace",

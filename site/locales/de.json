@@ -5,7 +5,7 @@
     "desktop": "Laden Sie den nativen Client herunter oder installieren Sie ihn aus dem Quellcode. Richten Sie Anbieter, Modell und Zugangsdaten ein und starten Sie den Client im Projektordner.",
     "browser": "Öffnen Sie den Arbeitsbereich, wählen Sie das API-Protokoll, tragen Sie Endpunkt und Modell ein und speichern Sie die Verbindung. Geben Sie Dateiänderungen bei Bedarf frei. Verwenden Sie HTTPS oder localhost. Im Direktmodus muss die API CORS unterstützen.",
     "plugin": "Erstellen Sie das Beispielpaket aus dem Repository. Prüfen und installieren Sie es im Menü Plugins und aktivieren Sie es dann für den Arbeitsbereich. Durch die Installation erhält das Plugin noch keine Tool-Berechtigungen.",
-    "cors": "Laden Sie das passende CORS-Helferpaket im Desktop-Browser, kopieren Sie die vollständige Anfrage-URL aus dem Arbeitsbereich und erteilen Sie die Berechtigung für den Tab. Bleiben Sie im Direktmodus. Safari benötigt einen Xcode-Container, das Firefox-Entwicklungspaket ist nur vorübergehend aktiv."
+    "cors": "Laden Sie das passende Paket von lninl helper im Desktop-Browser, kopieren Sie die vollständige Anfrage-URL aus dem Arbeitsbereich und erteilen Sie die Berechtigung für den Tab. Bleiben Sie im Direktmodus. Safari benötigt einen Xcode-Container, das Firefox-Entwicklungspaket ist nur vorübergehend aktiv."
   },
   "site": {
     "privacy": "Diese Website verwendet kein Analyse-Tracking. Modellanfragen laufen über die von Ihnen gewählte Verbindung. Veröffentlichen Sie keine Schlüssel in Rückmeldungen.",
@@ -60,8 +60,8 @@
     "worker_api": "Referenz für native Worker",
     "worker_api_intro": "NDJSON, Hooks, Modelladapter und Arbeitsbereichskontext.",
     "connection": "Wählen Sie die Verbindungsart",
-    "connection_intro": "Direkte Verbindungen erfordern CORS-Unterstützung durch die API. Alternativen sind ein eigenes Relay oder der CORS-Helfer für Desktop-Browser. Die Erweiterung behebt weder Authentifizierungs- noch TLS-Fehler oder abgelehnte Preflight-Anfragen.",
-    "cors": "CORS-Helfer einrichten",
+    "connection_intro": "Direkte Verbindungen erfordern CORS-Unterstützung durch die API. Alternativen sind ein eigenes Relay oder lninl helper für Desktop-Browser. Die Erweiterung behebt weder Authentifizierungs- noch TLS-Fehler oder abgelehnte Preflight-Anfragen.",
+    "cors": "lninl helper einrichten",
     "firefox": "Firefox-Entwicklungspaket",
     "safari": "Safari-Quellcode als ZIP",
     "start": "Beginnen Sie mit einem Arbeitsbereich",

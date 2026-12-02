@@ -1,13 +1,13 @@
 {
   "manifest_version":3,
-  "name":"Harness CORS Helper",
-  "version":"0.1.1",
+  "name":"lninl helper",
+  "version":"0.1.2",
   "icons":{"48":"icon-48.png","128":"icon-128.png"},
   "default_locale":"en",
   "description":"__MSG_extensionDescription__",
   "minimum_chrome_version":"111",
   "permissions":["activeTab","storage","declarativeNetRequestWithHostAccess"],
   "optional_host_permissions":["https://*/*","http://localhost/*","http://127.0.0.1/*"],
-  "action":{"default_popup":"popup.html","default_title":"Harness CORS Helper"},
+  "action":{"default_popup":"popup.html","default_title":"lninl helper"},
   "background":{"service_worker":"background.js","type":"module"}
 }

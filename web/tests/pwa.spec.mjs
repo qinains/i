@@ -35,7 +35,7 @@ test('only used languages are cached and available for offline switching',async(
     await expect(page.locator('#pwa-status')).toContainText('Hors ligne');
 });
 test('PWA caches only static resources; offline WASM, OPFS and ZIP work at a subpath', async ({page,context}) => {
-    const optional=/locale-packs|THIRD_PARTY_LICENSES|plugins\/vendor\/NOTICE|harness-cors-helper-.*\.zip|validator|\.hplugin\.zip/u;
+    const optional=/locale-packs|THIRD_PARTY_LICENSES|plugins\/vendor\/NOTICE|lninl-helper-.*\.zip|validator|\.hplugin\.zip/u;
     const startupRequests=[];
     page.on('request',request=>startupRequests.push(new URL(request.url()).pathname));
     await ready(page,'/sub/');

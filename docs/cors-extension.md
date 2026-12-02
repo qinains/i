@@ -1,15 +1,16 @@
-# CORS Helper：安装、构建与边界
+# lninl helper：安装、构建与边界
 
-它是可选的浏览器扩展，不是 agent 的 `.hplugin.zip` 工具。默认关闭，采用
+lninl helper 是可选的浏览器扩展，当前提供 CORS 辅助，不是 agent 的 `.hplugin.zip` 工具。默认关闭，采用
 Manifest V3 declarativeNetRequest 修改响应头，按标签页、API 完整 URL 和请求页面
 origin 限制。API key、正文与模型回复不会被扩展读取、记录或转发。
 
 ## 下载与安装
 
-工作台：设置 → 模型连接 → 桌面浏览器 CORS 扩展。
+工作台：设置 → 模型连接 → lninl helper。
 扩展弹窗跟随浏览器的语言偏好，不读取工作台语言设置；不支持的语言回退到英语。扩展管理页的描述由浏览器按原生规则匹配语言。
 
 - Chrome / Edge：下载 chromium ZIP，解压；扩展管理页开启开发者模式，加载已解压扩展。
+  更新已加载的旧版时，替换原目录中的文件，再在扩展管理页重新加载。
 - Firefox 142+：下载 firefox ZIP，在 `about:debugging` → 此 Firefox → 临时载入附加组件。
   未签名开发包只在当前浏览器运行期间有效；永久分发需要 Mozilla 签名。
 - Safari：源码 ZIP 不能直接安装，使用 Xcode 转为容器应用后在 Safari 启用。

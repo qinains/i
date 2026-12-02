@@ -5,7 +5,7 @@
     "desktop": "下載原生用戶端或從原始碼安裝。執行設定精靈，選擇供應商並設定模型和憑證，再從專案資料夾啟動。",
     "browser": "開啟工作區、選擇 API 通訊協定，輸入端點和模型並儲存連線。依提示核准檔案變更。請用 HTTPS 或 localhost；直接連線需要 API 支援 CORS。",
     "plugin": "在原始碼資料夾建置範例套件，到工作台頂端的「外掛」檢查及安裝，然後為目前的工作區啟用。安裝不會自動授予工具權限。",
-    "cors": "在桌面瀏覽器載入對應的 CORS 助手套件，複製工作區顯示的完整請求 URL，再為分頁授權。請保持直接連線。Safari 需要 Xcode 容器；Firefox 開發套件僅能暫時載入。"
+    "cors": "在桌面瀏覽器載入對應的 lninl helper 擴充套件，複製工作區顯示的完整請求 URL，再為分頁授權。請保持直接連線。Safari 需要 Xcode 容器；Firefox 開發套件僅能暫時載入。"
   },
   "site": {
     "privacy": "本站不追蹤瀏覽行為。模型請求由你選擇的連線處理，請勿在公開回報中貼出金鑰。",
@@ -60,8 +60,8 @@
     "worker_api": "原生 worker 參考",
     "worker_api_intro": "NDJSON、掛鉤、模型介接元件和工作區內容。",
     "connection": "選擇連線方式",
-    "connection_intro": "直接連線需要 API 支援 CORS。也可自架轉送服務或使用桌面 CORS 助手。擴充功能無法修正驗證、TLS 或遭拒絕的預檢。",
-    "cors": "CORS 助手安裝指南",
+    "connection_intro": "直接連線需要 API 支援 CORS。也可自架轉送服務或使用桌面瀏覽器擴充功能 lninl helper。擴充功能無法修正驗證、TLS 或遭拒絕的預檢。",
+    "cors": "lninl helper 安裝指南",
     "firefox": "Firefox 開發套件",
     "safari": "Safari 原始碼 ZIP",
     "start": "從一個工作區開始",

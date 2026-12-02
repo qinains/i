@@ -321,7 +321,6 @@
   "Maximum output tokens": "Tokens de salida máximos",
   "Send max_tokens (otherwise max_completion_tokens)": "Enviar max_tokens (en caso contrario, max_completion_tokens)",
   "Anthropic always uses max_tokens.": "Anthropic siempre usa max_tokens.",
-  "Desktop CORS extension": "Extensión CORS de escritorio",
   "PWA and file:// do not bypass CORS. Desktop users can install a trusted CORS extension themselves, restrict its access to this page and API, then disable it after use. This app cannot install extensions. iPhone needs a CORS-enabled API or an own relay.": "PWA y file:// no eluden CORS. Los usuarios de escritorio pueden instalar una extensión CORS de confianza, limitar su acceso a esta página y API y desactivarla después. Esta aplicación no puede instalar extensiones. iPhone necesita una API compatible con CORS o un servidor intermediario propio.",
   "Danger zone": "Zona de peligro",
   "Clear all saved API keys and relay tokens. Files and conversation history are retained.": "Borra todas las claves de API y tokens del servidor intermediario guardados. Se conservan los archivos y el historial de conversaciones.",

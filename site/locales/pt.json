@@ -5,7 +5,7 @@
     "desktop": "Baixe o cliente nativo ou instale a partir do código-fonte. Configure provedor, modelo e credenciais e inicie na pasta do projeto.",
     "browser": "Abra o espaço de trabalho, escolha o protocolo da API, informe o endpoint e o modelo e salve. Confira e aprove as alterações de arquivos quando solicitado. Use HTTPS ou localhost. A conexão direta exige CORS.",
     "plugin": "Compile o pacote de exemplo no repositório. No menu Plugins, inspecione, instale e ative o pacote para o espaço de trabalho. A instalação não concede permissões.",
-    "cors": "Carregue a extensão CORS para seu navegador de desktop, copie a URL exata da solicitação e autorize essa aba. Mantenha a conexão direta. Safari exige um contêiner Xcode. O pacote de desenvolvimento do Firefox é temporário."
+    "cors": "Carregue a extensão lninl helper para seu navegador de desktop, copie a URL exata da solicitação e autorize essa aba. Mantenha a conexão direta. Safari exige um contêiner Xcode. O pacote de desenvolvimento do Firefox é temporário."
   },
   "site": {
     "privacy": "Este site não usa rastreamento de acesso. As solicitações ao modelo usam a conexão escolhida. Não publique chaves em comentários abertos.",
@@ -60,8 +60,8 @@
     "worker_api": "Referência dos workers nativos",
     "worker_api_intro": "NDJSON, hooks, adaptadores de modelos e contexto do espaço de trabalho.",
     "connection": "Escolha como se conectar",
-    "connection_intro": "A conexão direta exige suporte a CORS na API. Se precisar, use seu próprio relay ou a extensão CORS para navegadores de desktop. A extensão não corrige erros de autenticação, TLS ou de preflight rejeitado.",
-    "cors": "Configurar a extensão CORS",
+    "connection_intro": "A conexão direta exige suporte a CORS na API. Se precisar, use seu próprio relay ou a extensão lninl helper para navegadores de desktop. A extensão não corrige erros de autenticação, TLS ou de preflight rejeitado.",
+    "cors": "Configurar o lninl helper",
     "firefox": "Pacote de desenvolvimento para Firefox",
     "safari": "Código-fonte para Safari em ZIP",
     "start": "Comece com um espaço de trabalho",

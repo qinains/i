@@ -21,7 +21,7 @@
 ## 运维、边界与贡献
 
 - [OPFS 并发与持久化边界](opfs-concurrency.md)
-- [CORS 扩展安装与限制](cors-extension.md)
+- [lninl helper 安装与限制](cors-extension.md)
 - [官网与 Caddy 部署](site-deployment.md)
 - [贡献与 PR](../CONTRIBUTING.md)
 - [安全报告](../SECURITY.md)

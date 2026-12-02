@@ -321,7 +321,6 @@
   "Maximum output tokens": "最大输出 Token 数",
   "Send max_tokens (otherwise max_completion_tokens)": "使用 max_tokens（取消则使用 max_completion_tokens）",
   "Anthropic always uses max_tokens.": "Anthropic 固定使用 max_tokens。",
-  "Desktop CORS extension": "桌面浏览器 CORS 扩展",
   "PWA and file:// do not bypass CORS. Desktop users can install a trusted CORS extension themselves, restrict its access to this page and API, then disable it after use. This app cannot install extensions. iPhone needs a CORS-enabled API or an own relay.": "PWA 和 file:// 均不能绕过 CORS。桌面用户可自行安装可信的 CORS 扩展，仅授权本页面与所选 API，使用后关闭。本应用不能代为安装扩展。iPhone 需要支持 CORS 的 API 或自建中继。",
   "Danger zone": "危险操作",
   "Clear all saved API keys and relay tokens. Files and conversation history are retained.": "清除所有已保存的 API 密钥与中继令牌，保留文件和会话历史。",

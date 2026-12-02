@@ -205,7 +205,7 @@ Direct is the default and needs a CORS-enabled API, not a server or plugin.
 Installing a PWA does not remove CORS. A network TypeError might be CORS,
 networking, or an invalid address; inspect browser diagnostics rather than
 assuming the key is wrong. Desktop users can install a trusted scoped
-[CORS Helper](../../cors-extension.md) themselves and disable it after testing.
+[lninl helper](../../cors-extension.md) themselves and disable it after testing.
 The workbench does not install extensions or change global security settings.
 iPhone does not rely on desktop extensions.
 
