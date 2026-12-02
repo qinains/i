@@ -1,6 +1,6 @@
-# Harness CORS Helper
+# lninl helper
 
-The popup follows your browser's preferred language, with English as the fallback.
+The current feature is CORS support for desktop browsers. The popup follows your browser's preferred language, with English as the fallback.
 The browser localizes the extension manager description separately.
 
 For development, run `python3 scripts/build_cors_extension.py` from the repository
@@ -32,7 +32,7 @@ Mozilla signing; renaming ZIP to XPI does not remove that requirement.
 Safari cannot directly install a browser-extension ZIP. With Xcode installed:
 
     xcrun safari-web-extension-converter /path/to/unpacked/safari \
-      --project-location /path/to/new-project --app-name "Harness CORS Helper" \
+      --project-location /path/to/new-project --app-name "lninl helper" \
       --bundle-identifier local.lninl.Harness-CORS-Helper --macos-only \
       --copy-resources --no-open --no-prompt
 

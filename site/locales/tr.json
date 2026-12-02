@@ -5,7 +5,7 @@
     "desktop": "Yerel istemciyi indirin veya kaynak koddan kurun. Sağlayıcıyı, modeli ve kimlik bilgilerini ayarlayın, ardından istemciyi proje klasöründen başlatın.",
     "browser": "Çalışma alanını açın, API protokolünü seçin, uç nokta ve modeli girip bağlantıyı kaydedin. İstendiğinde dosya değişikliklerini inceleyip onaylayın. HTTPS veya localhost kullanın. Doğrudan bağlantı için CORS gerekir.",
     "plugin": "Depodan örnek paketi derleyin. Eklentiler bölümünde inceleyip kurun ve çalışma alanı için etkinleştirin. Kurulum tek başına araç izni vermez.",
-    "cors": "Masaüstü tarayıcınıza uygun CORS paketini yükleyin, tam istek URL’sini kopyalayın ve sekmeye izin verin. Doğrudan bağlantıyı açık tutun. Safari için Xcode kapsayıcısı gerekir; Firefox geliştirme paketi geçicidir."
+    "cors": "Masaüstü tarayıcınıza uygun lninl helper paketini yükleyin, tam istek URL’sini kopyalayın ve sekmeye izin verin. Doğrudan bağlantıyı açık tutun. Safari için Xcode kapsayıcısı gerekir; Firefox geliştirme paketi geçicidir."
   },
   "site": {
     "privacy": "Bu site ziyaretçi takibi yapmaz. Model istekleri seçtiğiniz bağlantıyı kullanır. Anahtarları herkese açık geri bildirimlerde paylaşmayın.",
@@ -60,8 +60,8 @@
     "worker_api": "Yerel işçi süreci başvurusu",
     "worker_api_intro": "NDJSON, kancalar, model bağdaştırıcıları ve çalışma alanı bağlamı.",
     "connection": "Bağlantı yöntemini seçin",
-    "connection_intro": "Doğrudan bağlantı için API’nin CORS desteği gerekir. Kendi ara sunucunuzu veya masaüstü tarayıcısına yönelik CORS yardımcısını kullanabilirsiniz. Uzantı kimlik doğrulama, TLS veya reddedilen ön denetim isteklerini düzeltemez.",
-    "cors": "CORS yardımcısını kurma",
+    "connection_intro": "Doğrudan bağlantı için API’nin CORS desteği gerekir. Kendi ara sunucunuzu veya masaüstü tarayıcınız için lninl helper uzantısını kullanabilirsiniz. Uzantı kimlik doğrulama, TLS veya reddedilen ön denetim isteklerini düzeltemez.",
+    "cors": "lninl helper kurulumu",
     "firefox": "Firefox geliştirme paketi",
     "safari": "Safari kaynak kodu ZIP’i",
     "start": "Bir çalışma alanıyla başlayın",

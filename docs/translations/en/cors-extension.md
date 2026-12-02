@@ -1,6 +1,6 @@
-# CORS Helper: installation, build, and limits
+# lninl helper: installation, build, and limits
 
-CORS Helper is an optional browser extension, not an agent `.hplugin.zip`.
+lninl helper is an optional browser extension that currently assists with CORS, not an agent `.hplugin.zip`.
 It starts disabled. Manifest V3 declarativeNetRequest rules change response
 headers for one tab, one exact API URL, and the request page's origin. The
 extension does not read, record, or forward keys, request bodies, or replies.

@@ -5,7 +5,7 @@
     "desktop": "Tải ứng dụng gốc hoặc cài từ mã nguồn. Thiết lập nhà cung cấp, mô hình và thông tin xác thực, rồi khởi động trong thư mục dự án.",
     "browser": "Mở không gian làm việc, chọn giao thức API, nhập điểm cuối và mô hình, rồi lưu kết nối. Kiểm tra và duyệt thay đổi tệp khi được hỏi. Dùng HTTPS hoặc localhost. Kết nối trực tiếp cần CORS.",
     "plugin": "Tạo gói mẫu từ kho mã nguồn. Trong menu Tiện ích, kiểm tra, cài đặt rồi bật cho không gian làm việc. Cài đặt không tự cấp quyền cho công cụ.",
-    "cors": "Nạp gói CORS phù hợp với trình duyệt máy tính, sao chép URL yêu cầu đầy đủ rồi cấp quyền cho thẻ đó. Giữ kết nối trực tiếp. Safari cần ứng dụng chứa từ Xcode; gói phát triển cho Firefox chỉ hoạt động tạm thời."
+    "cors": "Nạp gói lninl helper phù hợp với trình duyệt máy tính, sao chép URL yêu cầu đầy đủ rồi cấp quyền cho thẻ đó. Giữ kết nối trực tiếp. Safari cần ứng dụng chứa từ Xcode; gói phát triển cho Firefox chỉ hoạt động tạm thời."
   },
   "site": {
     "privacy": "Trang web không theo dõi lượt truy cập. Yêu cầu đến mô hình dùng kết nối bạn chọn. Đừng đăng khóa trong phản hồi công khai.",
@@ -60,8 +60,8 @@
     "worker_api": "Tham chiếu tiến trình gốc",
     "worker_api_intro": "NDJSON, hook, bộ điều hợp mô hình và ngữ cảnh không gian làm việc.",
     "connection": "Chọn cách kết nối",
-    "connection_intro": "Kết nối trực tiếp cần API hỗ trợ CORS. Bạn có thể dùng relay tự quản lý hoặc tiện ích CORS trên trình duyệt máy tính. Tiện ích không xử lý được lỗi xác thực, TLS hoặc yêu cầu kiểm tra trước bị từ chối.",
-    "cors": "Cài tiện ích CORS",
+    "connection_intro": "Kết nối trực tiếp cần API hỗ trợ CORS. Bạn có thể dùng relay tự quản lý hoặc tiện ích lninl helper trên trình duyệt máy tính. Tiện ích không xử lý được lỗi xác thực, TLS hoặc yêu cầu kiểm tra trước bị từ chối.",
+    "cors": "Cài lninl helper",
     "firefox": "Gói phát triển cho Firefox",
     "safari": "Mã nguồn Safari dạng ZIP",
     "start": "Bắt đầu từ một không gian làm việc",

@@ -5,7 +5,7 @@
     "desktop": "Scarica il client nativo o installalo dal codice sorgente. Configura fornitore, modello e credenziali, poi avvia dalla cartella del progetto.",
     "browser": "Apri l’area di lavoro, scegli il protocollo API, inserisci l’endpoint e il modello e salva. Verifica e approva le modifiche ai file quando richiesto. Usa HTTPS o localhost. La modalità diretta richiede CORS.",
     "plugin": "Compila il pacchetto di esempio dal repository. Nel menu Plugin, controllalo, installalo e attivalo per l’area di lavoro. L’installazione non concede permessi.",
-    "cors": "Carica il pacchetto CORS adatto al browser desktop, copia l’URL esatto della richiesta e autorizza la scheda. Mantieni la modalità diretta. Safari richiede un contenitore Xcode. Il pacchetto di sviluppo Firefox è temporaneo."
+    "cors": "Carica il pacchetto di lninl helper adatto al browser desktop, copia l’URL esatto della richiesta e autorizza la scheda. Mantieni la modalità diretta. Safari richiede un contenitore Xcode. Il pacchetto di sviluppo Firefox è temporaneo."
   },
   "site": {
     "privacy": "Questo sito non usa strumenti di tracciamento delle visite. Le richieste al modello usano la connessione che hai scelto. Non pubblicare chiavi nei commenti.",
@@ -60,8 +60,8 @@
     "worker_api": "Riferimento dei worker nativi",
     "worker_api_intro": "NDJSON, hook, adattatori di modelli e contesto dell’area di lavoro.",
     "connection": "Scegli come connetterti",
-    "connection_intro": "La connessione diretta richiede il supporto CORS dell’API. In alternativa, usa un relay gestito da te o l’estensione CORS per browser desktop. L’estensione non risolve problemi di autenticazione e TLS o richieste preliminari respinte.",
-    "cors": "Configura l’estensione CORS",
+    "connection_intro": "La connessione diretta richiede il supporto CORS dell’API. In alternativa, usa un relay gestito da te o l’estensione lninl helper per browser desktop. L’estensione non risolve problemi di autenticazione e TLS o richieste preliminari respinte.",
+    "cors": "Configura lninl helper",
     "firefox": "Pacchetto di sviluppo per Firefox",
     "safari": "ZIP dei sorgenti per Safari",
     "start": "Inizia da un’area di lavoro",

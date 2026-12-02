@@ -9,7 +9,7 @@ i 是面向代码和文件任务的 Rust agent，lninl 是项目品牌。它把�
 | --- | --- | --- | --- |
 | 原生 worker | 桌面 CLI / console | 可执行程序与 JSON 清单 | 工具、hooks、provider、预算与压缩 |
 | Rust/WASM plugin | 浏览器工作台 | `.hplugin.zip` | 经 host broker 读写当前工作区、插件私有 KV |
-| CORS Helper | Chrome/Edge、Firefox、Safari | 浏览器扩展包 / Safari 容器工程 | 显式修正指定 API 的 CORS 响应头 |
+| lninl helper | Chrome/Edge、Firefox、Safari | 浏览器扩展包 / Safari 容器工程 | 当前提供指定 API 的 CORS 辅助 |
 
 后两者不是相同插件系统。浏览器扩展不能作为 agent 工具安装，WASM 插件也不会授予
 浏览器跨域网络访问能力。
@@ -61,7 +61,7 @@ i 是面向代码和文件任务的 Rust agent，lninl 是项目品牌。它把�
 | `web/plugins/` | 插件管理、Worker、host broker、私有存储 |
 | `web/state/`、`web/sessions.js` | 会话日志与恢复 |
 | `web/task-controller.js` | 浏览器任务准入、取消、审批、队列和执行前保存 |
-| `extensions/cors-helper/` | 独立浏览器 CORS 扩展 |
+| `extensions/cors-helper/` | lninl helper 浏览器扩展 |
 | `server/` | 可选同源 Relay，不是浏览器工作台的必需服务 |
 
 ## 能力与非目标

@@ -5,7 +5,7 @@
     "desktop": "Pobierz klienta natywnego lub zainstaluj go z kodu źródłowego. Skonfiguruj dostawcę, model i dane uwierzytelniające, a potem uruchom klienta z katalogu projektu.",
     "browser": "Otwórz obszar roboczy, wybierz protokół API, podaj adres końcowy i model, po czym zapisz połączenie. Sprawdzaj i zatwierdzaj zmiany plików po wyświetleniu monitu. Użyj HTTPS lub localhost. Tryb bezpośredni wymaga CORS.",
     "plugin": "Zbuduj przykładowy pakiet z repozytorium. W menu Wtyczki sprawdź go, zainstaluj i włącz dla obszaru roboczego. Instalacja nie nadaje uprawnień.",
-    "cors": "Wczytaj pakiet CORS dla przeglądarki komputerowej, skopiuj dokładny adres żądania i zezwól na działanie w tej karcie. Pozostań w trybie bezpośrednim. Safari wymaga kontenera Xcode, a pakiet deweloperski Firefoksa działa tymczasowo."
+    "cors": "Wczytaj pakiet lninl helper dla przeglądarki komputerowej, skopiuj dokładny adres żądania i zezwól na działanie w tej karcie. Pozostań w trybie bezpośrednim. Safari wymaga kontenera Xcode, a pakiet deweloperski Firefoksa działa tymczasowo."
   },
   "site": {
     "privacy": "Ta witryna nie śledzi odwiedzin. Żądania do modelu korzystają z wybranego połączenia. Nie publikuj kluczy w publicznych zgłoszeniach.",
@@ -60,8 +60,8 @@
     "worker_api": "Dokumentacja natywnych procesów roboczych",
     "worker_api_intro": "NDJSON, punkty zaczepienia, adaptery modeli i kontekst obszaru roboczego.",
     "connection": "Wybierz sposób połączenia",
-    "connection_intro": "Połączenie bezpośrednie wymaga obsługi CORS przez API. Możesz użyć własnego serwera pośredniczącego lub rozszerzenia CORS na komputerze. Rozszerzenie nie naprawi błędów uwierzytelniania, TLS ani odrzuconych żądań wstępnych.",
-    "cors": "Konfiguracja rozszerzenia CORS",
+    "connection_intro": "Połączenie bezpośrednie wymaga obsługi CORS przez API. Możesz użyć własnego serwera pośredniczącego lub rozszerzenia lninl helper na komputerze. Rozszerzenie nie naprawi błędów uwierzytelniania, TLS ani odrzuconych żądań wstępnych.",
+    "cors": "Konfiguracja lninl helper",
     "firefox": "Pakiet deweloperski dla Firefoksa",
     "safari": "Kod źródłowy dla Safari w ZIP",
     "start": "Zacznij od obszaru roboczego",

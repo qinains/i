@@ -35,7 +35,7 @@ def main():
     schema = catalogs["en"].keys()
     if any(copy.keys() != schema or any(not isinstance(value, str) or not value.strip() for value in copy.values())
            for copy in catalogs.values()):
-        raise SystemExit("Incomplete CORS Helper locale")
+        raise SystemExit("Incomplete lninl helper locale")
     directions = {item["code"]: item["dir"] for item in languages}
     native_locales = {
         f"_locales/{code.replace('-', '_')}/messages.json": {
@@ -43,7 +43,7 @@ def main():
         } for code, copy in catalogs.items()
     }
     if any(len(copy["description"]) > 132 for copy in catalogs.values()):
-        raise SystemExit("CORS Helper description exceeds 132 characters")
+        raise SystemExit("lninl helper description exceeds 132 characters")
     locale_module = ("export const catalogs=" + json.dumps(catalogs, ensure_ascii=False, separators=(",", ":"))
                      + ";\nexport const directions=" + json.dumps(directions, separators=(",", ":")) + ";\n")
     packages = []
@@ -66,7 +66,7 @@ def main():
         for size in [48, 128]:
             (folder / f"icon-{size}.png").write_bytes(icon(size))
         (folder / "manifest.json").write_text(json.dumps(variant, indent=2) + "\n")
-        name = f"harness-cors-helper-{browser}-{manifest['version']}.zip"
+        name = f"lninl-helper-{browser}-{manifest['version']}.zip"
         path = OUTPUT / name
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
             for filename in sorted(FILES + ["popup-locales.js", "manifest.json", "icon-48.png", "icon-128.png"] + list(native_locales)):

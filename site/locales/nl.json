@@ -5,7 +5,7 @@
     "desktop": "Download de native client of installeer vanuit de broncode. Stel provider, model en inloggegevens in en start de client vanuit je projectmap.",
     "browser": "Open de werkruimte, kies het API-protocol, vul het endpoint en model in en sla de verbinding op. Controleer en keur bestandswijzigingen goed wanneer daarom wordt gevraagd. Gebruik HTTPS of localhost. Directe verbindingen vereisen CORS.",
     "plugin": "Bouw het voorbeeldpakket in de repository. Controleer en installeer het via het menu Plug-ins en activeer het voor je werkruimte. Alleen installeren verleent geen rechten.",
-    "cors": "Laad het CORS-pakket voor je desktopbrowser, kopieer de exacte aanvraag-URL en geef dit tabblad toestemming. Gebruik de directe verbinding. Safari heeft een Xcode-container nodig en het Firefox-ontwikkelpakket werkt tijdelijk."
+    "cors": "Laad het pakket van lninl helper voor je desktopbrowser, kopieer de exacte aanvraag-URL en geef dit tabblad toestemming. Gebruik de directe verbinding. Safari heeft een Xcode-container nodig en het Firefox-ontwikkelpakket werkt tijdelijk."
   },
   "site": {
     "privacy": "Deze site volgt bezoekers niet met analysetools. Modelverzoeken lopen via de verbinding die je kiest. Plaats geen sleutels in openbare reacties.",
@@ -60,8 +60,8 @@
     "worker_api": "Naslag voor native workers",
     "worker_api_intro": "NDJSON, hooks, modeladapters en werkruimtecontext.",
     "connection": "Kies hoe je verbinding maakt",
-    "connection_intro": "Voor directe verbindingen moet de API CORS ondersteunen. Gebruik zo nodig je eigen relay of de CORS-extensie voor desktopbrowsers. De extensie kan geen authenticatie- of TLS-fouten of geweigerde preflightverzoeken oplossen.",
-    "cors": "CORS-extensie instellen",
+    "connection_intro": "Voor directe verbindingen moet de API CORS ondersteunen. Gebruik zo nodig je eigen relay of lninl helper voor desktopbrowsers. De extensie kan geen authenticatie- of TLS-fouten of geweigerde preflightverzoeken oplossen.",
+    "cors": "lninl helper instellen",
     "firefox": "Ontwikkelpakket voor Firefox",
     "safari": "ZIP met broncode voor Safari",
     "start": "Begin met een werkruimte",

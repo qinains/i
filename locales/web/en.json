@@ -321,7 +321,6 @@
   "Maximum output tokens": "Maximum output tokens",
   "Send max_tokens (otherwise max_completion_tokens)": "Send max_tokens (otherwise max_completion_tokens)",
   "Anthropic always uses max_tokens.": "Anthropic always uses max_tokens.",
-  "Desktop CORS extension": "Desktop CORS extension",
   "PWA and file:// do not bypass CORS. Desktop users can install a trusted CORS extension themselves, restrict its access to this page and API, then disable it after use. This app cannot install extensions. iPhone needs a CORS-enabled API or an own relay.": "PWA and file:// do not bypass CORS. Desktop users can install a trusted CORS extension themselves, restrict its access to this page and API, then disable it after use. This app cannot install extensions. iPhone needs a CORS-enabled API or an own relay.",
   "Danger zone": "Danger zone",
   "Clear all saved API keys and relay tokens. Files and conversation history are retained.": "Clear all saved API keys and relay tokens. Files and conversation history are retained.",

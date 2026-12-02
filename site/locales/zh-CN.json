@@ -5,7 +5,7 @@
     "desktop": "下载原生客户端或从源码安装。运行向导配置供应商、模型和凭据，再在项目目录中启动。",
     "browser": "打开工作台，选择 API 协议，填写端点与模型并保存连接。按提示审批文件更改。使用 HTTPS 或 localhost；直连要求 API 支持 CORS。",
     "plugin": "从源码目录构建示例包。在工作台顶栏的「插件」中检查、安装，再为当前工作区启用。仅安装不会授予工具权限。",
-    "cors": "在桌面加载对应的 CORS 助手包，复制工作台显示的完整请求 URL，再为当前标签页授权。保持直连。Safari 需要 Xcode 容器；Firefox 开发包只能临时加载。"
+    "cors": "在桌面加载对应的 lninl helper 扩展包，复制工作台显示的完整请求 URL，再为当前标签页授权。保持直连。Safari 需要 Xcode 容器；Firefox 开发包只能临时加载。"
   },
   "site": {
     "privacy": "本站不使用访问追踪。模型请求由你选择的连接处理，请勿在公开反馈中提交密钥。",
@@ -60,8 +60,8 @@
     "worker_api": "原生 worker 参考",
     "worker_api_intro": "NDJSON、钩子、模型适配器和工作区上下文。",
     "connection": "连接方式由你选择",
-    "connection_intro": "直连需要 API 支持 CORS。可选自建 Relay 或桌面 CORS 助手。扩展不能修复认证、TLS 或被拒绝的预检。",
-    "cors": "CORS 助手安装指南",
+    "connection_intro": "直连需要 API 支持 CORS。可选自建 Relay 或桌面浏览器扩展 lninl helper。扩展不能修复认证、TLS 或被拒绝的预检。",
+    "cors": "lninl helper 安装指南",
     "firefox": "Firefox 开发包",
     "safari": "Safari 源码 ZIP",
     "start": "从一个工作区开始",

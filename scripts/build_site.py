@@ -214,7 +214,7 @@ def copy_downloads(destination):
         raise SystemExit("Invalid extension package list")
     destination.mkdir(parents=True, exist_ok=True)
     for item in packages:
-        name = f'harness-cors-helper-{item["browser"]}-{version}.zip'
+        name = f'lninl-helper-{item["browser"]}-{version}.zip'
         if item["file"] != name:
             raise SystemExit("Invalid extension package filename")
         source = directory / name
@@ -349,7 +349,9 @@ def main():
                    + f'<details><summary>{html.escape(copy["site.all_docs"])}</summary>'
                    + "".join(sidebar_link(base) for base in selected_pages if base not in featured)
                    + "</details></nav></details>")
-        emit("/", "i · lninl — " + copy["home.hero"], render(home_template, copy, **extension_urls))
+        helper_brand = '<bdi class="helper-brand" dir="ltr">ln<span>i</span>nl helper</bdi>'
+        helper_guide = html.escape(copy["home.cors"]).replace("lninl helper", helper_brand)
+        emit("/", "i · lninl — " + copy["home.hero"], render(home_template, copy, HELPER_GUIDE=helper_guide, **extension_urls))
         emit("/plugins/", copy["plugins.title"] + " · i", render(plugins_template, copy))
         emit("/downloads/", copy["downloads.title"] + " · i", client_downloads(releases, copy))
         for base, page in selected_pages.items():

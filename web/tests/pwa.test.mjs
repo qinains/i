@@ -22,7 +22,7 @@ test('PWA manifest and content-addressed asset list support relative deployment'
     }
     const metadata=JSON.parse(await readFile(new URL('downloads/cors-helper.json',root)));
     assert.deepEqual(corsDownloads,Object.fromEntries(metadata.packages.map(({browser,file})=>[browser,`downloads/${file}`])));
-    assert.deepEqual(build.assets.filter(path=>path.startsWith('downloads/harness-cors-helper-')).sort(),Object.values(corsDownloads).sort());
+    assert.deepEqual(build.assets.filter(path=>path.startsWith('downloads/lninl-helper-')).sort(),Object.values(corsDownloads).sort());
     assert.ok(!build.assets.includes('locale-catalog.js'));
     const optional=build.lazy.map(asset=>asset.url);
     for(const path of ['locale-packs/zh-CN.json','THIRD_PARTY_LICENSES.txt','plugins/worker.js','plugin-pkg/validator_bg.wasm',
