@@ -1182,11 +1182,14 @@ fn lean_context_folds_only_old_images_and_rejects_an_oversized_unsent_draft() {
     assert_eq!(saved["messages"][1], history[1]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let oversized = "oversized draft ".repeat(6000);
-    let output = run(
+    // Keep the full oversized draft off the Windows command line.
+    let draft = dir.path().join("draft.txt");
+    fs::write(&draft, "oversized draft ".repeat(6000)).unwrap();
+    let output = run_with_stdin(
         dir.path(),
         &format!("http://{}/v1", listener.local_addr().unwrap()),
-        &[&args[..], &[oversized.as_str()]].concat(),
+        &args,
+        fs::File::open(draft).unwrap().into(),
     );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no request sent"));
@@ -1711,6 +1714,10 @@ fn shell_opt_in_skips_only_default_confirmation() {
 }
 
 fn run(dir: &std::path::Path, base: &str, args: &[&str]) -> Output {
+    run_with_stdin(dir, base, args, Stdio::null())
+}
+
+fn run_with_stdin(dir: &std::path::Path, base: &str, args: &[&str], stdin: Stdio) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
     support::isolate(&mut command, dir);
     command
@@ -1726,7 +1733,7 @@ fn run(dir: &std::path::Path, base: &str, args: &[&str]) -> Output {
         .env_remove("API_KEY")
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Keep failing tests bounded even if a regression hangs the agent.
@@ -2708,7 +2715,9 @@ fn maintenance_commands_restore_named_session_and_cleanup_requires_confirmation(
         .join(".i/sessions")
         .join(format!("source.json.journal-{}", "a".repeat(32)));
     fs::write(&stale, "discard fixture").unwrap();
-    fs::File::open(&stale)
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&stale)
         .unwrap()
         .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60))
         .unwrap();
@@ -4355,8 +4364,11 @@ fn console_accepts_steering_during_tools_and_queues_followups() {
     );
     let requests = server.join().unwrap();
     assert_eq!(
-        fs::read_to_string(dir.path().join("started")).unwrap(),
-        "run\n"
+        fs::read_to_string(dir.path().join("started"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["run"]
     );
     let next = requests[1]["messages"].as_array().unwrap();
     assert_eq!(next[3]["tool_call_id"], "call_1");

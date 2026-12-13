@@ -10,7 +10,7 @@
 | `/approval ask` | 默认策略对修改、Shell、外部工具询问；内置 read/view_image/list/glob/search 默认免询问 |
 | `/approval auto` | 默认策略自动允许未被策略拒绝的工具；无沙箱 Shell 默认仍须逐次确认 |
 
-控制台默认 auto；用 `i start --ask` 启动询问模式，或输入 `/approval ask` 切换。旧控制台命令 `/mode` 仍兼容，网页端仍用 `/mode`。独立核心的命令行仍默认询问，`--yolo` 与 `--dangerously-skip-permissions` 是同义参数，旧 `--yes` 已移除。
+控制台默认 auto；用 `i start --ask` 启动询问模式，或输入 `/approval ask` 切换。网页端仍用 `/mode`。独立核心的命令行仍默认询问，`--yolo` 与 `--dangerously-skip-permissions` 是同义参数，旧 `--yes` 已移除。
 模式仅在当前控制台及其后续任务内保留，新控制台重新使用默认值/显式参数。
 这些控制命令和审批回答不进入输入历史，也不作为任务/steering 发给模型。
 
@@ -120,4 +120,4 @@ hook 按清单顺序串联，最终 decision 由核心执行。内置策略保�
 ## 验证范围
 
 离线测试覆盖 allow/ask/deny、`--yolo` 下强制 ask、读取/Shell/外部工具拒绝、非法返回和 worker 失败不回退、绑定替换、模式文件实时更新及损坏失败。
-macOS arm64 PTY 检查覆盖 `/mode`、运行中切换及不绕过已待确认请求。没有使用真实模型服务或付费请求；不据此声称 Windows/Linux 终端已执行验证。
+macOS arm64 PTY 检查覆盖 `/approval`、运行中切换及不绕过已待确认请求。没有使用真实模型服务或付费请求；不据此声称 Windows/Linux 终端已执行验证。

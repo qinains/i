@@ -97,7 +97,7 @@ class Console:
         env = os.environ.copy()
         for key in ('API_KEY','DEEPSEEK_API_KEY','DEEPSEEK_TEST_API_KEY','OPENAI_API_KEY'):
             env.pop(key,None)
-        env.update(TERM='xterm-256color', UI_TEST_ROOT=str(root), PYTHONIOENCODING='utf-8')
+        env.update(TERM='xterm-256color', I_FIXED_COMPOSER='0', UI_TEST_ROOT=str(root), PYTHONIOENCODING='utf-8')
         for name in ('CONFIG','DATA','CACHE','RUNTIME'): env[f'I_{name}_DIR'] = str(root/name.lower())
         self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo','--no-statusline','--ask',f'--bin={backend}',
             f'--dir={root}','--session-name=pty'], stdin=self.slave,stdout=self.slave,stderr=self.slave,
@@ -119,6 +119,9 @@ class Console:
     def records(self):
         path=self.root/'calls.jsonl'
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    def finished(self, count):
+        # A footer repaint can repeat the label without completing a new turn.
+        return self.data.count(b'\x1b]7501;state=done:app=i\x1b\\') == count
     def finish(self, code, scenario='normal exit'):
         self.wait(lambda:self.child.poll() is not None); self.pump()
         assert self.child.returncode==code,(self.child.returncode,bytes(self.data[-1000:]))
@@ -187,7 +190,7 @@ else: print('任务完成',flush=True)
         console.send(b'\x15');assert console.screen.line()=='>'
         console.send('甲丙');console.send(b'\x1b[D');console.send('乙');console.send(b'\x1b[3~\x1b[H\x1b[3~\x1b[F')
         console.send('好\r');console.wait(lambda:console.records()==['乙好'])
-        console.wait(lambda:console.data.count(b'[task finished]')==1)
+        console.wait(lambda:console.finished(1))
         pasted = '中文\n/exit\n代码'
         console.send(f'\x1b[200~{pasted}\x1b[201~')
         assert console.records()==['乙好'];assert console.child.poll() is None
@@ -199,21 +202,21 @@ else: print('任务完成',flush=True)
         assert console.records()==['乙好'];assert console.child.poll() is None
         console.send('\r');console.wait(lambda:len(console.records())==2)
         assert console.records()[1]==pasted
-        console.wait(lambda:console.data.count(b'[task finished]')==2)
+        console.wait(lambda:console.finished(2))
         console.send('慢任务\r');console.wait(lambda:len(console.records())==3)
         console.send('草稿中文');console.wait(lambda:'后台完成'.encode() in console.data)
-        console.wait(lambda:console.data.count(b'[task finished]')==3 and console.screen.line()=='> 草稿中文')
+        console.wait(lambda:console.finished(3) and console.screen.line()=='> 草稿中文')
         assert console.screen.line()=='> 草稿中文',console.screen.line()
         assert '\ufffd'.encode() not in console.data
         assert console.screen.full_clears==0,'backend escape sequence reached terminal'
         console.send('\r');console.wait(lambda:len(console.records())==4);assert console.records()[3]=='草稿中文'
-        console.wait(lambda:console.data.count(b'[task finished]')==4)
+        console.wait(lambda:console.finished(4))
         console.send('审批\r');console.wait(lambda:b'[y/N]' in console.data)
-        console.send('/mode auto\r');assert not (root/'approval.txt').exists(), 'mode bypassed a pending ask decision'
-        console.send('/mode ask\r');assert not (root/'approval.txt').exists()
+        console.send('/approval auto\r');assert not (root/'approval.txt').exists(), 'mode bypassed a pending ask decision'
+        console.send('/approval ask\r');assert not (root/'approval.txt').exists()
         console.send('y\r');console.wait(lambda:(root/'approval.txt').exists())
         assert (root/'approval.txt').read_text()=='y\n'
-        console.wait(lambda:console.data.count(b'[task finished]')==5)
+        console.wait(lambda:console.finished(5))
         console.send('未提交');console.send(b'\x1b[A');assert '审批' in console.screen.line()
         console.send(b'\x1b[B');assert '未提交' in console.screen.line();console.send(b'\x15')
         console.send('开头'+'很长中文'*6+'结尾')
@@ -227,15 +230,15 @@ else: print('任务完成',flush=True)
         console.pump(.3);assert console.screen.x<20
         console.send(b'\x15');assert console.screen.line()=='>'
         assert any(''.join(row).rstrip() == '[task finished]' for row in console.screen.lines[:console.screen.y])
-        console.send('/mode auto\r');console.send('模式\r')
+        console.send('/approval auto\r');console.send('模式\r')
         console.wait(lambda:(root/'mode-1.json').exists())
         assert json.loads((root/'mode-1.json').read_text())['decision']=='allow'
-        console.send('/mode ask\r');console.wait(lambda:(root/'mode-2.json').exists())
+        console.send('/approval ask\r');console.wait(lambda:(root/'mode-2.json').exists())
         assert json.loads((root/'mode-2.json').read_text())['decision']=='ask'
-        console.send('/mode auto\r');console.wait(lambda:(root/'mode-3.json').exists())
+        console.send('/approval auto\r');console.wait(lambda:(root/'mode-3.json').exists())
         assert json.loads((root/'mode-3.json').read_text())['decision']=='allow'
-        console.wait(lambda:console.data.count(b'[task finished]')==6)
-        console.send('/mode\r');console.send('/mode status\r')
+        console.wait(lambda:console.finished(6))
+        console.send('/approval\r');console.send('/approval status\r')
         assert console.records()[-1]=='模式', 'mode commands leaked into task input'
         console.send('超限草稿\r')
         console.wait(lambda: '超限草稿' in console.screen.line())
