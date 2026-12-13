@@ -2,6 +2,37 @@ pub mod accounting;
 pub mod prefix;
 pub mod request_audit;
 pub mod weight;
+
+/// Numeric portion of /context, safe to expose without summaries or history.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProjectionStats {
+    pub original_messages: usize,
+    pub summary_cut: Option<u64>,
+    pub folded_tool_batches: usize,
+    pub folded_replies: usize,
+    pub folded_inputs: usize,
+    pub folded_images: usize,
+    pub folded_attempts: usize,
+}
+
+impl ProjectionStats {
+    pub fn from_snapshot(original_messages: usize, folds: &serde_json::Value) -> Self {
+        let count = |key: &str| folds[key].as_object().map_or(0, serde_json::Map::len);
+        Self {
+            original_messages,
+            summary_cut: folds["prefix_summary"]["cut"].as_u64(),
+            folded_tool_batches: folds.as_object().map_or(0, |rows| {
+                rows.keys()
+                    .filter(|key| key.parse::<usize>().is_ok())
+                    .count()
+            }),
+            folded_replies: count("reply_folds"),
+            folded_inputs: count("input_folds"),
+            folded_images: count("image_folds"),
+            folded_attempts: count("attempt_folds"),
+        }
+    }
+}
 /// Display-only metadata; never part of a provider request.
 pub const SAVED_TOOL_DIFF: &str = "_i_tool_diff";
 

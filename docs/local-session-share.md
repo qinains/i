@@ -1,5 +1,17 @@
 # Share: one executor, multiple clients
 
+Attached local clients and paired control clients (browser or CLI) can
+inspect a saved checkpoint with `/goal status` and `/context show`.
+These queries do not submit a task or claim the approval lease. The host
+checks access before and after the read. Private turns, view and write
+links cannot inspect this metadata. Goal state includes open/done,
+whether checks are configured, auto turn and budget totals, **not** the
+objective or plan. Context statistics count saved messages, summary cut
+and folded records, not tokens. No message bodies or summaries are returned
+by these queries. Counts refer to the committed checkpoint, not a pending
+model request. Start, resume, clear, context undo and grant changes remain
+host actions; unsupported commands aren't submitted as chat by these clients.
+
 Unix hosts can explicitly expose **one** local background job
 to paired control browsers. After starting a control bridge, use
 `/bg share 1 read` for the last 16 KiB, or `/bg share 1 input` for a running

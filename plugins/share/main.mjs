@@ -8,6 +8,7 @@ import { createInterface } from "node:readline/promises";
 import { connect, iceServers } from "./wire.mjs";
 import { savedDelta, savedSuffix } from "./replay.mjs";
 import { maskEvent, maskText } from "./privacy.mjs";
+import { contextLabel, goalLabel, inspection, words } from "./labels.mjs";
 import { auditLog, audited } from "./audit.mjs";
 
 const [, , action, dir, mode] = process.argv;
@@ -307,6 +308,14 @@ async function serve() {
       const change = (request) => audited(audit, device,
         request.method === "decide" ? (request.allow ? "approve" : "deny") : request.method,
         () => ask(request), signal);
+      if (msg.contextStatus === true) {
+        const result = mode === "control" ? await readPage({method:"context_status"}).catch(()=>null) : null;
+        return send({contextStatus:result?.type === "context_status" ? result.stats : false});
+      }
+      if (msg.goalStatus === true) {
+        const result = mode === "control" ? await readPage({method:"goal_status"}).catch(()=>null) : null;
+        return send({goalStatus:result?.type === "goal_status" ? result.goal : false});
+      }
       if (Number.isSafeInteger(msg.terminalId)) {
         const reply = terminal => send({terminalId:msg.terminalId,terminal});
         if (mode !== "control") return reply(null);
@@ -523,6 +532,11 @@ async function join() {
       console.error("Reconnecting…");
     },
     receive(msg) {
+      if ("goalStatus" in msg || "contextStatus" in msg) {
+        const tr=key=>words[key][1];
+        const text="goalStatus" in msg ? goalLabel(msg.goalStatus,tr) : contextLabel(msg.contextStatus,tr);
+        return console.log(text.replace(/[\x00-\x1f\x7f-\x9f]/g,""));
+      }
       if (writable && msg.gap) {
         gap = true;
         recover(false, true);
@@ -591,7 +605,10 @@ async function join() {
     },
   });
   lines.on("line", (text) => {
+    const query=inspection(text);
     if (text === "/leave") process.exit(0);
+    else if (query && writable) session.broadcast(query);
+    else if (query!==null) console.error(words.hostCommand[1]);
     else if (text === "/history" || text === "/history older")
       recover(text === "/history older");
     else if (text.startsWith("/answer ")) {

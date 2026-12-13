@@ -27,7 +27,7 @@
   {"name":"/config","description":"Open settings","platforms":["web"],"arguments":[]},
   {"name":"/reflect","description":"Reflect on this conversation (one extra model request)","platforms":["web","console"],"arguments":["all","user","assistant"]},
   {"name":"/recover","description":"Review interrupted work without replaying it","platforms":["console"],"arguments":[]},
-  {"name":"/goal","description":"TEXT or verify PLAN then objective on next line; native also supports auto and budget","platforms":["console","web"],"arguments":["status","pause","resume","done","clear","verify"]},
+  {"name":"/goal","description":"TEXT, verify PLAN, status, pause, resume, done, clear; native also supports auto and budget","platforms":["console","web"],"arguments":[]},
   {"name":"/bg","description":"Background terminals: run, pty, list, tail, follow, unfollow, send, resize, stop, model, share","platforms":["console"],"arguments":[]},
   {"name":"/queue","description":"Queue a follow-up task","platforms":["console"],"arguments":[]},
   {"name":"/restore","description":"Restore held items to the input draft","platforms":["console"],"arguments":[]},

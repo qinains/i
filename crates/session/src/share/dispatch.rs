@@ -245,6 +245,8 @@ impl Host {
                 Response::Accepted
             }
             Request::Models
+            | Request::GoalStatus
+            | Request::ContextStatus
             | Request::TerminalTail
             | Request::TerminalInput { .. }
             | Request::History { .. }

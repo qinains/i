@@ -34,9 +34,21 @@ impl Phase {
     }
 }
 
+/// Public projection only. Never expose the objective, command, file paths or receipts.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct GoalStatus {
+    pub done: bool,
+    pub checked: bool,
+    pub turn: usize,
+    pub max_turns: u8,
+    pub budget: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    GoalStatus,
+    ContextStatus,
     OwnerTerminal {
         command: String,
     },
@@ -89,6 +101,12 @@ pub enum Request {
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    ContextStatus {
+        stats: i_context_budget::ProjectionStats,
+    },
+    GoalStatus {
+        goal: Option<GoalStatus>,
+    },
     OwnerTerminal {
         text: String,
     },

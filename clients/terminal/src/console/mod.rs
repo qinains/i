@@ -33,7 +33,7 @@ use timing::{TurnTiming, elapsed_label, idle_labels, remember_turn};
 
 use i_services::terminal as background;
 mod commands;
-mod goal;
+pub(crate) mod goal;
 mod process;
 #[cfg(test)]
 use process::task_command;

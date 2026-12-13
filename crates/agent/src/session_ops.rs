@@ -40,8 +40,6 @@ pub fn context_report(history: &[Value], folds: Value, can_undo: bool) -> Value 
     run.restore_folds(history, folds);
     let folds = run.fold_snapshot();
     let view = run.project(history);
-    let count = |name: &str| folds[name].as_object().map_or(0, serde_json::Map::len);
-    let cut = folds["prefix_summary"]["cut"].as_u64();
     let note = folds["prefix_summary"]["note"].as_str();
     let measure = |messages: &[Value]| {
         messages
@@ -70,13 +68,18 @@ pub fn context_report(history: &[Value], folds: Value, can_undo: bool) -> Value 
         .rev()
         .take(8)
         .collect();
-    json!({"original_messages":history.len(),"projected_messages":view.len(),"summary_cut":cut,
-        "text_bytes_removed":original_bytes.saturating_sub(projected_bytes),"images_omitted":original_images.saturating_sub(projected_images),
-        "summary_preview":note.map(|text|&text[..text.floor_char_boundary(text.len().min(700))]),
-        "folded_tool_batches":folds.as_object().map_or(0,|rows|rows.keys().filter(|key|key.parse::<usize>().is_ok()).count()),
-        "folded_replies":count("reply_folds"),"folded_inputs":count("input_folds"),
-        "folded_images":count("image_folds"),"folded_attempts":count("attempt_folds"),
-        "recent_user_indexes":indexes,"can_undo":can_undo})
+    let mut report = json!(i_context_budget::ProjectionStats::from_snapshot(
+        history.len(),
+        &folds
+    ));
+    report["projected_messages"] = json!(view.len());
+    report["text_bytes_removed"] = json!(original_bytes.saturating_sub(projected_bytes));
+    report["images_omitted"] = json!(original_images.saturating_sub(projected_images));
+    report["summary_preview"] =
+        json!(note.map(|text| &text[..text.floor_char_boundary(text.len().min(700))]));
+    report["recent_user_indexes"] = json!(indexes);
+    report["can_undo"] = json!(can_undo);
+    report
 }
 
 pub fn branch_json(history: &str, folds: &str, at: Option<usize>) -> Result<Value> {

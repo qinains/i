@@ -93,6 +93,10 @@ struct Header<'a> {
     task_card: Option<&'a RawValue>,
     #[serde(borrow)]
     session_meter: Option<&'a RawValue>,
+    #[serde(borrow)]
+    context_folds: Option<&'a RawValue>,
+    #[serde(borrow)]
+    context_undo: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +113,21 @@ struct Patch<'a> {
     seed: Option<uuid::Uuid>,
     #[serde(borrow)]
     tail: Option<Messages<'a>>,
+    #[serde(borrow)]
+    folds: Option<&'a RawValue>,
+}
+
+fn fold_span(raw: &RawValue, source: &[u8], journal: bool) -> (Span, bool) {
+    let bytes = raw.get().as_bytes();
+    let offset = bytes.as_ptr() as usize - source.as_ptr() as usize;
+    (
+        Span {
+            start: offset as u32,
+            len: bytes.len() as u32,
+            hash: fingerprint(bytes),
+        },
+        journal,
+    )
 }
 
 struct Span {
@@ -160,6 +179,7 @@ fn append(spans: &mut Vec<Span>, source: &[u8], messages: Messages<'_>) -> Resul
 }
 
 pub struct Index {
+    folds: Option<(Span, bool)>,
     snapshot: Mutex<File>,
     journal: Option<Mutex<File>>,
     workspace: String,
@@ -213,7 +233,20 @@ impl Index {
             .spans
             .get(position)
             .context("invalid session position")?;
-        let file = if position >= self.snapshot_count {
+        self.read_span(span, position >= self.snapshot_count)
+    }
+    pub fn projection_stats(&self) -> Result<i_context_budget::ProjectionStats> {
+        let folds = match &self.folds {
+            Some((span, journal)) => self.read_span(span, *journal)?,
+            None => Value::Null,
+        };
+        Ok(i_context_budget::ProjectionStats::from_snapshot(
+            self.len(),
+            &folds,
+        ))
+    }
+    fn read_span(&self, span: &Span, journal: bool) -> Result<Value> {
+        let file = if journal {
             self.journal.as_ref().context("missing journal")?
         } else {
             &self.snapshot
@@ -278,6 +311,10 @@ impl Index {
                     state[name] = serde_json::from_str(raw.get())?;
                 }
             }
+            let mut folds = header
+                .context_folds
+                .map(|raw| fold_span(raw, &bytes, false));
+            let mut undo = header.context_undo.map(|raw| fold_span(raw, &bytes, false));
             let mut spans = header.messages.locate(&bytes)?;
             let mut snapshot_count = spans.len();
             let workspace_name = header.workspace;
@@ -315,6 +352,9 @@ impl Index {
                     let patch: Patch = serde_json::from_str(frame.change.get())?;
                     match patch.op {
                         "commit" => {
+                            if let Some(raw) = patch.folds {
+                                undo = folds.replace(fold_span(raw, &data, true));
+                            }
                             let keep = patch.keep.context("missing commit prefix")?;
                             ensure!(keep <= spans.len(), "invalid session commit prefix");
                             spans.truncate(keep);
@@ -334,7 +374,8 @@ impl Index {
                             check_shape(frame.change.get().as_bytes())?;
                             apply(&mut state, serde_json::from_str(frame.change.get())?)?
                         }
-                        "private_context_used" | "undo_context" | "file_change" => {}
+                        "undo_context" => folds = undo.take(),
+                        "private_context_used" | "file_change" => {}
                         _ => bail!("unknown session log entry"),
                     }
                     end += line.len() + 1;
@@ -365,6 +406,7 @@ impl Index {
                 *journal = json!({"calls":statuses});
             }
             return Ok(Self {
+                folds,
                 snapshot: Mutex::new(snapshot),
                 journal: journal.map(Mutex::new),
                 workspace: workspace_name,
@@ -383,6 +425,29 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projection_stats_track_snapshot_commit_and_undo_without_disclosing_content() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = super::super::Writer::open(&path, dir.path())?;
+        let history = [json!({"role":"user","content":"private"})];
+        let stats = || Index::build(&path, dir.path())?.projection_stats();
+        writer.commit(&history, &json!({"image_folds":{"1:0":"private"}}))?;
+        let before = stats()?;
+        assert_eq!(before.folded_images, 1);
+        writer.commit(
+            &history,
+            &json!({"2":"private","prefix_summary":{"cut":2,"note":"private"}}),
+        )?;
+        let changed = stats()?;
+        assert_eq!(changed.folded_images, 0);
+        assert_eq!(changed.folded_tool_batches, 1);
+        assert_eq!(changed.summary_cut, Some(2));
+        assert!(!serde_json::to_string(&changed)?.contains("private"));
+        writer.undo_context()?;
+        assert_eq!(stats()?, before);
+        Ok(())
+    }
     #[test]
     fn shared_readers_reuse_only_the_same_workspace_and_revision() {
         let dir = tempfile::tempdir().unwrap();

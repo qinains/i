@@ -229,7 +229,7 @@ test("saved suffix rebuilds a missing anchor from the full snapshot", () => {
 test("join recovers a gap across pages without mixing interrupted reads or replaying input", t => {
   const cwd = mkdtempSync(tmpdir() + "/i-share-history-");
   t.after(() => rmSync(cwd, {recursive:true,force:true}));
-  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs"])
+  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs", "labels.mjs"])
     copyFileSync(new URL(name,import.meta.url),resolve(cwd,name));
   writeFileSync(resolve(cwd,"wire.mjs"), `
     export const iceServers=[];
@@ -927,6 +927,16 @@ test(
     owner.setDefaultTimeout(7500);
     try {
       await owner.getByText("Relay · 可控制").waitFor();
+      await owner.fill("#message", "/goal status");
+      await owner.press("#message", "Enter");
+      await owner.getByText(/未保存目标/).waitFor();
+      await owner.fill("#message", "/context show");
+      await owner.press("#message", "Enter");
+      await owner.getByText(/已保存消息 \d+/).waitFor();
+      await owner.fill("#message", "/goal resume");
+      await owner.press("#message", "Enter");
+      await owner.getByText(/未发送给模型/).waitFor();
+      await owner.fill("#message", "");
       assert.ok(await page.locator("#terminal-toggle").isHidden());
       await owner.click("#terminal-toggle");
       await owner.getByText(/终端未共享/).waitFor();

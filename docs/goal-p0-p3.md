@@ -42,3 +42,19 @@ The three jointly correct pairs cost $0.0239664 vs $0.0177518 (25.93%
 lower on that subset). A single sample with missing usage is not evidence
 of an overall win. Binary SHA-256:
 `424bb0109237530b7cb63d092716c13eaaad04250331a0ae02901d7c58cb3b50`.
+
+## Client checks (2026-12-13)
+
+- Browser: rebuilt the WASM bundle; Chromium and WebKit passed the three
+  verification scenarios each, including persisted goal reload with no
+  repeat submission and a failed check followed by a verified repair.
+- Share: the local Chromium + native CLI suite passed 19 tests. The
+  control client inspected goal/context and interacted with the explicitly
+  granted PTY. The host rejects private and unauthorized status reads.
+  This is loopback evidence, not a physical second device test.
+- Session indexing: the projection test reads counts across an initial
+  snapshot, journal commit and undo. Only the current fold record is decoded
+  for the query; the summary text is not part of the numeric response.
+- Regression notes: Windows ConPTY requested its initial cursor location
+  before consuming input. Linux PTY tests caught completion intercepting
+  bare `/goal` after the catalog update. Keep both tests in the release gate.

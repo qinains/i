@@ -17,7 +17,7 @@ mod turn;
 mod dispatch;
 mod host;
 mod protocol;
-pub use protocol::{Access, Phase, Request, Response, read_frame, write_frame};
+pub use protocol::{Access, GoalStatus, Phase, Request, Response, read_frame, write_frame};
 #[cfg(unix)]
 pub mod local;
 mod store;
@@ -104,6 +104,13 @@ struct ActiveTurn {
 }
 
 impl Host {
+    pub fn goal_reader(
+        &mut self,
+        read: impl Fn() -> Result<Option<GoalStatus>> + Send + Sync + 'static,
+    ) {
+        self.goal_reader = Some(std::sync::Arc::new(read));
+    }
+
     pub fn attach_history(&mut self, session: PathBuf, workspace: PathBuf) {
         self.history_source = Some((session, workspace));
     }
@@ -170,6 +177,7 @@ struct TerminalGrant {
 
 /// One owner serializes changes. Durable state and the live event buffer are separate.
 pub struct Host {
+    goal_reader: Option<std::sync::Arc<dyn Fn() -> Result<Option<GoalStatus>> + Send + Sync>>,
     jobs: Option<Box<dyn DetachedJobs>>,
     terminal: Option<TerminalGrant>,
     models: Vec<String>,
@@ -232,6 +240,7 @@ impl Host {
         let mut host = Self {
             models: vec![],
             history_source: None,
+            goal_reader: None,
             controller: None,
             gate: None,
             decision: None,

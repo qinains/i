@@ -3,7 +3,7 @@ import {validInvite, link, project, projectMenu, saveProjects, storedKey} from "
 import {node, renderer} from "./render.mjs";
 import {transcript} from "./history.mjs";
 import {composer,terminalPanel} from "./input.mjs";
-import {words} from "./labels.mjs";
+import {words,goalLabel,contextLabel,inspection} from "./labels.mjs";
 const main = document.querySelector("main"),
   label = document.querySelector("small");
 const $ = (s) => document.querySelector(s),
@@ -497,6 +497,11 @@ if (new URL(link).hash)
         }
       },
       receive(msg) {
+        if ("goalStatus" in msg || "contextStatus" in msg) {
+          if (permission==="control") timeline.receive({notice:"goalStatus" in msg
+            ? goalLabel(msg.goalStatus,tr) : contextLabel(msg.contextStatus,tr)});
+          return;
+        }
         if ("terminalId" in msg) return terminal.receive(msg);
         if (typeof msg.lifecycle === "string") {
           main.dataset.lifecycle = msg.lifecycle;
@@ -535,6 +540,15 @@ if (new URL(link).hash)
     document.querySelector("form").onsubmit = (e) => {
       e.preventDefault();
       if (loading) return;
+      const query=inspection(input.value);
+      if (query!==null) {
+        if (permission==="control" && !png && query) {
+          session.broadcast(query);
+          input.value="";
+          input.oninput();
+        } else timeline.receive({notice:tr("hostCommand")});
+        return;
+      }
       const warning = modelWarning();
       if (["incompatible", "noVision"].includes(warning)) {
         alert(tr(warning));

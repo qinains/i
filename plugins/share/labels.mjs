@@ -1,4 +1,24 @@
+export function goalLabel(goal,tr){
+  if(!goal)return tr(goal===null?"goalEmpty":"goalUnavailable");
+  return [tr(goal.done?"goalDone":"goalOpen"),goal.checked&&tr("goalChecks"),
+    goal.max_turns>0&&goal.turn+"/"+goal.max_turns,goal.budget].filter(Boolean).join(" · ");
+}
+
 export const words = {
+  goalOpen: ["目标未完成","Goal open"],
+  goalDone: ["目标已完成","Goal done"],
+  goalChecks: ["需主机验收","Host checks required"],
+  goalEmpty: ["未保存目标","No saved goal"],
+  goalUnavailable: ["无法查看目标","Goal unavailable"],
+  hostCommand: ["请在主机上操作。未发送给模型。","Use the host console. Nothing sent to the model."],
+  contextUnavailable: ["无法查看上下文","Context unavailable"],
+  messagesCount: ["已保存消息","Saved messages"],
+  summary_cut: ["摘要切点","Summary cut"],
+  folded_inputs: ["折叠输入","Folded inputs"],
+  folded_replies: ["折叠回复","Folded replies"],
+  folded_tool_batches: ["折叠工具批次","Folded batches"],
+  folded_images: ["折叠图片","Folded images"],
+  folded_attempts: ["折叠尝试","Folded attempts"],
   terminal: ["终端", "Terminal"],
   terminalSend: ["发送到终端", "Send to PTY"],
   terminalOff: ["终端未共享，请在主机上执行 /bg share ID read 或 input", "Not shared. On host: /bg share ID read or input"],
@@ -150,3 +170,16 @@ export const words = {
   Queued: ["已排队", "Queued"],
   Tool: ["工具", "Tool"],
 };
+export function inspection(text){
+  const command=text.trim();
+  if(/^\/goal(?:\s+status)?$/u.test(command))return {goalStatus:true};
+  if(/^\/context(?:\s+show)?$/u.test(command))return {contextStatus:true};
+  return /^\/(goal|bg|context)(?:\s|$)/u.test(command)?false:null;
+}
+
+export function contextLabel(stats,tr){
+  if(!stats)return tr("contextUnavailable");
+  return [tr("messagesCount")+" "+stats.original_messages,
+    ...["summary_cut","folded_inputs","folded_replies","folded_tool_batches","folded_images","folded_attempts"]
+      .filter(key=>stats[key]>0).map(key=>tr(key)+" "+stats[key])].join(" · ");
+}

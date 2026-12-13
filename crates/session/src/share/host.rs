@@ -77,6 +77,54 @@ impl SessionHost {
         let mut host = self.state()?;
         ensure!(!self.is_stopping(), "share host stopped");
         host.last_contact = std::time::Instant::now();
+        if matches!(request, Request::GoalStatus | Request::ContextStatus) {
+            let allowed = |host: &Host| {
+                access.operator()
+                    && !host.private_turn()
+                    && !host.stop_when_idle
+                    && (access == Access::Owner
+                        || host.background
+                        || host.foreground == Some(Access::Control))
+            };
+            let rejected = Response::Rejected {
+                reason: "session status unavailable".into(),
+            };
+            if !allowed(&host) {
+                return Ok(rejected);
+            }
+            if matches!(request, Request::ContextStatus) {
+                let Some((session, workspace)) = host.history_source.clone() else {
+                    return Ok(rejected);
+                };
+                drop(host);
+                let result = crate::session_log::index::Index::shared(&session, Some(&workspace))
+                    .and_then(|index| index.projection_stats());
+                let host = self.state()?;
+                if allowed(&host)
+                    && host.history_source.as_ref() == Some(&(session, workspace))
+                    && let Ok(stats) = result
+                {
+                    return Ok(Response::ContextStatus { stats });
+                }
+                return Ok(rejected);
+            }
+            let Some(read) = host.goal_reader.clone() else {
+                return Ok(rejected);
+            };
+            drop(host);
+            let result = read();
+            let host = self.state()?;
+            if allowed(&host)
+                && host
+                    .goal_reader
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(r, &read))
+                && let Ok(goal) = result
+            {
+                return Ok(Response::GoalStatus { goal });
+            }
+            return Ok(rejected);
+        }
         if matches!(
             request,
             Request::History { .. } | Request::Image { .. } | Request::Models
@@ -268,6 +316,58 @@ impl SessionHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn goal_inspection_does_not_claim_approval_or_survive_revocation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = SessionHost::open(dir.path(), None)?;
+        let query = |role| owner.dispatch(role, Request::GoalStatus);
+        owner.state()?.foreground_share(Some(Access::Control));
+        owner.state()?.goal_reader(|| {
+            Ok(Some(crate::share::GoalStatus {
+                done: false,
+                checked: true,
+                turn: 1,
+                max_turns: 0,
+                budget: Some("requests 2/6".into()),
+            }))
+        });
+        for role in [Access::Owner, Access::Control] {
+            let Response::GoalStatus { goal: Some(goal) } = query(role)? else {
+                panic!("missing goal")
+            };
+            assert!(goal.checked);
+            assert_eq!(goal.budget.as_deref(), Some("requests 2/6"));
+        }
+        assert!(owner.state()?.controller.is_none());
+        for role in [Access::Submit, Access::View] {
+            assert!(matches!(query(role)?, Response::Rejected { .. }));
+            assert!(matches!(
+                owner.dispatch(role, Request::ContextStatus)?,
+                Response::Rejected { .. }
+            ));
+        }
+        let weak = Arc::downgrade(&owner.state);
+        owner.state()?.goal_reader(move || {
+            weak.upgrade()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .foreground_share(None);
+            Ok(None)
+        });
+        assert!(matches!(query(Access::Control)?, Response::Rejected { .. }));
+        owner.begin("private", true, None)?;
+        owner
+            .state()?
+            .goal_reader(|| panic!("private goal queried"));
+        assert!(matches!(query(Access::Owner)?, Response::Rejected { .. }));
+        assert!(matches!(
+            owner.dispatch(Access::Owner, Request::ContextStatus)?,
+            Response::Rejected { .. }
+        ));
+        Ok(())
+    }
+
     #[test]
     fn private_turn_never_publishes_a_finish_without_a_start() {
         let dir = tempfile::tempdir().unwrap();

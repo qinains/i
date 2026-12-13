@@ -87,6 +87,21 @@ fn read(path: &Path) -> Result<Option<Goal>> {
     Ok(serde_json::from_slice(&state::read_bounded(path, 65536)?)?)
 }
 
+#[cfg(unix)]
+pub(crate) fn shared_status(
+    store: &Path,
+    session: &Path,
+) -> Result<Option<i_session::share::GoalStatus>> {
+    let path = console_sessions::metadata_path(store, session, "goals")?;
+    Ok(read(&path)?.map(|goal| i_session::share::GoalStatus {
+        done: goal.done,
+        checked: goal.verification.is_some(),
+        turn: goal.evidence.len() + 1,
+        max_turns: goal.turns,
+        budget: goal.budget.map(|limits| limits.summary()),
+    }))
+}
+
 pub(super) fn is_open(store: &Path, session: &Path) -> bool {
     console_sessions::metadata_path(store, session, "goals")
         .and_then(|path| read(&path))

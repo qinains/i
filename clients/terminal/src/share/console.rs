@@ -28,6 +28,9 @@ pub(crate) fn bind(ui: &mut Ui, store: &Path, session: &Path) -> Result<Option<L
     let host =
         LocalHost::bind_session(&path, Some(session), Some(crate::connections::share_models))?;
     host.state()?.on_wake(background, ui.waker());
+    let (store, session) = (store.to_owned(), session.to_owned());
+    host.state()?
+        .goal_reader(move || crate::console::goal::shared_status(&store, &session));
     ui.publisher = host.publisher();
     Ok(Some(host))
 }
@@ -189,8 +192,47 @@ pub(crate) fn attach(
                 if matches!(line.trim(), "/leave" | "/exit") {
                     break;
                 }
-                if line == "/bg" || line.starts_with("/bg ") {
-                    let command = line[3..].trim_start().to_owned();
+                let command = line.split_whitespace().next();
+                if command == Some("/context") {
+                    if !matches!(line.trim(), "/context" | "/context show") {
+                        ui.note("[change context on the host console; nothing sent]")?;
+                    } else if let Ok(Response::ContextStatus { stats }) =
+                        client.request(Request::ContextStatus)
+                    {
+                        ui.note(&serde_json::to_string_pretty(&stats)?)?;
+                    } else {
+                        ui.note("[context unavailable]")?;
+                    }
+                    continue;
+                }
+                if command == Some("/goal") {
+                    if !matches!(line.trim(), "/goal" | "/goal status") {
+                        ui.note("[manage goals on the host console; nothing sent]")?;
+                        continue;
+                    }
+                    match client.request(Request::GoalStatus) {
+                        Ok(Response::GoalStatus { goal: Some(goal) }) => ui.note(&format!(
+                            "[goal: {}{}{}{}]",
+                            if goal.done { "done" } else { "open" },
+                            if goal.checked {
+                                " · verification required"
+                            } else {
+                                ""
+                            },
+                            if goal.max_turns > 0 {
+                                format!(" · turn {}/{}", goal.turn, goal.max_turns)
+                            } else {
+                                String::new()
+                            },
+                            goal.budget.map(|s| format!(" · {s}")).unwrap_or_default()
+                        ))?,
+                        Ok(Response::GoalStatus { goal: None }) => ui.note("[no saved goal]")?,
+                        _ => ui.note("[goal unavailable]")?,
+                    }
+                    continue;
+                }
+                if command == Some("/bg") {
+                    let command = line.trim_start()[3..].trim_start().to_owned();
                     match client.request(Request::OwnerTerminal { command }) {
                         Ok(Response::OwnerTerminal { text }) => ui.note(&text)?,
                         Ok(Response::Rejected { reason }) => ui.note(&reason)?,
