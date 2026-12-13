@@ -285,6 +285,12 @@ impl Job {
         });
         capture(reader, self.tail.clone())?;
         thread::Builder::new().spawn(move || {
+            // portable-pty opens ConPTY with INHERIT_CURSOR. Supply the origin
+            // before any queued input, or ConPTY waits for a terminal's DSR reply.
+            #[cfg(windows)]
+            if writer.write_all(b"\x1b[1;1R").is_err() {
+                return;
+            }
             while let Ok(bytes) = rx.recv() {
                 if writer
                     .write_all(&bytes)
