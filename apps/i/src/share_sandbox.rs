@@ -137,6 +137,28 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a runner denying private loopback setup"]
+    fn restricted_runner_does_not_execute_the_requested_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = Snapshot::stage(dir.path(), &[]).unwrap();
+        let output = snapshot
+            .command("/bin/sh")
+            .unwrap()
+            .args(["-c", "echo executed"])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim(),
+            "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted"
+        );
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[cfg_attr(
         target_os = "linux",

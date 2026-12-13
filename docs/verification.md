@@ -61,7 +61,12 @@ they do not exercise production SSH permissions or systemd.
 
 The Linux x86-64 and ARM64 CI jobs install bubblewrap and netcat, run the
 release fixture with real `flock`, and include the normally ignored Share
-process-isolation tests. A competing activation with a valid archive must
+process-isolation tests. The 24.04 ARM release runner can reject private
+loopback setup with `RTM_NEWADDR: Operation not permitted`. On that exact
+probe failure the job tests rejection without executing the command.
+A separate 26.04 ARM job always requires all positive isolation tests,
+as does the Linux x86-64 job. No job changes host namespace policy.
+A competing activation with a valid archive must
 fail at lock acquisition without staging, restarting, or changing the
 release pointer. A macOS run exercised the lock branch using a Ruby
 `File.flock` stand-in; neither that run nor the workflow definition proves
