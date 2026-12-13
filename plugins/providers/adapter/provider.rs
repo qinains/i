@@ -45,18 +45,17 @@ pub(crate) fn handle(event: &str, data: Value) -> Result<Value> {
             };
             let history = data["history"].as_array().context("missing history")?;
             let max_tokens = data["max_tokens"].as_u64().context("missing max_tokens")?;
-            let mut definitions: Vec<Value> = data["tools"]
+            // Built-ins grow on discovery; keep the existing wire prefix intact.
+            let mut definitions = data["plugin_tools"]
                 .as_array()
-                .context("missing tools")?
-                .iter()
-                .map(|t| t["function"].clone())
-                .collect();
+                .context("missing plugin tools")?
+                .clone();
             definitions.extend(
-                data["plugin_tools"]
+                data["tools"]
                     .as_array()
-                    .context("missing plugin tools")?
+                    .context("missing tools")?
                     .iter()
-                    .cloned(),
+                    .map(|t| t["function"].clone()),
             );
             let mut body = wire::request_body(
                 protocol,

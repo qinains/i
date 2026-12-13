@@ -129,7 +129,8 @@ pub fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
 pub fn definitions(data: &Value) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     let mut names = HashSet::new();
-    for key in ["tools", "plugin_tools"] {
+    // Keep deferred built-ins at the tail, as in the provider adapter.
+    for key in ["plugin_tools", "tools"] {
         if let Some(raw) = data.get(key) {
             for tool in raw
                 .as_array()
@@ -324,6 +325,21 @@ impl InputPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_preserves_the_full_tool_prefix() {
+        let mut data = json!({
+            "plugin_tools": [{"name": "skill_list"}],
+            "tools": [{"function": {"name": "read"}}]
+        });
+        let initial = definitions(&data).unwrap();
+        data["tools"].as_array_mut().unwrap().push(json!({
+            "function": {"name": "write"}
+        }));
+        let expanded = definitions(&data).unwrap();
+        assert!(expanded.starts_with(&initial));
+        assert_eq!(expanded[2]["name"], "write");
+    }
 
     #[test]
     fn manifests_match_strict_connection_schema() {

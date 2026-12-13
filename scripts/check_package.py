@@ -134,6 +134,10 @@ def check(archive):
                         'function':{'name':'edit','arguments':json.dumps({'path':'unicode.txt',
                             'edits':[{'old':'first\nsecond','new':replacement,'line_number':2}]})}}])
                     finish = 'tool_calls'
+                elif len(requests) == 2:
+                    message.update(content=None, tool_calls=[{'id':'discover-files', 'type':'function',
+                        'function':{'name':'runtime_status','arguments':json.dumps({'file_tools':True})}}])
+                    finish = 'tool_calls'
                 response = json.dumps({'choices':[{'message':message,'finish_reason':finish}],
                     'usage':{'prompt_tokens':256,'prompt_tokens_details':{'cached_tokens':0},'completion_tokens':4}}).encode()
                 self.send_response(200)
@@ -153,16 +157,22 @@ def check(archive):
             assert 'Type a task' in console.stderr
             (workspace / 'unicode.txt').write_text('heading\nfirst\nsecond\n', encoding='utf-8')
             task_report = root / 'task-report.json'
-            result = run([*helper,'console','--no-logo','--config',config,'-C',workspace,'--max-steps','2','--dangerously-skip-permissions',
+            result = run([*helper,'console','--no-logo','--config',config,'-C',workspace,'--max-steps','3','--dangerously-skip-permissions',
                           '--task-report',task_report,'--task=Edit the fixture file.'])
             assert 'packaged-ok' in result.stdout
             assert '...\n[truncated]' in result.stderr, result.stderr
-            expected_tools = {'read', 'write', 'edit', 'shell', 'view_image', 'list', 'download', 'glob', 'search',
+            expected_tools = {'read', 'edit', 'shell', 'view_image', 'list', 'glob',
                               'runtime_status', 'context_history', 'read_tool_output',
                               'skill_list', 'skill_load', 'skill_read'}
-            assert len(requests) == 2
-            names = [tool['function']['name'] for tool in requests[0]['tools']]
+            assert len(requests) == 3, len(requests)
+            initial = requests[0]['tools']
+            names = [tool['function']['name'] for tool in initial]
             assert len(names) == len(expected_tools) and set(names) == expected_tools, names
+            assert requests[1]['tools'] == initial, 'Editing must not change the tool prefix'
+            expanded = requests[2]['tools']
+            assert expanded[:len(initial)] == initial, 'Discovery must preserve the tool prefix'
+            added = [tool['function']['name'] for tool in expanded[len(initial):]]
+            assert sorted(added) == ['download', 'search', 'write'], added
             assert any(message.get('role')=='tool' for message in requests[1]['messages'])
             assert (workspace / 'unicode.txt').read_text(encoding='utf-8') == f'heading\n{replacement}\n'
             workspace_data = Path(json.loads(run([*helper,'paths','-C',workspace]).stdout)['workspace_data'])
@@ -176,11 +186,11 @@ def check(archive):
                              {'id':'running','status':'executing'}]}}), encoding='utf-8')
             resumed = run([*helper,'console','--no-logo','-C',workspace], '/resume recovery\n/exit\n')
             assert '1 not executed, 1 outcome(s) unknown' in resumed.stderr, resumed.stderr
-            assert len(requests) == 2, 'Resume must not send a model request'
+            assert len(requests) == 3, 'Resume must not send a model request'
             assert not (workspace / 'no-replay.txt').exists()
             usage = json.loads(task_report.read_text())['usage']
-            assert usage['resources']['requests'] == 2
-            assert usage['cached_input'] == {'tokens':0, 'reported_responses':2}, usage
+            assert usage['resources']['requests'] == 3
+            assert usage['cached_input'] == {'tokens':0, 'reported_responses':3}, usage
             print(f'{archive.name}: PASS — hashes, self-install/source relocation, portable bindings, single executable, doctor, console task, Lean tools, exact edit, recovery without replay, Unicode search, usage-based budget, cache accounting')
         finally:
             server.shutdown()
