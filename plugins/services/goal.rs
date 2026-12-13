@@ -50,6 +50,10 @@ impl Work {
                     f["name"] != "ask_user",
                     "user decision; explicitly resume to continue"
                 );
+                ensure!(
+                    f["name"] != "report_blocker",
+                    "model reported a blocker; review before resuming"
+                );
                 let Some(id) = call["id"].as_str() else {
                     continue;
                 };
@@ -226,6 +230,16 @@ fn committed_work_ignores_call_ids_and_timing_but_tracks_changes() -> Result<()>
         edit(json!(["b"]))?.observations
     );
     assert!(observe("6", "ask_user", "{}", "yes", Value::Null).is_err());
+    assert!(
+        observe(
+            "8",
+            "report_blocker",
+            r#"{"kind":"missing_input"}"#,
+            "ok",
+            Value::Null
+        )
+        .is_err()
+    );
     assert!(observe("7", "shell", "{}", "ERROR: user denied action", Value::Null).is_err());
     Ok(())
 }

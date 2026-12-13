@@ -26,7 +26,8 @@ not independent proof of tool success. Saved call arguments, visible results
 and edit diffs are hashed, ignoring call IDs, archive headers and shell duration.
 Repeating a subset of previous observations, even with a new explanation,
 does not advance. Neither do empty edits or status checks. Explicit resume
-starts a new observation set. A question, missing marker, changed
+starts a new observation set. A question, explicit `report_blocker` call,
+missing marker, changed
 prompt, failed checkpoint, queued work or exhausted allowance stops automatic
 continuation. `GOAL_VERIFIED: evidence` ends the run for human review, never
 marks it done. No automatic dispatch on startup or session selection.

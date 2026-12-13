@@ -105,6 +105,13 @@ not terminal control sequences. Native subprocess modules contribute tools
 and hooks, **not** arbitrary renderer code. Browser WASM plugins do not get
 native process access.
 
+The browser verifies each granted package before indexing descriptors.
+All descriptors from a package are admitted together or omitted together:
+an invalid or oversized package cannot consume another package's remaining
+slots. The 128-tool ceiling applies to accepted descriptors. Guest execution
+starts only when the model selects a tool and ends with that invocation;
+the task removes its bindings even after cancellation.
+
 Example explicit native plugin manifest (not a portable built-in profile):
 
 ```json

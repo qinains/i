@@ -19,6 +19,26 @@ async function stored(t,inspect){
     const commits=[],store={loadRegistry:async()=>state,commitRegistry:async change=>{commits.push(change);}};
     return {manager:new PluginManager({store,inspectPackage:inspect}),commits,writes,record};
 }
+test('one over-capacity package cannot suppress a later plugin that fits',async t=>{
+    memoryHost(t);
+    t.mock.method(console,'warn',()=>{});
+    const packageDigest=await digest(packageBytes);
+    const sizes=[...Array(15).fill(8),7,2,1];
+    const packages=sizes.map((_,i)=>({id:'example.tools'+i,version:'1.0.0',digest:moduleDigest,packageDigest}));
+    const grants=packages.map(({id,version,digest})=>({workspaceId:'default',pluginId:id,version,digest,permissions:{workspace:'none',storage:false}}));
+    const store={loadRegistry:async()=>({revision:1,active:packages,packages,grants})};
+    let index=0;
+    const manager=new PluginManager({store,inspectPackage:async()=>{
+        const plugin=verified(),i=index++;
+        plugin.manifest.id=packages[i].id;
+        plugin.manifest.tools=Array.from({length:sizes[i]},(_,n)=>({...plugin.manifest.tools[0],name:'tool_'+n}));
+        return plugin;
+    }});
+    const snapshot=await manager.withSnapshot('default',s=>s);
+    assert.deepEqual(snapshot.unavailable,[packages.at(-2).id]);
+    assert.equal(snapshot.tools.length,128);
+    assert.equal(snapshot.tools.at(-1).pluginId,packages.at(-1).id);
+});
 test('host capability report distinguishes scoped plugin storage from browser storage',()=>{
     for(const workspace of ['none','read','read-write'])for(const storage of [false,true]){
         const report=assessPlugin(verified({workspace,storage}));

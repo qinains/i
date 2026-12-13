@@ -86,8 +86,16 @@ export class PluginManager {
                 const verified=await this.#read(record,value=>{stage=value;}),m=verified.manifest;
                 stage='grant-permissions';if(!grantFits(grant.permissions,m.permissions))throw new Error('Invalid plugin grant.');
                 stage='tool-descriptors';
-                for(const tool of m.tools){const publicName=await publicToolName(m.id,tool.name);if(tools.some(t=>t.publicName===publicName))throw new Error('Plugin tool name collision.');tools.push({pluginId:m.id,version:m.version,digest:verified.digest,localName:tool.name,publicName,description:tool.description,parameters:tool.parameters,permissions:structuredClone(grant.permissions)});}
-                if(tools.length>128)throw new Error('Enabled plugins exceed 128 tools.');
+                // A failed package must not consume slots or names from the next one.
+                if(tools.length+m.tools.length>128)throw new Error('Enabled plugins exceed 128 tools.');
+                const batch=[];
+                for(const tool of m.tools){
+                    const publicName=await publicToolName(m.id,tool.name);
+                    const collision=t=>t.publicName===publicName;
+                    if(tools.some(collision)||batch.some(collision))throw new Error('Plugin tool name collision.');
+                    batch.push({pluginId:m.id,version:m.version,digest:verified.digest,localName:tool.name,publicName,description:tool.description,parameters:tool.parameters,permissions:structuredClone(grant.permissions)});
+                }
+                tools.push(...batch);
             }catch(error){
                 unavailable.push(String(grant.pluginId));
                 const name=error?.name;
