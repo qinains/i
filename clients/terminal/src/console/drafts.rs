@@ -1,5 +1,6 @@
 use super::*;
 pub(super) struct Task {
+    pub(super) goal_budget: Option<uuid::Uuid>,
     pub(super) verification: Option<tempfile::NamedTempFile>,
     pub(super) terminal: bool,
     pub(super) model: Option<String>,
@@ -54,6 +55,7 @@ impl MemoryDraft {
 impl From<String> for Task {
     fn from(text: String) -> Self {
         Self {
+            goal_budget: None,
             verification: None,
             terminal: false,
             text,
@@ -150,6 +152,7 @@ pub(super) fn image_task(
         files.push((file, relative));
     }
     Ok(Task {
+        goal_budget: None,
         verification: None,
         terminal: false,
         text,

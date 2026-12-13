@@ -25,6 +25,10 @@ impl TurnState {
         let mut usage = task_usage::TaskUsage::with_policy(&config.resources, model)?;
         let mut share_budget = share_budget::Budget::default();
         if env::var_os("I_CONSOLE_SHARED_TASK").is_some() {
+            ensure!(
+                env::var_os(i_services::goal_budget::ENV).is_none(),
+                "cannot combine a local goal and shared task"
+            );
             let limits = &config.share_limits;
             share_budget = share_budget::Budget::new(session, limits)?;
             if let Some(cap) = limits.session_max_estimated_usd {
@@ -33,6 +37,12 @@ impl TurnState {
             usage.restrict(
                 config.share_limits.max_requests,
                 config.share_limits.max_estimated_usd,
+            )?;
+        } else if let Some(id) = env::var_os(i_services::goal_budget::ENV) {
+            share_budget = share_budget::Budget::goal(
+                session,
+                id.to_str().context("missing goal budget ID")?,
+                &mut usage,
             )?;
         }
         Ok(Self {

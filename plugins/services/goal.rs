@@ -83,6 +83,8 @@ impl Work {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Goal {
     #[serde(default)]
+    pub budget: Option<super::goal_budget::Limits>,
+    #[serde(default)]
     pub verification: Option<Plan>,
     pub objective: String,
     pub done: bool,
@@ -202,6 +204,7 @@ fn committed_work_ignores_call_ids_and_timing_but_tracks_changes() -> Result<()>
         )
     };
     let mut goal = Goal {
+        budget: None,
         verification: None,
         objective: "test".into(),
         done: false,
@@ -240,6 +243,7 @@ fn failed_commands_and_blocked_goals_do_not_advance() {
         "status: exit status: 0; timed_out: false; cancelled: false;"
     ));
     let mut goal = Goal {
+        budget: None,
         verification: None,
         objective: "inspect".into(),
         done: false,

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct Budget {
+    goal: Option<i_services::goal_budget::Meter>,
     path: Option<PathBuf>,
     requests: Option<u64>,
     usd: Option<f64>,
@@ -21,7 +22,10 @@ struct Ledger {
 
 // Only the dispatching call owns a ticket. Never reconstruct one from a
 // checkpoint: a crash can leave an unknown charge, not permission to resend.
-pub(super) struct Ticket(Option<(PathBuf, u64)>);
+pub(super) enum Ticket {
+    Share(Option<(PathBuf, u64)>),
+    Goal(i_services::goal_budget::Receipt),
+}
 
 fn update(path: &Path, change: impl FnOnce(&mut Ledger) -> Result<()>) -> Result<()> {
     let _lock = Lock::acquire(&path.with_extension("share-budget-lock"))?;
@@ -50,6 +54,21 @@ fn update(path: &Path, change: impl FnOnce(&mut Ledger) -> Result<()>) -> Result
 }
 
 impl Budget {
+    pub(super) fn goal(
+        session: Option<&Path>,
+        id: &str,
+        usage: &mut crate::task_usage::TaskUsage,
+    ) -> Result<Self> {
+        let meter =
+            i_services::goal_budget::Meter::open(session.context("goal requires session")?, id)?;
+        let (requests, usd) = meter.remaining()?;
+        usage.restrict(requests, usd)?;
+        Ok(Self {
+            goal: Some(meter),
+            ..Self::default()
+        })
+    }
+
     pub(super) fn new(session: Option<&Path>, limits: &ShareLimits) -> Result<Self> {
         let requests = limits.session_max_requests;
         let usd = limits.session_max_estimated_usd;
@@ -65,6 +84,7 @@ impl Budget {
         let mut path = session.as_os_str().to_owned();
         path.push(".share-budget");
         Ok(Self {
+            goal: None,
             path: Some(path.into()),
             requests,
             usd,
@@ -72,8 +92,11 @@ impl Budget {
     }
 
     pub(super) fn reserve(&self) -> Result<Ticket> {
+        if let Some(meter) = &self.goal {
+            return meter.reserve().map(Ticket::Goal);
+        }
         let Some(path) = &self.path else {
-            return Ok(Ticket(None));
+            return Ok(Ticket::Share(None));
         };
         let mut number = 0;
         update(path, |ledger| {
@@ -98,14 +121,16 @@ impl Budget {
             ledger.requests = number;
             Ok(())
         })?;
-        Ok(Ticket(Some((path.clone(), number))))
+        Ok(Ticket::Share(Some((path.clone(), number))))
     }
 }
 
 impl Ticket {
-    pub(super) fn settle(self, cost: Option<f64>) -> Result<()> {
-        let (Some((path, number)), Some(cost)) = (self.0, cost) else {
-            return Ok(());
+    pub(super) fn settle(self, cost: Option<f64>, tokens: Option<u64>) -> Result<()> {
+        let (path, number, cost) = match (self, cost) {
+            (Ticket::Goal(receipt), cost) => return receipt.settle(cost, tokens),
+            (Ticket::Share(Some((path, number))), Some(cost)) => (path, number, cost),
+            _ => return Ok(()),
         };
         update(&path, |ledger| {
             ensure!(
@@ -140,7 +165,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         let ticket = Budget::new(Some(&path), &limits).unwrap().reserve().ok()?;
-                        ticket.settle(Some(0.25)).unwrap();
+                        ticket.settle(Some(0.25), None).unwrap();
                         Some(())
                     })
                 })

@@ -318,6 +318,11 @@ impl TaskUsage {
         }
     }
 
+    pub fn last_total_tokens(&self) -> Option<u64> {
+        let [input, _, output] = self.last?;
+        input?.checked_add(output?)
+    }
+
     pub fn last_provider_input(&self) -> Option<u64> {
         self.last_model_input.filter(|input| *input > 0)
     }

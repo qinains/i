@@ -69,6 +69,23 @@ to inspect with `/bg tail 1`. Unlike foreground jobs these survive client exit.
 input to that job. Input can execute commands as you. Revoke with
 `/bg share off`. See [Share permissions](local-session-share.md).
 
+## Goal budgets
+
+Prefix an objective with `budget REQUESTS TOKENS USD`, for example
+`/goal budget 12 150000 0.75 auto 4 inspect the failing test` or
+`/goal budget 6 - - verify checks.json finish the parser`. Requests are
+mandatory; `-` disables either of the other limits. See `/goal` for totals.
+An explicit resume renews the auto turn allowance but **not** these limits.
+Clear and start a new goal only after reviewing the previous run.
+
+The worker reserves one logical provider request before dispatch (including
+summaries; transport retries are not additional logical requests). A crash
+doesn't refund it. Token and USD thresholds stop the **next** request: the
+last response can overshoot. Tokens include full input, including cached
+tokens, plus output. USD uses configured reference rates and cache accounting,
+not the account bill. A USD cap requires rates. Missing required usage or
+an unsettled request blocks further spending under a token or USD cap.
+
 ## Recovery
 
 After selecting a session, use `/recover` to review unfinished calls by

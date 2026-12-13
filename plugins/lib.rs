@@ -103,6 +103,7 @@ mod services {
     pub mod approval_tests;
     pub mod desktop;
     pub mod goal;
+    pub mod goal_budget;
     pub mod installation;
     #[cfg(test)]
     pub mod optimization_tests;
@@ -117,7 +118,7 @@ mod services {
 }
 pub use budget::managed_anchor as managed_budget_anchor;
 pub use fs2::available_space;
-pub use services::{approval, desktop, goal, paths};
+pub use services::{approval, desktop, goal, goal_budget, paths};
 use services::{installation, prompts, reflection, smoke};
 pub fn existing_workspace_store(
     root: &std::path::Path,

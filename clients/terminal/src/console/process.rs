@@ -363,6 +363,10 @@ pub(super) fn start(
     let mut command = task_command(binary, args, &task)?;
     // A durable submission can outlive the bridge or be recovered on restart.
     command.env_remove("I_CONSOLE_GATE");
+    command.env_remove(i_services::goal_budget::ENV);
+    if let Some(id) = task.goal_budget {
+        command.env(i_services::goal_budget::ENV, id.to_string());
+    }
     command.env_remove(i_services::terminal::ENV);
     if task.terminal && ui.is_interactive() && !eof && task.memory.is_empty() {
         command.env(i_services::terminal::ENV, "1");

@@ -64,9 +64,16 @@ pub(super) fn next(store: &Path, session: &Path, workspace: &Path) -> Result<Opt
             );
             let task = goal.advance(answer["content"].as_str().unwrap_or_default(), worked)?;
             if task.is_some() {
+                if let Some(limits) = &goal.budget {
+                    limits.check()?;
+                }
                 state::atomic(&path, &json!(goal))?;
             }
-            return Ok(task.map(Into::into));
+            return Ok(task.map(|text| {
+                let mut task = Task::from(text);
+                task.goal_budget = goal.budget.as_ref().map(|b| b.id);
+                task
+            }));
         }
         worked.observe(&message)?;
     }
@@ -102,7 +109,7 @@ pub(super) fn command(
             || "No goal. /goal TEXT to start".to_string(),
             |goal| {
                 let state = if goal.done { "done" } else { "open" };
-                if goal.turns > 0 && !goal.done {
+                let mut label = if goal.turns > 0 && !goal.done {
                     format!(
                         "Goal ({state}, auto {}/{}): {}",
                         goal.evidence.len() + 1,
@@ -111,7 +118,11 @@ pub(super) fn command(
                     )
                 } else {
                     format!("Goal ({state}): {}", goal.objective)
+                };
+                if let Some(limits) = goal.budget {
+                    label.push_str(&format!("\nBudget: {}", limits.summary()));
                 }
+                label
             },
         );
         return Ok((label, None));
@@ -137,6 +148,9 @@ pub(super) fn command(
         }
         "resume" => {
             let mut goal = saved.filter(|g| !g.done).context("no open goal")?;
+            if let Some(limits) = &goal.budget {
+                limits.check()?;
+            }
             if let Some(plan) = &mut goal.verification {
                 let (file, digest) = plan_snapshot(workspace, &plan.file)?;
                 ensure!(
@@ -160,6 +174,7 @@ pub(super) fn command(
                 !saved.is_some_and(|g| !g.done),
                 "open goal exists; use /goal resume, done or clear"
             );
+            let (budget, text) = i_services::goal_budget::Limits::parse(text)?;
             let mut verification = None;
             let (turns, text) = if let Some(args) = text.strip_prefix("verify ") {
                 let (file, objective) = args
@@ -189,6 +204,7 @@ pub(super) fn command(
             };
             ensure!(text.len() <= 8192, "goal exceeds 8192 bytes");
             let goal = Goal {
+                budget,
                 verification,
                 objective: text.into(),
                 done: false,
@@ -224,6 +240,7 @@ pub(super) fn command(
         "Goal running; Esc pauses, /goal done marks completion".into()
     };
     let mut task = Task::from(prompt);
+    task.goal_budget = goal.budget.as_ref().map(|b| b.id);
     task.verification = snapshot;
     Ok((label, Some(task)))
 }

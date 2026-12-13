@@ -316,12 +316,13 @@ impl Api {
     ) -> Result<()> {
         let mut totals = self.turn.task_usage.lock().unwrap();
         let cost = totals.record_cost(usage, &self.protocol);
+        let tokens = totals.last_total_tokens();
         console_frame(&totals.resource_frame());
         if let Some(frame) = totals.slot_frame(slots).or_else(|| totals.cache_frame()) {
             console_frame(&frame);
         }
         drop(totals);
-        ticket.settle(cost)
+        ticket.settle(cost, tokens)
     }
 
     pub(super) fn observe_request_shape(

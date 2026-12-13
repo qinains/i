@@ -146,16 +146,18 @@ test('bounded goal continues only after a committed tool turn, then awaits accep
     let output='';
     const collect=chunk=>{
         output+=chunk;
-        if(output.includes('[goal saved;')&&!child.child.stdin.writableEnded)child.child.stdin.end('/cache\n/goal\n/exit\n');
+        if(output.includes('[goal saved;')&&!child.child.stdin.writableEnded)child.child.stdin.end('/cache\n/goal\n/goal resume\n/exit\n');
     };
     child.child.stdout.on('data',collect);
     child.child.stderr.on('data',collect);
-    child.child.stdin.write('/goal auto 3 inspect fixture\n');
+    child.child.stdin.write('/goal budget 3 510 - auto 3 inspect fixture\n');
     await child;
     assert.equal(requests.length,3,output);
     assert.match(requests[2].messages.at(-1).content,/turn 2\/3/);
     assert.match(output,/40 cached \/ 160 input; 120 not read/);
     assert.match(output,/Goal \(open, auto 2\/3\)/);
+    assert.match(output,/requests 3\/3 · tokens 510\/510/);
+    assert.match(output,/goal request limit reached/);
 });
 
 test('verified goal requires a committed host pass, not a model claim',{skip:!native},async t=>{
