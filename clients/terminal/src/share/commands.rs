@@ -300,6 +300,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
     ensure!(
         (2..=3).contains(&args.len())
+            || (args[0] == "host" && args.get(2).is_some_and(|action| action == "bg"))
             || (args[0] == "share"
                 && args.len() == 4
                 && matches!(args[3].as_str(), "--persistent" | "--revoke")),
@@ -332,6 +333,25 @@ pub fn run(args: &[String]) -> Result<i32> {
         return Err(cmd.exec().into());
     }
     if let Some(action) = action {
+        if action == "bg" {
+            let client = LocalClient::discover(&dir)?;
+            if matches!(args.get(3).map(String::as_str), Some("pty" | "run")) {
+                ensure!(
+                    args.len() == 5,
+                    "pass the entire shell command as one quoted argument"
+                );
+            }
+            let command = args[3..].join(" ");
+            match client
+                .request(Request::OwnerTerminal { command })
+                .context("terminal response unknown; check bg list before retrying")?
+            {
+                Response::OwnerTerminal { text } => println!("{text}"),
+                Response::Rejected { reason } => bail!("{reason}"),
+                _ => bail!("unexpected terminal response"),
+            }
+            return Ok(0);
+        }
         if action == "wait" {
             let client = LocalClient::discover(&dir)?;
             let Response::Status { active_turn, .. } = client.request(Request::Status)? else {

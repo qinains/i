@@ -383,7 +383,9 @@ fn recovery_summary(state: &Value) -> Result<Option<String>> {
         .as_array()
         .context("invalid saved tool batch")?;
     let (mut finished, mut not_run, mut unknown, mut unanswered) = (0, 0, 0, 0);
-    for row in rows {
+    let mut details = String::new();
+    let calls = journal["assistant"]["tool_calls"].as_array();
+    for (index, row) in rows.iter().enumerate() {
         match row.get("status").map(Value::as_str) {
             Some(Some("finished")) => finished += 1,
             Some(Some("waiting_user")) => unanswered += 1,
@@ -391,6 +393,25 @@ fn recovery_summary(state: &Value) -> Result<Option<String>> {
             Some(Some("started" | "executing")) => unknown += 1,
             _ => anyhow::bail!("unrecognized saved tool status"),
         }
+        let label = match row["status"].as_str() {
+            Some("finished") => continue,
+            Some("waiting_user") => "question unanswered",
+            Some("waiting_approval") => "approval not granted",
+            Some("started" | "executing") => "unknown outcome; inspect before retrying",
+            _ => "not started",
+        };
+        let name = calls
+            .and_then(|calls| calls.get(index))
+            .filter(|call| call["id"].is_string() && call["id"] == row["id"])
+            .and_then(|call| call["function"]["name"].as_str())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            })
+            .unwrap_or("tool");
+        details.push_str(&format!("\n  #{} {name}: {label}", index + 1));
     }
     let next = if unknown > 0 {
         "Inspect workspace changes before continuing; use /outputs for saved evidence. Do not repeat calls with an unknown outcome blindly."
@@ -398,7 +419,7 @@ fn recovery_summary(state: &Value) -> Result<Option<String>> {
         "Review /history or /outputs, then enter a new instruction to continue."
     };
     Ok(Some(format!(
-        "[Recovered tool batch: {finished} result(s) saved, {not_run} not executed, {unknown} outcome(s) unknown. {unanswered} unanswered question(s). No tools or approvals are replayed.]\n{next}"
+        "[Recovered tool batch: {finished} result(s) saved, {not_run} not executed, {unknown} outcome(s) unknown. {unanswered} unanswered question(s). No tools or approvals are replayed.]{details}\n{next}"
     )))
 }
 
@@ -413,6 +434,15 @@ fn recovery_summary_distinguishes_saved_results_from_unconfirmed_execution() {
     .unwrap();
     assert!(report.contains("1 result(s) saved, 2 not executed, 1 outcome(s) unknown"));
     assert!(report.contains("1 unanswered question(s)"));
+    assert!(report.contains("#4 tool: unknown outcome"));
+    assert!(report.contains("#2 tool: approval not granted"));
+    let journal = json!({"calls":[{"id":"a","status":"started"}],
+        "assistant":{"tool_calls":[{"id":"a","function":{"name":"shell","arguments":"private-command"}}]}});
+    let notice = recovery_summary(&json!({"journal":journal}))
+        .unwrap()
+        .unwrap();
+    assert!(notice.contains("#1 shell: unknown outcome"));
+    assert!(!notice.contains("private-command"));
     assert!(report.contains("No tools or approvals are replayed"));
     assert!(!report.contains("private-output"));
     assert!(recovery_summary(&json!({"journal":{"calls":[{"status":"fake"}]}})).is_err());

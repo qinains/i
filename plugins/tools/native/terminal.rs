@@ -2,6 +2,8 @@
 #[cfg(feature = "background")]
 mod jobs;
 use anyhow::{Result, ensure};
+#[cfg(all(unix, feature = "background"))]
+pub use jobs::Detached;
 #[cfg(feature = "background")]
 pub use jobs::Terminals;
 use serde::{Deserialize, Serialize};

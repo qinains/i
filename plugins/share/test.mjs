@@ -924,6 +924,18 @@ test(
       assert.ok(await page.locator("#terminal-toggle").isHidden());
       await owner.click("#terminal-toggle");
       await owner.getByText(/终端未共享/).waitFor();
+      assert.match(host("bg","pty","read -r line && echo received:$line && sleep 30"),/#1/);
+      assert.match(host("bg","list"),/#1/);
+      host("bg","share","1","input");
+      await owner.click("#terminal-refresh");
+      await owner.fill("#terminal input","from-browser");
+      await owner.click("#terminal-send");
+      await owner.locator("#terminal pre").filter({hasText:"received:from-browser"}).waitFor();
+      assert.match(host("bg","tail","1"),/received:from-browser/);
+      host("bg","share","off");
+      await owner.getByText(/终端未共享/).waitFor();
+      assert.ok(await owner.locator("#terminal input").isHidden());
+      host("bg","stop","1");
       await owner.click("#terminal-toggle");
       await owner.getByText(/answer-1/).waitFor();
       const chooser = page.waitForEvent("filechooser");

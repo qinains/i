@@ -90,16 +90,18 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
 export function terminalPanel({$,send,tr}) {
   const panel = $("#terminal"), toggle = $("#terminal-toggle");
   const log = $("#terminal pre"), line = $("#terminal input"), submit = $("#terminal-send");
-  let ticket, seq = 0, timer;
+  let ticket, job, seq = 0, timer, refresh;
   function clear(){
     clearTimeout(timer);
+    clearTimeout(refresh);
     seq++;
     line.hidden = submit.hidden = true;
     line.value = log.textContent = "";
-    ticket = null;
+    ticket = job = null;
   }
-  function request(data){
-    clear();
+  function request(data, background=false){
+    if (!background) clear();
+    else seq++;
     const id = seq;
     timer = setTimeout(()=> {
       clear();
@@ -107,6 +109,18 @@ export function terminalPanel({$,send,tr}) {
     }, 10000);
     send({...data, terminalId:id});
   }
+  function follow(){
+    if (panel.hidden || toggle.hidden) return;
+    if (document.hidden) return;
+    request({terminal:"tail"},true);
+  }
+  document.addEventListener("visibilitychange",()=>{
+    if (!document.hidden && job != null) {
+      clearTimeout(refresh);
+      clearTimeout(timer);
+      follow();
+    }
+  });
   $("#terminal-refresh").onclick = ()=>request({terminal:"tail"});
   toggle.onclick = ()=> {
     panel.hidden = !panel.hidden;
@@ -126,13 +140,25 @@ export function terminalPanel({$,send,tr}) {
       if (terminalId!==seq || panel.hidden || toggle.hidden) return;
       clearTimeout(timer);
       seq++;
-      if (!terminal) log.textContent=tr("terminalOff");
-      else if ("accepted" in terminal) log.textContent=tr(terminal.accepted?"terminalSent":"terminalUnknown");
+      if (!terminal) {
+        clear();
+        log.textContent=tr("terminalOff");
+      }
+      else if ("accepted" in terminal) {
+        log.textContent=tr(terminal.accepted?"terminalSent":"terminalUnknown");
+        if (terminal.accepted) refresh=setTimeout(follow,300);
+      }
       else {
-        log.textContent="#"+terminal.job+"\n"+terminal.text;
-        log.scrollTop=log.scrollHeight;
+        if (job!==terminal.job || ticket!==terminal.ticket) line.value="";
+        const bottom=job!==terminal.job || log.scrollHeight-log.scrollTop-log.clientHeight<24;
+        job=terminal.job;
+        const text="#"+job+"\n"+terminal.text;
+        const changed=log.textContent!==text;
+        if (changed) log.textContent=text;
+        if (bottom) log.scrollTop=log.scrollHeight;
         ticket=terminal.ticket;
         line.hidden=submit.hidden=!ticket;
+        refresh=setTimeout(follow,changed?750:2500);
       }
     },
   };

@@ -18,3 +18,15 @@ and installation separate from offline validation.
 | P3 | Offline baselines | Four ignored benchmarks, fmt, Clippy, unit and end-to-end tests |
 | P3 | Online evaluation | Sol/Luna matched tasks, request totals, paired cache, priced coverage and cost |
 | P3 | Release | CI, cross-device smoke, local and Share version checks, rollback |
+
+## Local baselines (macOS, unoptimized test profile, 2026-12-13)
+
+- Sparse projection: 8,388,608 bytes to 7,850 visible; 374 us vs 574 us clone/replace.
+- Long-prefix budget median: 1,004 us with reuse vs 36,738 us without.
+- Session restore (10,000 messages): 33.16 ms cold, 13.96 us reused index.
+- Cache benchmark runner: fresh and same-session offline fixtures passed.
+
+These are individual local runs, not provider savings. Reproduce with
+`I_BENCH_MESSAGES=10000 cargo test -p i-services -p i-agent -p i-session --lib measure_ -- --ignored --nocapture --test-threads=1`
+and, after building the Rust fixtures,
+`cargo test --features bundled -p i --test agent cache_benchmark_exercises -- --ignored`.

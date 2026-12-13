@@ -333,6 +333,12 @@ pub fn run(args: &[String]) -> Result<i32> {
     if let Some(host) = &shared {
         host.state()?
             .attach_history(current_session.clone(), workspace.clone());
+        if super::share::commands::background() {
+            host.state()?.install_jobs(Box::new(background::Detached {
+                workspace: workspace.clone(),
+                jobs: Default::default(),
+            }));
+        }
     }
     loop {
         for event in terminals.poll()? {
@@ -1151,10 +1157,12 @@ pub fn run(args: &[String]) -> Result<i32> {
             continue;
         }
         let command: Vec<_> = line.split_whitespace().collect();
-        if command
-            .first()
-            .is_some_and(|name| ["/help", "/approve", "/deny", "/exit", "/restore"].contains(name))
-            && command.len() != 1
+        if command.first().is_some_and(|name| {
+            [
+                "/help", "/approve", "/deny", "/exit", "/restore", "/recover",
+            ]
+            .contains(name)
+        }) && command.len() != 1
         {
             ui.note("[invalid slash command arguments; type /help]")?;
             continue;
@@ -1170,6 +1178,23 @@ pub fn run(args: &[String]) -> Result<i32> {
                 .collect::<Vec<_>>()
                 .join("\n");
             ui.note(&help)?;
+            continue;
+        }
+        if command.first() == Some(&"/recover") {
+            if running.is_some() || !followups.is_empty() {
+                ui.note("[wait for the active turn before reviewing recovery]")?;
+            } else if !current_session.exists() {
+                ui.note("[no saved checkpoint]")?;
+            } else {
+                match console_sessions::recovery_notice(&current_session, &workspace) {
+                    Ok(Some(message)) => ui.note(&message)?,
+                    Ok(None) => ui.note("[no interrupted batch in the last checkpoint]")?,
+                    Err(error) => ui.note(&format!("[recovery unavailable: {error:#}]"))?,
+                }
+                if goal::is_open(&store, &current_session) {
+                    ui.note("[open goal: review /goal and /history before explicitly using /goal resume]")?;
+                }
+            }
             continue;
         }
         if line == "/restore" {

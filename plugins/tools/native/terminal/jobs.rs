@@ -16,6 +16,34 @@ use std::{
 
 const TAIL: usize = 16384;
 
+#[cfg(unix)]
+pub struct Detached {
+    pub workspace: std::path::PathBuf,
+    pub jobs: Terminals,
+}
+
+#[cfg(unix)]
+impl i_session::share::DetachedJobs for Detached {
+    fn running(&mut self) -> bool {
+        self.jobs.poll().is_err() || self.jobs.count() != 0
+    }
+
+    fn command(&mut self, host: &mut i_session::share::Host, command: &str) -> Result<String> {
+        self.jobs.poll()?;
+        if let Some(grant) = command.strip_prefix("share ") {
+            return self.jobs.share(host, grant);
+        }
+        ensure!(
+            !matches!(
+                command.split_whitespace().next(),
+                Some("follow" | "unfollow" | "model")
+            ),
+            "detached jobs use tail ID; model and follow are local-only"
+        );
+        self.jobs.command(&self.workspace, command)
+    }
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn model_grants_never_adopt_local_or_revoked_jobs() -> Result<()> {

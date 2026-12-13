@@ -1,5 +1,84 @@
 //! Bounded continuation policy, independent of terminal UI and session storage.
 use anyhow::{Result, ensure};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+
+/// Read committed messages newest first. Pair results with calls within a batch;
+/// neither call IDs nor volatile archive pointers are evidence of new work.
+#[derive(Default)]
+pub struct Work {
+    pending: HashMap<String, [u8; 32]>,
+    observations: BTreeSet<String>,
+}
+
+impl Work {
+    pub fn observe(&mut self, message: &Value) -> Result<()> {
+        if message["role"] == "tool" {
+            let Some(id) = message["tool_call_id"].as_str() else {
+                return Ok(());
+            };
+            let body = preview(message["content"].as_str().unwrap_or_default());
+            ensure!(
+                !body.starts_with("SKIPPED:")
+                    && !body.starts_with("INTERRUPTED:")
+                    && !(body.starts_with("ERROR:")
+                        && body.to_ascii_lowercase().contains("denied")),
+                "interrupted or denied tool; review before resuming"
+            );
+            let diff = &message[i_context_budget::SAVED_TOOL_DIFF];
+            if !successful_output(body)
+                || (diff["rows"].as_array().is_some_and(Vec::is_empty)
+                    && diff["new_file"] != true
+                    && diff["omitted"] != true)
+            {
+                return Ok(());
+            }
+            let stable = if body.starts_with("status: ") {
+                body.split_once('\n').map_or("", |(_, text)| text)
+            } else {
+                body
+            };
+            let mut hash = Sha256::new();
+            hash.update(Sha256::digest(stable));
+            hash.update(serde_json::to_vec(diff)?);
+            self.pending.insert(id.into(), hash.finalize().into());
+        } else if message["role"] == "assistant" {
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                let f = &call["function"];
+                ensure!(
+                    f["name"] != "ask_user",
+                    "user decision; explicitly resume to continue"
+                );
+                let Some(id) = call["id"].as_str() else {
+                    continue;
+                };
+                let Some(result) = self.pending.remove(id) else {
+                    continue;
+                };
+                if matches!(
+                    f["name"].as_str(),
+                    Some("runtime_status" | "background_terminal")
+                ) {
+                    continue;
+                }
+                let args = &f["arguments"];
+                let parsed = args
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let mut hash = Sha256::new();
+                hash.update(result);
+                hash.update(serde_json::to_vec(&(
+                    &f["name"],
+                    parsed.as_ref().unwrap_or(args),
+                ))?);
+                self.observations.insert(format!("{:x}", hash.finalize()));
+            }
+            self.pending.clear();
+        }
+        Ok(())
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Goal {
@@ -11,6 +90,8 @@ pub struct Goal {
     pub turns: u8,
     #[serde(default)]
     pub evidence: Vec<String>,
+    #[serde(default)]
+    pub observations: BTreeSet<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -38,7 +119,7 @@ impl Goal {
         prompt
     }
 
-    pub fn advance(&mut self, answer: &str, worked: bool) -> Result<Option<String>> {
+    pub fn advance(&mut self, answer: &str, work: Work) -> Result<Option<String>> {
         let line = answer.trim().lines().last().unwrap_or_default();
         let Some((kind, detail)) = line.split_once(':') else {
             return Ok(None);
@@ -52,7 +133,7 @@ impl Goal {
             return Ok(None);
         }
         ensure!(
-            kind == "GOAL_PROGRESS" && worked,
+            kind == "GOAL_PROGRESS" && !work.observations.is_empty(),
             "blocked or no verified progress"
         );
         let key = detail.to_ascii_lowercase();
@@ -61,20 +142,33 @@ impl Goal {
             self.evidence.len() + 1 < self.turns as usize,
             "goal turn limit reached"
         );
+        ensure!(
+            !work.observations.is_subset(&self.observations),
+            "repeated tool work"
+        );
+        self.observations.extend(work.observations);
+        ensure!(
+            self.observations.len() <= 512,
+            "goal evidence limit reached"
+        );
         self.evidence.push(key);
         Ok(Some(self.prompt()))
     }
 }
 
-pub fn successful_output(output: &str) -> bool {
+fn preview(output: &str) -> &str {
     let output = output.trim_start();
-    let body = if output.starts_with("[Tool output ") {
+    if output.starts_with("[Tool output ") {
         output
             .split_once('\n')
             .map_or("", |(_, body)| body.trim_start())
     } else {
         output
-    };
+    }
+}
+
+fn successful_output(output: &str) -> bool {
+    let body = preview(output);
     if body.starts_with("status: ") {
         return ["exit status: 0", "exit code: 0", "exit code: 0x0"]
             .iter()
@@ -85,6 +179,52 @@ pub fn successful_output(output: &str) -> bool {
             });
     }
     !body.is_empty() && !body.starts_with("ERROR:") && !body.starts_with("INTERRUPTED:")
+}
+
+#[test]
+fn committed_work_ignores_call_ids_and_timing_but_tracks_changes() -> Result<()> {
+    use serde_json::json;
+    let observe = |id: &str, name: &str, arg: &str, text: &str, diff: Value| -> Result<Work> {
+        let mut work = Work::default();
+        work.observe(&json!({"role":"tool","tool_call_id":id,"content":text,"_i_tool_diff":diff}))?;
+        work.observe(&json!({"role":"assistant","tool_calls":[{"id":id,"function":{"name":name,"arguments":arg}}]}))?;
+        Ok(work)
+    };
+    let shell = |id: &str, cmd: &str, out: &str| {
+        observe(
+            id,
+            "shell",
+            cmd,
+            &format!(
+                "[Tool output {id}]\nstatus: exit status: 0; timed_out: false; cancelled: false; elapsed: {id}s\nstdout:\n{out}"
+            ),
+            Value::Null,
+        )
+    };
+    let mut goal = Goal {
+        verification: None,
+        objective: "test".into(),
+        done: false,
+        turns: 5,
+        evidence: vec![],
+        observations: Default::default(),
+    };
+    goal.advance("GOAL_PROGRESS: started", shell("1", "pwd", "root")?)?;
+    assert!(
+        goal.advance("GOAL_PROGRESS: different words", shell("2", "pwd", "root")?)
+            .is_err()
+    );
+    goal.advance("GOAL_PROGRESS: new output", shell("3", "pwd", "sub")?)?;
+    goal.advance("GOAL_PROGRESS: new command", shell("4", "ls", "sub")?)?;
+    let edit = |rows| observe("5", "edit", "{}", "ok", json!({"rows":rows}));
+    assert!(edit(json!([]))?.observations.is_empty());
+    assert_ne!(
+        edit(json!(["a"]))?.observations,
+        edit(json!(["b"]))?.observations
+    );
+    assert!(observe("6", "ask_user", "{}", "yes", Value::Null).is_err());
+    assert!(observe("7", "shell", "{}", "ERROR: user denied action", Value::Null).is_err());
+    Ok(())
 }
 
 #[test]
@@ -105,8 +245,15 @@ fn failed_commands_and_blocked_goals_do_not_advance() {
         done: false,
         turns: 3,
         evidence: vec![],
+        observations: Default::default(),
     };
-    assert!(goal.advance("GOAL_BLOCKED: need input", true).is_err());
-    assert!(goal.advance("GOAL_PROGRESS: attempted", false).is_err());
+    assert!(
+        goal.advance("GOAL_BLOCKED: need input", Work::default())
+            .is_err()
+    );
+    assert!(
+        goal.advance("GOAL_PROGRESS: attempted", Work::default())
+            .is_err()
+    );
     assert!(goal.evidence.is_empty());
 }

@@ -1,15 +1,25 @@
 # Share: one executor, multiple clients
 
-Foreground Unix hosts can explicitly expose **one** local background job
+Unix hosts can explicitly expose **one** local background job
 to paired control browsers. After starting a control bridge, use
 `/bg share 1 read` for the last 16 KiB, or `/bg share 1 input` for a running
 PTY. Input can execute commands as the host user, without another prompt.
 Only grant it for a trusted job and trusted controllers. Use `/bg share off`
-to revoke; changing bridges clears the grant. It is not persisted.
-The Terminal panel fetches on demand; refresh after sending. Each input ticket
+to revoke; changing foreground bridges clears the grant. It is not persisted.
+The Terminal panel refreshes while open and visible, slowing down on unchanged output. Each input ticket
 is consumed once, not replayed after disconnect. A queued line cannot be
-recalled. Terminal output masking is best effort. View and write links,
-detached hosts and private turns cannot use this channel.
+recalled. Terminal output masking is best effort. View and write links
+and private turns cannot use this channel.
+
+For a detached owner, use `i host demo bg pty 'your command'` after starting
+the host. This runs an **unsandboxed local command**, not a model task.
+Use `i host demo bg list`, `i host demo bg tail 1`, `i host demo bg send 1 hello`,
+or `i host demo bg stop 1` from separate CLI processes. Local attached clients
+can also use `/bg`. A running job prevents idle host expiry. Explicit host
+shutdown stops tracked jobs; a host crash does not relaunch them.
+Only the local owner can manage jobs. A detached grant (`i host demo bg share 1 input`
+or `read`) applies to all paired control browsers, including subsequent bridges
+until `i host demo bg share off` or host exit. Closing a tab is not revocation.
 
 Use a bundled Unix build. In a workspace, run `i host demo` to start an independent
 background console. Check it with `i host demo status`, attach with

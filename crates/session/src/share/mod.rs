@@ -112,7 +112,9 @@ impl Host {
     }
 
     pub fn idle_expired(&mut self, running: bool, queued: bool) -> bool {
-        if running {
+        if running
+            || (!self.stop_when_idle && self.jobs.as_mut().is_some_and(|jobs| jobs.running()))
+        {
             self.last_contact = std::time::Instant::now();
             return false;
         }
@@ -124,6 +126,10 @@ impl Host {
     pub fn on_wake(&mut self, background: bool, wake: impl Fn() + Send + 'static) {
         self.background = background;
         self.console_wake = Some(Box::new(wake));
+    }
+
+    pub fn install_jobs(&mut self, jobs: Box<dyn DetachedJobs>) {
+        self.jobs = Some(jobs);
     }
 
     fn active_turn(&self) -> Option<u64> {
@@ -149,6 +155,12 @@ impl Drop for HostLease {
 }
 
 pub type TerminalInput = Box<dyn Fn(&str) -> bool + Send>;
+
+/// Local owner extension. Never expose the command channel to network roles.
+pub trait DetachedJobs: Send {
+    fn running(&mut self) -> bool;
+    fn command(&mut self, host: &mut Host, command: &str) -> Result<String>;
+}
 struct TerminalGrant {
     job: u64,
     tail: Box<dyn Fn() -> Option<String> + Send>,
@@ -158,6 +170,7 @@ struct TerminalGrant {
 
 /// One owner serializes changes. Durable state and the live event buffer are separate.
 pub struct Host {
+    jobs: Option<Box<dyn DetachedJobs>>,
     terminal: Option<TerminalGrant>,
     models: Vec<String>,
     history_source: Option<(PathBuf, PathBuf)>,
@@ -227,6 +240,7 @@ impl Host {
             reply: None,
             console_wake: None,
             terminal: None,
+            jobs: None,
             wake: Default::default(),
             background: false,
             foreground: None,

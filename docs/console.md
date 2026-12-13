@@ -22,7 +22,11 @@ allowance of N turns for an auto goal. Only a successful turn with a matching
 saved prompt, nonempty tool output (excluding errors, interrupted output
 and unsuccessful shell status lines), and a new final
 `GOAL_PROGRESS: evidence` line can continue. This is a progress heuristic,
-not independent proof of tool success. A question, missing marker, changed
+not independent proof of tool success. Saved call arguments, visible results
+and edit diffs are hashed, ignoring call IDs, archive headers and shell duration.
+Repeating a subset of previous observations, even with a new explanation,
+does not advance. Neither do empty edits or status checks. Explicit resume
+starts a new observation set. A question, missing marker, changed
 prompt, failed checkpoint, queued work or exhausted allowance stops automatic
 continuation. `GOAL_VERIFIED: evidence` ends the run for human review, never
 marks it done. No automatic dispatch on startup or session selection.
@@ -56,10 +60,22 @@ the model can enter saved history. Do not send secrets. `/bg model off`
 revokes access, not the processes; use `/bg stop ID` to stop them.
 Re-enabling does not restore access to old jobs.
 
+**Detached jobs.** On Unix start `i host demo`, then use
+`i host demo bg pty 'your command'`. Attach with `i start --session-name demo`
+to inspect with `/bg tail 1`. Unlike foreground jobs these survive client exit.
+
 **Share is separate.** In a foreground Unix control share, use
 `/bg share 1 read` for the log or `/bg share 1 input` for the log and line
 input to that job. Input can execute commands as you. Revoke with
 `/bg share off`. See [Share permissions](local-session-share.md).
+
+## Recovery
+
+After selecting a session, use `/recover` to review unfinished calls by
+ordinal, tool name and checkpoint state. The guide never displays arguments
+or sends a request. Inspect `/history`, `/outputs` and the actual workspace
+for effects with unknown outcomes before deciding whether to resume.
+`/restore` is separate: it restores held input drafts.
 
 ## Checked goals
 

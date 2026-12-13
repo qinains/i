@@ -189,6 +189,15 @@ pub(crate) fn attach(
                 if matches!(line.trim(), "/leave" | "/exit") {
                     break;
                 }
+                if line == "/bg" || line.starts_with("/bg ") {
+                    let command = line[3..].trim_start().to_owned();
+                    match client.request(Request::OwnerTerminal { command }) {
+                        Ok(Response::OwnerTerminal { text }) => ui.note(&text)?,
+                        Ok(Response::Rejected { reason }) => ui.note(&reason)?,
+                        _ => ui.note("[terminal response unknown; inspect /bg before retrying]")?,
+                    }
+                    continue;
+                }
                 if let Some(text) = line.strip_prefix("/answer ") {
                     if let Some(id) = question {
                         match client.request(Request::Answer {

@@ -26,6 +26,7 @@
   {"name":"/handoff","description":"Task handoffs","platforms":["web"],"arguments":[]},
   {"name":"/config","description":"Open settings","platforms":["web"],"arguments":[]},
   {"name":"/reflect","description":"Reflect on this conversation (one extra model request)","platforms":["web","console"],"arguments":["all","user","assistant"]},
+  {"name":"/recover","description":"Review interrupted work without replaying it","platforms":["console"],"arguments":[]},
   {"name":"/goal","description":"Run TEXT, auto N TEXT or verify PLAN TEXT; status, pause, resume, done, clear","platforms":["console"],"arguments":[]},
   {"name":"/bg","description":"Background terminals: run, pty, list, tail, follow, unfollow, send, resize, stop, model, share","platforms":["console"],"arguments":[]},
   {"name":"/queue","description":"Queue a follow-up task","platforms":["console"],"arguments":[]},

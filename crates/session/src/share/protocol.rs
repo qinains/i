@@ -37,6 +37,9 @@ impl Phase {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    OwnerTerminal {
+        command: String,
+    },
     TerminalTail,
     TerminalInput {
         ticket: uuid::Uuid,
@@ -86,6 +89,9 @@ pub enum Request {
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    OwnerTerminal {
+        text: String,
+    },
     Terminal {
         job: u64,
         text: String,

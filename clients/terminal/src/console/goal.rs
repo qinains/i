@@ -1,6 +1,6 @@
 use super::*;
 
-use i_services::goal::{Goal, Plan, successful_output};
+use i_services::goal::{Goal, Plan, Work};
 use sha2::{Digest, Sha256};
 
 fn plan_snapshot(workspace: &Path, file: &str) -> Result<(tempfile::NamedTempFile, String)> {
@@ -51,7 +51,7 @@ pub(super) fn next(store: &Path, session: &Path, workspace: &Path) -> Result<Opt
     let last = index.len().checked_sub(1).context("no checkpoint")?;
     let answer = index.read(last)?;
     ensure!(answer["role"] == "assistant", "no final response");
-    let mut worked = false;
+    let mut worked = Work::default();
     for pos in (0..last).rev().take(512) {
         let message = index.read(pos)?;
         if message["role"] == "user"
@@ -68,8 +68,7 @@ pub(super) fn next(store: &Path, session: &Path, workspace: &Path) -> Result<Opt
             }
             return Ok(task.map(Into::into));
         }
-        worked |=
-            message["role"] == "tool" && message["content"].as_str().is_some_and(successful_output);
+        worked.observe(&message)?;
     }
     anyhow::bail!("goal checkpoint unavailable")
 }
@@ -150,6 +149,7 @@ pub(super) fn command(
             }
             if goal.turns > 0 {
                 goal.evidence.clear();
+                goal.observations.clear();
                 state::atomic(&path, &json!(goal))?;
             }
             goal
@@ -194,6 +194,7 @@ pub(super) fn command(
                 done: false,
                 turns,
                 evidence: Vec::new(),
+                observations: Default::default(),
             };
             // /resume indexes checkpoints, not sidecars. Publish a new session
             // before dispatch, even if the worker never gets to its first save.
@@ -247,7 +248,8 @@ mod tests {
             session_log::Writer::open(lock.path(), &root)?.commit(
                 &[
                     json!({"role":"user","content":prompt}),
-                    json!({"role":"tool","content":"ok"}),
+                    json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}),
+                    json!({"role":"tool","tool_call_id":"a","content":"ok"}),
                     json!({"role":"assistant","content":answer}),
                 ],
                 &Value::Null,

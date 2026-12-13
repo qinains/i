@@ -21,10 +21,10 @@ impl Host {
         input: Option<super::TerminalInput>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.foreground == Some(Access::Control)
+            (self.background || self.foreground == Some(Access::Control))
                 && !self.private_turn()
                 && !self.stop_when_idle,
-            "start a foreground control share first"
+            "start a background host or foreground control share first"
         );
         self.terminal = Some(super::TerminalGrant {
             job,
@@ -85,9 +85,7 @@ impl Host {
                 | Request::Control
                 | Request::Interrupt { .. } => access.writable(),
                 Request::Decide { .. } => access.operator(),
-                Request::TerminalTail | Request::TerminalInput { .. } => {
-                    access == Access::Control && self.foreground == Some(Access::Control)
-                }
+                Request::TerminalTail | Request::TerminalInput { .. } => access == Access::Control,
                 _ => false,
             }
     }
@@ -165,6 +163,27 @@ impl Host {
         self.last_contact = std::time::Instant::now();
         let owner = self.allows_remote_data(access, &request);
         match request {
+            Request::OwnerTerminal { command } => {
+                if access == Access::Owner
+                    && self.background
+                    && !self.stop_when_idle
+                    && command.len() <= 8192
+                    && !command.chars().any(char::is_control)
+                    && let Some(mut jobs) = self.jobs.take()
+                {
+                    let result = jobs.command(self, &command);
+                    self.jobs = Some(jobs);
+                    return match result {
+                        Ok(text) => Response::OwnerTerminal { text },
+                        Err(error) => Response::Rejected {
+                            reason: error.to_string(),
+                        },
+                    };
+                }
+                Response::Rejected {
+                    reason: "requires a local detached host".into(),
+                }
+            }
             Request::TerminalTail if owner => {
                 if let Some(grant) = &self.terminal
                     && let Some(text) = (grant.tail)()

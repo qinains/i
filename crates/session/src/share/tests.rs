@@ -2,6 +2,46 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn detached_jobs_keep_host_alive_and_only_owner_can_manage_them() {
+    struct Alive;
+    impl DetachedJobs for Alive {
+        fn running(&mut self) -> bool {
+            true
+        }
+        fn command(&mut self, _: &mut Host, command: &str) -> Result<String> {
+            Ok(command.into())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::open(dir.path().join("journal")).unwrap();
+    host.on_wake(true, || {});
+    host.install_jobs(Box::new(Alive));
+    host.last_contact -= std::time::Duration::from_secs(301);
+    assert!(!host.idle_expired(false, false));
+    let request = || Request::OwnerTerminal {
+        command: "list".into(),
+    };
+    for role in [Access::Control, Access::Submit, Access::View] {
+        assert!(matches!(
+            host.request(role, request()),
+            Response::Rejected { .. }
+        ));
+    }
+    assert_eq!(
+        host.request(Access::Owner, request()),
+        Response::OwnerTerminal {
+            text: "list".into()
+        }
+    );
+    host.request(Access::Owner, Request::StopHost);
+    assert!(host.idle_expired(false, false));
+    assert!(matches!(
+        host.request(Access::Owner, request()),
+        Response::Rejected { .. }
+    ));
+}
+
+#[test]
 fn terminal_is_explicit_control_only_and_input_is_single_use() {
     let dir = tempfile::tempdir().unwrap();
     let mut host = Host::open(dir.path().join("journal")).unwrap();
