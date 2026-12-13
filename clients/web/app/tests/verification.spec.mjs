@@ -1,5 +1,33 @@
 import {test,expect} from './fixtures.mjs';
 
+test('web goal survives reload without dispatch and requires explicit completion',async({page})=>{
+    const calls=[];
+    await page.route('**/mock/v1/chat/completions',route=>{
+        calls.push(route.request().postDataJSON());
+        return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content:'Goal response.'}}]}});
+    });
+    const ready=async()=>expect(page.locator('#status')).toHaveText('Ready');
+    const submit=async text=>{
+        await page.locator('#input').fill(text);
+        await page.locator('#btn-send').click();
+    };
+    await page.goto('/');await ready();
+    await page.locator('#settings-btn').click();
+    await page.locator('#base-url').fill(new URL('/mock/v1',page.url()).href);
+    await page.locator('#model').fill('fixture');await page.locator('#stream').uncheck();
+    await page.locator('#save-config').click();await page.locator('#close-settings').click();
+    await submit('/goal Inspect the sample');
+    await expect(page.locator('#output')).toContainText('Goal response.');
+    await expect(page.locator('#btn-cancel')).toBeHidden();
+    expect(calls[0].messages.at(-1).content).toContain('Session goal: Inspect the sample');
+    await page.reload();await ready();
+    await submit('/goal status');
+    await expect(page.locator('#output')).toContainText('Goal (open): Inspect the sample');
+    await submit('/goal done');
+    await expect(page.locator('#output')).toContainText('Goal marked done');
+    expect(calls).toHaveLength(1);
+});
+
 test('one-shot browser verification withholds proposals, repairs once, and audits actual request sections',async({page})=>{
     const calls=[];
     await page.route('**/verify-fixture/**',async route=>{
@@ -35,7 +63,17 @@ test('one-shot browser verification withholds proposals, repairs once, and audit
             let invalid;
             try{await agent.run_verified('Invalid plan','[]',JSON.stringify({checks:[{kind:'file_exists',path:'/tmp/test'}]}));}
             catch(error){invalid=String(error);}
-            await agent.run_verified('Make a result.','[]',JSON.stringify(plan));
+            const {goalCommand}=await import('/goal.js');
+            const record={history:[]};
+            const goal=arg=>goalCommand(record,arg,{sessions:{save:async()=>{}},tasks:{
+                async send(record,text,images,entry,memory,criteria){
+                    await agent.run_verified(text,JSON.stringify(images),criteria);
+                    record.history=JSON.parse(agent.export_history());
+                },
+            }});
+            await goal('verify '+JSON.stringify(plan)+'\nMake a result.');
+            await goal('done');
+            if(!record.goal.done)throw new Error('Verified checkpoint did not finish the goal.');
             const verifiedEvents=[...events];
             await agent.run('Normal task after verification.');
             const followup=events.filter(event=>event.type==='request_audit').at(-1);

@@ -1,4 +1,5 @@
 import {meterDetails} from './meter.js';
+import {goalCommand} from './goal.js';
 import {downloadBlob,publishArchive} from './download.js';
 import {DEFAULT_CONFIGURATION,saveConfiguration,clearConfiguration,deleteProfile,getProfileNames,modelMaximum,modelSuggestions,harnessControls,parseHarnessControls,bindContextBudget} from './config.js';
 import {loadConnections,saveConnection} from './connections.js';
@@ -412,6 +413,19 @@ function onEvent(id,event){
 }
 async function submit(text){
     const record=active();if(!record||!text.trim())return;
+    if(/^\/goal(?:\s|$)/u.test(text.trim())){
+        if(record.composerBlocks?.length)throw appError('Remove attachments before using /goal.');
+        const message=await goalCommand(record,text.trim().slice(5).trim(),{
+            tasks,sessions:controller,blocked:updateLocked||testController||localPluginController||pluginBusy,
+        });
+        if(message){
+            if(activeId===record.id&&$('input').value===text){
+                $('input').value='';$('input').dispatchEvent(new Event('input',{bubbles:true}));commandMenu?.hide();
+            }
+            append(record,redact(message),'system');
+        }
+        return;
+    }
     if(/^\/(jobs|export)(?:\s|$)/u.test(text.trim())){
         const [name,action,...ids]=text.trim().split(/\s+/u);
         if(record.composerBlocks?.length)throw appError('Remove attachments before using this command.');

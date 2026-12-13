@@ -16,6 +16,7 @@ export class TaskController {
 
     constructor(view,lock=withWorkspaceLock){this.#view=view;this.#lock=lock;}
     get runningId(){return this.#current?.record.id;}
+    goalRunning(id){return this.runningId===id&&this.#current?.goal===true;}
     get pendingApproval(){const {id,description}=this.#approval??{};return this.#approval&&{id,description};}
     get pendingQuestion(){const {id,spec}=this.#question??{};return this.#question&&{id,spec};}
     get queueSending(){return this.#queueSending;}
@@ -174,12 +175,13 @@ export class TaskController {
     }
 
     #clearDraft(record){record.draft='';record.composerBlocks=[];this.#view.draftCleared(record);}
-    async send(record,visible,blocks,entry=null,memoryAttachment=null,completionPlan=null){
+    async send(record,visible,blocks,entry=null,memoryAttachment=null,completionPlan=null,{goal=false}={}){
         const view=this.#view,sessions=view.sessions(),composed=composeDraft({composerBlocks:blocks},visible);
         if(!entry)view.title(record,composed.text||'Image');
         if(!view.online())throw new Error('Offline: the unsent message and attachments are retained.');
         view.validateConnection?.();
         return this.run(record,async(_agent,signal)=>{
+            this.#current.goal=goal;
             const {id,config}=view.connection();
             if(entry&&(entry.connectionId!==id||entry.connectionIdentity!==connectionIdentity(config)))throw new Error('Queued message belongs to another connection/model. Select its original connection before continuing.');
             const agent=await sessions.configure(record,config,id);this.#current.agent=agent;record.connectionId=id;

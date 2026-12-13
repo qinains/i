@@ -99,6 +99,20 @@ for effects with unknown outcomes before deciding whether to resume.
 
 ## Checked goals
 
+The standalone browser supports `/goal TEXT`, `/goal status`, `pause`,
+`resume`, `done` and `clear` in the same conversation. It uses the browser
+workspace rather than host paths. For example, submit these lines together:
+
+```text
+/goal verify {"checks":[{"kind":"file_exists","path":"result.json"}]}
+Create result.json with the final counts.
+```
+
+Web checks use the same WASM verifier as `/verify` (file existence and JSON
+schema only). The saved plan is reused on explicit resume, with a new attempt
+ID. Reload does not start a request. Temporary workspaces do not persist.
+Auto turns, cumulative budgets and host command checks require native execution.
+
 `/goal verify plan.json TEXT` selects a workspace-relative JSON plan (no
 spaces in the path) for a checked turn. This uses the native `--verify`
 checks, approvals and optional repair attempts, not an automatic turn loop.
