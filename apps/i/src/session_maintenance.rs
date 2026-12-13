@@ -338,13 +338,13 @@ pub(super) fn absent(path: &Path) -> Result<bool> {
 }
 
 pub(super) fn private_dir(path: &Path) -> Result<()> {
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        DirBuilder::new().mode(0o700).create(path)?;
     }
-    builder.create(path)?;
+    #[cfg(not(unix))]
+    DirBuilder::new().create(path)?;
     Ok(())
 }
 

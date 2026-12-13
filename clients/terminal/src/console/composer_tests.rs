@@ -181,6 +181,7 @@ fn reflection_console_manifest_keeps_analysis_cwd_relative_to_original_manifest(
         runtime_dir: dir.path().join("runtime"),
     };
     fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::create_dir(dir.path().join("policy")).unwrap();
     let source = dir.path().join("plugins.json");
     fs::write(&source, json!({"tools":[],"hooks":[],"modules":{"sample":{"declaration":"sample.json"}},"analyses":[{"name":"reflection","selection":{},"exec":["worker","reflection"],"cwd":"policy"}]}).to_string()).unwrap();
     let args = vec!["--plugins".into(), source.to_str().unwrap().into()];

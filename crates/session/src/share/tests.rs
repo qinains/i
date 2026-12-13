@@ -308,6 +308,21 @@ fn steering_recovery_requires_both_committed_marker_and_turn_key() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn host_releases_lock_even_while_a_duplicate_descriptor_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal");
+    let host = Host::open(journal.clone()).unwrap();
+    let duplicate = host._lease.0.try_clone().unwrap();
+    assert!(Host::open(journal.clone()).is_err());
+    drop(host);
+    let next = Host::open(journal.clone()).unwrap();
+    drop(duplicate);
+    assert!(Host::open(journal).is_err());
+    drop(next);
+}
+
 #[test]
 fn restart_requires_an_exact_durable_completion_key_and_never_redispatches() {
     for matches in [true, false] {

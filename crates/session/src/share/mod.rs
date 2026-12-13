@@ -139,6 +139,15 @@ impl Host {
     }
 }
 
+struct HostLease(File);
+
+impl Drop for HostLease {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec, delaying close-based unlock.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 /// One owner serializes changes. Durable state and the live event buffer are separate.
 pub struct Host {
     models: Vec<String>,
@@ -155,12 +164,12 @@ pub struct Host {
     foreground: Option<Access>,
     stop_when_idle: bool,
     last_contact: std::time::Instant,
-    _lease: File,
     store: store::Store,
     journal: Journal,
     active: Option<ActiveTurn>,
     finished_turns: VecDeque<(u64, i32)>,
     events: events::EventLog,
+    _lease: HostLease,
 }
 
 impl Host {
@@ -196,6 +205,7 @@ impl Host {
         }
         let lease = options.open(lock_path)?;
         fs2::FileExt::try_lock_exclusive(&lease).context("session already has a share host")?;
+        let lease = HostLease(lease);
         let (store, journal) = store::Store::load(path)?;
         let mut host = Self {
             models: vec![],

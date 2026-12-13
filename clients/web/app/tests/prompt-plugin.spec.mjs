@@ -26,7 +26,12 @@ for(const allowed of [true,false])test(`AI prompt changes require confirmation e
         return route.fulfill({contentType:'text/event-stream',body:`data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:first?'tool_calls':'stop'}]})}\n\ndata: [DONE]\n\n`});
     });
     await page.locator('#input').fill('Change my prompt');await page.locator('#input').press('Enter');await expect(page.locator('#approval-panel')).toBeVisible();await expect(page.locator('#approval-description')).toContainText('CONFIRMED NEW SYSTEM');await page.locator(allowed?'#approve':'#deny').click();await expect(page.locator('#status')).toHaveText('Ready');
-    expect(bodies[0].messages[0].content).not.toBe('CONFIRMED NEW SYSTEM');expect(bodies[1].messages[0].content).not.toBe('CONFIRMED NEW SYSTEM');
-    await page.locator('#input').fill('Continue');await page.locator('#input').press('Enter');await expect(page.locator('#status')).toHaveText('Ready');await expect.poll(()=>bodies.length).toBe(3);expect(bodies[2].messages[0].content).toBe(allowed?'CONFIRMED NEW SYSTEM':bodies[0].messages[0].content);
+    const original=bodies[0].messages[0].content;
+    const execution=original.split('\n').at(-1);
+    expect(execution).toMatch(/^Execution: browser-wasm\..*Shell and native processes are unavailable\.$/);
+    expect(original).not.toContain('CONFIRMED NEW SYSTEM');
+    expect(bodies[1].messages[0].content).toBe(original);
+    await page.locator('#input').fill('Continue');await page.locator('#input').press('Enter');await expect(page.locator('#status')).toHaveText('Ready');await expect.poll(()=>bodies.length).toBe(3);
+    expect(bodies[2].messages[0].content).toBe(allowed?'CONFIRMED NEW SYSTEM\n'+execution:original);
     expect(JSON.stringify(bodies[0].tools)).not.toContain('DUMMY_PROMPT_KEY');
 });
