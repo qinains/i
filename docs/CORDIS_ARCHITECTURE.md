@@ -358,6 +358,12 @@ not proof that the provider cached it. Summary calls are a separate lane.
 
 ### Interactive plugin lifecycle
 
+Startup validates external manifests (including those without modules)
+using the host executable, never the custom task runner supplied by
+`--bin`. Startup skips the managed connection check so `/login` remains
+available. Builtin-only startup needs no validation subprocess. Expanded
+snapshots are limited to 2 MB, matching the native manifest reader.
+
 `/reload` re-reads trusted plugin bindings while idle, resolves declarations
 relative to the source file, validates the candidate in the native executable
 without starting workers, and atomically replaces the console's temporary
@@ -374,11 +380,12 @@ After building the debug binary, run `node scripts/measure_runtime.mjs`
 job summary. Startup measures a --version subprocess, **not** time to the first
 model token. Each fixture's peak RSS measures the isolated test executable
 (including fixture generation), not the compiler. On macOS arm64 debug,
-`I_BENCH_MESSAGES=1000000` synthetic messages took 4.16 s to index and
-read the last 32, with 5.6 microseconds to reuse the pinned index. Storing
-the snapshot/journal boundary once and reserving known span counts reduced
-retained span allocation from 29,360,128 to 24,000,000 bytes. Peak RSS was
-97,255,424 before and 92,995,584 bytes after in one paired run. This tests
+`I_BENCH_MESSAGES=1000000` synthetic messages took 4.39 s to index and
+read the last 32. The decoder uses one borrowed anchor per array and
+builds the 24-byte spans directly. The benchmark checks the retained
+span allocation and reports 256 sparse reads across four threads in
+`shared_reads_256_us`. See [verification](verification.md) for peak RSS
+and cold-start comparisons. This tests
 display pagination, not materializing a million messages for inference.
 With 260 commits including journal rotations the writer reported
 392,432 bytes vs 18,470,400 bytes of repeated full message serialization.

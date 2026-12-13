@@ -207,6 +207,7 @@
   "Theme applied for this page; browser storage is unavailable.": "テーマをこのページに適用しました。ブラウザーのストレージは利用できません。",
   "Pending messages": "送信待ちメッセージ",
   "Pending messages ({count})": "送信待ちメッセージ（{count}）",
+  "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "画像が見つからないか破損しているセッションが {count} 件あります。開かずに保存したままにしています。",
   "Queue message": "追加",
   "Queue paused": "キューを一時停止中",
   "Sends after the current task": "現在のタスク終了後に送信",

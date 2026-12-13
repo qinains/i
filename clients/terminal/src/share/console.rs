@@ -182,7 +182,8 @@ pub(crate) fn attach(
             )?;
             resume.send(Request::Wait { cursor })?;
         }
-        match ui.next(Duration::from_millis(250))? {
+        // The event reader wakes the UI; the timeout only covers resize/signals.
+        match ui.next(Duration::from_secs(1))? {
             Some(Key::Escape | Key::Cancel | Key::Eof) => break,
             Some(Key::Line(line)) => {
                 if matches!(line.trim(), "/leave" | "/exit") {

@@ -1,9 +1,19 @@
 import http from 'node:http';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {inventory} from '../../../../scripts/pwa_inventory.mjs';
 import {createRelayServer} from '../../../../server/relay.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
+const overrides = new Map();
+if (process.env.I_TEST_WEB_PACKAGE) {
+    const pkg = pathToFileURL(path.resolve(process.env.I_TEST_WEB_PACKAGE)+path.sep);
+    const {precache,lazy} = JSON.parse(await readFile(path.join(root,'assets.json'),'utf8'));
+    const build = await inventory(pathToFileURL(root),pkg,
+        precache.map(a=>a.url).filter(url=>!url.startsWith('pkg/')),new Set(lazy.map(a=>a.url)));
+    overrides.set('/service-worker.js',build.worker);
+    overrides.set('/assets.json',build.manifest);
+}
 const call = (name, args, id) => ({choices: [{finish_reason: 'tool_calls', message: {role: 'assistant', content: null,
     tool_calls: [{id, type: 'function', function: {name, arguments: JSON.stringify(args)}}]}}]});
 const final = content => ({choices: [{finish_reason: 'stop', message: {role: 'assistant', content}}]});
@@ -101,10 +111,13 @@ http.createServer(async (req, res) => {
         let requested = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
         if (requested.startsWith('/sub/')) requested = requested.slice(4);
         if (missingAsset && requested === '/icons/icon-512.png') throw new Error('fixture missing asset');
-        const file = path.resolve(root, `.${requested === '/' ? '/index.html' : requested}`);
-        if (!file.startsWith(root)) throw new Error('invalid path');
+        const override = requested.startsWith('/pkg/') && process.env.I_TEST_WEB_PACKAGE;
+        const base = override ? path.resolve(override) + path.sep : root;
+        if (override) requested = requested.slice(4);
+        const file = path.resolve(base, `.${requested === '/' ? '/index.html' : requested}`);
+        if (!file.startsWith(base)) throw new Error('invalid path');
         const types = {'.html':'text/html','.js':'text/javascript','.css':'text/css','.wasm':'application/wasm','.webmanifest':'application/manifest+json','.svg':'image/svg+xml','.png':'image/png','.json':'application/json'};
-        let bytes = await readFile(file);
+        let bytes = overrides.get(requested) ?? await readFile(file);
         if (requested === '/service-worker.js' && pwaRevision) bytes = Buffer.from(bytes.toString().replace(/"version":"[a-f0-9]+"/u,`"version":"fixture-${pwaRevision}"`));
         res.writeHead(200, {'content-type':types[path.extname(file)] ?? 'application/octet-stream'}); res.end(bytes);
     } catch { res.writeHead(404); res.end('Not found'); }

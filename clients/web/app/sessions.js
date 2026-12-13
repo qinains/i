@@ -59,10 +59,12 @@ export class SessionController {
             contextFolds:branch.folds,transcript,
             draft:'',status:'idle',revision:0,journal:null,updatedAt:Date.now()};
         if(source.taskCard!=null)record.taskCard=structuredClone(source.taskCard);
-        await this.save(record);
         try{
-            if(!isTemporaryWorkspace(record.workspaceId))await this.store.copyOutputReferences(source.id,record.id,branch.outputs);
-        }catch(error){await this.store.deleteSession(record.id);throw error;}
+            await this.save(record,{fork:{id:source.id,revision:source.revision,outputs:branch.outputs}});
+        }catch(error){
+            this.queues.delete(record.id);this.failed.delete(record.id);this.conflicts.delete(record.id);
+            throw error;
+        }
         this.records.set(record.id,record);return record;
     }
     async restore(records,sanitize=value=>value){

@@ -59,18 +59,19 @@ pub(super) fn manifest(
     inbox: &Path,
     mode: &Path,
     paths: &AppPaths,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let source = if let Some(path) = option(args, "--plugins") {
         Some(PathBuf::from(path))
     } else if let Some(path) = option(args, "--config") {
         let path = dunce::canonicalize(&path).with_context(|| format!("open API config {path}"))?;
         let config: Value = serde_json::from_slice(&state::read_bounded(&path, 1_000_000)?)?;
-        config["plugins"]
-            .as_str()
-            .map(|name| path.parent().unwrap().join(name))
+        let name: Option<PathBuf> = serde_json::from_value(config["plugins"].clone())
+            .context("plugins must be a manifest path or null")?;
+        name.map(|name| path.parent().unwrap().join(name))
     } else {
         None
     };
+    let external = source.is_some();
     let mut manifest = json!({"tools":[],"hooks":[]});
     if let Some(path) = source {
         let path = dunce::canonicalize(&path)
@@ -167,30 +168,49 @@ pub(super) fn manifest(
     if manifest.get("defer_file_tools").is_none() {
         manifest["defer_file_tools"] = json!(true);
     }
-    Ok(manifest)
+    Ok((manifest, external))
 }
 
-pub(super) fn replace_plugins(binary: &str, path: &Path, candidate: Value) -> Result<()> {
+pub(super) fn replace_plugins(
+    binary: &str,
+    path: &Path,
+    candidate: Value,
+    check_connection: bool,
+) -> Result<()> {
     let mut staged =
         tempfile::NamedTempFile::new_in(path.parent().context("missing runtime directory")?)?;
     serde_json::to_writer(&mut staged, &candidate)?;
     staged.flush()?;
-    let result = Command::new(binary)
-        .arg("--check-plugins")
+    let mut child = Command::new(binary)
+        .arg(if check_connection {
+            "--check-plugins"
+        } else {
+            "--check-plugin-schema"
+        })
         .arg(staged.path())
         .stdin(Stdio::null())
-        .output()?;
-    ensure!(result.status.success(), "manifest validation failed");
-    ensure!(
-        result.stdout.len() <= 2_000_000,
-        "expanded manifest too large"
-    );
-    let resolved: Value = serde_json::from_slice(&result.stdout)?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut output = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(2_000_001)
+        .read_to_end(&mut output);
+    if read.is_err() || output.len() > 2_000_000 {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    ensure!(output.len() <= 2_000_000, "expanded manifest too large");
+    ensure!(status.success(), "manifest validation failed");
+    let resolved: Value = serde_json::from_slice(&output)?;
     ensure!(
         resolved["tools"].is_array() && resolved["hooks"].is_array(),
         "invalid validation response"
     );
-    fs::write(staged.path(), result.stdout)?;
-    staged.persist(path)?;
-    Ok(())
+    fs::write(staged.path(), output)?;
+    state::commit_temp(staged, path)
 }

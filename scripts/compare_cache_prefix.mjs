@@ -4,17 +4,19 @@ import {pathToFileURL} from 'node:url';
 const isCount=value=>Number.isSafeInteger(value)&&value>=0;
 const isCost=value=>Number.isFinite(value)&&value>=0;
 
-function tally(rows){
-    const pairs=rows.filter(({tokens})=>isCount(tokens?.input)&&tokens.input>0&&
+export function tally(rows){
+    const pairs=rows.filter(({tokens,cache_paired})=>cache_paired===true&&isCount(tokens?.input)&&tokens.input>0&&
         isCount(tokens.cached)&&tokens.cached<=tokens.input);
     const priced=rows.filter(row=>isCost(row.reference_usd));
+    const recorded=priced.length?priced.reduce((sum,row)=>sum+row.reference_usd,0):null;
     const input=pairs.reduce((sum,row)=>sum+row.tokens.input,0);
     const cached=pairs.reduce((sum,row)=>sum+row.tokens.cached,0);
     return {
         runs:rows.length,cache_paired_runs:pairs.length,priced_runs:priced.length,
         cache_paired_input:input||null,cached_input:pairs.length?cached:null,
         cache_hit_ratio:input?cached/input:null,
-        reference_usd:priced.length?priced.reduce((sum,row)=>sum+row.reference_usd,0):null,
+        recorded_reference_usd:recorded,
+        reference_usd:priced.length===rows.length?recorded:null,
     };
 }
 

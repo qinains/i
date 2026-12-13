@@ -611,6 +611,7 @@ fn archive_value(archive: &Archive) -> Result<JsValue> {
 }
 struct BrowserHost {
     config: BrowserConfig,
+    read_versions: crate::workspace::ReadVersions,
     workspace: Rc<Workspace<OpfsFileSystem>>,
     terminal: WebTerminal,
     cancelled: Rc<Cell<bool>>,
@@ -1078,7 +1079,8 @@ impl BrowserHost {
         };
         let signal = Reflect::get(&self.controller, &"signal".into()).map_err(js_error)?;
         let lease = self.workspace.fs.transaction(mode, &signal).await?;
-        let workspace = Workspace::new(lease, self.workspace.limits);
+        let mut workspace = Workspace::new(lease, self.workspace.limits);
+        workspace.read_versions = self.read_versions.clone();
         let result: Result<Value> = async {
             if name == "download" {
                 let request: DownloadRequest = serde_json::from_value(args.clone())?;

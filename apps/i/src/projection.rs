@@ -308,13 +308,20 @@ impl Api {
         }
     }
 
-    pub(super) fn observe_usage(&self, usage: &Value, slots: &Value) {
+    pub(super) fn observe_usage(
+        &self,
+        usage: &Value,
+        slots: &Value,
+        ticket: share_budget::Ticket,
+    ) -> Result<()> {
         let mut totals = self.turn.task_usage.lock().unwrap();
-        totals.record(usage, &self.protocol);
+        let cost = totals.record_cost(usage, &self.protocol);
         console_frame(&totals.resource_frame());
         if let Some(frame) = totals.slot_frame(slots).or_else(|| totals.cache_frame()) {
             console_frame(&frame);
         }
+        drop(totals);
+        ticket.settle(cost)
     }
 
     pub(super) fn observe_request_shape(
@@ -378,8 +385,8 @@ impl Api {
                     json!({"output":"File tools enabled for this task; normal approval rules apply."}),
                 );
             }
-            json!({"runtime":"native","os":env::consts::OS,"workspace":self.plugins.root,"shell":shell_program(),"sandboxed":false,
-                "shell_requires_confirmation":!self.plugins.allow_unsandboxed_shell,
+            json!({"runtime":"native","os":env::consts::OS,"workspace":self.plugins.root,"shell":shell_program(),"sandboxed":share_sandbox::shared(),
+                "shell_requires_confirmation":share_sandbox::shared() || !self.plugins.allow_unsandboxed_shell,
                 "shell_approval_policy_may_require_confirmation":true,"task_elapsed_seconds":run.elapsed(),"context":run.context,
                 "task_usage":self.turn.task_usage.lock().unwrap().snapshot()})
         } else if name == "context_history" {

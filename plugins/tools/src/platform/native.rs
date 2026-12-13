@@ -8,6 +8,42 @@ use std::{
 
 pub struct NativeFs {
     root: PathBuf,
+    restricted: bool,
+}
+
+fn private_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return true;
+    };
+    let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    name.starts_with('.')
+        || name.contains(':')
+        || matches!(
+            name.as_str(),
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "credentials"
+                | "credentials.json"
+                | "secrets"
+                | "secrets.json"
+                | "secrets.yaml"
+                | "secrets.yml"
+        )
+        || [".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".env"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+fn restricted_entry(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.is_file() && meta.nlink() != 1 {
+            return true;
+        }
+    }
+    !meta.is_dir() && !meta.is_file()
 }
 impl NativeFs {
     pub fn archive_target(&self, relative: &Path) -> Result<PathBuf> {
@@ -40,7 +76,14 @@ impl NativeFs {
     pub fn new(root: PathBuf) -> Result<Self> {
         let root = dunce::canonicalize(root)?;
         ensure!(root.is_dir(), "workspace must be a directory");
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            restricted: false,
+        })
+    }
+    pub fn restricted(mut self) -> Self {
+        self.restricted = true;
+        self
     }
     pub fn path(&self, relative: &Path) -> Result<PathBuf> {
         ensure!(
@@ -52,6 +95,21 @@ impl NativeFs {
             "invalid workspace path"
         );
         let candidate = self.root.join(relative);
+        if self.restricted {
+            let mut current = self.root.clone();
+            for component in relative.components() {
+                let std::path::Component::Normal(name) = component else {
+                    continue;
+                };
+                ensure!(!private_name(name), "restricted workspace path");
+                current.push(name);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => ensure!(!restricted_entry(&meta), "restricted workspace entry"),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         let mut ancestor = candidate.as_path();
         loop {
             match fs::symlink_metadata(ancestor) {
@@ -125,6 +183,11 @@ impl FileSystem for NativeFs {
         let mut entries = Vec::new();
         for entry in fs::read_dir(self.path(path)?)? {
             let entry = entry?;
+            if self.restricted
+                && (private_name(&entry.file_name()) || restricted_entry(&entry.metadata()?))
+            {
+                continue;
+            }
             ensure!(
                 !entry.file_type()?.is_symlink(),
                 "directory contains a symbolic link"

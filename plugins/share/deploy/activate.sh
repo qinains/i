@@ -4,18 +4,33 @@ set -euo pipefail
 umask 022
 cd "${SHARE_ROOT:-/opt/i-share}"
 exec 9>.deploy.lock
-if [[ $(uname) == Linux ]]; then flock -n 9; fi
+if [[ $(uname) == Linux ]]; then
+  flock -n 9 || { echo "Cannot acquire Share deployment lock" >&2; exit 1; }
+fi
 [[ -L web && -f web/relay.mjs ]] || { echo "Bootstrap web as a release symlink first" >&2; exit 1; }
 previous=$(readlink web)
 [[ "$previous" =~ ^releases/[A-Za-z0-9_-]+$ && ! -L "$previous" ]] || { echo "Invalid previous release" >&2; exit 1; }
 base=${SHARE_BASE:-https://i.lninl.com/share/}
 next=$(mktemp -d releases/build-XXXXXXXX)
+trap 'rm -rf -- "$next"' EXIT
 chmod 755 "$next"
 tar -xzf - --no-same-owner -C "$next"
-for file in relay health guest history input labels projects render replay wire; do
-  node --check "$next/$file.mjs"
-done
-test -s "$next/index.html"
+(
+  cd "$next"
+  test -s index.html
+  test -s node_modules/ws/package.json
+  names=$(node -e 'const files=require("./viewer.json");
+    if (!Array.isArray(files) || !files.includes("index.html") || !files.includes("guest.mjs")) process.exit(1);
+    console.log(files.join("\n"))')
+  while IFS= read -r name; do
+    [[ "$name" != index.html ]] || continue
+    [[ "$name" =~ ^[a-z][a-z0-9-]*\.mjs$ ]]
+    test -s "$name"
+  done <<< "$names"
+  test -s health.mjs
+  test -s relay.mjs
+  for file in *.mjs; do node --check "$file"; done
+)
 switch() {
   local link=".switch-${next##*/}-$2"
   ln -s "$1" "$link" || return 1

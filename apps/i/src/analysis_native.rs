@@ -105,6 +105,7 @@ impl Api {
             "Analysis requires a POST completion"
         );
         i::analysis::disable_tools(&mut plan["body"])?;
+        let ticket = self.turn.share_budget.reserve()?;
         let response = self
             .send(
                 &plan,
@@ -116,7 +117,7 @@ impl Api {
             .map_err(|_| {
                 anyhow::anyhow!("Analysis completion failed; check the model connection")
             })?;
-        self.observe_usage(&response["usage"], &Value::Null);
+        self.observe_usage(&response["usage"], &Value::Null, ticket)?;
         Ok(self.provider("provider_parse", json!({"response":response}))?["response"].take())
     }
 }

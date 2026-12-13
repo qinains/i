@@ -244,6 +244,10 @@ fn configured(args: &[String]) -> Result<(Value, PathBuf)> {
     }
 }
 pub use handle as dispatch;
+pub fn bundled_host() -> bool {
+    HOST_VERSION.get().is_some() || env::args().nth(1).as_deref() == Some("--runtime")
+}
+
 pub fn executable() -> Result<Vec<String>> {
     let mut argv = vec![
         env::current_exe()?
@@ -251,7 +255,7 @@ pub fn executable() -> Result<Vec<String>> {
             .context("executable path must be UTF-8")?
             .to_owned(),
     ];
-    if HOST_VERSION.get().is_some() || env::args().nth(1).as_deref() == Some("--runtime") {
+    if bundled_host() {
         argv.push("--runtime".into());
     }
     Ok(argv)

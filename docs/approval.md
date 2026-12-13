@@ -15,13 +15,15 @@
 这些控制命令和审批回答不进入输入历史，也不作为任务/steering 发给模型。
 
 如果信任当前工作目录和任务输入，可以用 `i start --allow-unsandboxed-shell` 启动：在 auto 下，内置 Shell 不再默认逐次确认。此选项仅对本次启动生效，不保存、不适用于 Web。Shell 仍以当前用户权限执行，没有沙箱；显式拒绝、强制确认规则以及策略返回的 ask 仍有效。用 `--ask` 启动或在控制台切到 `/approval ask`，可让后续 Shell 调用重新询问。
-主机通过 `/share` 或 `/share control` 分享时，如果用该参数启动且当前为 auto，持有控制链接的人（包括以前拿到同一持久链接的人）也能触发无需逐次确认的非沙箱 Shell。不要把控制链接发给不信任的人。未传该参数时，可写分享切换到 ask；`/share write` 始终切换到 ask，不能远程审批。关闭分享不会撤销已提交的任务，也不会自动恢复 auto。
+交互终端开启 `/share`、`/share control` 或 `/share write` 时，整个会话切到 ask，分享期间禁止切回 auto。Control 可以逐次审批；Write 不可审批。关闭分享不会撤销已提交的任务，也不会自动恢复 auto。共享队列取出的任务即使在重启后执行，也要求确认有副作用的工具。
 
 在交互终端可以简写为 `i --allow-unsandboxed-shell`。独立 CLI 单任务也可显式传入 `--allow-unsandboxed-shell`；仅传 `--yolo` 不会跳过 Shell 的默认确认。
 
 **本次启动全部工具免确认**：`i --allow-all`（等同于 `i start --allow-all`）。auto 模式下预先批准所有工具确认，包括无沙箱 Shell、高风险插件、显式确认规则、插件的 ask 和下载覆盖。deny、无效策略、路径检查仍生效。此选项不保存，不自动回答模型提问、删除会话或批准远端管理操作。独立 CLI 也可显式使用。
 
-控制台用 `/approval ask` 恢复询问，`/approval auto` 重新启用本次启动的授权。control 链接持有者也能触发免确认执行；write 分享仍强制 ask。不要把 control 链接发给不信任的人。
+控制台用 `/approval ask` 恢复询问。停止分享并检查排队任务后，可用 `/approval auto` 重新启用本次启动的本机授权。仅向可信设备授予 Control：操作员仍可自行批准修改工作区文件。
+
+共享队列任务的 Shell、命令验收和外部工具进程使用只读快照、清空继承环境并隔离网络。Shell 默认看不到项目文件；可用 `I_SHARE_SANDBOX_FILES` 指定文件。隔离失败不回退到本机执行。原生文件工具、主机策略钩子和模型连接不在此进程沙箱内。详见 [Share](local-session-share.md)。
 
 控制台在私有运行时临时目录原子写入 `{"mode":"ask"}` / `{"mode":"auto"}`。
 每个被选中的 approval worker 会收到 `--mode-file ABSOLUTE_PATH`；内置策略每次重新读取（最多4096字节）。

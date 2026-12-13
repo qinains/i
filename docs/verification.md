@@ -33,17 +33,142 @@ I_SHARE_TEST_BROWSER=webkit node --test plugins/share/test.mjs
 bash plugins/share/deploy/test.sh
 ```
 
-In the local run Chromium and Firefox each passed eight checks including
-direct WebRTC and relay-to-direct upgrade. WebKit passed seven over the
-encrypted relay after native ICE negotiation did not yield a direct path.
+In the 2026-12-13 macOS run with `target/debug/i`, Chromium and Firefox
+each passed 17 checks including relay-to-direct upgrade. WebKit passed
+16 checks without the direct upgrade test. The pairing tests restart the
+persistent bridge twice, once after trust and once after revocation. The
+same browser must reconnect only in the first case, and an independent
+browser must still require approval. Separate tests verify that revocation
+keeps the existing inode and size, a malformed roster cannot grant access,
+and an aborted peer cannot dispatch a deferred mutation through the audit
+boundary. Simulated timers cover missed invitation notifications, watcher
+failure, guest arrival and departure. The loopback test also requires
+the persistent bridge to exit successfully within five seconds of revoke.
+These tests do not measure energy consumption or fill the physical disk.
+Protocol v2 rejects incompatible
+ranges and missing pairing hooks rather than falling back to bearer access.
 All three exercised write/control/view, reconnect, approvals, images, idle
 timers, theme changes and a 320 x 395 viewport. Firefox uses a touch viewport
 without mobile user-agent emulation. These are local loopback tests with a
 fixture model, not physical phones, cross-network NAT or production traffic.
+The browser fixture launches the relay from a freshly unpacked CI archive
+outside the checkout and checks that the manifest, relay, probe, host entry
+point and dependency metadata are not public URLs. The activation fixture
+removes a listed module and checks that the service is not restarted, the
+pointer is unchanged and no orphan staging directory remains.
 Deployment tests restart real local relays with a simulated service manager;
 they do not exercise production SSH permissions or systemd.
 
+The Linux x86-64 and ARM64 CI jobs install bubblewrap and netcat, run the
+release fixture with real `flock`, and include the normally ignored Share
+process-isolation tests. A competing activation with a valid archive must
+fail at lock acquisition without staging, restarting, or changing the
+release pointer. A macOS run exercised the lock branch using a Ruby
+`File.flock` stand-in; neither that run nor the workflow definition proves
+native Linux behavior. Check both jobs against the exact release revision.
+
+## Local recovery and performance (2026-12-13)
+
+To check idle behavior and local attachment teardown:
+
+```sh
+cargo test --locked --offline -p i-session -p i-terminal --lib
+cargo build --locked --offline --features bundled -p i
+python3 scripts/check_console.py target/debug/i
+```
+
+The Unix socket tests cover a partial frame, a saturated writer, an expired
+deadline with fresh bytes available, and shutdown while another attachment
+leaves its header unfinished. The partial-read test counts read attempts, not
+watts. The terminal tests exercise focus notifications and coalesced wakes.
+The PTY fixture runs a local background process while a mock agent turn is
+paused and checks that the saved goal can be resumed after restarting.
+These checks do not prove power savings on a particular terminal emulator.
+
+The native matrix also runs a two-process goal recovery check without a
+PTY. Both consoles reach the input prompt in the same workspace and named
+session before the driver releases competing objectives. Exactly one
+submission must reach the loopback model. A different session must not
+inherit the goal. Selecting the original session must not submit; explicit
+resume must include both the winning objective and the previous answer;
+marking it done prevents another submission. On macOS arm64, 20 consecutive
+pairs passed. This is not a Windows or Linux execution result.
+
+```sh
+I_EVAL_TEST_BINARY=target/debug/i node --test --test-name-pattern='concurrent goal' scripts/test_eval_lean_native.mjs
+```
+
+The storage wait, concurrent queue, interrupted recovery and orphan image
+filters passed six tests. The console reload probe preserved the active
+manifest after an invalid reload. To repeat on a bundled debug build:
+
+```sh
+cargo test --locked --offline --features bundled -p i -p i-session --lib --bins -- storage_wait orphan_collection concurrent recovery
+I_EVAL_TEST_BINARY=target/debug/i node --test scripts/test_console_reload.mjs
+I_BENCH_MESSAGES=1000000 CARGO_NET_OFFLINE=true node scripts/measure_runtime.mjs
+```
+
+In a macOS arm64 debug comparison with one million synthetic messages,
+building spans during decoding instead of retaining a separate array of
+borrowed rows reduced peak RSS from 93,192,192 to 76,546,048 bytes.
+Cold indexing plus reading the last 32 rows took 4.264 s vs 4.433 s;
+this is a memory improvement, not evidence of faster startup.
+The extended fixture also checks the 24,000,000-byte span ceiling at
+one million rows. Four threads sharing one pinned index verified 256
+rows distributed from first to last in 869 microseconds including thread
+startup (76,890,112 bytes peak RSS for the extended run). This is not
+four independent cold starts. A separate unit test rechecks old rows
+after a writer replaces progressively longer suffixes down to row zero.
+The terminal tick wrote 25 bytes versus
+160 for a full frame. These are local observations, not performance gates
+or measurements of model latency.
+
 ## Native file-tool cost smoke test
+
+The CLI and browser share five synthetic meter responses in
+`tests/fixtures/provider-meter.mjs`: conflicting counters, explicit zero,
+cache read + write with image input, impossible totals and unknown cache.
+The two priced responses together cost $0.000450 at the fixture rates.
+Run `node --test scripts/test_eval_web_harness.mjs` on Unix with the
+built app and Playwright Chromium to exercise the evaluation script itself.
+Its loopback Responses fixture checks rejection at the one-request limit
+and a three-request repair including a write and runtime status. At the
+fixture rates the latter reports 25% cached input and $0.0006075 total;
+the $0.0001425 read discount is already reflected in that total. The
+fixture has no upstream provider and does not use a saved login.
+Run `I_EVAL_TEST_BINARY=target/debug/i node --test scripts/test_eval_lean_native.mjs`
+and the browser `lean-harness.spec.mjs` to check both consumers.
+For a separate wasm-pack build, run
+`node scripts/stage_web_package.mjs target/goal-meter-fresh/pkg` after building
+into that directory and set `I_TEST_WEB_PACKAGE` to its absolute path for
+Playwright. Only the mock server uses this override; the app being served to
+users is unchanged. The mock server uses the same inventory builder as the
+release build to generate the worker and asset hashes in memory for the
+selected package. Serving alternate WASM bytes under the installed worker's
+original hashes prevents the PWA from installing.
+
+```sh
+I_TEST_WEB_PACKAGE="$PWD/target/goal-meter-fresh/pkg" npm --prefix clients/web/app exec -- playwright test --config clients/web/app/playwright.config.mjs --workers=1
+```
+
+In the verification and blocker-reporting tests, wait for the application's
+Ready state before creating an additional BrowserAgent. A second concurrent
+wasm-bindgen initialization can fetch the module twice. These tests use
+intercepted responses and do not call a live provider.
+
+On macOS (2026-12-13), the initial two-browser run had 413 passes,
+two opt-in public registry skips and one Chromium timeout in the blocker
+test. After waiting for Ready and adding transactional history cleanup,
+the Chromium rerun passed 209 with the public registry test skipped.
+WebKit reran the affected history-cleanup, output-archive, verification
+and PWA suites (16/16), not the entire updated suite. Browser tests used
+the separate WASM package; all 82 core and 45 optional asset hashes were
+checked separately on the local site and the mock server. Node tests
+passed 232/232. The deletion tests simulate a concurrent save from a
+second database connection, check rollback of a batch with images and
+tool evidence, then reload and explicitly confirm deletion again.
+
+### Historical model comparison
 
 Historical run, **not** a measurement of every subsequent build. The same
 two synthetic tasks ran once per model and tool set, three steps per arm,

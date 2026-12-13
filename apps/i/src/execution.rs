@@ -1,17 +1,17 @@
 use super::*;
 
-// The console can switch to ask during a turn, including when a write link opens.
-fn tools_preapproved(enabled: bool) -> bool {
-    if !enabled {
-        return false;
+// A writable share can switch the console to ask while a tool hook is running.
+fn console_requires_ask() -> bool {
+    if env::var_os("I_CONSOLE_SHARED_TASK").is_some() {
+        return true;
     }
     let Some(path) = env::var_os("I_CONSOLE_APPROVAL_MODE_FILE") else {
-        return true;
+        return false;
     };
     i_session::state::read_bounded(Path::new(&path), 4096)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|state| state["mode"] == "auto")
+        .is_none_or(|state| state["mode"] != "auto")
 }
 
 pub(super) fn shell_program() -> &'static str {
@@ -114,9 +114,18 @@ impl Workspace {
             matches!(decision, "allow" | "ask"),
             "approval denied or invalid: {decision}"
         );
+        let boundary = if share_sandbox::shared() && (name == "shell" || plugin.is_some()) {
+            "isolated, read-only snapshot, no network"
+        } else {
+            "not sandboxed"
+        };
         let description =
-            format!("TOOL {name} (not sandboxed)\nArguments: {args}\nPlugin: {plugin:?}");
-        let ask = (decision == "ask" || mandatory) && !tools_preapproved(plugins.allow_all);
+            format!("TOOL {name} ({boundary})\nArguments: {args}\nPlugin: {plugin:?}");
+        let ask = if console_requires_ask() {
+            !read_only || plugin.is_some() || mandatory || decision == "ask"
+        } else {
+            (decision == "ask" || mandatory) && !plugins.allow_all
+        };
         if ask {
             waiting()?;
         }
@@ -173,8 +182,14 @@ impl Workspace {
             .iter()
             .any(|t| t["function"]["name"] == name);
         ensure!(plugin.is_some() || native, "unknown tool: {name}");
+        let files = i::platform::native::NativeFs::new(self.root.clone())?;
+        let files = if env::var_os("I_CONSOLE_SHARED_TASK").is_some() {
+            files.restricted()
+        } else {
+            files
+        };
         let original = if name == "edit" {
-            Some(read_text(&self.path(field(args, "path")?)?)?)
+            Some(read_text(&files.path(Path::new(field(args, "path")?))?)?)
         } else {
             None
         };
@@ -194,7 +209,7 @@ impl Workspace {
             return plugins.call(plugin, "tool", json!({"name":name,"arguments":args}));
         }
         let mut shared = i::workspace::Workspace::new(
-            i::platform::native::NativeFs::new(self.root.clone())?,
+            files,
             i::workspace::Limits {
                 file_bytes: 2_000_000,
                 write_bytes: usize::MAX,
@@ -217,17 +232,17 @@ impl Workspace {
                     );
                 }
             }
-            let target = shared.fs.archive_target(Path::new(&relative))?;
-            let overwrite = target.exists() && !tools_preapproved(plugins.allow_all);
+            // Only the host-generated ZIP destination can use the private output directory.
+            let output = i::platform::native::NativeFs::new(self.root.clone())?;
+            let target = output.archive_target(Path::new(&relative))?;
+            let overwrite = target.exists() && (!plugins.allow_all || console_requires_ask());
             if overwrite {
                 waiting()?;
             }
             self.approve(&format!("OVERWRITE {}", target.display()), overwrite)?;
             ensure!(!cancelled(), "cancelled");
             executing()?;
-            shared
-                .fs
-                .write_archive(Path::new(&relative), &archive.bytes)?;
+            output.write_archive(Path::new(&relative), &archive.bytes)?;
             return Ok(
                 json!({"output":format!("Saved ZIP: {} ({} entries)", target.display(), archive.entries)}),
             );
@@ -242,7 +257,7 @@ impl Workspace {
             }
             if let Some(original) = original {
                 ensure!(
-                    read_text(&self.path(field(args, "path")?)?)? == original,
+                    read_text(&shared.fs.path(Path::new(field(args, "path")?))?)? == original,
                     "file changed during approval; retry"
                 );
             }
@@ -274,14 +289,13 @@ impl Workspace {
         limit: Duration,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(String, bool)> {
-        let mut cmd = Command::new(shell_program());
+        let (mut cmd, _snapshot) = share_sandbox::command(&self.root, shell_program())?;
         cmd.args(if cfg!(windows) {
             &["/D", "/C"][..]
         } else {
             &["-c"][..]
         })
         .arg(command)
-        .current_dir(&self.root)
         .env_remove("I_APPROVAL_TOKEN")
         .env_remove("I_CONSOLE_CANCEL_FILE")
         .env_remove(i_session::steering::INBOX_ENV)

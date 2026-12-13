@@ -15,40 +15,95 @@ export function validInvite(value) {
     return false;
   }
 }
+// Read and insert in one transaction so concurrent tabs cannot rotate each other's key.
+export async function storedKey(id, generate) {
+  const candidate = await generate();
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("i-share-devices", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("keys");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction("keys", "readwrite");
+      const keys = tx.objectStore("keys"), get = keys.get(id);
+      get.onsuccess = () => { if (!get.result) keys.add(candidate, id); };
+      tx.oncomplete = () => resolve(get.result || candidate);
+      tx.onabort = () => reject(tx.error);
+      db.close();
+    };
+  });
+}
+const path = location.pathname, incoming = location.hash ? location.href : null;
+const selected = history.state?.projectId;
+if (incoming) history.replaceState(null, "", path);
+window.addEventListener("hashchange", () => {
+  if (validInvite(location.href)) location.reload();
+  else history.replaceState(history.state, "", path);
+});
+const vault = await storedKey("invite-v1", () => crypto.subtle.generateKey(
+  { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"],
+)).catch(() => null);
+const utf = new TextEncoder();
+function params(id, iv) {
+  return { name: "AES-GCM", iv, additionalData: utf.encode(path + ":" + id) };
+}
+async function seal(id, url) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const bytes = await crypto.subtle.encrypt(params(id, iv), vault, utf.encode(url));
+  return btoa(String.fromCharCode(...iv, ...new Uint8Array(bytes)));
+}
 let projects = [];
 try {
   const saved = JSON.parse(sessionStorage.getItem("share.projects") || "[]");
-  projects = saved.filter(
-    (p) => validInvite(p?.url) && typeof p.name === "string" && typeof p.url === "string",
-  );
+  if (Array.isArray(saved)) for (const p of saved) {
+    try {
+      if (!/^[a-f0-9-]{36}$/.test(p?.id) || typeof p.name !== "string") continue;
+      let url;
+      if (typeof p.sealed === "string" && p.sealed.length < 4096) {
+        const bytes = Uint8Array.from(atob(p.sealed), c => c.charCodeAt(0));
+        url = new TextDecoder().decode(await crypto.subtle.decrypt(
+          params(p.id, bytes.slice(0, 12)), vault, bytes.slice(12),
+        ));
+      } else if (vault && validInvite(p.url)) {
+        url = p.url;
+        p.sealed = await seal(p.id, url);
+      }
+      if (validInvite(url)) projects.push({ ...p, url });
+    } catch { /* Discard an unreadable entry without losing the other projects. */ }
+  }
 } catch {}
 export function saveProjects() {
   try {
-    sessionStorage.setItem("share.projects", JSON.stringify(projects));
+    sessionStorage.setItem("share.projects", JSON.stringify(projects
+      .filter(p => p.sealed)
+      .map(({ id, sealed, name, model, pin }) => ({ id, sealed, name, model, pin }))));
     return true;
   } catch { return false; }
 }
 // History may be restored across browser restarts. Store only a tab-local handle there.
-function select(url) {
+async function select(url) {
   let project = projects.find(p => p.url === url);
   if (url && !project) {
-    project = { url, name: "" };
+    const id = crypto.randomUUID();
+    project = { url, name: "", id, sealed: await seal(id, url).catch(() => null) };
     projects.push(project);
   }
-  if (project && !/^[a-f0-9-]{36}$/.test(project.id)) project.id = crypto.randomUUID();
-  const saved = !project || saveProjects();
+  const saved = saveProjects() && (!project || !!project.sealed);
   history.replaceState(project && saved ? { projectId: project.id } : null, "", location.pathname);
   return saved;
 }
-const restored = history.state?.projectId && projects.find(p => p.id === history.state.projectId);
-const candidate = location.hash ? location.href : restored?.url;
+const restored = selected && projects.find(p => p.id === selected);
+const candidate = incoming || restored?.url;
 export const link = validInvite(candidate) ? candidate : location.origin + location.pathname;
-select(validInvite(link) ? link : null);
+await select(validInvite(link) ? link : null);
 export const project = projects.find(p => p.url === link);
 export function projectMenu({ $, node, tr, hasDraft, draftKey }) {
-  function switchProject(url) {
+  async function switchProject(url) {
     if (hasDraft() && !confirm(tr("discard"))) return false;
-    if (!select(url)) return false;
+    if (!await select(url)) {
+      if (url) alert(tr("storageUnavailable"));
+      return false;
+    }
     location.reload();
     return true;
   }
@@ -83,11 +138,16 @@ export function projectMenu({ $, node, tr, hasDraft, draftKey }) {
         saveProjects();
         projectList();
       };
-      forget.onclick = () => {
-        if (p.url === link && !switchProject(null)) return;
+      forget.onclick = async () => {
+        if (p.url === link && hasDraft() && !confirm(tr("discard"))) return;
         try { sessionStorage.removeItem(draftKey(p.url)); } catch {}
         projects = projects.filter((item) => item !== p);
         saveProjects();
+        if (p.url === link) {
+          await select(null);
+          location.reload();
+          return;
+        }
         projectList();
       };
       if (!name.toLowerCase().includes(filter)) continue;

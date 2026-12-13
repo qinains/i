@@ -74,6 +74,20 @@ async fn reads_reuse_one_snapshot_and_edits_detect_concurrent_changes() {
     assert_eq!(ws.fs.reads.get(), 1);
     assert_eq!(ws.fs.writes.get(), 0);
 
+    ws.fs.reads.set(0);
+    let page = result(
+        ws.execute(
+            "read",
+            &json!({"files":[{"path":"missing"},{"path":"a"},{"path":"./missing"}]}),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(ws.fs.reads.get(), 2);
+    assert!(page["results"][0]["error"].is_string());
+    assert_eq!(page["results"][0]["error"], page["results"][2]["error"]);
+    assert_eq!(page["results"][1]["content"], "1: one\n2: two\n");
+
     let mut fs = ws.fs;
     fs.reads.set(0);
     fs.mutate_on_second_read = true;
@@ -234,12 +248,17 @@ async fn search_returns_targeted_context_or_only_matching_filenames() {
     let next = result(
         ws.execute(
             "search",
-            &json!({"pattern":"needle","case_sensitive":false,"cursor":found["next"]}),
+            &json!({"pattern":"needle","case_sensitive":false,"context_lines":2,"cursor":found["next"]}),
         )
         .await
         .unwrap(),
     );
     assert_eq!(next["results"][0]["line"], 4);
+    assert_eq!(
+        next["results"][0]["before"],
+        json!(["你好 needle", "after"])
+    );
+    assert_eq!(next["results"][0]["after"], json!([]));
     assert_eq!(next["truncated"], false);
     let files = result(
         ws.execute(
@@ -286,6 +305,40 @@ async fn search_snippet_centers_on_match_in_long_unicode_line() {
             .contains("needle")
     );
     assert!(page["results"][0]["text"].as_str().unwrap().len() < 450);
+}
+
+#[tokio::test]
+async fn tracked_reads_budget_the_delta_before_paginating_the_original() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = workspace(&root);
+    let initial = format!("{}\n{}\nold\n", "a".repeat(1500), "b".repeat(1500));
+    ws.fs
+        .write_file(Path::new("a"), initial.as_bytes())
+        .await
+        .unwrap();
+    let page = result(
+        ws.execute("read", &json!({"files":[{"path":"a","since":"track"}]}))
+            .await
+            .unwrap(),
+    );
+    let version = &page["results"][0]["version"];
+    let args = json!({"files":[{"path":"a","since":version}],"max_bytes":1024});
+    ws.fs
+        .write_file(Path::new("a"), initial.replace("old", "new").as_bytes())
+        .await
+        .unwrap();
+    let page = result(ws.execute("read", &args).await.unwrap());
+    assert_eq!(page["truncated"], false);
+    assert_eq!(page["results"][0]["content"], "3: new\n");
+    assert_eq!(page["results"][0]["delta"], true);
+    ws.fs
+        .write_file(Path::new("a"), "z".repeat(2000).as_bytes())
+        .await
+        .unwrap();
+    let page = result(ws.execute("read", &args).await.unwrap());
+    assert_eq!(page["truncated"], true);
+    assert!(page["results"][0]["version"].is_null());
+    assert!(page["results"][0]["delta"].is_null());
 }
 
 #[tokio::test]

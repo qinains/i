@@ -1,10 +1,17 @@
 use super::*;
 
 pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
-    if let Some(path) = args.check_plugins {
-        let manifest = capabilities::resolve(Some(&path))?;
-        let plugins = capabilities::validate(&manifest, Some(&path))?;
-        i_services::check_connection(&plugins.provider)?;
+    if let Some(path) = args
+        .check_plugins
+        .as_ref()
+        .or(args.check_plugin_schema.as_ref())
+    {
+        let manifest = capabilities::resolve(Some(path))?;
+        let plugins = capabilities::validate(&manifest, Some(path))?;
+        // Keep /login accessible on startup even if credentials need renewal.
+        if args.check_plugins.is_some() {
+            i_services::check_connection(&plugins.provider)?;
+        }
         println!("{}", serde_json::to_string(&manifest)?);
         return Ok(());
     }

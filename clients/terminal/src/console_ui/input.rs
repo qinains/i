@@ -9,6 +9,7 @@ impl Ui {
         };
         if self.mode.is_some()
             && self.markdown
+            && !self.unfocused
             && self
                 .last_theme_probe
                 .is_none_or(|last| self.panel.is_some() && last.elapsed() >= Duration::from_secs(2))
@@ -263,6 +264,7 @@ impl Ui {
                 }
                 for key in keys {
                     if let Key::Focus(focused) = key {
+                        self.unfocused = !focused;
                         if focused {
                             self.last_theme_probe = None;
                             self.acknowledge_completion()?;

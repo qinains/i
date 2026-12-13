@@ -78,20 +78,42 @@ sudo() {
 }
 export -f sudo
 archive() {
-  tar -czf - index.html {guest,history,input,labels,projects,relay,render,replay,wire}.mjs node_modules/ws -C deploy health.mjs
+  bash deploy/archive.sh
 }
 archive | bash deploy/activate.sh
 first=$(readlink "$SHARE_ROOT/web")
 [[ "$first" != releases/base ]]
 [[ "$(readlink "$SHARE_ROOT/.switch-$")" == releases/base ]]
 export first
-# Change only the staged viewer; the old release must pass the same probe.
+if [[ $(uname) == Linux ]]; then
+  # A second deployment must fail before staging, even with a valid archive.
+  archive > "$SHARE_ROOT/candidate.tar.gz"
+  before=$(ls "$SHARE_ROOT/releases")
+  code=0
+  flock -n "$SHARE_ROOT/.deploy.lock" bash deploy/activate.sh \
+    < "$SHARE_ROOT/candidate.tar.gz" 2>"$SHARE_ROOT/error" || code=$?
+  [[ "$code" == 1 && "$(readlink "$SHARE_ROOT/web")" == "$first" ]]
+  grep -q 'Cannot acquire Share deployment lock' "$SHARE_ROOT/error"
+  [[ "$(ls "$SHARE_ROOT/releases")" == "$before" ]]
+  [[ $(wc -l < "$SHARE_ROOT/restarts") -eq 1 ]]
+fi
 mkdir "$SHARE_ROOT/bad"
+archive | tar -xzf - -C "$SHARE_ROOT/bad"
+bad_archive() {
+  tar -czf - -C "$SHARE_ROOT/bad" .
+}
+# An incomplete upload must not touch the live pointer or leave a staged tree.
+mv "$SHARE_ROOT/bad/history.mjs" "$SHARE_ROOT/history.mjs"
+before=$(ls "$SHARE_ROOT/releases")
+code=0
+bad_archive | bash deploy/activate.sh 2>"$SHARE_ROOT/error" || code=$?
+[[ "$code" == 1 && "$(readlink "$SHARE_ROOT/web")" == "$first" ]]
+[[ $(wc -l < "$SHARE_ROOT/restarts") -eq 1 ]]
+[[ "$(ls "$SHARE_ROOT/releases")" == "$before" ]]
+mv "$SHARE_ROOT/history.mjs" "$SHARE_ROOT/bad/history.mjs"
+# Change only the staged viewer; the old release must pass the same probe.
 printf 'candidate viewer' > "$SHARE_ROOT/bad/index.html"
 cp index.html "$SHARE_ROOT/bad/mismatch"
-bad_archive() {
-  tar -czf - {guest,history,input,labels,projects,relay,render,replay,wire}.mjs node_modules/ws -C "$PWD/deploy" health.mjs -C "$SHARE_ROOT/bad" index.html mismatch
-}
 code=0
 bad_archive | bash deploy/activate.sh 2>"$SHARE_ROOT/error" || code=$?
 [[ "$code" == 1 ]]

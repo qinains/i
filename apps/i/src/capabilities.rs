@@ -99,7 +99,15 @@ impl Plugins {
 
     pub(super) fn call(&self, entry: &Value, event: &str, data: Value) -> Result<Value> {
         let dir = dunce::canonicalize(self.dir.join(entry["cwd"].as_str().unwrap_or("")))?;
-        let key = json!([entry["module"], entry["module_version"], entry["exec"], dir]).to_string();
+        let isolated = event == "tool" && share_sandbox::shared();
+        let key = json!([
+            entry["module"],
+            entry["module_version"],
+            entry["exec"],
+            dir,
+            isolated
+        ])
+        .to_string();
         let slot = self
             .workers
             .lock()
@@ -112,7 +120,11 @@ impl Plugins {
             .lock()
             .map_err(|_| anyhow::anyhow!("plugin worker lock poisoned"))?;
         if worker.is_none() {
-            *worker = Some(Worker::start(&entry["exec"], &dir, self.io_limit)?);
+            *worker = Some(if isolated {
+                Worker::isolated_tool(&entry["exec"], &dir, self.io_limit)?
+            } else {
+                Worker::start(&entry["exec"], &dir, self.io_limit)?
+            });
         }
         let result = worker.as_mut().unwrap().call(
             json!({"event":event,"workspace":self.root,"data":data}),

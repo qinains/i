@@ -8,6 +8,8 @@ import {dirname, join, resolve} from 'node:path';
 import {promisify} from 'node:util';
 import {test} from 'node:test';
 import {attemptCheckpoint, suites} from './eval_lean_cases.mjs';
+import {rates,samples,verifyMeter} from '../tests/fixtures/provider-meter.mjs';
+import {readTaskUsage,reportSummary} from './eval_lean_summary.mjs';
 
 const native=process.env.I_EVAL_TEST_BINARY;
 const exec=promisify(execFile);
@@ -62,6 +64,62 @@ const call=(name,args,id)=>({choices:[{finish_reason:'tool_calls',message:{role:
     {id,type:'function',function:{name,arguments:JSON.stringify(args)}},
 ]}}]});
 const finish=answer=>({choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(answer)}}]});
+
+test('concurrent goal writers elect one objective; only explicit resume submits again',{skip:!native},async t=>{
+    const root=await realpath(await mkdtemp(join(tmpdir(),'i-goal-')));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    for(const key of ['CONFIG','DATA','CACHE','RUNTIME'])env['I_'+key+'_DIR']=join(root,key);
+    const requests=[];
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req)body+=chunk;
+        requests.push(JSON.parse(body));
+        res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(finish('prior checkpoint')));
+    });
+    await new Promise(done=>server.listen(0,'127.0.0.1',done));
+    t.after(()=>{server.closeAllConnections();return new Promise(done=>server.close(done));});
+    const writers=[];
+    const run=async(input,session='shared',race=false)=>{
+        const child=exec(resolve(native),['start','--no-logo','--session-name',session,
+            '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--protocol','openai',
+            '--model','offline-fixture','--max-steps','1'],{cwd:root,env,timeout:15000});
+        if(race){
+            // Release both writers at the input boundary, not at process spawn.
+            let output='',ready=false;
+            const release=chunk=>{
+                if(ready)return;
+                output+=chunk;
+                if(!output.includes('[mode:'))return;
+                ready=true;
+                writers.push(()=>child.child.stdin.end(input+'\n'));
+                if(writers.length===2)for(const send of writers)send();
+            };
+            child.child.stdout.on('data',release);
+            child.child.stderr.on('data',release);
+        }else child.child.stdin.end(input+'\n');
+        const {stdout,stderr}=await child;
+        return stdout+stderr;
+    };
+    const labels=['核对甲','核对乙'];
+    const results=await Promise.all(labels.map(text=>run('/goal '+text,'shared',true)));
+    assert.equal(requests.length,1,results.join('\n'));
+    const winner=labels.find(label=>requests[0].messages.at(-1).content.includes(label));
+    assert.ok(winner);
+    assert.match(results.join('\n'),/open goal exists/);
+    assert.match(await run('/goal','other'),/No goal/);
+    const status=await run('/resume shared\n/goal','other');
+    assert.ok(status.includes('Goal (open): '+winner),status);
+    assert.equal(requests.length,1);
+    await run('/goal resume');
+    assert.equal(requests.length,2);
+    const messages=requests[1].messages;
+    assert.ok(messages.some(row=>row.role==='assistant'&&row.content.includes('prior checkpoint')));
+    assert.ok(messages.at(-1).content.includes(winner));
+    assert.match(await run('/goal done'),/Goal marked done/);
+    assert.match(await run('/goal resume'),/no open goal/);
+    assert.equal(requests.length,2);
+});
 
 test('console allow-all preapproves tool confirmations but respects ask and deny', {skip:!native}, async t=>{
     const root=await realpath(await mkdtemp(join(tmpdir(),'i-approval-')));
@@ -137,6 +195,7 @@ async function runFixture(t, task, reply, configure=async()=>{}, starts=1, selec
         const result=await exec(binary,['-C',root,'--base-url',`http://127.0.0.1:${server.address().port}/v1`,'--protocol','openai',
             '--plugins',manifestPath,'--model','offline-fixture','--max-steps','5','--task-report',report,
             '--session',join(root,'session.json'),'--no-project-instructions','--yolo',
+            ...(task.config?['--config',join(root,task.config)]:[]),
             ...(start===0 && task.image ? ['--image',task.image] : []),task.text],{env,timeout:20000}).catch(error=>error);
         if(errors.length)throw errors[0];
         assert.equal(result.code,undefined,result.stderr);
@@ -144,6 +203,26 @@ async function runFixture(t, task, reply, configure=async()=>{}, starts=1, selec
     }
     return {requests,reports};
 }
+
+test('native task report and browser meter use the same pricing basis', {skip:!native},async t=>{
+    const config=JSON.stringify({resources:{rates:{'offline-fixture':rates}}});
+    const task={files:{'rates.json':config},config:'rates.json',text:'Sample'};
+    const {reports}=await runFixture(t,task,(_,i)=>({...finish('done'),usage:samples[i]}),undefined,samples.length);
+    verifyMeter(reports.map(report=>report.usage.resources));
+    const rows=reports.map((report,i)=>({profile:'lean',task:String(i),correct:true,
+        usage:readTaskUsage(report,'offline-fixture')}));
+    const priced=reportSummary(rows.slice(1,3)).groups.lean;
+    assert.ok(Math.abs(priced.total_api_equivalent_usd-450/1e6)<1e-12);
+    assert.equal(priced.total_breakdown_usd.cache_write,60/1e6);
+    assert.equal(priced.total_cache_read_discount_usd,10/1e6);
+    assert.equal(reportSummary(rows).groups.lean.total_api_equivalent_usd,null);
+    delete reports[2].usage.cache_read_discount_usd;
+    const missing=readTaskUsage(reports[2],'offline-fixture');
+    assert.equal(missing.complete_cost,true);
+    assert.equal(missing.cache_read_discount_usd,null);
+    reports[2].usage.resources.estimated_usd_breakdown.cache_write=0;
+    assert.equal(readTaskUsage(reports[2],'offline-fixture'),null);
+});
 
 test('native image detail is projected on demand, not persisted across restarts', {skip:!native}, async t=>{
     const task={files:{'fixture.png':Buffer.from('iVBORw0KGgo=','base64')},image:'fixture.png',text:'Inspect image.'};

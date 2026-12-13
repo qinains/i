@@ -1,9 +1,10 @@
 import http from "node:http";
 import { readFileSync } from "node:fs";
 import { WebSocketServer } from "ws";
+import viewer from "./viewer.json" with { type: "json" };
 
 const assets = new Map(
-  ["index.html", "wire.mjs", "replay.mjs", "guest.mjs", "projects.mjs", "labels.mjs", "render.mjs", "input.mjs", "history.mjs"].map((name) => [
+  viewer.map((name) => [
     name === "index.html" ? "/" : "/" + name,
     readFileSync(new URL(name, import.meta.url)),
   ]),

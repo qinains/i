@@ -1,10 +1,32 @@
 use super::*;
 
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct ShareLimits {
+    pub(super) max_requests: u64,
+    pub(super) max_estimated_usd: Option<f64>,
+    pub(super) session_max_requests: Option<u64>,
+    pub(super) session_max_estimated_usd: Option<f64>,
+}
+
+impl Default for ShareLimits {
+    fn default() -> Self {
+        Self {
+            max_requests: 48,
+            max_estimated_usd: None,
+            session_max_requests: None,
+            session_max_estimated_usd: None,
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ApiConfig {
     #[serde(default)]
     pub(super) resources: task_usage::ResourcePolicy,
+    #[serde(default)]
+    pub(super) share_limits: ShareLimits,
     #[serde(default)]
     pub(super) tool_policy: i::agent::policy::ToolPolicy,
     pub(super) protocol: Option<String>,
@@ -48,6 +70,8 @@ pub(super) struct Args {
     pub(super) build_version: bool,
     #[arg(long, exclusive = true, hide = true)]
     pub(super) check_plugins: Option<PathBuf>,
+    #[arg(long, exclusive = true, hide = true)]
+    pub(super) check_plugin_schema: Option<PathBuf>,
     #[arg(trailing_var_arg = true, help = "Task (reads stdin if omitted)")]
     pub(super) task: Vec<String>,
     #[arg(short = 'C', long, default_value = ".", help = "Workspace directory")]

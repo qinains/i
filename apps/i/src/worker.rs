@@ -93,6 +93,7 @@ impl std::fmt::Display for ContextRejection {
 impl std::error::Error for ContextRejection {}
 
 pub(super) struct Worker {
+    snapshot: Option<share_sandbox::Snapshot>,
     child: GroupChild,
     send: mpsc::Sender<Value>,
     receive: mpsc::Receiver<Result<Value>>,
@@ -107,6 +108,13 @@ pub(super) struct ConnectionWorker {
 }
 
 impl Worker {
+    pub(super) fn isolated_tool(exec: &Value, dir: &Path, limit: usize) -> Result<Self> {
+        let argv: Vec<String> = serde_json::from_value(exec.clone())?;
+        let (cmd, snapshot) = share_sandbox::tool(dir, &argv)?;
+        let mut worker = Self::launch(cmd, limit)?;
+        worker.snapshot = Some(snapshot);
+        Ok(worker)
+    }
     pub(super) fn start(exec: &Value, dir: &Path, limit: usize) -> Result<Self> {
         Self::launch(Self::command(exec, dir, None)?, limit)
     }
@@ -203,6 +211,7 @@ impl Worker {
             }
         });
         Ok(Self {
+            snapshot: None,
             child,
             send,
             receive,

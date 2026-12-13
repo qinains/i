@@ -1,4 +1,75 @@
 import {test, expect} from '@playwright/test';
+import {test as workspaceTest} from './fixtures.mjs';
+
+test('a stale fork or a missing output leaves no session, image or partial archive',async({page})=>{
+    await page.goto('/commands.json');
+    const result=await page.evaluate(async()=>{
+        const {openStateStore,SessionRevisionConflict}=await import('/state/store.js');
+        const store=await openStateStore(),other=await openStateStore();
+        const image={type:'image_url',image_url:{url:'data:image/png;base64,YQ=='}};
+        const row={id:'source',name:'Source',workspaceId:'default',connectionId:'',connectionIdentity:'',
+            draft:'',status:'idle',revision:0,history:[{role:'user',content:[image]}],transcript:[]};
+        await store.commitSession(row,0);
+        await store.outputAction(row.id,{action:'commit',entries:[{id:'a-b-0',tool:'shell',text:'proof',original_bytes:5}]});
+        const fork=(id,revision,outputs)=>store.commitSession({...row,id},0,{fork:{id:row.id,revision,outputs}});
+        await other.commitSession(row,1);
+        const stale=await fork('stale',1,['a-b-0']).then(()=>false,e=>e instanceof SessionRevisionConflict);
+        const missing=await fork('missing',2,['a-b-0','dead']).then(()=>false,e=>e.message.includes('missing'));
+        await fork('ok',2,['a-b-0','a-b-0']);
+        const saved=await store.load();
+        const partial=await store.outputAction('missing',{action:'list'});
+        await other.deleteSessions([await other.readSession(row.id)]);
+        const proof=await store.outputAction('ok',{action:'page',id:'a-b-0'});
+        const images=await new Promise((resolve,reject)=>{
+            const request=indexedDB.open('harness_state');
+            request.onsuccess=()=>{
+                const db=request.result,tx=db.transaction('history_images'),keys=tx.objectStore('history_images').getAllKeys();
+                tx.oncomplete=()=>{db.close();resolve(keys.result.map(([id])=>id));};
+                tx.onabort=()=>reject(tx.error);
+            };
+        });
+        store.close();other.close();
+        return {stale,missing,ids:saved.sessions.map(row=>row.id),partial:partial.outputs,proof:proof.text,images};
+    });
+    expect(result).toEqual({stale:true,missing:true,ids:['ok','source'],partial:[],proof:'proof',images:['ok']});
+});
+
+workspaceTest('a changed or absent image blocks only its own session and does not erase it',async({page})=>{
+    await page.goto('/commands.json');
+    const result=await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js');
+        const store=await openStateStore();
+        for(const id of ['healthy','changed','absent']){
+            const image={type:'image_url',image_url:{url:'data:image/png;base64,YQ=='}};
+            await store.commitSession({id,name:id,workspaceId:'default',connectionId:'',connectionIdentity:'',
+                draft:'',status:'idle',revision:0,history:id==='healthy'?[]:[{role:'user',content:[image]}],transcript:[]},0);
+        }
+        await new Promise((resolve,reject)=>{
+            const request=indexedDB.open('harness_state');
+            request.onsuccess=()=>{
+                const db=request.result,tx=db.transaction('history_images','readwrite'),images=tx.objectStore('history_images');
+                const all=images.getAll();
+                all.onsuccess=()=>{
+                    for(const row of all.result){
+                        if(row.sessionId==='changed')images.put({...row,url:'data:image/png;base64,Yg=='});
+                        if(row.sessionId==='absent')images.delete([row.sessionId,row.hash]);
+                    }
+                };
+                tx.oncomplete=()=>{db.close();resolve();};tx.onabort=()=>reject(tx.error);
+            };
+        });
+        const {sessions,invalidImages}=await store.load();
+        const rejected=await store.readSession('changed').then(()=>false,e=>e.message.includes('invalid'));
+        const count=(await store.listSessionTargets()).length;
+        store.close();
+        return {loaded:sessions.map(s=>s.id),invalidImages,rejected,count};
+    });
+    expect(result).toEqual({loaded:['healthy'],invalidImages:2,rejected:true,count:3});
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator('[role=tab][aria-selected=true]')).toHaveAttribute('data-session-id','healthy');
+    await expect(page.locator('#global-error')).toContainText('missing or invalid images: 2');
+});
 
 test('history images are saved once per session and output search pages by UTF-8 offset',async({page})=>{
     await page.goto('/commands.json');
@@ -81,7 +152,7 @@ for(const oldVersion of [1,2,3])test(`upgrading a v${oldVersion} browser session
         const legacy=await store.outputAction(row.id,{action:'page',id:'a-b-2'});
         try{await store.commitSession(original,0,{clearOutputs:true});}catch{}
         const afterConflict=await store.outputAction(row.id,{action:'list'});
-        await store.deleteSession(row.id);
+        await store.deleteSessions([original]);
         const afterDelete=await store.outputAction(row.id,{action:'list'});
         store.close();
         return {original,archive,other,page,legacy,afterConflict,afterDelete};

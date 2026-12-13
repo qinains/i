@@ -8,7 +8,32 @@ use serde::{
 
 const MAX_MESSAGES: usize = 1_000_000;
 
-struct Messages<'a>(Vec<&'a RawValue>);
+// Build spans as the array is decoded. One borrowed anchor lets us relocate
+// the whole array into its file without retaining a fat pointer per row.
+struct Messages<'a> {
+    anchor: Option<&'a RawValue>,
+    spans: Vec<Span>,
+}
+
+impl Messages<'_> {
+    fn locate(mut self, source: &[u8]) -> Result<Vec<Span>> {
+        if let Some(first) = self.anchor {
+            let base = (first.get().as_ptr() as usize)
+                .checked_sub(source.as_ptr() as usize)
+                .filter(|&n| n < source.len())
+                .context("invalid message anchor")?;
+            for span in &mut self.spans {
+                let start = base + span.start as usize;
+                ensure!(
+                    start + span.len as usize <= source.len(),
+                    "invalid message range"
+                );
+                span.start = start.try_into()?;
+            }
+        }
+        Ok(self.spans)
+    }
+}
 impl<'de: 'a, 'a> Deserialize<'de> for Messages<'a> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Bounded;
@@ -18,14 +43,27 @@ impl<'de: 'a, 'a> Deserialize<'de> for Messages<'a> {
                 f.write_str("a bounded array of messages")
             }
             fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-                let mut entries = Vec::new();
-                while let Some(entry) = seq.next_element()? {
-                    if entries.len() == MAX_MESSAGES {
+                let mut spans = Vec::new();
+                let mut anchor = None;
+                while let Some(entry) = seq.next_element::<&'de RawValue>()? {
+                    if spans.len() == MAX_MESSAGES {
                         return Err(S::Error::custom("too many history messages"));
                     }
-                    entries.push(entry);
+                    let first = anchor.get_or_insert(entry);
+                    let bytes = entry.get().as_bytes();
+                    let offset = (bytes.as_ptr() as usize)
+                        .checked_sub(first.get().as_ptr() as usize)
+                        .ok_or_else(|| S::Error::custom("invalid message order"))?;
+                    if spans.len() == spans.capacity() && spans.len() >= 65536 {
+                        spans.reserve_exact(65536.min(MAX_MESSAGES - spans.len()));
+                    }
+                    spans.push(Span {
+                        start: offset.try_into().map_err(S::Error::custom)?,
+                        len: bytes.len().try_into().map_err(S::Error::custom)?,
+                        hash: fingerprint(bytes),
+                    });
                 }
-                Ok(Messages(entries))
+                Ok(Messages { anchor, spans })
             }
         }
         d.deserialize_seq(Bounded)
@@ -102,26 +140,22 @@ fn fingerprint(bytes: &[u8]) -> [u8; 16] {
     Sha256::digest(bytes)[..16].try_into().unwrap()
 }
 
-fn append(spans: &mut Vec<Span>, source: &[u8], Messages(messages): Messages<'_>) -> Result<()> {
+fn append(spans: &mut Vec<Span>, source: &[u8], messages: Messages<'_>) -> Result<()> {
+    let messages = messages.locate(source)?;
     ensure!(
         spans.len() + messages.len() <= MAX_MESSAGES,
         "too many history messages"
     );
+    if spans.is_empty() {
+        *spans = messages;
+        return Ok(());
+    }
     // Avoid doubling a near-million-row index for a small journal append.
     if spans.len() + messages.len() > spans.capacity() {
         let slack = (spans.len() / 4).min(4096);
         spans.reserve_exact((messages.len() + slack).min(MAX_MESSAGES - spans.len()));
     }
-    for message in messages {
-        let bytes = message.get().as_bytes();
-        let start = bytes.as_ptr() as usize - source.as_ptr() as usize;
-        ensure!(start + bytes.len() <= source.len(), "invalid message range");
-        spans.push(Span {
-            start: start.try_into()?,
-            len: bytes.len().try_into()?,
-            hash: fingerprint(bytes),
-        });
-    }
+    spans.extend(messages);
     Ok(())
 }
 
@@ -244,8 +278,7 @@ impl Index {
                     state[name] = serde_json::from_str(raw.get())?;
                 }
             }
-            let mut spans = Vec::new();
-            append(&mut spans, &bytes, header.messages)?;
+            let mut spans = header.messages.locate(&bytes)?;
             let mut snapshot_count = spans.len();
             let workspace_name = header.workspace;
             let mut runs = header.message_runs;
@@ -393,6 +426,40 @@ mod tests {
     }
 
     #[test]
+    fn original_rows_stay_readable_across_concurrent_suffix_replacements() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = super::super::Writer::open(&path, dir.path())?;
+        let rows: Vec<_> = (0..96)
+            .map(
+                |n| json!({"role":"user","content":format!("第{n}条\n[{{}}] \"{}", "x".repeat(n))}),
+            )
+            .collect();
+        writer.commit(&rows[..32], &Value::Null)?;
+        writer.commit(&rows, &Value::Null)?;
+        let pinned = Index::shared(&path, Some(dir.path()))?;
+        std::thread::scope(|scope| -> Result<()> {
+            let read = || -> Result<()> {
+                for (i, row) in rows.iter().enumerate().rev() {
+                    assert_eq!(&pinned.read(i)?, row);
+                }
+                Ok(())
+            };
+            let other = scope.spawn(read);
+            for keep in [80, 31, 0] {
+                let mut next = rows[..keep].to_vec();
+                next.push(json!({"role":"assistant","content":format!("suffix-{keep}")}));
+                writer.commit(&next, &Value::Null)?;
+                let current = Index::shared(&path, Some(dir.path()))?;
+                assert_eq!(current.len(), keep + 1);
+                assert_eq!(current.read(keep)?, next[keep]);
+            }
+            other.join().unwrap()?;
+            read()
+        })
+    }
+
+    #[test]
     #[ignore = "manual session scale benchmark; run in a separate process"]
     fn measure_session_restore() -> Result<()> {
         use std::{io::Write, time::Instant};
@@ -433,10 +500,35 @@ mod tests {
         let first = start.elapsed();
         let start = Instant::now();
         assert!(Arc::ptr_eq(&index, &Index::shared(&path, None)?));
+        let reuse = start.elapsed();
+        if count == MAX_MESSAGES {
+            assert!(index.retained_span_bytes() <= 24 * MAX_MESSAGES);
+        }
+        // Check sparse reads far outside the last page on a shared handle.
+        // Keep this separate from cold indexing and same-thread reuse.
+        let start = Instant::now();
+        read += std::thread::scope(|scope| -> Result<u64> {
+            let readers: Vec<_> = (0..4)
+                .map(|lane| {
+                    let index = &index;
+                    scope.spawn(move || -> Result<u64> {
+                        let mut bytes = 0;
+                        for sample in 0..64 {
+                            let i = (sample * 4 + lane) * (count - 1) / 255;
+                            let row = index.read(i)?;
+                            assert_eq!(row["content"], format!("message-{i:06}"));
+                            bytes += serde_json::to_vec(&row)?.len() as u64;
+                        }
+                        Ok(bytes)
+                    })
+                })
+                .collect();
+            readers.into_iter().map(|r| r.join().unwrap()).sum()
+        })?;
         eprintln!(
-            "messages={count} write={write:?} first={first:?} reuse={:?} retained_spans={} logical_read={read} logical_written={written}",
-            start.elapsed(),
-            index.retained_span_bytes()
+            "messages={count} write={write:?} first={first:?} reuse={reuse:?} retained_spans={} logical_read={read} logical_written={written} shared_reads_256_us={}",
+            index.retained_span_bytes(),
+            start.elapsed().as_micros()
         );
         Ok(())
     }

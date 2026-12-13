@@ -207,6 +207,7 @@
   "Theme applied for this page; browser storage is unavailable.": "Thema toegepast op deze pagina; browseropslag is niet beschikbaar.",
   "Pending messages": "Wachtende berichten",
   "Pending messages ({count})": "Wachtende berichten ({count})",
+  "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "Sessies met ontbrekende of beschadigde afbeeldingen: {count}. Ze zijn bewaard maar niet geopend.",
   "Queue message": "Bericht in wachtrij plaatsen",
   "Queue paused": "Wachtrij gepauzeerd",
   "Sends after the current task": "Wordt na de huidige taak verzonden",

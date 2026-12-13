@@ -565,6 +565,8 @@ impl Editor {
                 Some(
                     "/mode"
                         | "/approval"
+                        | "/bg"
+                        | "/goal"
                         | "/usage"
                         | "/task"
                         | "/meter"

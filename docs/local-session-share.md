@@ -189,22 +189,84 @@ session directory. Only share the complete link with intended participants.
 In the owning Unix console, `/share` or `/share control` gives trusted operators full session access including one-shot approvals. `/share write` allows history, tool details, image upload/download, model selection, queued input and interruption without approvals. No detached host is needed. Ordinary
 local text joins the same FIFO while sharing; use `/steer TEXT` explicitly
 for an in-turn change. `/share view` is read-only. Revoke older persistent write links before reuse if the expanded permissions are not intended. Interactive invitations persist per mode.
-`/share write` always selects ask. Control also selects ask unless the operator
-started `i --allow-unsandboxed-shell`. With this explicit flag, control keeps
-the current mode: in auto, **all control link holders (including earlier
-recipients of a persistent link) can run unsandboxed commands without prompts**.
-Explicit confirmation and denial rules still apply. Use `/approval ask` to
-require confirmation. Stopping does not undo queued tasks or restore auto.
+Write and control force ask even with `--allow-all` or `--allow-unsandboxed-shell`.
+The shared queue keeps this restriction for each claimed task after stopping or
+restarting. A control operator can still approve their own commands.
+Stopping does not undo queued tasks or restore auto.
 Review queued work before switching back to `/approval auto`.
 
 Use `/share device NAME` for up to two separate one-hour links with the same
 rights as the primary. `/share devices` shows connection counts per link and
-the last eight count changes in memory. A link is a bearer grant, not proof
-of a person's identity. `/share revoke NAME` stops just that secondary.
+the last eight count changes in memory, plus trusted fingerprints on active links.
+`/share revoke NAME` stops just that secondary.
 Stopping, restarting or switching the primary also invalidates secondaries.
+All links require device pairing, including standalone one-hour links.
+Compare the 20 hex characters displayed on the intended guest device over a
+trusted channel, then type `/share trust CODE` into the owning console (or
+standalone bridge stdin) within 90 seconds. Never trust a code from chat or
+tool output. `/share untrust CODE` disconnects that device on the active link;
+use `/share revoke` to invalidate the entire invitation if the fingerprint is lost.
+Bare fingerprints are not commands. Persistent grants are published after
+the roster has been written and synced. Each new connection checks the
+saved roster again. Untrust disconnects the matching peer first, then marks
+one existing roster slot invalid and syncs it without allocating a replacement
+file. The next grant compacts those slots. Storage can still reject the write;
+if revocation cannot be confirmed the bridge stops. In that case revoke the
+invitation before restarting. A disconnected peer's pending request cannot
+dispatch after waiting for the model catalog. Work already submitted is
+not cancelled by disconnecting a peer.
+Each invitation remembers up to 32 public key fingerprints. Browser keys are
+non-exportable P-256 keys in IndexedDB; CLI keys live in the private
+`$I_CONFIG_DIR/share-keys` directory. The host generates a fresh ECDH key per
+connection and uses HKDF with the invitation secret before sending the
+challenge. Update the host plugin, CLI and web assets together. Old guests
+cannot open paired rooms. A temporary bridge only remembers approvals until it exits.
+The Share bridge masks common token, password and invitation patterns in
+projected history and events. This is best effort, not a secret boundary:
+images, split output, local logs and arbitrary formats can still carry secrets.
+Sensitive approvals are withheld rather than showing an incomplete action.
+The bridge accepts a decision only from a connection offered that gate.
+
+The bridge appends device trust changes, submissions, answers, approval
+decisions and interrupts to `share-audit.jsonl` in the session's private
+Share directory. Each line contains timestamp, event UUID, device fingerprint,
+mode, action and outcome only. A request without a terminal record has an
+unknown outcome: check host state rather than retrying. This is a local audit
+trail, not tamper-proof storage or a record of every read. New mutations stop
+if the initial record cannot be written; revocation disconnects first. Stop the
+bridges and archive the file privately before it reaches 16 MiB (mode 0600).
+
+Native workspace tools on claimed queue tasks hide dotfiles and common key
+and credential filenames, reject symlinks and special files, and reject
+multi-link regular files on Unix. This includes ZIP inputs and tool image
+reads, not explicitly submitted images. These name and metadata checks
+are not an OS sandbox and cannot prevent concurrent filesystem races.
+
+Claimed queue tasks run Shell, command verification and external tool
+workers with a cleared environment (fixed PATH and locale), no network
+and a read-only snapshot. Shell starts with no project files by default.
+On Unix, start the host with e.g. `I_SHARE_SANDBOX_FILES=README.md:src/main.rs`
+to stage specific regular files relative to the workspace for each command
+(up to 128 files, 16 MiB total). There is no write-back. Use native file
+tools for persistent edits. External tools get a separate snapshot with
+only their first relative script argument, e.g. `["/bin/sh","worker.sh"]`.
+Use system interpreters; local runtimes, dependencies and build commands
+that need writes may not work. The host checks approval before execution.
+Control cannot approve a locally started non-queue command.
+
+macOS uses `/usr/bin/sandbox-exec` and the system loader profile; Linux
+uses `/usr/bin/bwrap` with private namespaces. Missing executables, rejected
+profiles or unavailable namespaces do not cause an unrestricted retry.
+Only macOS was exercised locally. Other platforms reject shared process
+execution. These are not limits on CPU, memory or output content. Native
+tools, local tasks, host policy hooks and model providers are outside this
+process sandbox. Trust those host components and the operators who can
+approve workspace changes. Do not execute unreviewed changes locally.
+
 The encrypted hello advertises a protocol range; the guest selects the highest
-common version. Missing fields mean baseline 1. No common version means no
-application traffic. The permission name remains `write`.
+common version. Device pairing requires wire version 2. Missing fields,
+version 1 bearer guests and incompatible ranges cannot start application
+traffic. The permission name remains `write`.
 
 `/share stop` disconnects the bridge without removing invitations;
 `/share revoke` stops it and removes all saved links for this session.
@@ -245,18 +307,49 @@ issue new ones. Never forward invitation fragments to another origin.
   `i share demo write --persistent`. The bridge stores a mode-specific
   secret in the private session directory and reuses it on restart.
   Restart the host first if necessary. Neither process runs at boot.
-  Use `i share demo write --revoke` to remove that secret and stop its
-  active bridge within about a second. Ctrl-C alone stops the bridge but
+  Use `i share demo write --revoke` to remove that secret. A persistent
+  bridge watches the invitation directory and verifies the file before
+  authorizing a device and when a peer becomes active. It also checks
+  every second with connected guests or if watching is unavailable.
+  With no guests and a working watcher, the fallback interval is 15 seconds
+  in case a filesystem notification is lost. Ctrl-C alone stops the bridge but
   does not rotate a persistent invitation. Never commit or copy the secrets.
 - Use separate browser tabs for simultaneous sessions. The project menu
-  stores invitations and custom names in tab session storage; changing
+  stores encrypted invitations and plaintext display preferences in tab session
+  storage. A non-exportable AES-GCM key in IndexedDB protects the URL, bound to
+  the viewer path and project ID. This does not protect against scripts running
+  on the same origin. If storage is unavailable, opening a direct link uses an
+  in-memory device key; expect to pair again after reloading. Changing
   projects reloads the client, not the host. Refresh reconnects using
   a random project ID in history.state, not the invitation itself. The viewer accepts only the current origin and path, without credentials or query. Removing a project does not revoke access.
   Language and theme preferences are shared across tabs on that origin.
-- Up to eight guests per link. The
-  fragment is a bearer secret; share only with trusted participants.
+- Up to eight guests per link. Treat the invitation fragment as confidential
+  even though guests also need device approval.
   A write link allows spending model quota and asking about existing
   session data. Stopping a link does not undo already accepted work.
+- Each task claimed from the shared queue, including recovered tasks and
+  local submissions through that queue, defaults to 48 logical model requests.
+  Override with `"share_limits":{"max_requests":24,"max_estimated_usd":1.5}`
+  in the host API config. The stricter of these and `resources` always wins.
+  Summaries count. Cost limits are optional, require configured
+  `resources.rates` for the model, and stop the **next** request when the
+  estimate reaches the threshold or pricing is incomplete. This is not a
+  hard billing limit or a network attempt limit.
+- To also cap a saved session across shared tasks and restarts, set
+  `"share_limits":{"max_requests":24,"session_max_requests":120,"session_max_estimated_usd":5.0}`.
+  Both session limits are optional. While either is enabled the host writes
+  a locked, atomically replaced `<session>.share-budget` sidecar, not chat
+  history. Direct local turns and periods with both settings off are not
+  counted. Keep settings consistent across hosts. A new session has its own
+  ledger. This is not a workspace-wide or account-wide quota.
+- The host reserves one logical request before dispatch (including summaries),
+  outside the transport retry loop. A valid response adds its cache-weighted
+  reference cost once. The request crossing the threshold can overshoot it.
+  If a process stops between reservation and settlement, or pricing is
+  missing, the request remains counted. With a session USD limit, further
+  shared requests are refused while `priced < requests`. Review the ledger
+  and provider usage locally before continuing in a new session. A missing
+  ledger starts at zero; protect the state directory from modification.
 - WebRTC data channel first; after 12 seconds or negotiation failure
   use encrypted WebSocket forwarding. Both paths use AES-GCM. The relay
   is still needed for signaling and lifetime control. Direct peers measure
@@ -275,7 +368,7 @@ issue new ones. Never forward invitation fragments to another origin.
   qualify; the host checks the session and blob digest. View does not grant image reads. The browser
   can send one PNG/JPEG/WebP per queued message (resized locally to PNG,
   up to 360,000 base64 characters), stop the current turn and approve or
-  deny one operation at a time. This can authorize unsandboxed commands.
+  deny one shared operation at a time. This can authorize real workspace edits.
   Treat the link like access to your computer. A prompt expires in two
   minutes or after eight seconds without a browser heartbeat. Approval
   changes trigger an immediate operator refresh; a separate 3.5 s heartbeat
@@ -315,6 +408,12 @@ restricted to main pushes affecting Share or the workflow, or manual dispatch
 on main, after verification and the `share-production` environment gate.
 It does not publish Pages, replace the local CLI or migrate a running host.
 
+`plugins/share/viewer.json` lists public viewer files only. The relay,
+release packer (`bash plugins/share/deploy/archive.sh`), and health probe
+use that same list. Do not list host-only modules or deployment files.
+The browser tests start the relay from a clean extraction of this archive,
+not the checkout. The probe runs from the release root, beside the manifest.
+
 One-time operator setup (not performed by the workflow):
 
 1. Configure the HTTPS reverse proxy for /share/ and /r/ including WebSocket
@@ -335,7 +434,10 @@ One-time operator setup (not performed by the workflow):
    Provision the dedicated private key as SHARE_KEY and the independently
    verified i.lninl.com SSH host key line as SHARE_KNOWN_HOSTS in the
    protected environment. Restrict deployments to reviewed main revisions.
-4. The activator serializes releases, stages the archive and atomically
+4. The activator serializes releases and stages the archive. Missing listed
+   files or invalid module syntax fail before the switch, cleaning only the
+   new staging directory. Install the updated forced command separately;
+   uploading a release does not update that script. The activator atomically
    replaces the web symlink. After restart it checks every viewer asset
    against the staged bytes and performs a random-room WebSocket round trip.
    A failed restart or probe restores the preceding pointer and restarts it.

@@ -3,6 +3,29 @@
 The optional `i --runtime console` frontend (also used by `scripts/start.sh`)
 owns terminal input and redraws the input area after background output.
 
+## Session goals and local background commands
+
+`/goal TEXT` saves one objective per workspace session and starts a normal
+agent turn. Inspect with `/goal`. Esc or `/goal pause` interrupts the turn;
+`/goal resume` explicitly starts another turn with the saved objective and
+current session history, including after a restart. A new goal creates its
+session checkpoint before the first request. Even if interrupted before
+the first answer, select it in `/resume` and use `/goal resume` to continue.
+Selecting it alone sends no request. No process is reattached.
+An answer does not prove completion: use `/goal done` to confirm or
+`/goal clear` to clear the objective (not prior chat). Ordinary turns do not
+silently restart the goal. The same approval and per-task limits apply.
+
+`/bg run COMMAND` directly runs a **local, unsandboxed** shell command in
+the workspace, not a model tool. Use it for foreground programs such as a
+dev server, without a trailing `&`. It inherits the local environment, has
+no stdin or PTY, and does not ask the model for permission. The interactive
+host shows a running count; use `/bg` to list, `/bg tail 1` for the latest
+16 KiB of combined output or `/bg stop 1` to terminate a running group.
+Up to eight jobs run concurrently. The last 16 entries are held in memory
+across session switches, not persisted. Normal console exit stops tracked
+groups. Detached daemons are not managed. No remote Share command is added.
+
 ## Input
 
 Submitted messages and the editable `>` draft use separate backgrounds.
@@ -212,9 +235,12 @@ not snapshot the workspace or produce structured diffs.
 
 Local Share attachments wait for the next event rather than repeatedly asking
 for an event page. Keyboard input and child output wake the UI directly;
-bursts of output share one pending wake. The idle tick is 250 ms, with a
-shorter deadline for pending Esc and mouse reports. Timers, resize and
-process-exit checks still run without input.
+bursts of output share one pending wake. Idle local and attached consoles
+check resize and signals once per second, with shorter deadlines for pending
+Esc and mouse reports. The active host ticks at 250 ms. Terminals that
+report focus suspend background-color queries on focus loss and query
+again on return. Local Share sockets block on readiness, with one absolute
+deadline per frame (2 seconds, or 17 seconds for a long-wait reply).
 
 The input and user messages, including restored ones, share a background tinted
 from the terminal palette when OSC 11 color replies are available. Long messages

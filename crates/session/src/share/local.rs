@@ -2,6 +2,7 @@
 
 use super::{Access, Host, Request, Response, SessionHost, read_frame, write_frame};
 use anyhow::{Context, Result, ensure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -87,20 +88,34 @@ struct Deadline<'a> {
 
 impl<'a> Deadline<'a> {
     fn new(stream: &'a UnixStream) -> Self {
+        Self::within(stream, TIMEOUT)
+    }
+
+    fn within(stream: &'a UnixStream, duration: Duration) -> Self {
         Self {
             stream,
-            deadline: Instant::now() + TIMEOUT,
+            deadline: Instant::now() + duration,
         }
     }
 
     fn attempt(
         &self,
+        interest: PollFlags,
         mut operation: impl FnMut(&UnixStream) -> io::Result<usize>,
     ) -> io::Result<usize> {
-        while Instant::now() < self.deadline {
+        // A partial frame must not renew its budget. Let the kernel sleep
+        // until readiness rather than repeatedly probing a nonblocking fd.
+        while let Some(left) = self.deadline.checked_duration_since(Instant::now()) {
             match operation(self.stream) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(2))
+                    let timeout =
+                        Timespec::try_from(left).map_err(|_| io::ErrorKind::InvalidInput)?;
+                    match poll(&mut [PollFd::new(self.stream, interest)], Some(&timeout)) {
+                        Ok(0) => break,
+                        Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 result => return result,
             }
@@ -111,13 +126,55 @@ impl<'a> Deadline<'a> {
 
 impl io::Read for Deadline<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.attempt(|mut stream| stream.read(buf))
+        self.attempt(PollFlags::IN, |mut stream| stream.read(buf))
     }
+}
+
+#[test]
+fn partial_frame_waits_in_kernel_and_expires() {
+    use std::io::{Read, Write};
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    writer.write_all(&[0, 0]).unwrap();
+    let mut frame = Deadline::within(&reader, Duration::from_millis(80));
+    let mut header = [0; 4];
+    frame.read_exact(&mut header[..2]).unwrap();
+    let mut attempts = 0;
+    let error = frame
+        .attempt(PollFlags::IN, |mut socket| {
+            attempts += 1;
+            socket.read(&mut header[2..])
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(attempts <= 5, "unexpected polling: {attempts} reads");
+    writer.write_all(&[1, 2]).unwrap();
+    assert_eq!(
+        frame.read(&mut header).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    Deadline::new(&reader).read_exact(&mut header[2..]).unwrap();
+    assert_eq!(header, [0, 0, 1, 2]);
+}
+
+#[test]
+fn stalled_reader_cannot_hold_writer_forever() {
+    use std::io::Write;
+    let (_reader, writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let mut frame = Deadline::within(&writer, Duration::from_millis(80));
+    let bytes = [0; 16384];
+    let error = loop {
+        if let Err(error) = frame.write_all(&bytes) {
+            break error;
+        }
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 impl io::Write for Deadline<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.attempt(|mut stream| stream.write(buf))
+        self.attempt(PollFlags::OUT, |mut stream| stream.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -132,6 +189,31 @@ pub struct LocalHost {
     nonce: uuid::Uuid,
     accept: Option<JoinHandle<()>>,
     _socket_dir: tempfile::TempDir,
+}
+
+#[test]
+fn incomplete_attachment_does_not_block_status_or_shutdown() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("share");
+    let host = LocalHost::bind(&directory).unwrap();
+    let mut slow = UnixStream::connect(&host.socket).unwrap();
+    slow.write_all(&[0, 0]).unwrap();
+    let client = LocalClient::discover(&directory).unwrap();
+    assert!(matches!(
+        client.request(Request::Status).unwrap(),
+        Response::Status { .. }
+    ));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let closer = thread::spawn(move || {
+        drop(host);
+        let _ = sender.send(());
+    });
+    let result = receiver.recv_timeout(TIMEOUT + Duration::from_secs(3));
+    drop(slow);
+    closer.join().unwrap();
+    result.expect("local shutdown waited indefinitely on a partial frame");
+    assert!(!directory.join("endpoint.json").exists());
 }
 
 impl LocalHost {
@@ -308,9 +390,8 @@ impl LocalClient {
         )
         .context("send local share request")?;
         if waiting {
-            stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(Duration::from_secs(17)))?;
-            return read_frame(&stream).context("wait for local share response");
+            return read_frame(Deadline::within(&stream, Duration::from_secs(17)))
+                .context("wait for local share response");
         }
         read_frame(Deadline::new(&stream)).context("receive local share response")
     }

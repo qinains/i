@@ -12,7 +12,7 @@ function comparableReports(){
     const meta={model:'gpt-6.2-sol',binary:'fixture',shared_prefix_bytes:26000,
         connection_worker_sha256:'a'.repeat(64),
         reference_rate_usd_per_million:{input:2,cached:0.1,output:10}};
-    const run=(phase,cached,reference_usd)=>({phase,status:'passed',tokens:{input:1000,cached,output:5},reference_usd});
+    const run=(phase,cached,reference_usd)=>({phase,status:'passed',cache_paired:true,tokens:{input:1000,cached,output:5},reference_usd});
     return [
         {...meta,max_model_requests:4,runs:[run('cold_candidate',0,.00205),run('warm_candidate_1',0,.00205),
             run('warm_candidate_2',0,.00205),run('warm_candidate_3',0,.00205)]},
@@ -29,6 +29,27 @@ test('comparison uses equal continuation windows, not unequal run totals',()=>{
     assert.equal(result.fresh.continuation.cache_hit_ratio,0);
     assert.equal(result.same_minus_fresh.continuation_cache_hit_ratio,0.5);
     assert.ok(Math.abs(result.same_minus_fresh.continuation_reference_usd - (-.0019))<1e-9);
+});
+
+test('separate counts without a verified pair cannot establish a cache delta',()=>{
+    const [fresh,same]=comparableReports();
+    delete same.runs[1].cache_paired;
+    same.runs[2].cache_paired=false;
+    const result=compare(fresh,same);
+    assert.equal(result.same.continuation.cache_hit_ratio,null);
+    assert.equal(result.same_minus_fresh.continuation_cache_hit_ratio,null);
+    assert.equal(result.comparable_reference_cost,true);
+});
+
+test('partial pricing is a subtotal, not a comparable total',()=>{
+    const [fresh,same]=comparableReports();
+    same.runs[2].reference_usd=null;
+    const result=compare(fresh,same);
+    assert.equal(result.same.continuation.recorded_reference_usd,.0011);
+    assert.equal(result.same.continuation.reference_usd,null);
+    assert.equal(result.same.full_report.reference_usd,null);
+    assert.equal(result.same_minus_fresh.continuation_reference_usd,null);
+    assert.equal(result.comparable_cache_observation,true);
 });
 
 test('comparison preserves failures and never turns unknown usage into zero or savings',()=>{
@@ -85,11 +106,21 @@ function finish(cancelled){
     const network={managed_worker_attempts:count,managed_attempt_limit:limit,safe_retries:count-1,
         attempts:count===2?[{stage:'before_model_submission',failure_kind:'connect_interrupted'},{stage:'worker_reply_received'}]:
             [{stage:failed?'submission_unknown':'worker_reply_received'}]};
-    fs.writeFileSync(arg('--task-report'),JSON.stringify({usage:{
-        responses:failed?0:1,input:{tokens:failed?null:1000},cached_input:{tokens:failed?null:isFirst?0:500},
-        output:{tokens:failed||phase==='fresh'&&index===1?null:4}
+    assert.deepEqual(cfg.resources.rates[cfg.model],{input:2,cached:0.1,output:10});
+    const field=tokens=>({tokens,reported_responses:tokens===null?0:1});
+    const cached=failed?null:isFirst?0:500;
+    const output=failed||phase==='fresh'&&index===1?null:4;
+    // A provider can report all three token totals but omit cache write pricing.
+    const priced=output!==null && !(phase==='fresh'&&index===2);
+    fs.writeFileSync(arg('--task-report'),JSON.stringify({version:1,model:cfg.model,status:failed?'failed':'completed',
+        network:phase==='unverified'?null:network,usage:{
+        responses:failed?0:1,input:field(failed?null:1000),cached_input:field(cached),output:field(output),
+        cache_hit:failed||phase==='fresh'&&index===2
+            ?{paired_responses:0,input_tokens:0,cached_input_tokens:0}
+            :{paired_responses:1,input_tokens:1000,cached_input_tokens:cached},
+        resources:{requests:1,priced_responses:priced?1:0,estimated_usd:priced?((1000-cached)*2+cached*.1+40)/1e6:null}
     }}));
-    if(phase!=='unverified')console.error('[task resources: '+JSON.stringify({requests:1,network,
+    console.error('[task resources: '+JSON.stringify({requests:1,network,
         ...(failed&&!cancelled?{diagnostic_phase:'response_body'}:{})})+']');
     if(!failed)fs.writeFileSync(saved,JSON.stringify([{role:'assistant',content:input.split('label: ').at(-1)}]));
     process.exitCode=failed?1:0;
@@ -167,8 +198,14 @@ test('fresh-session comparison distinguishes missing cost from reported cache hi
     assert.deepEqual(JSON.parse(readFileSync(f.report,'utf8')),report);
     assert.equal(report.managed_attempts_observed,4);
     assert.equal(report.usage.warm.cache_hit_ratio,0.5);
+    assert.equal(report.usage.warm.metered,2);
+    assert.equal(report.usage.warm.cache_paired_input,2000);
+    assert.equal(report.usage.warm.input,3000);
     assert.equal(report.runs[1].reference_usd,null);
-    assert.equal(report.usage.warm.priced,2);
+    assert.equal(report.runs[2].reference_usd,null);
+    assert.equal(report.usage.warm.priced,1);
+    assert.equal(report.usage.warm.recorded_reference_usd,.00109);
+    assert.equal(report.usage.warm.reference_usd,null);
     f.verifyUnchanged();
 });
 

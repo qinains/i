@@ -15,6 +15,63 @@ fn reject_workspace_escape() {
     assert!(validate("中文/文件.txt", false).is_ok());
 }
 #[tokio::test]
+async fn restricted_files_filter_direct_and_recursive_tools() {
+    let root = tempfile::tempdir().unwrap();
+    let local = NativeFs::new(root.path().into()).unwrap();
+    let fs = NativeFs::new(root.path().into()).unwrap().restricted();
+    for path in [
+        ".env",
+        ".i/attachments/file.png",
+        "client.PEM",
+        "id_ed25519",
+        "credentials.json",
+    ] {
+        let p = Path::new(path);
+        local.write_file(p, b"sentinel-private").await.unwrap();
+        assert!(fs.read_file(p).await.is_err());
+        assert!(fs.write_file(p, b"replacement").await.is_err());
+        assert_eq!(local.read_file(p).await.unwrap(), b"sentinel-private");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".env", root.path().join("alias")).unwrap();
+        std::fs::hard_link(root.path().join(".env"), root.path().join("copy")).unwrap();
+        for path in ["alias", "copy"] {
+            assert!(fs.read_file(Path::new(path)).await.is_err());
+            assert!(fs.write_file(Path::new(path), b"bad").await.is_err());
+        }
+    }
+    fs.write_file(Path::new("safe.txt"), b"sentinel-public")
+        .await
+        .unwrap();
+    let ws = Workspace::new(fs, Limits::browser());
+    for (name, args) in [
+        ("list", json!({})),
+        ("glob", json!({"patterns":["**/*"]})),
+        ("search", json!({"pattern":"sentinel"})),
+    ] {
+        let output = ws.execute(name, &args).await.unwrap().to_string();
+        assert!(output.contains("safe.txt"), "{output}");
+        for hidden in [
+            ".env",
+            "client.PEM",
+            "sentinel-private",
+            "alias",
+            "copy",
+            "credentials.json",
+        ] {
+            assert!(!output.contains(hidden), "{output}");
+        }
+    }
+    assert_eq!(ws.archive(&Default::default()).await.unwrap().entries, 1);
+    assert!(
+        ws.execute("view_image", &json!({"path":".i/attachments/file.png"}))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn unicode_binary_and_edit_semantics() {
     let root = tempfile::tempdir().unwrap();
     let ws = Workspace::new(

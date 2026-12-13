@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, VecDeque},
     env,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
@@ -59,13 +59,14 @@ fn serve(dir: &Path, mode: &str, interactive: bool) -> Result<Command> {
         );
     }
     let mut command = plugin()?;
-    command.arg("serve").arg(dir).arg(mode);
+    command.arg("serve-paired").arg(dir).arg(mode);
     Ok(command)
 }
 
 #[derive(Default)]
 struct Presence {
     online: usize,
+    trusted: Vec<String>,
     recent: VecDeque<(Instant, usize)>,
 }
 
@@ -105,11 +106,24 @@ impl Link {
             "unable to start Share; check I_SHARE_URL, saved invite origin and plugin version"
         );
         let presence = link.presence.clone();
+        writeln!(
+            link.child.stdin.as_mut().context("missing Share pipe")?,
+            "/share devices"
+        )?;
         std::thread::Builder::new().spawn(move || {
             for event in output.lines().map_while(Result::ok) {
                 let Ok(mut state) = presence.lock() else {
                     break;
                 };
+                if let Some(keys) = event.strip_prefix("trusted:") {
+                    state.trusted = keys
+                        .split(',')
+                        .take(32)
+                        .filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map(str::to_owned)
+                        .collect();
+                    continue;
+                }
                 let n = match event.as_str() {
                     "+" => state.online + 1,
                     "-" => state.online.saturating_sub(1),
@@ -135,13 +149,26 @@ impl Bridge {
     pub fn access(&self) -> Option<super::Access> {
         self.access
     }
-    pub fn exited(&mut self) -> bool {
+    pub fn exit_notice(&mut self) -> Option<&'static str> {
         if self.links.is_empty() {
-            return false;
+            return None;
         }
-        self.links
-            .retain(|_, link| matches!(link.child.try_wait(), Ok(None)));
-        !self.links.contains_key("primary")
+        let mut storage_failure = false;
+        self.links.retain(|_, link| match link.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                storage_failure |= status.code() == Some(74);
+                false
+            }
+            Err(_) => false,
+        });
+        if storage_failure {
+            Some(
+                "[Share stopped: device trust change not confirmed. Use /share revoke before restarting.]",
+            )
+        } else {
+            (!self.links.contains_key("primary")).then_some("[Share bridge closed]")
+        }
     }
     pub fn stop(&mut self) {
         self.access = None;
@@ -153,6 +180,20 @@ impl Bridge {
             return Ok("[sharing stopped]".into());
         }
         let dir = directory(store, path).context("only workspace sessions can be shared")?;
+        if let [action @ ("trust" | "untrust"), code] = args {
+            ensure!(
+                code.len() == 20 && code.bytes().all(|b| b.is_ascii_hexdigit()),
+                "compare the 20-character fingerprint on the guest device first"
+            );
+            ensure!(!self.links.is_empty(), "start /share first");
+            for link in self.links.values_mut() {
+                let pipe = link.child.stdin.as_mut().context("missing Share pipe")?;
+                writeln!(pipe, "/share {action} {}", code.to_ascii_lowercase())?;
+            }
+            return Ok(format!(
+                "[{action} sent to active links; verify on device. Unmatched or expired codes are ignored]"
+            ));
+        }
         if args == ["devices"] {
             let mut rows = vec!["Share links (online connections; recent counts)".to_owned()];
             for (name, link) in &self.links {
@@ -167,6 +208,9 @@ impl Bridge {
                     .collect::<Vec<_>>()
                     .join(", ");
                 rows.push(format!("{name}: {} online  {recent}", p.online));
+                for code in &p.trusted {
+                    rows.push(format!("  trusted {code} · /share untrust {code}"));
+                }
             }
             return Ok(rows.join("\n"));
         }
@@ -197,7 +241,7 @@ impl Bridge {
             let (link, url) = Link::open(serve(&dir, mode, true)?, false)?;
             self.links.insert(name.to_string(), link);
             return Ok(format!(
-                "[Share {mode} · {name} · 1h · /share revoke {name}]\n{url}"
+                "[Share {mode} · {name} · 1h · /share revoke {name}]\n{url}\n[Compare the device fingerprint, then /share trust CODE]"
             ));
         }
         if args == ["revoke"] {
@@ -223,7 +267,9 @@ impl Bridge {
                 Some(super::Access::Control),
                 "trusted operators only: history, command approvals and interruption",
             ),
-            _ => bail!("usage: /share [write|view|control|stop|devices|device NAME|revoke [NAME]]"),
+            _ => bail!(
+                "usage: /share [write|view|control|stop|devices|device NAME|trust CODE|untrust CODE|revoke [NAME]]"
+            ),
         };
         let command = serve(&dir, mode, true)?;
         self.stop();
@@ -231,7 +277,7 @@ impl Bridge {
         self.links.insert("primary".into(), link);
         self.access = access;
         Ok(format!(
-            "[Share {mode} · {warning} · persistent · /share stop | /share revoke]\n{}",
+            "[Share {mode} · {warning} · persistent · /share stop | /share revoke]\n{}\n[Compare the device fingerprint, then /share trust CODE]",
             line.trim()
         ))
     }
@@ -367,6 +413,18 @@ pub fn run(args: &[String]) -> Result<i32> {
 }
 
 #[test]
+fn failed_device_change_warns_before_restarting_share() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "echo http://localhost/; read line; exit 74"]);
+    let mut link = Link::open(cmd, false).unwrap().0;
+    link.child.wait().unwrap();
+    let mut bridge = Bridge::default();
+    bridge.links.insert("primary".into(), link);
+    assert!(bridge.exit_notice().unwrap().contains("/share revoke"));
+    assert!(bridge.links.is_empty());
+}
+
+#[test]
 fn secondary_link_stops_without_stopping_primary() {
     fn fixture() -> Link {
         let mut cmd = Command::new("sh");
@@ -393,7 +451,7 @@ fn secondary_link_stops_without_stopping_primary() {
         .control(store.path(), &path, &["revoke", "tablet"])
         .unwrap();
     assert_eq!(bridge.links.len(), 1);
-    assert!(!bridge.exited());
+    assert!(bridge.exit_notice().is_none());
     bridge.stop();
     assert!(bridge.links.is_empty());
 }

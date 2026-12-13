@@ -261,6 +261,7 @@ impl Api {
             i_context_budget::request_audit::Shape::from_body(&body),
             bounded_summary,
         );
+        let ticket = self.turn.share_budget.reserve()?;
         let response = self
             .send(
                 &plan,
@@ -276,7 +277,7 @@ impl Api {
                     error
                 }
             })?;
-        self.observe_usage(&response["usage"], &Value::Null);
+        self.observe_usage(&response["usage"], &Value::Null, ticket)?;
         let data = self.plugins.emit(
             "after_response",
             json!({"response":response,"compact":compact,"request_meta":data["request_meta"]}),

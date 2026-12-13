@@ -1,0 +1,11 @@
+[
+  "index.html",
+  "guest.mjs",
+  "history.mjs",
+  "input.mjs",
+  "labels.mjs",
+  "projects.mjs",
+  "render.mjs",
+  "replay.mjs",
+  "wire.mjs"
+]

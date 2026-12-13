@@ -1,4 +1,4 @@
-use crate::{Plugins, Workspace, collected, console_frame, drain, wait_process};
+use crate::{Plugins, Workspace, collected, console_frame, drain, share_sandbox, wait_process};
 use anyhow::{Context, Result, ensure};
 use command_group::CommandGroup;
 use i::agent::CompletionCheck;
@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -207,9 +207,9 @@ fn run_command(
     share_output: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(String, bool)>> {
-    let mut child = Command::new(&argv[0])
+    let (mut cmd, _snapshot) = share_sandbox::command(&ws.root, &argv[0])?;
+    let mut child = cmd
         .args(&argv[1..])
-        .current_dir(&ws.root)
         .env_remove("I_APPROVAL_TOKEN")
         .env_remove("I_CONSOLE_CANCEL_FILE")
         .stdin(Stdio::null())

@@ -19,6 +19,11 @@
   IndexedDB. Wait for **Saved** before reload. Switching conversations does not
   transfer attachments. Temporary workspace drafts remain memory-only; clearing
   site data also deletes persistent drafts.
+- **Clear saved conversations** applies to the saved records loaded in
+  this window. It checks revisions and deletes those records, archived
+  tool outputs and history images in one IndexedDB transaction. If a
+  target changed in another window, reload and review before trying again.
+  New records not loaded here and unreadable records are not deleted.
 - Offline/configuration failure before a run leaves the draft intact. Failed
   requests are not automatically replayed.
 

@@ -19,44 +19,72 @@ struct Version {
 }
 
 impl ReadVersions {
-    fn project(&self, record: &mut Value, since: &str, start: usize, end: usize) {
+    fn push_range(
+        &self,
+        page: &mut Page,
+        mut record: Value,
+        since: &str,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        let hash = |s: &str| {
+        fn hash(s: impl Hash) -> u64 {
             let mut h = DefaultHasher::new();
             s.hash(&mut h);
             h.finish()
-        };
-        // Scope fingerprints to this path and requested range. Never retain file contents.
-        let scope = hash(&format!("{}:{start}:{end}", record["path"]));
-        let content = record["content"].as_str().unwrap_or_default();
-        let id = format!("{scope:016x}-{:016x}", hash(content));
-        let lines: Vec<_> = content.lines().map(hash).collect();
-        let Ok(mut cache) = self.0.lock() else { return };
-        let mut next = record.clone();
-        if let Some(old) = cache
-            .iter()
-            .find(|row| row.id == since && row.id[..16] == id[..16])
-        {
-            let mut changed = String::new();
-            for (i, line) in content.lines().enumerate() {
-                if old.lines.get(i) != Some(&lines[i]) {
-                    changed.push_str(line);
-                    changed.push('\n');
-                }
-            }
-            next["content"] = json!(changed);
-            next["delta"] = json!(true);
-            next["unchanged"] = json!(old.lines == lines);
         }
-        next["version"] = json!(id);
-        next["range_lines"] = json!(lines.len());
-        *record = next;
+        let scope = format!("{:016x}-", hash((&record["path"], start, end)));
+        let old = if since.starts_with(&scope) {
+            self.0.lock().ok().and_then(|cache| {
+                cache
+                    .iter()
+                    .find(|row| row.id == since)
+                    .map(|row| row.lines.clone())
+            })
+        } else {
+            None
+        };
+        let mut lines = Vec::new();
+        let mut content = String::new();
+        for (i, line) in text
+            .lines()
+            .skip(start - 1)
+            .take(end - start + 1)
+            .enumerate()
+        {
+            let fingerprint = hash(line);
+            lines.push(fingerprint);
+            if old.as_ref().and_then(|v| v.get(i)) == Some(&fingerprint) {
+                continue;
+            }
+            // Fall back to an ordinary page rather than emitting a partial delta.
+            if content.len() + line.len() >= page.budget - page.used {
+                return false;
+            }
+            content.push_str(&format!("{}: {line}\n", start + i));
+        }
+        if let Some(old) = old {
+            record["delta"] = json!(true);
+            record["unchanged"] = json!(old == lines);
+        }
+        let id = format!("{scope}{:016x}", hash(&lines));
+        record["content"] = Value::String(content);
+        record["version"] = json!(id);
+        record["range_lines"] = json!(lines.len());
+        let Ok(mut cache) = self.0.lock() else {
+            return false;
+        };
+        if !page.push(record) {
+            return false;
+        }
         if !cache.iter().any(|row| row.id == id) {
             if cache.len() >= 32 {
                 cache.pop_front();
             }
             cache.push_back(Version { id, lines });
         }
+        true
     }
 }
 
@@ -82,9 +110,6 @@ impl Page {
             used: 0,
             budget: budget.min(ws.limits.output_bytes),
         })
-    }
-    fn fits(&self, value: &Value) -> bool {
-        self.used + value.to_string().len() < self.budget - 384
     }
     fn push(&mut self, value: Value) -> bool {
         let size = value.to_string().len();
@@ -318,14 +343,23 @@ impl<F: FileSystem> Workspace<F> {
                 skipped += 1;
                 continue;
             };
-            let lines: Vec<_> = text.lines().collect();
-            for (line, text) in
-                lines
-                    .iter()
-                    .enumerate()
-                    .skip(if i == first { first_line } else { 0 })
-            {
-                let Some(found) = regex.find(text) else {
+            let resume = if i == first { first_line } else { 0 };
+            let mut lines = text
+                .lines()
+                .enumerate()
+                .skip(resume.saturating_sub(context));
+            let mut before = std::collections::VecDeque::with_capacity(context);
+            while let Some((line, text)) = lines.next() {
+                let found = (line >= resume).then(|| regex.find(text)).flatten();
+                let preceding = (context > 0 && found.is_some())
+                    .then(|| before.iter().copied().map(snippet).collect::<Vec<_>>());
+                if context > 0 {
+                    if before.len() == context {
+                        before.pop_front();
+                    }
+                    before.push_back(text);
+                }
+                let Some(found) = found else {
                     continue;
                 };
                 let mut hit = if mode == "files" {
@@ -333,17 +367,15 @@ impl<F: FileSystem> Workspace<F> {
                 } else {
                     json!({"path":name,"line":line+1,"text":match_snippet(text,found.start())})
                 };
-                if mode == "content" && context > 0 {
-                    hit["before"] = json!(
-                        lines[line.saturating_sub(context)..line]
-                            .iter()
-                            .map(|s| snippet(s))
-                            .collect::<Vec<_>>()
-                    );
+                if mode == "content"
+                    && let Some(preceding) = preceding
+                {
+                    hit["before"] = json!(preceding);
                     hit["after"] = json!(
-                        lines[line + 1..(line + 1 + context).min(lines.len())]
-                            .iter()
-                            .map(|s| snippet(s))
+                        lines
+                            .clone()
+                            .take(context)
+                            .map(|(_, s)| snippet(s))
                             .collect::<Vec<_>>()
                     );
                 }
@@ -377,8 +409,9 @@ impl<F: FileSystem> Workspace<F> {
             "read accepts 1..16 ranges"
         );
         // Validate the whole request before performing any reads.
+        let mut paths = Vec::with_capacity(ranges.len());
         for range in &ranges {
-            self.fs.resolve_path(&range.path, false)?;
+            paths.push(self.fs.resolve_path(&range.path, false)?);
             if let Some(id) = &range.since {
                 ensure!(
                     id == "track"
@@ -399,41 +432,57 @@ impl<F: FileSystem> Workspace<F> {
             );
         }
         let mut page = Page::new(self, args)?;
-        let mut cache = HashMap::<PathBuf, (String, usize)>::new();
+        let mut cache = HashMap::<PathBuf, Result<(String, usize)>>::new();
         let mut scanned = 0;
-        for (i, range) in ranges.iter().enumerate() {
-            let path = self.fs.resolve_path(&range.path, false)?;
-            if !cache.contains_key(&path) {
-                let read: Result<String> = async {
-                    let bytes = self
-                        .fs
-                        .read_file_limited(&path, self.limits.file_bytes)
-                        .await?;
-                    ensure!(
-                        scanned + bytes.len() <= SCAN_BYTES,
-                        "batch exceeds 64 MiB; use fewer files"
-                    );
-                    scanned += bytes.len();
-                    String::from_utf8(bytes).context("expected UTF-8 text")
-                }
-                .await;
-                match read {
-                    Ok(text) => {
-                        let total = text.lines().count();
-                        cache.insert(path.clone(), (text, total));
-                    }
-                    Err(error) => {
-                        if !page.push(json!({"path":range.path,"error":super::text::clip(&format!("{error:#}"),200)})) {
-                            return page.finish(json!({"file_index":i,"start_line":range.start_line.unwrap_or(1)}), 0);
-                        }
-                        continue;
-                    }
-                }
-            }
-            let (text, total) = &cache[&path];
+        for (i, (range, path)) in ranges.iter().zip(&paths).enumerate() {
             let start = range.start_line.unwrap_or(1);
             let end = range.end_line.unwrap_or(start.saturating_add(199));
+            let snapshot = match cache.remove(path) {
+                Some(saved) => saved,
+                None => {
+                    async {
+                        let remaining = SCAN_BYTES - scanned;
+                        ensure!(remaining > 0, "batch exceeds 64 MiB; use fewer files");
+                        let bytes = self
+                            .fs
+                            .read_file_limited(path, self.limits.file_bytes.min(remaining))
+                            .await?;
+                        ensure!(
+                            scanned + bytes.len() <= SCAN_BYTES,
+                            "batch exceeds 64 MiB; use fewer files"
+                        );
+                        scanned += bytes.len();
+                        let text = String::from_utf8(bytes).context("expected UTF-8 text")?;
+                        let total = text.lines().count();
+                        Ok((text, total))
+                    }
+                    .await
+                }
+            };
+            // Hold a file (or its error) only until the last range using it.
+            let snapshot = if paths[i + 1..].contains(path) {
+                &*cache.entry(path.clone()).or_insert(snapshot)
+            } else {
+                &snapshot
+            };
+            let (text, total) = match snapshot {
+                Ok(data) => data,
+                Err(error) => {
+                    if !page.push(json!({"path":range.path,"error":super::text::clip(&format!("{error:#}"),200)})) {
+                        ensure!(!page.results.is_empty(), "path exceeds output budget; increase max_bytes");
+                        return page.finish(json!({"file_index":i,"start_line":start}), 0);
+                    }
+                    continue;
+                }
+            };
             let mut record = json!({"path":range.path,"total_lines":total,"content":""});
+            if let Some(since) = &range.since
+                && self
+                    .read_versions
+                    .push_range(&mut page, record.clone(), since, text, start, end)
+            {
+                continue;
+            }
             let mut content = String::new();
             // Count each escaped line once, not the entire accumulated JSON on every append.
             let mut used = page.used + record.to_string().len();
@@ -464,15 +513,11 @@ impl<F: FileSystem> Workspace<F> {
                 return page.finish(json!({"file_index":i,"start_line":index+1}), 0);
             }
             record["content"] = Value::String(content);
-            if let Some(since) = &range.since {
-                let mut versioned = record.clone();
-                self.read_versions
-                    .project(&mut versioned, since, start, end);
-                if page.fits(&versioned) {
-                    record = versioned;
-                }
-            }
             if !page.push(record) {
+                ensure!(
+                    !page.results.is_empty(),
+                    "path exceeds output budget; increase max_bytes"
+                );
                 return page.finish(json!({"file_index":i,"start_line":start}), 0);
             }
         }

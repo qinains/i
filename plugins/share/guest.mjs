@@ -1,5 +1,5 @@
 import { connect } from "./wire.mjs";
-import {validInvite, link, project, projectMenu, saveProjects} from "./projects.mjs";
+import {validInvite, link, project, projectMenu, saveProjects, storedKey} from "./projects.mjs";
 import {node, renderer} from "./render.mjs";
 import {transcript} from "./history.mjs";
 import {composer} from "./input.mjs";
@@ -31,6 +31,7 @@ theme.value = pref("theme", "auto");
 const tr = (k) =>
   Object.hasOwn(words, k) ? words[k][lang.value === "en" ? 1 : 0] : k;
 let phase = new URL(link).hash ? "connecting" : "home",
+  pairCode = "",
   transport = "",
   permission = "view",
   dimensions = "";
@@ -45,7 +46,7 @@ function displayPhase(next = phase) {
   phase = next;
   const online = phase === "ready",
     home = phase === "home" || phase === "closed" || phase === "versionMismatch",
-    empty = !main.childNodes.length;
+    empty = phase === "pairing" || !main.childNodes.length;
   label.classList.toggle("online", online);
   label.hidden = empty && !online;
   label.textContent = online
@@ -58,7 +59,7 @@ function displayPhase(next = phase) {
   $("#hero .join").hidden = !home;
   $("footer").hidden = home && empty;
   $("h1").textContent = empty ? tr(phase) : "";
-  $("#subtitle").textContent = tr(
+  $("#subtitle").textContent = phase === "pairing" ? "/share trust " + pairCode : tr(
     home
       ? phase === "home"
         ? "intro"
@@ -443,10 +444,20 @@ function closed(reason = "closed") {
   displayPhase(reason);
   input.disabled = button.disabled = true;
 }
+let pageKey;
+function deviceKey(room) {
+  const generate = () => crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  return pageKey ??= storedKey(room, generate).catch(generate);
+}
 if (new URL(link).hash)
   try {
     session = await connect({
       link,
+      deviceKey,
+      pairing(code) {
+        pairCode = code;
+        displayPhase("pairing");
+      },
       keepAlive: true,
       rtc: (iceServers) => new RTCPeerConnection({ iceServers }),
       closed,

@@ -1,5 +1,43 @@
 import {test,expect} from './fixtures.mjs';
 
+test('tracked reads survive OPFS lease renewal but not a new task',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    let version;
+    const records=[];
+    let step=0;
+    await page.route('**/tracked-read/**',async route=>{
+        const last=route.request().postDataJSON().messages.at(-1);
+        if(last.role==='tool'){
+            const record=JSON.parse(last.content).results[0];
+            records.push(record);
+            version??=record.version;
+        }
+        const index=step++;
+        const args={files:[{path:'note.txt',since:version??'track'}]};
+        const done=index===2||index===4;
+        const message=done?{role:'assistant',content:'Done.'}:{role:'assistant',content:null,
+            tool_calls:[{id:'read-'+index,type:'function',function:{name:'read',arguments:JSON.stringify(args)}}]};
+        await route.fulfill({json:{choices:[{finish_reason:done?'stop':'tool_calls',message}]}});
+    });
+    await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        const fs=await import('/platform.js');
+        await fs.opfsWrite(await fs.opfsOpen(),'note.txt',new TextEncoder().encode('original'));
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},async()=>{});
+        try {
+            agent.configure(JSON.stringify({base_url:location.origin+'/tracked-read',model:'fixture',stream:false}));
+            await agent.run('Read twice.');
+            await agent.run('Read with the earlier version.');
+        } finally {await agent.close();agent.free();}
+    });
+    expect(records).toHaveLength(3);
+    expect(version).toMatch(/^[a-f0-9]{16}-[a-f0-9]{16}$/u);
+    expect(records[1]).toMatchObject({delta:true,unchanged:true,content:'',version});
+    expect(records[2].content).toBe('1: original\n');
+    expect(records[2].delta).toBeUndefined();
+});
+
 for(const protocol of ['openai','anthropic'])test(`efficient ${protocol} tools discover, batch read and edit in four model requests`,async({page})=>{
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');
     await page.locator('#settings-btn').click();await page.locator('#protocol').selectOption(protocol);

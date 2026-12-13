@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {extname,join,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {chromium} from '../clients/web/app/node_modules/playwright/index.mjs';
+import {cacheObservation,readBrowserUsage,summarizeRuns} from './eval_lean_summary.mjs';
 
 const args=process.argv.slice(2);
 const guardOnly=args[0]==='--expect-limit-stop';
@@ -21,6 +22,7 @@ const rates=JSON.parse(await readFile(new URL('./eval_lean_rates.json',import.me
 const root=resolve(fileURLToPath(new URL('../clients/web/app/',import.meta.url)));
 const evidence=await mkdtemp(join(tmpdir(),'i-web-live-'));
 const report={max_requests:max,per_model_limit:perModel,mode:guardOnly?'limit-stop':'verify-repair',runs:[]};
+const observed=[];
 const path=join(evidence,'report.json');
 const checkpoint=async()=>{
     await writeFile(path+'.tmp',JSON.stringify(report,null,2),{mode:0o600});
@@ -67,6 +69,7 @@ try {
         const context=await browser.newContext({serviceWorkers:'block'});
         const page=await context.newPage();
         const endpoint=pairing.url+'/v1/responses';
+        const started=performance.now();
         let forwarded=0;
         try {
             await page.route(endpoint,route=>{
@@ -120,13 +123,23 @@ try {
             },{endpoint,token:pairing.token,model,limit:perModel,rate:rates[model]});
             report.runs.push({model,forwarded,...result});
         } catch { report.runs.push({model,forwarded,error:'Browser harness did not finish'}); }
-        finally {await context.close();await checkpoint();}
+        finally {await context.close();}
+        const run=report.runs.at(-1),usage=readBrowserUsage(run.usage,forwarded);
+        run.accounting_verified=usage!==null;
+        run.seconds=(performance.now()-started)/1000;
+        run.passed=run.accounting_verified && (guardOnly
+            ? forwarded===1 && !!run.error?.includes('task not verified')
+                && JSON.stringify(run.verification)==='[false]' && !run.correct_artifact
+            : !run.error && run.reached_meter && run.correct_artifact && JSON.stringify(run.verification)==='[false,true]');
+        observed.push({usage,seconds:run.seconds,cache_observation:cacheObservation(usage),
+            correct:run.passed,status:run.passed?'completed':'error'});
+        report.summary=summarizeRuns(observed);
+        await checkpoint();
+        if(!run.accounting_verified)break;
     }
-    const passed=guardOnly
-        ? report.runs.every(run=>run.forwarded===1 && run.usage?.resources?.requests===1 && run.error?.includes('task not verified')
-            && JSON.stringify(run.verification)==='[false]' && !run.correct_artifact)
-        : report.runs.every(run=>!run.error && run.reached_meter && run.correct_artifact && JSON.stringify(run.verification)==='[false,true]');
-    if(!passed)process.exitCode=1;
+    report.passed=report.runs.length===models.length && report.runs.every(run=>run.passed);
+    await checkpoint();
+    if(!report.passed)process.exitCode=1;
 } finally {
     try{if(helper.pid)process.kill(-helper.pid,'SIGTERM');}catch(error){if(error.code!=='ESRCH')throw error;}
     await browser?.close();

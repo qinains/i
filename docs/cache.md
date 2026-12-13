@@ -117,8 +117,10 @@ node scripts/eval_cache_prefix.mjs --run "$(command -v i)" --same-session --atte
 明确未提交推理的临时错误，在同一个模型步骤内原样重试，不重新写入用户输入。每轮最多两次尝试；
 提交状态不明、尝试计数缺失或达到预算时停止。Ctrl-C 可取消退避并保留部分报告。
 
-报告用新文件逐轮保存，区分首轮和后续轮、明确回报为零与未知用量；命中率只对同时有输入与缓存数据的
-响应加权，参考成本只统计费率和用量齐全的响应。测试不读取真实备忘、项目指令或历史会话，不改代理设置。
+报告用新文件逐轮保存，区分首轮和后续轮、明确回报为零与未知用量。命中率仅按主机确认配对的
+输入 token 加权；没有 `cache_paired` 标记的旧报告不能用于命中率对比。
+`recorded_reference_usd` 是已知费用小计，只有区间内每轮都能计价时才显示总额 `reference_usd`。
+测试不读取真实备忘、项目指令或历史会话，不改代理设置。
 这是一次冒烟测试，不代表生产环境一定命中。离线回归：`node --test scripts/test_eval_cache_prefix.mjs`。
 
 用 `node scripts/compare_cache_prefix.mjs ./fresh.json ./continuation.json` 离线对照两份报告。

@@ -164,6 +164,190 @@ fn console_uses_replacement_approval_with_mode_file_and_never_falls_back() {
     }
 }
 #[test]
+fn shared_cost_survives_two_processes_and_counts_cache_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("limits.json");
+    let session = dir.path().join("shared.json");
+    fs::write(
+        &config,
+        json!({
+            "share_limits":{"session_max_estimated_usd":0.002},
+            "resources":{"rates":{"test-model":{"input":2.0,"cached":0.1,"output":10.0}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut reply = final_reply();
+    reply["usage"] = json!({"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":400},"completion_tokens":25});
+    let (base, worker) = server(vec![(200, reply.clone()), (200, reply)]);
+    for round in 1..=3 {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, dir.path());
+        let out = command
+            .env("I_CONSOLE_SHARED_TASK", "1")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["--base-url", &base, "--model", "test-model", "--config"])
+            .arg(&config)
+            .arg("--session")
+            .arg(&session)
+            .arg("test")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), round < 3, "{error}");
+        if round == 3 {
+            assert!(
+                error.contains("Share session cost budget exhausted"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(worker.join().unwrap().len(), 2);
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("shared.json.share-budget")).unwrap())
+            .unwrap();
+    assert_eq!(ledger["priced"], 2);
+    assert!((ledger["estimated_usd"].as_f64().unwrap() - 0.00298).abs() < 1e-12);
+}
+
+#[test]
+fn shared_request_cap_stops_before_second_call_but_not_for_local_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("limits.json");
+    fs::write(&config, r#"{"share_limits":{"max_requests":1}}"#).unwrap();
+    for shared in [true, false] {
+        let mut replies = vec![(200, tool_reply("runtime_status", json!({})))];
+        if !shared {
+            replies.push((200, final_reply()));
+        }
+        let (base, worker) = server(replies);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, dir.path());
+        command.env_remove("I_CONSOLE_SHARED_TASK");
+        if shared {
+            command.env("I_CONSOLE_SHARED_TASK", "1");
+        }
+        let output = command
+            .arg("-C")
+            .arg(dir.path())
+            .args(["--base-url", &base, "--model", "test-model", "--config"])
+            .arg(&config)
+            .arg("test")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !shared, "{stderr}");
+        assert_eq!(
+            stderr.contains("task request budget exhausted"),
+            shared,
+            "{stderr}"
+        );
+        assert_eq!(worker.join().unwrap().len(), if shared { 1 } else { 2 });
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn shared_approved_shell_does_not_inherit_the_project_or_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("input"), "snapshot-visible").unwrap();
+    let (base, worker) = server(vec![
+        (
+            200,
+            tool_reply(
+                "shell",
+                json!({"command":"cat input; echo \"$I_PROBE\"; echo changed > input"}),
+            ),
+        ),
+        (200, final_reply()),
+    ]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut command, dir.path());
+    let mut child = command
+        .arg("-C")
+        .arg(dir.path())
+        .args([
+            "--base-url",
+            &base,
+            "--model",
+            "test-model",
+            "--allow-all",
+            "test",
+        ])
+        .env("I_CONSOLE_SHARED_TASK", "1")
+        .env("I_SHARE_SANDBOX_FILES", "input")
+        .env("I_PROBE", "not-for-share")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stderr.contains("read-only snapshot"),
+        "{stderr}"
+    );
+    let requests = worker.join().unwrap();
+    assert!(requests[0].to_string().contains("read-only snapshots"));
+    let next = requests[1].to_string();
+    assert!(next.contains("snapshot-visible"), "{next}");
+    assert!(!next.contains("not-for-share"));
+    assert_eq!(
+        fs::read(dir.path().join("input")).unwrap(),
+        b"snapshot-visible"
+    );
+}
+
+#[test]
+fn shared_task_cannot_inherit_auto_even_with_an_allow_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = manifest(dir.path(), Some(json!({"decision":"allow"})));
+    let (base, worker) = server(vec![
+        (
+            200,
+            tool_reply("shell", json!({"command":"echo bad > shell-proof.txt"})),
+        ),
+        (200, final_reply()),
+    ]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut command, dir.path());
+    let output = command
+        .arg("-C")
+        .arg(dir.path())
+        .args(["--base-url", &base, "--model", "test-model", "--plugins"])
+        .arg(manifest)
+        .args(["--allow-all", "test"])
+        .env("I_CONSOLE_SHARED_TASK", "1")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        worker.join().unwrap()[1]
+            .to_string()
+            .contains("user denied action")
+    );
+    assert!(!dir.path().join("shell-proof.txt").exists());
+}
+
+#[test]
 fn console_shell_opt_in_only_skips_the_prompt_in_auto_mode() {
     for ask in [false, true] {
         let dir = tempfile::tempdir().unwrap();

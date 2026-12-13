@@ -42,7 +42,7 @@ if (process.argv[2]) {
 console.log(JSON.stringify({
   version:1, platform:process.platform, arch:process.arch,
   version_median_ms:times[4], version_peak_rss_bytes:peakBytes(run(timer[0],[timer[1],binary,"--version"])),
-  restore:measure("i-session","measure_session_restore",/messages=(?<messages>\d+) write=(?<write>\S+) first=(?<first>\S+) reuse=(?<reuse>\S+) retained_spans=(?<span_bytes>\d+) logical_read=(?<logical_read_bytes>\d+) logical_written=(?<logical_written_bytes>\d+)/,true),
+  restore:measure("i-session","measure_session_restore",/messages=(?<messages>\d+) write=(?<write>\S+) first=(?<first>\S+) reuse=(?<reuse>\S+) retained_spans=(?<span_bytes>\d+) logical_read=(?<logical_read_bytes>\d+) logical_written=(?<logical_written_bytes>\d+) shared_reads_256_us=(?<shared_reads_256_us>\d+)/,true),
   journal:measure("i-session","legacy_snapshot_rotates",/written=(?<written_bytes>\d+) full_message_bytes=(?<full_bytes>\d+) elapsed_ms=(?<elapsed_ms>\d+)/),
   projection:measure("i-services","measure_long_prefix",/reuse=false median_us=(?<cold_us>\d+)\s+budget reuse=true median_us=(?<warm_us>\d+)/,true),
   folds:measure("i-agent","measure_sparse_tool_projection",/payload=(?<payload_bytes>\d+) visible=(?<visible_bytes>\d+) clone_replace_us=(?<clone_replace_us>\d+) projected_us=(?<projected_us>\d+)/,true),

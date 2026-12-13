@@ -207,6 +207,7 @@
   "Theme applied for this page; browser storage is unavailable.": "طبق المظهر على هذه الصفحة؛ تخزين المتصفح غير متاح.",
   "Pending messages": "الرسائل المنتظرة",
   "Pending messages ({count})": "الرسائل المنتظرة ({count})",
+  "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "جلسات تحتوي على صور مفقودة أو تالفة: {count}. تم الاحتفاظ بها دون فتحها.",
   "Queue message": "إضافة الرسالة إلى قائمة الانتظار",
   "Queue paused": "قائمة الانتظار متوقفة مؤقتا",
   "Sends after the current task": "ترسل بعد المهمة الحالية",

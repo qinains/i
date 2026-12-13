@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct TurnState {
+    pub(super) share_budget: share_budget::Budget,
     pub(super) task_usage: Mutex<task_usage::TaskUsage>,
     pub(super) last_request_shape: Mutex<Option<i_context_budget::request_audit::Shape>>,
     pub(super) network: Mutex<NetworkMetrics>,
@@ -15,20 +16,32 @@ impl TurnState {
     pub(super) fn new(
         config: &ApiConfig,
         model: &str,
+        session: Option<&Path>,
         private_context: Option<String>,
         private_turn: bool,
         meter: task_meter::Meter,
         cancel_file: Option<PathBuf>,
     ) -> Result<Self> {
+        let mut usage = task_usage::TaskUsage::with_policy(&config.resources, model)?;
+        let mut share_budget = share_budget::Budget::default();
+        if env::var_os("I_CONSOLE_SHARED_TASK").is_some() {
+            let limits = &config.share_limits;
+            share_budget = share_budget::Budget::new(session, limits)?;
+            if let Some(cap) = limits.session_max_estimated_usd {
+                usage.restrict(limits.max_requests, Some(cap))?;
+            }
+            usage.restrict(
+                config.share_limits.max_requests,
+                config.share_limits.max_estimated_usd,
+            )?;
+        }
         Ok(Self {
+            share_budget,
             lean_run: Mutex::new(lean::Run::new()),
             private_context,
             private_turn,
             meter,
-            task_usage: Mutex::new(task_usage::TaskUsage::with_policy(
-                &config.resources,
-                model,
-            )?),
+            task_usage: Mutex::new(usage),
             last_request_shape: Mutex::new(None),
             network: Mutex::new(NetworkMetrics::new(config.managed_attempt_limit)),
             cancel_file,

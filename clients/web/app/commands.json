@@ -25,6 +25,8 @@
   {"name":"/handoff","description":"Task handoffs","platforms":["web"],"arguments":[]},
   {"name":"/config","description":"Open settings","platforms":["web"],"arguments":[]},
   {"name":"/reflect","description":"Reflect on this conversation (one extra model request)","platforms":["web","console"],"arguments":["all","user","assistant"]},
+  {"name":"/goal","description":"Run a session goal or manage it: status, pause, resume, done, clear","platforms":["console"],"arguments":[]},
+  {"name":"/bg","description":"Local background terminals: run COMMAND, list, tail ID, stop ID","platforms":["console"],"arguments":[]},
   {"name":"/queue","description":"Queue a follow-up task","platforms":["console"],"arguments":[]},
   {"name":"/restore","description":"Restore held items to the input draft","platforms":["console"],"arguments":[]},
   {"name":"/steer","description":"Send steering instructions","platforms":["console"],"arguments":[]},

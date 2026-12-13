@@ -1,0 +1,182 @@
+use crate::config::ShareLimits;
+use anyhow::{Context, Result, ensure};
+use i_session::state::{Lock, atomic, read_bounded};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(super) struct Budget {
+    path: Option<PathBuf>,
+    requests: Option<u64>,
+    usd: Option<f64>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    requests: u64,
+    priced: u64,
+    estimated_usd: f64,
+}
+
+// Only the dispatching call owns a ticket. Never reconstruct one from a
+// checkpoint: a crash can leave an unknown charge, not permission to resend.
+pub(super) struct Ticket(Option<(PathBuf, u64)>);
+
+fn update(path: &Path, change: impl FnOnce(&mut Ledger) -> Result<()>) -> Result<()> {
+    let _lock = Lock::acquire(&path.with_extension("share-budget-lock"))?;
+    let mut ledger: Ledger = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "invalid Share budget file");
+            serde_json::from_slice(&read_bounded(path, 4096)?)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        ledger.priced <= ledger.requests && ledger.estimated_usd >= 0.0,
+        "invalid Share budget"
+    );
+    change(&mut ledger)?;
+    atomic(path, &serde_json::to_value(ledger)?)?;
+    #[cfg(unix)]
+    std::fs::File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
+    Ok(())
+}
+
+impl Budget {
+    pub(super) fn new(session: Option<&Path>, limits: &ShareLimits) -> Result<Self> {
+        let requests = limits.session_max_requests;
+        let usd = limits.session_max_estimated_usd;
+        if requests.is_none() && usd.is_none() {
+            return Ok(Self::default());
+        }
+        ensure!(requests != Some(0), "invalid Share session request limit");
+        ensure!(
+            usd.is_none_or(|n| n.is_finite() && n > 0.0),
+            "invalid Share session USD limit"
+        );
+        let session = session.context("Share session limits require a saved session")?;
+        let mut path = session.as_os_str().to_owned();
+        path.push(".share-budget");
+        Ok(Self {
+            path: Some(path.into()),
+            requests,
+            usd,
+        })
+    }
+
+    pub(super) fn reserve(&self) -> Result<Ticket> {
+        let Some(path) = &self.path else {
+            return Ok(Ticket(None));
+        };
+        let mut number = 0;
+        update(path, |ledger| {
+            ensure!(
+                self.requests.is_none_or(|n| ledger.requests < n),
+                "Share session request budget exhausted"
+            );
+            if let Some(cap) = self.usd {
+                ensure!(
+                    ledger.requests == ledger.priced,
+                    "Share session cost unknown; host review required"
+                );
+                ensure!(
+                    ledger.estimated_usd < cap,
+                    "Share session cost budget exhausted"
+                );
+            }
+            number = ledger
+                .requests
+                .checked_add(1)
+                .context("Share request counter exhausted")?;
+            ledger.requests = number;
+            Ok(())
+        })?;
+        Ok(Ticket(Some((path.clone(), number))))
+    }
+}
+
+impl Ticket {
+    pub(super) fn settle(self, cost: Option<f64>) -> Result<()> {
+        let (Some((path, number)), Some(cost)) = (self.0, cost) else {
+            return Ok(());
+        };
+        update(&path, |ledger| {
+            ensure!(
+                number <= ledger.requests && ledger.priced < ledger.requests,
+                "invalid Share budget reservation"
+            );
+            ledger.estimated_usd += cost;
+            ensure!(
+                cost >= 0.0 && ledger.estimated_usd.is_finite(),
+                "invalid Share estimate"
+            );
+            ledger.priced += 1;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_reservations_cannot_overspend_or_lose_settlements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.json");
+        let limits = ShareLimits {
+            session_max_requests: Some(4),
+            ..Default::default()
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let ticket = Budget::new(Some(&path), &limits).unwrap().reserve().ok()?;
+                        ticket.settle(Some(0.25)).unwrap();
+                        Some(())
+                    })
+                })
+                .collect();
+            assert_eq!(
+                workers
+                    .into_iter()
+                    .filter_map(|t| t.join().unwrap())
+                    .count(),
+                4
+            );
+        });
+        let file = dir.path().join("demo.json.share-budget");
+        let ledger: Ledger = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(
+            (ledger.requests, ledger.priced, ledger.estimated_usd),
+            (4, 4, 1.0)
+        );
+    }
+
+    #[test]
+    fn interrupted_unknown_and_corrupt_state_never_reset_a_cost_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.json");
+        let limits = ShareLimits {
+            session_max_estimated_usd: Some(1.0),
+            ..Default::default()
+        };
+        let open = || Budget::new(Some(&path), &limits).unwrap();
+        let ticket = open().reserve().unwrap();
+        assert!(open().reserve().is_err());
+        drop(ticket);
+        assert!(open().reserve().is_err());
+        let file = dir.path().join("demo.json.share-budget");
+        std::fs::write(&file, b"{").unwrap();
+        assert!(open().reserve().is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"{");
+    }
+}

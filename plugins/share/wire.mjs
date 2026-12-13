@@ -2,8 +2,23 @@ import {incoming, outgoing} from "./replay.mjs";
 const utf = new TextEncoder();
 const encode = (bytes) => btoa(String.fromCharCode(...bytes));
 const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
-const protocol = { min: 1, max: 1 };
-export function negotiateVersion(remote = { min: 1, max: 1 }) {
+const curve = { name: "ECDH", namedCurve: "P-256" };
+async function fingerprint(bytes) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
+}
+async function deviceChannel(pair, raw, salt, room) {
+  if (raw.length !== 65 || raw[0] !== 4) throw Error("Invalid device key");
+  const publicKey = await crypto.subtle.importKey("raw", raw, curve, false, []);
+  const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: publicKey }, pair.privateKey, 256);
+  const material = await crypto.subtle.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({
+    name: "HKDF", hash: "SHA-256", salt, info: utf.encode("i-share-device:" + room),
+  }, material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+// v1 bearer rooms cannot negotiate the device-bound channel.
+const protocol = { min: 2, max: 2 };
+export function negotiateVersion(remote) {
   if (!Number.isSafeInteger(remote?.min) || !Number.isSafeInteger(remote?.max) ||
       remote.min < 1 || remote.min > remote.max) return null;
   const version = Math.min(protocol.max, remote.max);
@@ -12,6 +27,8 @@ export function negotiateVersion(remote = { min: 1, max: 1 }) {
 // Resume only the outgoing live event stream. Never retry a guest submission.
 export async function connect(options) {
   const { hosting, status, closed, receive } = options;
+  if (typeof (hosting ? options.authorizeDevice : options.deviceKey) !== "function")
+    throw Error("Share requires device pairing");
   const source = outgoing(), sink = incoming(receive);
   let retries = 0, current, incompatible = false;
   async function dial() {
@@ -68,6 +85,9 @@ async function openSocket({
   quality,
   incompatible,
   presence,
+  authorizeDevice,
+  deviceKey,
+  pairing,
   closed,
   replay,
   resume,
@@ -85,9 +105,10 @@ async function openSocket({
   )
     throw Error("Invalid share URL");
   const [, room, secret] = match;
+  const salt = decode(secret.replaceAll("-", "+").replaceAll("_", "/"));
   const key = await crypto.subtle.importKey(
     "raw",
-    decode(secret.replaceAll("-", "+").replaceAll("_", "/")),
+    salt,
     "AES-GCM",
     false,
     ["encrypt", "decrypt"],
@@ -117,7 +138,9 @@ async function openSocket({
     let version, monitor, probing = 0, lastProbe = 0, fallbackIce, nextTry = 0, retryDelay = 60000;
     let upgrading = false;
     const early = [], held = [];
-    const handshake = setTimeout(close, 25000);
+    let handshake = setTimeout(close, hosting ? 120000 : 25000);
+    let channelKey = key, ephemeral, deviceCode;
+    const lifetime = new AbortController();
     let outgoing = Promise.resolve(),
       incoming = Promise.resolve(),
       queued = 0;
@@ -127,6 +150,7 @@ async function openSocket({
     function close(notify = true) {
       if (dead) return;
       dead = true;
+      lifetime.abort();
       clearTimeout(handshake);
       clearTimeout(timer);
       clearInterval(monitor);
@@ -171,6 +195,7 @@ async function openSocket({
     }
     function sendFrame(value, path) {
       if (dead || ++queued > 256) return close();
+      const frameKey = channelKey;
       outgoing = outgoing
         .then(async () => {
           if (dead) return;
@@ -178,7 +203,7 @@ async function openSocket({
             iv = crypto.getRandomValues(new Uint8Array(12));
           const body = await crypto.subtle.encrypt(
             params(iv, hosting, path, n),
-            key,
+            frameKey,
             utf.encode(JSON.stringify(value)),
           );
           const data =
@@ -290,9 +315,46 @@ async function openSocket({
       );
     }
     async function handle(msg, path) {
-      if (!hosting && !challenge && msg.hello) {
+      // Only the key exchange uses the invitation key. Even a recorded device
+      // public key cannot decrypt the fresh challenge or activate a peer.
+      if (hosting && channelKey === key) {
         version = negotiateVersion(msg.protocol);
-        if (!version) {
+        if (!version || msg.version !== version) return close();
+        if (!ephemeral || typeof msg.device !== "string" || msg.device.length !== 88) return close();
+        const raw = decode(msg.device);
+        const next = await deviceChannel(ephemeral, raw, salt, room);
+        ephemeral = null;
+        channelKey = next;
+        const identity = await fingerprint(raw);
+        deviceCode = identity.slice(0, 20);
+        const grant = authorizeDevice(identity, lifetime.signal, close);
+        if (grant instanceof Promise) send({ pendingPair: true }, 0);
+        if (!(await grant) || dead) return close();
+        send({ hello: challenge, protocol, mode, ice: iceServers }, 0);
+        return;
+      }
+      if (!hosting && channelKey === key) {
+        version = negotiateVersion(msg.protocol);
+        if (!version || typeof msg.pair !== "string" || msg.pair.length !== 88) {
+          incompatible();
+          return close();
+        }
+        clearTimeout(handshake);
+        handshake = setTimeout(close, 120000);
+        const pair = await deviceKey(room);
+        const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+        const next = await deviceChannel(pair, decode(msg.pair), salt, room);
+        deviceCode = (await fingerprint(raw)).slice(0, 20);
+        send({ device: encode(raw), protocol, version }, 0);
+        channelKey = next;
+        return;
+      }
+      if (!hosting && !challenge && deviceCode && msg.pendingPair) {
+        pairing?.(deviceCode);
+        return;
+      }
+      if (!hosting && !challenge && msg.hello) {
+        if (version !== negotiateVersion(msg.protocol)) {
           incompatible();
           return close();
         }
@@ -320,8 +382,7 @@ async function openSocket({
         typeof msg.ticket === "string" &&
         msg.ticket.length === 36
       ) {
-        const chosen = msg.version === undefined ? 1 : msg.version;
-        if (negotiateVersion({ min: chosen, max: chosen }) === null) return close();
+        if (msg.version !== version) return close();
         activate(Boolean(path));
         replay(msg, send);
       } else if (active && msg.challenge === challenge && path && hosting && msg.probe) {
@@ -341,7 +402,7 @@ async function openSocket({
         for (const data of early.splice(0)) read(data, 1);
       } else if (!hosting && msg.connected) status(msg.connected, mode);
       else if (active && (!hosting || msg.challenge === challenge))
-        await receive(msg, send);
+        await receive(msg, send, deviceCode, lifetime.signal);
     }
     function read(data, path = 0) {
       if (path && active && !direct) {
@@ -362,7 +423,7 @@ async function openSocket({
           if (+n !== seen[path] + 1) throw Error();
           const plain = await crypto.subtle.decrypt(
             params(decode(iv), !hosting, path, +n),
-            key,
+            channelKey,
             decode(body),
           );
           seen[path]++;
@@ -396,7 +457,14 @@ async function openSocket({
         if (active) send({ ...msg, challenge });
       },
     });
-    if (hosting) send({ hello: challenge, protocol, mode, ice: iceServers }, 0);
+    if (hosting) {
+      crypto.subtle.generateKey(curve, false, ["deriveBits"]).then(async pair => {
+        ephemeral = pair;
+        // Old viewers inspect the range only on hello. Never send the actual
+        // challenge until the paired key has replaced the invitation key.
+        send({ hello: "pair", protocol, pair: encode(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))) }, 0);
+      }).catch(() => close());
+    }
   }
   socket.onmessage = ({ data }) => {
     const packet = JSON.parse(data);

@@ -1174,6 +1174,7 @@ dependencies = [
  "i-context-budget",
  "i-protocol",
  "image",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

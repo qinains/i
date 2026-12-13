@@ -107,6 +107,7 @@ test('paired cost uses cache rates and omits unmatched outcomes and incomplete u
     const row=(profile,task,correct,value,partial=false)=> {
         const usage=readTaskUsage({version:1,model:'fixture',status:correct===null?'failed':'completed',usage:{
             responses:2,input:field(2400,2),cached_input:field(partial?0:1000,partial?1:2),output:field(100,2),
+            cache_read_discount_usd:partial?0:-.125,
             cache_hit:{input_tokens:partial?400:2400,cached_input_tokens:partial?0:1000,paired_responses:partial?1:2},
             resources:{requests:2,priced_responses:value===null?0:partial?1:2,estimated_usd:value},
         }},'fixture');
@@ -118,12 +119,28 @@ test('paired cost uses cache rates and omits unmatched outcomes and incomplete u
         row('lean-no-paging','c',true,1),row('lean','c',true,.2,true),
         {profile:'lean',task:'d',model:'fixture',repeat:1,correct:null,status:'error',usage:null,cache_observation:'unknown'}]);
     assert.equal(summary.groups.lean.success_rate,0.5);
+    assert.equal(summary.groups.lean.total_api_equivalent_usd,null);
+    assert.equal(summary.groups.lean.usd_per_correct_result,null);
+    assert.equal(summary.groups['lean-no-paging'].total_api_equivalent_usd,priced+2);
+    const all=reportSummary([row('lean','a',true,1),row('lean','b',false,2),row('lean','c',null,3)]);
+    assert.equal(all.groups.lean.total_api_equivalent_usd,6);
+    assert.equal(all.groups.lean.usd_per_correct_result,6);
+    assert.equal(all.groups.lean.total_cache_read_discount_usd,-.375);
+    assert.equal(all.groups.lean.cache_observations.reported_hit.usd_per_correct_result,6);
+    assert.equal(all.groups.lean.total_breakdown_usd,null);
+    assert.equal(all.groups['lean-no-paging'].total_api_equivalent_usd,null);
     assert.equal(summary.groups.lean.total_seconds,6);
     assert.equal(summary.groups.lean.timed_runs,3);
     assert.equal(summary.groups.lean.step_limit,1);
     assert.equal(summary.groups.lean.unmetered_runs,1);
     assert.equal(summary.groups.lean.priced_responses,4);
     assert.equal(summary.groups.lean.cache_observations.unknown.runs,3);
+    const unknown=summary.groups.lean.cache_observations.unknown;
+    assert.equal(unknown.fully_priced_runs,0);
+    assert.equal(unknown.priced_runs,2);
+    assert.equal(unknown.total_api_equivalent_usd,null);
+    assert.equal(unknown.total_cache_read_discount_usd,null);
+    assert.ok(Math.abs(unknown.recorded_api_equivalent_usd-.3)<1e-12);
     assert.equal(summary.groups.lean.cache_hit_ratio,1000/3200);
     assert.deepEqual(summary.groups.lean.token_coverage.cached_input,{tokens:1000,reported_responses:4,responses_with_counted_tokens:4});
     assert.ok(Math.abs(summary.groups.lean.recorded_api_equivalent_usd-(priced/2+.3))<1e-12);
@@ -149,6 +166,10 @@ test('task report distinguishes unknown, zero and a positive partial cache obser
     data.cached_input.tokens=7;
     data.cache_hit.cached_input_tokens=7;
     assert.equal(cacheObservation(readTaskUsage(report,'fixture')),'reported_hit');
+    data.cached_input.tokens=101;
+    assert.equal(readTaskUsage(report,'fixture'),null);
+    data.cache_hit.cached_input_tokens=101;
+    assert.equal(readTaskUsage(report,'fixture'),null);
 });
 
 test('long-session A/B plans paired folds against identical graded checkpoint seeds',()=>{

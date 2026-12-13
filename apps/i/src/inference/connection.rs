@@ -59,6 +59,7 @@ impl Api {
                     "reuse_input_prefix": reuse.is_some() && !compact && !self.turn.private_turn && self.turn.private_context.is_none(),
                     "request_audit":!bounded_summary || self.turn.meter.audits_requests(),
                     "host_retries_signing_keys":host_retries_signing_keys}});
+        let ticket = self.turn.share_budget.reserve()?;
         let send = async {
             use std::hash::BuildHasher;
             let jitter = std::collections::hash_map::RandomState::new();
@@ -173,7 +174,7 @@ impl Api {
             "connection plugin returned an incomplete or unsupported response; pending tool calls were not executed"
         );
         let usage = result["usage"].clone();
-        self.observe_usage(&usage, &reply["status_slots"]);
+        self.observe_usage(&usage, &reply["status_slots"], ticket)?;
         let anchor = scope
             .filter(|scope| Some(scope) == self.budget_scope(false).as_ref())
             .map(|scope| i_services::managed_budget_anchor(&json!(history), &self.model, &scope));

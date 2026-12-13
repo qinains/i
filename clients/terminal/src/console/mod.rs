@@ -31,7 +31,9 @@ use launch::{manifest, validate_args};
 mod timing;
 use timing::{TurnTiming, elapsed_label, idle_labels, remember_turn};
 
+mod background;
 mod commands;
+mod goal;
 mod process;
 #[cfg(test)]
 use process::task_command;
@@ -115,13 +117,9 @@ fn reflection_args(text: &str) -> Result<Option<Vec<String>>> {
     Ok(Some(args))
 }
 #[cfg(unix)]
-fn share_requires_ask(access: Option<crate::share::Access>, shell_opt_in: bool) -> bool {
+fn share_requires_ask(access: Option<crate::share::Access>) -> bool {
     use crate::share::Access;
-    match access {
-        Some(Access::Control) => !shell_opt_in,
-        Some(Access::Submit) => true,
-        _ => false,
-    }
+    matches!(access, Some(Access::Submit | Access::Control))
 }
 
 fn reflection_when_idle(text: &str, busy: bool) -> Result<Option<Vec<String>>> {
@@ -163,13 +161,15 @@ pub fn run(args: &[String]) -> Result<i32> {
         .parent()
         .unwrap()
         .join(format!("i{}", env::consts::EXE_SUFFIX));
-    let binary = option(args, "--bin").unwrap_or_else(|| {
-        if sibling.is_file() {
-            sibling.to_string_lossy().into_owned()
-        } else {
-            "i".into()
-        }
-    });
+    // A custom task runner may interpret validation arguments as a real task.
+    let validator = if i_services::bundled_host() {
+        env::current_exe()?.to_string_lossy().into_owned()
+    } else if sibling.is_file() {
+        sibling.to_string_lossy().into_owned()
+    } else {
+        "i".into()
+    };
+    let binary = option(args, "--bin").unwrap_or_else(|| validator.clone());
     let paths = AppPaths::desktop()?;
     let mut backend = without(&without(args, "--bin"), "--task");
     ensure!(
@@ -221,9 +221,9 @@ pub fn run(args: &[String]) -> Result<i32> {
     approval::set_mode(&mode, initial_mode)?;
     let path = directory.path().join("plugins.json");
     let plugin_source = backend.clone();
-    let initial = manifest(&plugin_source, &inbox, &mode, &paths)?;
-    if initial.get("modules").is_some() {
-        launch::replace_plugins(&binary, &path, initial)?;
+    let (initial, external) = manifest(&plugin_source, &inbox, &mode, &paths)?;
+    if external {
+        launch::replace_plugins(&validator, &path, initial, false)?;
     } else {
         fs::write(&path, serde_json::to_vec(&initial)?)?;
     }
@@ -289,6 +289,8 @@ pub fn run(args: &[String]) -> Result<i32> {
     let mut held = VecDeque::new();
     // Declared after TempDir so process cleanup always precedes directory deletion.
     let mut running: Option<Running> = None;
+    let mut goal_running = false;
+    let mut terminals = background::Terminals::default();
     let mut connections = super::connections::Menu::default();
     let mut resume_choices: Vec<String> = Vec::new();
     let mut memory_choices: Vec<String> = Vec::new();
@@ -333,17 +335,20 @@ pub fn run(args: &[String]) -> Result<i32> {
             .attach_history(current_session.clone(), workspace.clone());
     }
     loop {
+        for event in terminals.poll()? {
+            ui.note(&format!("[background {event}]"))?;
+        }
         if let Some(task) = &running {
             task.show_tools(&mut ui)?;
         }
         ui.drain()?;
         #[cfg(unix)]
-        if bridge.exited() {
+        if let Some(notice) = bridge.exit_notice() {
             bridge.stop();
             if let Some(host) = &shared {
                 host.state()?.foreground_share(None);
             }
-            ui.note("[Share bridge closed]")?;
+            ui.note(notice)?;
         }
         #[cfg(unix)]
         if let Some(host) = &shared
@@ -358,6 +363,10 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
             if approval.load(Ordering::Acquire)
                 && let Some(task) = running.as_mut()
+                && task
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.submission.is_some())
             {
                 let description = if state.can_offer_approval() {
                     task.signals.gate.lock().unwrap().take()
@@ -464,6 +473,9 @@ pub fn run(args: &[String]) -> Result<i32> {
             .then(|| task.draft.take())
             .flatten();
             running = None;
+            if std::mem::take(&mut goal_running) {
+                ui.note("[goal saved; /goal resume to continue or /goal done to finish]")?;
+            }
             ui.drain()?;
             #[cfg(unix)]
             if let Some(host) = &shared {
@@ -626,7 +638,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 let timing = task.timing();
                 let (status, model_wait) = task.status(pending);
                 #[cfg(unix)]
-                let status = if pending && share_requires_ask(bridge.access(), shell_opt_in) {
+                let status = if pending && share_requires_ask(bridge.access()) {
                     format!("{status} · Share requires ask")
                 } else {
                     status
@@ -638,10 +650,21 @@ pub fn run(args: &[String]) -> Result<i32> {
             } else {
                 (None, idle_labels(session_elapsed, last_turn))
             };
+            let count = terminals.count();
+            let mut labels = status.into_iter().collect::<Vec<_>>();
+            if goal_running {
+                labels.push("Goal".into());
+            }
+            if count > 0 {
+                labels.push(format!(
+                    "{count} background terminal{} running · /bg",
+                    if count == 1 { "" } else { "s" }
+                ));
+            }
             ui.task_status(
-                status,
+                (!labels.is_empty()).then(|| labels.join(" · ")),
                 layout.timings(timings),
-                !pending && !backing_off && question.is_none(),
+                running.is_some() && !pending && !backing_off && question.is_none(),
             )?;
             if running.is_some() {
                 ui.report_program_status(if pending {
@@ -711,6 +734,12 @@ pub fn run(args: &[String]) -> Result<i32> {
                 2000
             };
             ui.next(Duration::from_millis(tick))?
+        };
+        let event = match event {
+            Some(Input::Line(line)) if goal_running && line.trim() == "/goal pause" => {
+                Some(Input::Escape)
+            }
+            other => other,
         };
         let mut line = match event {
             Some(Input::Line(line)) => line,
@@ -839,7 +868,11 @@ pub fn run(args: &[String]) -> Result<i32> {
                         false,
                     )?;
                     ui.report_program_status(ProgramStatus::Idle)?;
-                    ui.note("[task interrupted by Esc]")?;
+                    if std::mem::take(&mut goal_running) {
+                        ui.note("[goal paused; /goal resume to continue]")?;
+                    } else {
+                        ui.note("[task interrupted by Esc]")?;
+                    }
                     let _ = console_sessions::remember_title(&store, &current_session);
                     refresh_footer(&mut ui, &backend, &current_session)?;
                     if let Err(error) = restore_drafts(&mut ui, &mut held) {
@@ -893,6 +926,9 @@ pub fn run(args: &[String]) -> Result<i32> {
             continue;
         }
         if line.trim() == "/jobs" {
+            if terminals.count() > 0 {
+                ui.note(&terminals.command(&workspace, "list")?)?;
+            }
             if let Some(task) = &running {
                 let (status, model_wait) = task.status(approval.load(Ordering::Acquire));
                 let timings = task.timing().phase_labels(session_elapsed, model_wait);
@@ -1111,6 +1147,39 @@ pub fn run(args: &[String]) -> Result<i32> {
             continue;
         }
         let command_name = command.first().copied();
+        if let Some(name @ ("/goal" | "/bg")) = command_name {
+            let arg = line.trim_start()[name.len()..].trim();
+            if exiting || approval.load(Ordering::Acquire) {
+                ui.note("[finish approval or exit first]")?;
+            } else if name == "/bg" {
+                if !ui.is_interactive() {
+                    ui.note("[background commands require a local interactive terminal]")?;
+                } else {
+                    match terminals.command(&workspace, arg) {
+                        Ok(message) => ui.note(&message)?,
+                        Err(error) => ui.note(&format!("[background: {error:#}]"))?,
+                    }
+                }
+            } else {
+                match goal::command(
+                    &store,
+                    &current_session,
+                    &workspace,
+                    arg,
+                    running.is_some() || !followups.is_empty(),
+                ) {
+                    Ok((message, task)) => {
+                        ui.note(&message)?;
+                        if let Some(task) = task {
+                            goal_running = true;
+                            followups.push_back(task);
+                        }
+                    }
+                    Err(error) => ui.note(&format!("[goal: {error:#}]"))?,
+                }
+            }
+            continue;
+        }
         #[cfg(unix)]
         if command_name == Some("/share") {
             let Some(host) = &shared else {
@@ -1123,14 +1192,10 @@ pub fn run(args: &[String]) -> Result<i32> {
                 ["write"] => Some(crate::share::Access::Submit),
                 _ => None,
             };
-            if share_requires_ask(requested, shell_opt_in) {
+            if share_requires_ask(requested) {
                 approval::set_mode(&mode, "ask")?;
                 ui.note("[Share switched to ask mode. Shell commands require approval.]")?;
                 refresh_footer(&mut ui, &backend, &current_session)?;
-            } else if requested.is_some() && allow_all && approval::mode(&mode)? == "auto" {
-                ui.note("[Control link holders can run ALL permitted tools without prompts, including unsandboxed Shell.]")?;
-            } else if requested.is_some() && approval::mode(&mode)? == "auto" {
-                ui.note("[Control link holders can run unsandboxed Shell commands without prompts. Explicit policy still applies.]")?;
             }
             let previous = bridge.access();
             let result = bridge.control(&store, &current_session, args);
@@ -1214,7 +1279,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 continue;
             }
             match manifest(&plugin_source, &inbox, &mode, &paths)
-                .and_then(|next| launch::replace_plugins(&binary, &path, next))
+                .and_then(|(next, _)| launch::replace_plugins(&validator, &path, next, true))
             {
                 Ok(()) => {
                     memory_draft.clear();
@@ -1680,6 +1745,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                         console_sessions::title(&store, &current_session)
                     ))?;
                     if action == "/resume" {
+                        if goal::is_open(&store, &current_session) {
+                            ui.note("[open goal: /goal to inspect, /goal resume to continue]")?;
+                        }
                         match console_sessions::recovery_notice(&current_session, &workspace) {
                             Ok(Some(notice)) => ui.note(&notice)?,
                             Ok(None) => {}
@@ -1721,7 +1789,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             };
             if let Some(selected) = selected {
                 #[cfg(unix)]
-                if selected == "auto" && share_requires_ask(bridge.access(), shell_opt_in) {
+                if selected == "auto" && share_requires_ask(bridge.access()) {
                     ui.note("[This Share permission requires ask. Use /share stop, review queued work, then /approval auto.]")?;
                     continue;
                 }

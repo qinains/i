@@ -80,23 +80,37 @@ export async function openStateStore() {
     async function all(name) {
         return new Promise((resolve,reject)=>{const tx=db.transaction(name);const request=tx.objectStore(name).getAll();tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);});
     }
-    function readSessions(id){
-        return new Promise((resolve,reject)=>{
+    async function readSessions(id){
+        const checks=new Map(),invalid=new Set();
+        const rows=await new Promise((resolve,reject)=>{
             const tx=db.transaction(['sessions','history_images']),sessions=tx.objectStore('sessions'),images=tx.objectStore('history_images');
             const request=id===undefined?sessions.getAll():sessions.get(id);
-            let failure;
-            const fail=error=>{failure=error;tx.abort();};
             request.onsuccess=()=>{
-                try{
-                    const rows=id===undefined?request.result:request.result?[request.result]:[];
-                    for(const row of rows)for(const [hash,refs] of historyImageReferences(row)){
+                const rows=id===undefined?request.result:request.result?[request.result]:[];
+                for(const row of rows){
+                    let refsByHash;
+                    try{refsByHash=historyImageReferences(row);}
+                    catch{invalid.add(row);continue;}
+                    const entries=[];
+                    for(const [hash,refs] of refsByHash){
                         const blob=images.get([row.id,hash]);
-                        blob.onsuccess=()=>{try{restoreHistoryImage(refs,blob.result);}catch(error){fail(error);}};
+                        entries.push({hash,refs,blob});
                     }
-                }catch(error){fail(error);}
+                    if(entries.length)checks.set(row,entries);
+                }
             };
-            tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(failure??tx.error);
+            tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);
         });
+        // Verify after the IDB transaction; don't hold it open for crypto or
+        // allocate a second encoded copy of every session image at once.
+        for(const [row,entries] of checks){
+            try{
+                for(const {hash,refs,blob} of entries)await restoreHistoryImage(hash,refs,blob.result);
+            }catch{invalid.add(row);}
+        }
+        if(id===undefined)return {sessions:rows.filter(row=>!invalid.has(row)),invalidImages:invalid.size};
+        if(invalid.size)throw new Error('Session image blob is missing or invalid.');
+        return rows;
     }
     const readSession=id=>readSessions(id);
     function fetchOutputs(name,requestFor){
@@ -124,8 +138,27 @@ export async function openStateStore() {
             }
         };
     }
+    // Fork the snapshot and its evidence in the same transaction. A quota
+    // error or a concurrent change must never expose an incomplete branch.
+    function forkOutputs(tx,source,target,fail){
+        const sessions=tx.objectStore('sessions'),get=sessions.get(source.id);
+        get.onsuccess=()=>{
+            if(!get.result||get.result.revision!==source.revision||get.result.workspaceId!==target.workspaceId){
+                fail(new SessionRevisionConflict());return;
+            }
+            const outputs=tx.objectStore('outputs'),metadata=tx.objectStore('output_metadata');
+            for(const id of new Set(source.outputs)){
+                const entry=outputs.get([source.id,id]);
+                entry.onsuccess=()=>{
+                    if(!entry.result){fail(new Error('Cannot fork: referenced tool output is missing.'));return;}
+                    const copy={...entry.result,sessionId:target.id};
+                    outputs.add(copy);metadata.add(archiveMetadata(copy));
+                };
+            }
+        };
+    }
     return {
-        async load(){const [workspaces,sessions,ui]=await Promise.all([all('workspaces'),readSessions(),all('ui')]);return {workspaces,sessions,ui:ui.find(r=>r.key==='main') ?? null};},
+        async load(){const [workspaces,saved,ui]=await Promise.all([all('workspaces'),readSessions(),all('ui')]);return {workspaces,...saved,ui:ui.find(r=>r.key==='main') ?? null};},
         readSession,
         listSessionTargets(){
             return new Promise((resolve,reject)=>{
@@ -143,14 +176,19 @@ export async function openStateStore() {
                 return prepareImages(fresh,budget);
             }
         },
-        async commitSession(snapshot,expectedRevision,{clearOutputs=false,onNearLimit}={}){
+        async commitSession(snapshot,expectedRevision,{clearOutputs=false,onNearLimit,fork}={}){
             validateSession(snapshot);
+            if(fork&&(expectedRevision!==0||clearOutputs||!fork.id||fork.id===snapshot.id||
+                !Array.isArray(fork.outputs)||fork.outputs.length>1024||
+                !fork.outputs.every(id=>typeof id==='string'&&/^[a-f0-9-]{1,96}$/u.test(id))))
+                throw new Error('Invalid archive fork.');
             const copy=structuredClone(snapshot);
             const {blobs,logicalBytes}=await detachHistoryImages(copy);
             const bytes=checked(copy,logicalBytes);
-            return write(clearOutputs?['sessions','history_images','outputs','output_metadata']:['sessions','history_images'],(store,result,fail,tx)=>{
+            return write(clearOutputs||fork?['sessions','history_images','outputs','output_metadata']:['sessions','history_images'],(store,result,fail,tx)=>{
                 const get=store.get(copy.id);get.onsuccess=()=>{
-                    if((get.result?.revision ?? 0)!==expectedRevision){fail(new SessionRevisionConflict());return;}
+                    if((get.result?.revision ?? 0)!==expectedRevision||fork&&get.result){fail(new SessionRevisionConflict());return;}
+                    if(fork)forkOutputs(tx,fork,copy,fail);
                     if(clearOutputs){
                         removeOutputs(tx,copy.id);
                         removeHistoryImages(tx,copy.id,new Set(blobs.map(blob=>blob.hash)));
@@ -167,9 +205,25 @@ export async function openStateStore() {
         createWorkspace(record){return write('workspaces',store=>store.add(structuredClone(record)));},
         commitWorkspace(record){return write('workspaces',store=>store.put(structuredClone(record)));},
         commitUi(ui){return write('ui',store=>store.put({...structuredClone(ui),key:'main'}));},
-        deleteSession(id){return write(['sessions','outputs','output_metadata','history_images'],(sessions,_result,_fail,tx)=>{
-            sessions.delete(id);removeOutputs(tx,id);removeHistoryImages(tx,id);
-        });},
+        deleteSessions(records){
+            // Only delete the revisions the user saw. Check one snapshot at a
+            // time; aborting also rolls back earlier deletes and their blobs.
+            const targets=records.map(({id,workspaceId,revision})=>({id,workspaceId,revision}));
+            return write(['sessions','outputs','output_metadata','history_images'],(sessions,_result,fail,tx)=>{
+                function next(index){
+                    if(index===targets.length)return;
+                    const {id,workspaceId,revision}=targets[index],get=sessions.get(id);
+                    get.onsuccess=()=>{
+                        if(!get.result||get.result.revision!==revision||get.result.workspaceId!==workspaceId){
+                            fail(new SessionRevisionConflict());return;
+                        }
+                        sessions.delete(id);removeOutputs(tx,id);removeHistoryImages(tx,id);
+                        next(index+1);
+                    };
+                }
+                next(0);
+            });
+        },
         async outputAction(id,{action,entries,start,id:outputId,offset,limit,query,tail}){
             if(action==='list'||action==='outputs'){
                 return archiveList(await fetchOutputs('output_metadata',store=>store.index('sessionId').getAll(id)),start);
@@ -195,23 +249,6 @@ export async function openStateStore() {
                 });
             }
             throw new Error('Unsupported output archive operation.');
-        },
-        copyOutputReferences(source,target,ids){
-            if(source===target||ids.length>1024)throw new Error('Invalid archive fork.');
-            return write(['outputs','output_metadata','sessions'],(outputs,_result,fail,tx)=>{
-                const metadata=tx.objectStore('output_metadata'),session=tx.objectStore('sessions').getKey(target);
-                session.onsuccess=()=>{
-                    if(session.result==null){fail(new Error('Fork destination disappeared.'));return;}
-                    for(const id of new Set(ids)){
-                        const get=outputs.get([source,id]);
-                        get.onsuccess=()=>{
-                            if(!get.result)return;
-                            const copy={...get.result,sessionId:target};
-                            outputs.add(copy);metadata.add(archiveMetadata(copy));
-                        };
-                    }
-                };
-            });
         },
         close(){db.close();},
     };

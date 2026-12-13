@@ -1,34 +1,27 @@
 import {test, expect} from './fixtures.mjs';
+import {rates,samples,verifyMeter} from '../../../../tests/fixtures/provider-meter.mjs';
 
 test('browser meter rejects contradictory cache fields and prices writes separately',async({page})=>{
     await page.goto('/');
     await expect(page.locator('#status')).toHaveText('Ready');
-    const samples=[
-        {prompt_cache_hit_tokens:10,prompt_cache_miss_tokens:100},
-        {prompt_tokens_details:{cached_tokens:0}},
-        {prompt_tokens_details:{cached_tokens:10,cache_write_tokens:20}}
-    ];
+    let index=0;
     await page.route('**/cache-fixture/**',route=>route.fulfill({json:{
         choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.'}}],
-        usage:{prompt_tokens:100,completion_tokens:5,...samples.shift()}
+        usage:samples[index++]
     }}));
-    const lanes=await page.evaluate(async()=>{
+    const lanes=await page.evaluate(async({rates,count})=>{
         const {BrowserAgent}=await import('/pkg/i.js'),lanes=[];
         const agent=await BrowserAgent.create_workspace('default',event=>{
-            if(event.type==='resources'&&event.data?.model.responses===1)lanes.push(event.data.model);
+            if(event.type==='resources'&&event.data?.model.responses===1)lanes.push(event.data);
         },()=>false,()=>{},()=>{});
         try {
             agent.configure(JSON.stringify({base_url:location.origin+'/cache-fixture',model:'fixture',stream:false,
-                resources:{rates:{fixture:{input:2,cached:1,output:4,cache_write:3}}}}));
-            for (const prompt of ['Conflict','Zero','Write'])await agent.run(prompt);
+                resources:{rates:{fixture:rates}}}));
+            for(let i=0;i<count;i++)await agent.run('Sample '+i);
             return lanes;
         }finally{await agent.close();agent.free();}
-    });
-    expect(lanes).toHaveLength(3);
-    expect(lanes[0]).toMatchObject({cache_basis_points:null,cache_zero_reads:0,priced_responses:0});
-    expect(lanes[1]).toMatchObject({cache_basis_points:0,cache_zero_reads:1,priced_responses:1});
-    expect(lanes[2].cache_basis_points).toBe(1000);
-    expect(lanes[2].estimated_usd).toBeCloseTo((70*2+10+20*3+5*4)/1e6,10);
+    },{rates,count:samples.length});
+    verifyMeter(lanes);
 });
 
 test('browser reuses a reported one-image sample only for the identical image',async({page})=>{

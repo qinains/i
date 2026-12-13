@@ -56,5 +56,5 @@ jobs:
           trap 'rm -f "$key" "$hosts"' EXIT
           printf '%s\n' "$SHARE_KEY" > "$key"
           printf '%s\n' "$SHARE_KNOWN_HOSTS" > "$hosts"
-          tar -czf - index.html {guest,history,input,labels,projects,relay,render,replay,wire}.mjs node_modules/ws -C deploy health.mjs |
+          bash deploy/archive.sh |
             ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" -i "$key" share-deploy@i.lninl.com

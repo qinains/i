@@ -185,13 +185,14 @@ fn reflection_console_manifest_keeps_analysis_cwd_relative_to_original_manifest(
     let source = dir.path().join("plugins.json");
     fs::write(&source, json!({"tools":[],"hooks":[],"modules":{"sample":{"declaration":"sample.json"}},"analyses":[{"name":"reflection","selection":{},"exec":["worker","reflection"],"cwd":"policy"}]}).to_string()).unwrap();
     let args = vec!["--plugins".into(), source.to_str().unwrap().into()];
-    let value = manifest(
+    let (value, external) = manifest(
         &args,
         &dir.path().join("inbox.json"),
         &dir.path().join("mode.json"),
         &paths,
     )
     .unwrap();
+    assert!(external);
     assert_eq!(
         value["modules"]["sample"]["declaration"],
         json!(dunce::canonicalize(dir.path()).unwrap().join("sample.json"))
@@ -228,12 +229,10 @@ fn image_task_owns_private_temporary_files_until_finished_or_discarded() {
 
 #[cfg(unix)]
 #[test]
-fn only_explicit_shell_opt_in_keeps_control_auto() {
+fn writable_shares_require_ask_regardless_of_local_flags() {
     use crate::share::Access;
-    assert!(!share_requires_ask(Some(Access::Control), true));
-    assert!(share_requires_ask(Some(Access::Control), false));
-    for opt in [false, true] {
-        assert!(share_requires_ask(Some(Access::Submit), opt));
-        assert!(!share_requires_ask(None, opt));
-    }
+    assert!(share_requires_ask(Some(Access::Control)));
+    assert!(share_requires_ask(Some(Access::Submit)));
+    assert!(!share_requires_ask(Some(Access::View)));
+    assert!(!share_requires_ask(None));
 }

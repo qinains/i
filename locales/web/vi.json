@@ -207,6 +207,7 @@
   "Theme applied for this page; browser storage is unavailable.": "Đã áp dụng giao diện cho trang này; không thể dùng bộ nhớ trình duyệt.",
   "Pending messages": "Tin nhắn chờ gửi",
   "Pending messages ({count})": "Tin nhắn chờ gửi ({count})",
+  "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "Số phiên có ảnh bị thiếu hoặc bị hỏng: {count}. Đã giữ lại và không mở các phiên này.",
   "Queue message": "Thêm vào hàng đợi",
   "Queue paused": "Hàng đợi đã tạm dừng",
   "Sends after the current task": "Gửi sau tác vụ hiện tại",

@@ -89,7 +89,7 @@ class Screen:
         self.x, self.y = x, max(0, y - removed)
 
 class Console:
-    def __init__(self, root, backend):
+    def __init__(self, root, backend, session='pty'):
         self.root = root; self.screen = Screen(); self.data = bytearray()
         self.master,self.slave = os.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH',10,32,0,0))
@@ -100,7 +100,7 @@ class Console:
         env.update(TERM='xterm-256color', I_FIXED_COMPOSER='0', UI_TEST_ROOT=str(root), PYTHONIOENCODING='utf-8')
         for name in ('CONFIG','DATA','CACHE','RUNTIME'): env[f'I_{name}_DIR'] = str(root/name.lower())
         self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo','--no-statusline','--ask',f'--bin={backend}',
-            f'--dir={root}','--session-name=pty'], stdin=self.slave,stdout=self.slave,stderr=self.slave,
+            f'--dir={root}',f'--session-name={session}'], stdin=self.slave,stdout=self.slave,stderr=self.slave,
             env=env,start_new_session=True)
         self.wait(lambda: b'\x1b[?2004h' in self.data and self.screen.line() == '>')
         assert not termios.tcgetattr(self.slave)[3] & (termios.ECHO | termios.ICANON)
@@ -141,7 +141,10 @@ import json,os,subprocess,sys,time
 from pathlib import Path
 root=Path(os.environ['UI_TEST_ROOT']);task=sys.argv[-1]
 with (root/'calls.jsonl').open('a') as file: file.write(json.dumps(task,ensure_ascii=False)+'\\n')
-if task=='慢任务':
+if task.startswith('Session goal: slow'):
+    print('GOAL_WAITING',flush=True)
+    time.sleep(60)
+elif task=='慢任务':
     time.sleep(.3)
     encoded='后台你好'.encode();sys.stdout.buffer.write(encoded[:1]);sys.stdout.buffer.flush()
     time.sleep(.2);sys.stderr.write('\\x1b[2J');sys.stderr.flush()
@@ -245,6 +248,42 @@ else: print('任务完成',flush=True)
         assert console.records().count('超限草稿') == 1
         console.send(b'\x15')
         console.send('/exit\r');console.finish(1, 'context-limited draft')
+    finally: console.close()
+    console=Console(root,backend)
+    try:
+        console.send('/bg run printf "bg-%s" ok; sleep 60\r')
+        console.wait(lambda:b'background terminal running' in console.data)
+        console.send('/bg tail 1\r')
+        console.wait(lambda:b'bg-ok' in console.data)
+        console.send('/new\r')
+        console.wait(lambda:b'new session:' in console.data)
+        console.send('/goal slow\r')
+        console.wait(lambda:b'GOAL_WAITING' in console.data)
+        console.send('/goal pause\r')
+        console.wait(lambda:b'goal paused' in console.data)
+        console.send('/bg stop 1\r')
+        console.wait(lambda:b'#1 stopped' in console.data)
+        console.send('/exit\r');console.finish(130, 'goal pause')
+    finally: console.close()
+    console=Console(root,backend,session='other')
+    try:
+        before=console.records()
+        console.send('/resume\r')
+        console.wait(lambda:b'1. slow' in console.data)
+        console.send('\r')
+        console.wait(lambda:b'open goal:' in console.data)
+        console.send('/goal\r')
+        console.wait(lambda:b'Goal (open): slow' in console.data)
+        assert console.records()==before, 'restoring an open goal replayed work'
+        console.send('/goal resume\r')
+        console.wait(lambda:b'GOAL_WAITING' in console.data)
+        console.send(b'\x1b')
+        console.wait(lambda:b'goal paused' in console.data)
+        console.send('/goal done\r')
+        console.wait(lambda:b'Goal marked done' in console.data)
+        console.send('/goal clear\r')
+        console.wait(lambda:b'Goal cleared' in console.data)
+        console.send('/exit\r');console.finish(130, 'goal restart')
     finally: console.close()
     for action in ('ctrl-c','sigterm','error'):
         console=Console(root,root/'does-not-exist' if action=='error' else backend)

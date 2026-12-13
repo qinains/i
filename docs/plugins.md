@@ -370,7 +370,14 @@ node scripts/eval_lean.mjs --run target/debug/i gpt-5.6-luna --suite hard --only
 多个指定任务可用 `--only incident,ledger`。加 `--rates scripts/eval_lean_rates.json` 会把已报告的
 未缓存输入、缓存输入和输出按指定费率分别估算；费率文件是评测用参考快照，不是 ChatGPT 实扣。
 评测读取每次运行的结构化 `--task-report`，不从终端日志推断 token 或费用。汇总列出 token 字段、
-已计价响应和请求的覆盖情况。已计量总成本包含失败和未完成的任务，但不把缺失用量算成零；
+已计价响应和请求的覆盖情况。每组的 `recorded_api_equivalent_usd` 是已知费用小计；
+只有所有运行和请求都能计价时，才显示 `total_api_equivalent_usd`，包含失败和未完成任务。
+`usd_per_correct_result` 用这个总额除以答对题数，零题答对或成本未知时为 null。
+按缓存命中、明确为零和未知划分的 `cache_observations` 子组也使用同一口径。
+`total_cache_read_discount_usd` 是主机按普通输入与缓存读取价差计算的金额，可能为负，
+缺少记录时为 null。总价已按缓存价格计算，不要再减一次；该价差不包含缓存写入费用。
+`total_breakdown_usd` 分列未缓存输入、缓存读取、缓存写入和输出；图片输入属于输入的一部分，
+不重复收费。缺失分项时不推算，分项与总额冲突时拒绝报告。
 配对成本只纳入两边都答对、且两边每次请求都能计价的用例。任务成功但计量文件缺失或无效时，
 停止继续请求，并保留已完成的部分报告。
 
@@ -383,6 +390,11 @@ node scripts/eval_lean.mjs --run target/debug/i gpt-5.6-luna --suite hard --only
 不能据此删除生产能力。这些对照清单只在评测中生成，不增加生产 Harness。
 浏览器可用 `node scripts/eval_web_harness.mjs target/debug/i 16 MODEL1 MODEL2`
 按显式请求上限测试已配置的 ChatGPT 本地连接、拒绝错误产物、修复和 Meter。
+Web 的 `summary` 使用与 CLI 相同的计量逻辑，汇总已执行的轮次。每轮的
+`accounting_verified` 表示浏览器转发的 POST 数量与运行时逻辑请求数一致，
+不表示上游已计费。计量缺失或不一致时中止后续模型评测，保留已有结果。
+在 `--expect-limit-stop` 模式下，成功表示验证了按预算停止，不代表产物正确。
+离线测试可用 `node --test scripts/test_eval_web_harness.mjs`，只启动本地模拟连接。
 
 另有两组可单独复测的对照：
 

@@ -233,6 +233,21 @@ impl TaskUsage {
         })
     }
 
+    /// Apply a narrower host budget without changing the model's rates.
+    pub fn restrict(&mut self, requests: u64, usd: Option<f64>) -> Result<()> {
+        ensure!((1..=1_000_000).contains(&requests), "invalid request cap");
+        if let Some(cap) = usd {
+            ensure!(cap.is_finite() && cap > 0.0, "invalid estimated cost cap");
+            ensure!(
+                self.rates.is_some(),
+                "estimated cost limit requires rates for the selected model"
+            );
+            self.max_estimated_usd = Some(self.max_estimated_usd.map_or(cap, |n| n.min(cap)));
+        }
+        self.max_requests = Some(self.max_requests.map_or(requests, |n| n.min(requests)));
+        Ok(())
+    }
+
     pub fn begin_request(&mut self) -> Result<()> {
         self.begin_kind(false)
     }
@@ -335,6 +350,11 @@ impl TaskUsage {
     }
 
     pub fn record(&mut self, usage: &Value, protocol: &str) {
+        self.record_cost(usage, protocol);
+    }
+
+    /// Return only this response's estimate; a missing price is not zero.
+    pub fn record_cost(&mut self, usage: &Value, protocol: &str) -> Option<f64> {
         let prior_cost = self.estimated_usd;
         let prior_priced = self.priced_responses;
         let counts = i_context_budget::accounting::cache_usage(usage);
@@ -426,6 +446,7 @@ impl TaskUsage {
                 lane.zero_reads_after_append += u64::from(appended);
             }
         }
+        (priced != 0).then_some(cost)
     }
 
     pub fn slot_frame(&mut self, samples: &Value) -> Option<String> {
@@ -485,6 +506,32 @@ impl TaskUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_caps_only_tighten_and_count_summaries() {
+        let policy = serde_json::from_value(json!({
+            "max_requests": 3, "max_estimated_usd": 1.0,
+            "rates": {"model":{"input":1,"cached":0,"output":2}}
+        }))
+        .unwrap();
+        let mut usage = TaskUsage::with_policy(&policy, "model").unwrap();
+        usage.restrict(48, Some(2.0)).unwrap();
+        assert_eq!(usage.max_requests, Some(3));
+        assert_eq!(usage.max_estimated_usd, Some(1.0));
+        usage.restrict(1, Some(0.5)).unwrap();
+        assert_eq!(usage.max_estimated_usd, Some(0.5));
+        usage.begin_summary().unwrap();
+        assert!(
+            usage
+                .begin_request()
+                .unwrap_err()
+                .to_string()
+                .contains("request")
+        );
+        assert!(TaskUsage::default().restrict(1, Some(1.0)).is_err());
+        assert!(usage.restrict(0, None).is_err());
+        assert!(usage.restrict(2, Some(f64::NAN)).is_err());
+    }
 
     #[test]
     fn early_pressure_uses_usable_capacity_and_remaining_requests() {

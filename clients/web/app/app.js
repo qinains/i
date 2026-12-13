@@ -956,7 +956,18 @@ function bind(){
     $('profile-select').addEventListener('change',safe(()=>{const found=loadConnections(localStorage).records.find(item=>item.id===$('profile-select').value);selectedConnection=found?.id??'';if(found){restoreConfiguration(found.settings);applied={...found.settings};$('remember-config').checked=true;$('model-name').textContent=applied.model;setText('config-status','Saved connection selected. Existing conversations keep their context.');updateControls();}}));
     $('delete-profile').addEventListener('click',safe(()=>{if(pendingPluginConnection||!selectedConnection||!confirm(uiText('Delete this saved connection? Files and conversation history are retained.')))return;const removed=selectedConnection;deleteProfile(localStorage,removed);selectedConnection='';if(applied.transport==='plugin'){for(const record of controller.records.values())if(record.connectionId===removed)controller.agents.get(record.id)?.forget_credentials();applied={...DEFAULT_CONFIGURATION};restoreConfiguration(applied);$('remember-config').checked=false;updateControls();}updateProfiles();setText('config-status','Connection deleted; current values remain in memory.');}));
     $('clear-config').addEventListener('click',safe(()=>{if(tasks.runningId||!confirm(uiText('Clear ALL saved model and relay credentials? Files and conversations will remain.')))return;clearConfiguration(localStorage);for(const agent of controller.agents.values())agent.forget_credentials();applied={...DEFAULT_CONFIGURATION};restoreConfiguration(applied);selectedConnection='';$('remember-config').checked=false;updateProfiles();$('model-name').textContent=uiText('No model');setText('config-status','Saved and active credentials cleared; files and conversations retained.');}));
-    $('btn-clear-history').addEventListener('click',safe(async()=>{if(tasks.runningId||!confirm(uiText('Delete ALL saved conversations on this device? Workspace files and credentials are retained.')))return;const reports=await Promise.all([...new Set([...controller.records.keys(),...controller.agents.keys(),...controller.agentStarts.keys()])].map(id=>controller.close(id)));if(reports.some(report=>!report.closed||report.errors.length))throw appError('Conversation cleanup failed; saved conversations were retained.');for(const id of controller.records.keys())await store.deleteSession(id);controller.records.clear();ui.openedSessionIds=[];activeId=null;await newSession(ui.activeWorkspaceId??'default');}));
+    $('btn-clear-history').addEventListener('click',safe(async()=>{
+        if(tasks.runningId||!confirm(uiText('Delete ALL saved conversations on this device? Workspace files and credentials are retained.')))return;
+        const records=[...controller.records.values()];
+        const ids=new Set([...controller.records.keys(),...controller.agents.keys(),...controller.agentStarts.keys()]);
+        const reports=await Promise.all([...ids].map(id=>controller.close(id)));
+        if(reports.some(report=>!report.closed||report.errors.length))throw appError('Conversation cleanup failed; saved conversations were retained.');
+        try{await store.deleteSessions(records.filter(record=>!isTemporaryWorkspace(record.workspaceId)));}
+        catch(error){$('settings-modal').close();throw error;}
+        for(const record of records)controller.records.delete(record.id);
+        ui.openedSessionIds=ui.openedSessionIds.filter(id=>!ids.has(id));
+        if(!activeId||ids.has(activeId)){activeId=null;await newSession(ui.activeWorkspaceId??'default');}
+    }));
     $('test-connection').addEventListener('click',safe(async()=>{
         if(tasks.runningId||testController||localPluginController)return;const config=currentConfiguration();validateConfig(config);testController=new AbortController();$('cancel-test').hidden=false;updateControls();setText('test-result','Testing…');
         const responses=config.protocol==='responses';
@@ -1031,6 +1042,7 @@ async function main(){
         const chosen=controller.records.get(ui.activeSessionId)??[...controller.records.values()][0];
         if(chosen){await selectSession(chosen.id);}else{await newSession('default');append(active(),uiText('Welcome to the browser workspace. Files and conversations are saved locally. Shell is disabled. Type /help for commands.'));}
         await controller.flush();ready=true;
+        if(saved.invalidImages)report(appError('Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.',{count:new Intl.NumberFormat(uiLanguage).format(saved.invalidImages)}));
         $('file-panel').hidden=!ui.panels.files;$('btn-files').setAttribute('aria-expanded',String(!!ui.panels.files));updateControls();
         const params=new URLSearchParams(location.search);
         if(pairing){openPluginPairing(pairing);pairing=null;}

@@ -637,7 +637,7 @@ pub(super) fn list_skills(
     Ok(lines.join("\n"))
 }
 
-fn metadata_path(store: &Path, session: &Path, directory: &str) -> Result<PathBuf> {
+pub(super) fn metadata_path(store: &Path, session: &Path, directory: &str) -> Result<PathBuf> {
     let id = name(session).context("invalid session ID")?;
     ensure!(
         session == state::inside(store, &Path::new("sessions").join(format!("{id}.json")))?,
@@ -737,6 +737,10 @@ fn first_input(session: &Path) -> Option<String> {
     else {
         return content.is_array().then(|| "Image message".into());
     };
+    short_title(line)
+}
+
+fn short_title(line: &str) -> Option<String> {
     let text = display_text(line);
     let mut characters = text.chars();
     let mut title: String = characters.by_ref().take(44).collect();
@@ -753,12 +757,24 @@ fn generated_id(session: &Path) -> Option<&str> {
 }
 
 pub(super) fn remember_title(store: &Path, session: &Path) -> Result<()> {
+    remember_default(store, session, || first_input(session))
+}
+
+pub(super) fn remember_goal_title(store: &Path, session: &Path, goal: &str) -> Result<()> {
+    remember_default(store, session, || short_title(goal.lines().next()?))
+}
+
+fn remember_default(
+    store: &Path,
+    session: &Path,
+    default: impl FnOnce() -> Option<String>,
+) -> Result<()> {
     if generated_id(session).is_none() {
         return Ok(());
     }
     let path = title_path(store, session)?;
     if !path.try_exists()?
-        && let Some(title) = first_input(session)
+        && let Some(title) = default()
     {
         fs::create_dir_all(path.parent().unwrap())?;
         let _guard = state::Lock::acquire(&path.with_extension("lock"))?;

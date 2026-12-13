@@ -207,6 +207,7 @@
   "Theme applied for this page; browser storage is unavailable.": "Design für diese Seite angewendet; Browserspeicher nicht verfügbar.",
   "Pending messages": "Ausstehende Nachrichten",
   "Pending messages ({count})": "Ausstehende Nachrichten ({count})",
+  "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "Gespeicherte Sitzungen mit fehlenden oder ungültigen Bildern: {count}. Sie bleiben gespeichert und wurden nicht geöffnet.",
   "Queue message": "Einreihen",
   "Queue paused": "Warteschlange pausiert",
   "Sends after the current task": "Wird nach der aktuellen Aufgabe gesendet",

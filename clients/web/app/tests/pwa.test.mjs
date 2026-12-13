@@ -1,10 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {pathToFileURL} from 'node:url';
+import {inventory} from '../../../../scripts/pwa_inventory.mjs';
 import {createHash} from 'node:crypto';
 import {languages} from '../locale-index.js';
 import {corsDownloads} from '../cors-downloads.js';
 const root = new URL('../',import.meta.url);
+test('isolated WASM builds use their own worker, hashes and active snippets',async t=>{
+    const dir=await mkdtemp(join(tmpdir(),'i-pwa-'));
+    t.after(()=>rm(dir,{recursive:true,force:true}));
+    const pkg=pathToFileURL(dir+'/');
+    for (const id of ['old','new']) {
+        await mkdir(new URL(`snippets/${id}/app/`,pkg),{recursive:true});
+        await writeFile(new URL(`snippets/${id}/app/platform.js`,pkg),'export {};');
+    }
+    await writeFile(new URL('i.js',pkg),"import './snippets/new/app/platform.js';");
+    const build=async value=>{
+        await writeFile(new URL('i_bg.wasm',pkg),value);
+        return inventory(root,pkg,['index.html'],new Set(['LICENSE.txt']));
+    };
+    const first=await build('one'), second=await build('two');
+    assert.notEqual(first.version,second.version);
+    const manifest=JSON.parse(second.manifest);
+    const worker=JSON.parse(second.worker.split('\n')[0].slice('self.HARNESS_BUILD = '.length,-1));
+    assert.deepEqual(worker,{version:manifest.version,precache:manifest.precache,lazy:manifest.lazy});
+    assert.deepEqual(worker.precache.map(a=>a.url),['index.html','pkg/i.js','pkg/i_bg.wasm','pkg/snippets/new/app/platform.js']);
+    assert.equal(worker.precache[2].sha256,createHash('sha256').update('two').digest('hex'));
+    assert.deepEqual(first.lazy,second.lazy);
+});
 test('PWA manifest and content-addressed asset list support relative deployment', async () => {
     const manifest = JSON.parse(await readFile(new URL('manifest.webmanifest',root)));
     assert.equal(manifest.start_url,'./'); assert.equal(manifest.scope,'./'); assert.equal(manifest.display,'standalone');

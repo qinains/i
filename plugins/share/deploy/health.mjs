@@ -4,9 +4,10 @@ import { WebSocket } from "ws";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const base = new URL(process.argv[2]);
+const viewer = JSON.parse(await readFile(new URL("viewer.json", import.meta.url), "utf8"));
 async function check() {
   const signal = AbortSignal.timeout(6000);
-  await Promise.all(["index.html", "guest.mjs", "history.mjs", "input.mjs", "labels.mjs", "projects.mjs", "render.mjs", "wire.mjs", "replay.mjs"].map(async name => {
+  await Promise.all(viewer.map(async name => {
     const res = await fetch(new URL(name === "index.html" ? "." : name, base), { signal, redirect: "error" });
     if (!res.ok || !Buffer.from(await res.arrayBuffer()).equals(await readFile(new URL(name, import.meta.url))))
       throw Error("Unexpected deployed asset: " + name);

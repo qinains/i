@@ -145,6 +145,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     let turn = TurnState::new(
         &config,
         &model,
+        args.session.as_deref(),
         private_context,
         args.private_turn,
         meter.clone(),
@@ -298,7 +299,9 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     let configured = api
         .plugins
         .emit("system_prompt", json!({"prompt":i::agent::LEAN_PROMPT}))?;
-    let shell_approval = if args.allow_all {
+    let shell_approval = if share_sandbox::shared() {
+        "Shared task: Shell and external tools require approval and run offline in read-only snapshots, empty by default. Use native file tools for workspace access."
+    } else if args.allow_all {
         "Shell is not sandboxed. Tool prompts are pre-approved in auto mode; denials still apply."
     } else if args.allow_unsandboxed_shell {
         "Shell is not sandboxed; default confirmation is disabled for this launch, but policy can still require approval or deny a call."

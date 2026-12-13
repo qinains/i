@@ -64,6 +64,9 @@ jobs:
         run: npm test --prefix clients/web/app
       - run: npx playwright install ${{ matrix.browser }}
         working-directory: clients/web/app
+      - name: Verify Web evaluation limits and accounting with a loopback provider
+        if: matrix.browser == 'chromium'
+        run: node --test scripts/test_eval_web_harness.mjs
       - name: Verify Share replay, paging and transport offline
         env:
           I_SHARE_TEST_BROWSER: ${{ matrix.browser }}
@@ -157,6 +160,13 @@ jobs:
         env:
           I_EVAL_TEST_BINARY: ${{ runner.os == 'Windows' && 'target/debug/i.exe' || 'target/debug/i' }}
         run: node --test scripts/test_eval_lean_native.mjs scripts/test_console_reload.mjs
+      - name: Exercise isolated Share processes and local release rollback on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y bubblewrap netcat-openbsd
+          npm ci --prefix plugins/share --ignore-scripts
+          bash plugins/share/deploy/test.sh
+          cargo test --locked -p i --bin i share_sandbox -- --include-ignored
       - run: cargo test --workspace --locked --all-targets
       - run: cargo test --workspace --locked --all-targets --features bundled,packaging
       - run: cargo test --workspace --locked --doc

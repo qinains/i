@@ -41,6 +41,15 @@ test('tool batches have nested previews with arguments, results and a real edit 
     expect(wire).toHaveLength(2);
     expect(wire[1].content).toContain('Edited');
     expect(wire[1].content).not.toContain('BEFORE');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await page.locator('#input').fill('/fork');
+    await page.locator('#input').press('Enter');
+    await expect(page.locator('#output')).toContainText('Session forked.');
+    await page.reload();
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator('#output')).toContainText('Session forked.');
+    await expect(page.locator('#output')).toContainText('Finished edits.');
+    expect(bodies).toHaveLength(2);
 });
 
 test('a model question waits independently of approval; jobs and export are local',async({page})=>{

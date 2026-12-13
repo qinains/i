@@ -1,10 +1,13 @@
-import { readFileSync, writeFileSync, lstatSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { deviceRoster, monitorInvite, readPrivate } from "./devices.mjs";
 import { homedir } from "node:os";
 import { join as pathJoin } from "node:path";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline/promises";
 import { connect, iceServers } from "./wire.mjs";
 import { savedSuffix } from "./replay.mjs";
+import { maskEvent, maskText } from "./privacy.mjs";
+import { auditLog, audited } from "./audit.mjs";
 
 const [, , action, dir, mode] = process.argv;
 function discoveryOrigin() {
@@ -96,7 +99,7 @@ function projectEvent(p, decoder, send) {
     return send({ refreshControl: true });
   if (p.kind === "question") return send({ question: p.question });
   if (p.kind === "output") {
-    const output = decoder.decode(Buffer.from(p.stdout, "base64"), { stream: true });
+    const output = maskText(decoder.decode(Buffer.from(p.stdout, "base64"), { stream: true }));
     for (let i = 0; i < output.length;) {
       let end = Math.min(i + 4096, output.length);
       if (end < output.length && /[\uD800-\uDBFF]/.test(output[end - 1])) end--;
@@ -122,6 +125,101 @@ function projectEvent(p, decoder, send) {
     send({ tool: p.tool });
   else if (p.kind === "tool" && p.tool?.type === "tool")
     send({ notice: "Tool: " + String(p.tool.name ?? "running").slice(0, 100) });
+}
+const curve = { name: "ECDH", namedCurve: "P-256" };
+async function deviceKey(room) {
+  const config = process.env.I_CONFIG_DIR || pathJoin(homedir(), ".i", "config");
+  const folder = pathJoin(config, "share-keys");
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const file = pathJoin(folder, room);
+  const pair = await crypto.subtle.generateKey(curve, true, ["deriveBits"]);
+  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  try {
+    writeFileSync(file, JSON.stringify(jwk), { flag: "wx", mode: 0o600 });
+    return pair;
+  } catch (e) {
+    if (e.code !== "EEXIST") throw e;
+  }
+  const saved = JSON.parse(readPrivate(file, 2048));
+  const { kty, crv, x, y } = saved;
+  return {
+    privateKey: await crypto.subtle.importKey("jwk", saved, curve, false, ["deriveBits"]),
+    publicKey: await crypto.subtle.importKey("jwk", { kty, crv, x, y }, curve, true, []),
+  };
+}
+function approvals(link, persistent, audit) {
+  const room = new URL(link).hash.slice(1, 37);
+  const file = pathJoin(dir, "trusted-" + mode + "-" + room);
+  const trusted = deviceRoster(persistent ? file : null);
+  const pending = new Map(), connections = new Map();
+  function report(list = false) {
+    if (process.env.I_SHARE_PIPE === "1" && process.env.I_SHARE_PRESENCE === "1")
+      console.log("trusted:" + trusted.codes().join(","));
+    else if (list) console.error("Trusted devices: " + (trusted.codes().join(", ") || "none"));
+    else console.error("Trusted devices: " + trusted.size);
+  }
+  const lines = createInterface({ input: process.stdin });
+  lines.on("line", line => {
+    if (line === "/share devices") return report(true);
+    const revoke = /^\/share untrust ([a-f0-9]{20})$/.exec(line.trim());
+    if (revoke) {
+      const code = revoke[1];
+      pending.get(code)?.finish(false);
+      for (const [disconnect, device] of connections) if (device.startsWith(code)) disconnect();
+      try {
+        if (!trusted.revoke(code)) return;
+      } catch {
+        console.error("Revocation not confirmed. Revoke the invitation before restarting Share.");
+        process.exit(74);
+      }
+      report();
+      try { audit(code, "untrust", "revoked"); }
+      catch { console.error("Device revoked but audit log unavailable."); }
+      return;
+    }
+    const grant = /^\/share trust ([a-f0-9]{20})$/.exec(line.trim());
+    if (!grant) return;
+    const item = pending.get(grant[1]);
+    if (!item || trusted.size >= 32) return;
+    let added = false;
+    try {
+      const event = audit(grant[1], "trust", "requested");
+      trusted.grant(item.id);
+      added = true;
+      audit(grant[1], "trust", "accepted", event);
+    } catch {
+      item.finish(false);
+      try { if (added) trusted.revoke(grant[1]); }
+      catch {
+        console.error("Trust rollback failed. Revoke the invitation before restarting Share.");
+        process.exit(74);
+      }
+      console.error("Device not paired. Check trust and audit storage.");
+      return;
+    }
+    report();
+    item.finish(true);
+  });
+  return (id, signal, disconnect) => {
+    if (signal.aborted) return false;
+    connections.set(disconnect, id);
+    signal.addEventListener("abort", () => connections.delete(disconnect), { once: true });
+    if (trusted.has(id)) return true;
+    const code = id.slice(0, 20);
+    if (pending.has(code) || pending.size >= 8 || trusted.size >= 32) return false;
+    return new Promise(resolve => {
+      function finish(accepted) {
+        signal.removeEventListener("abort", cancel);
+        clearTimeout(timer);
+        pending.delete(code);
+        resolve(accepted);
+      }
+      const cancel = () => finish(false);
+      const timer = setTimeout(cancel, 90000);
+      signal.addEventListener("abort", cancel, { once: true });
+      pending.set(code, { id, finish });
+    });
+  };
 }
 async function serve() {
   const startup = setTimeout(closed, 15000);
@@ -149,6 +247,7 @@ async function serve() {
       "base64url",
     );
   const persistent = process.argv[5] === "--persistent";
+  let invitation;
   if (persistent) {
     const file = pathJoin(dir, "invite-" + mode);
     try {
@@ -156,51 +255,56 @@ async function serve() {
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
     }
-    function readInvite() {
-      const stat = lstatSync(file);
-      if (
-        !stat.isFile() ||
-        stat.size > 4096 ||
-        stat.mode & 0o077 ||
-        stat.uid !== process.getuid()
-      )
-        throw Error("Unsafe invitation");
-      return readFileSync(file, "utf8").trim();
-    }
-    link = readInvite();
+    link = readPrivate(file);
     if (
       !link.startsWith(origin + "/#") ||
       !/^#[a-f0-9-]{36}\.[\w-]{43}$/.test(link.slice(origin.length + 1))
     )
       throw Error("Unexpected invitation");
-    setInterval(() => {
-      try {
-        if (readInvite() === link) return;
-      } catch {}
-      process.exit(0);
-    }, 1000);
+    invitation = monitorInvite(file, link, () => process.exit(0));
   }
   let catalog,
     catalogTime = 0;
   let announced = false;
+  const offered = new WeakMap();
+  const audit = auditLog(dir, mode);
+  let reading = 0;
+  function readPage(request) {
+    if (reading >= 16) return Promise.reject(Error("Too many pending reads"));
+    reading++;
+    return local(endpoint, request).finally(() => reading--);
+  }
+  const authorize = approvals(link, persistent, audit);
   const session = await connect({
     link,
     hosting: true,
+    authorizeDevice(...args) {
+      if (invitation && !invitation.check()) return false;
+      return authorize(...args);
+    },
     keepAlive: persistent,
     presence(delta) {
+      invitation?.presence(delta);
       if (process.env.I_SHARE_PIPE === "1" && process.env.I_SHARE_PRESENCE === "1")
         console.log(delta === 1 ? "+" : "-");
     },
-    snapshot: () => question ? { question } : null,
+    snapshot: () => question ? { question: maskEvent(question) } : null,
     mode,
     rtc,
     closed,
     status() {
       clearTimeout(startup);
-      if (!announced) console.log(link);
+      if (!announced) {
+        console.log(link);
+        if (process.env.I_SHARE_PIPE !== "1")
+          console.error("Verify the fingerprint on the guest, then enter /share trust CODE here.");
+      }
       announced = true;
     },
-    async receive(msg, send) {
+    async receive(msg, send, device, signal) {
+      const change = (request) => audited(audit, device,
+        request.method === "decide" ? (request.allow ? "approve" : "deny") : request.method,
+        () => ask(request), signal);
       if (typeof msg.lookup === "string" && mode !== "view" &&
           /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(msg.lookup)) {
         const result = await ask({ method: "lookup", id: msg.lookup });
@@ -223,12 +327,19 @@ async function serve() {
       if (workspaceAccess) {
         if (msg.control === true) {
           const state = await ask({ method: "control" });
+          offered.delete(send);
+          // A remote operator must never approve an action they cannot see in full.
+          if (state.gate && maskText(state.gate.description) !== state.gate.description) {
+            state.gate = null;
+            send({ notice: "Sensitive command: review on host only" });
+          }
+          if (state.gate) offered.set(send, state.gate.id);
           return send({ control: state.type === "control" ? state : null });
         }
         if (Number.isSafeInteger(msg.imageId) && typeof msg.hash === "string" &&
             /^[a-f0-9]{64}$/.test(msg.hash) && Number.isSafeInteger(msg.offset) && msg.offset >= 0) {
           const imageId = msg.imageId;
-          ask({ method: "image", hash: msg.hash, original: msg.original === true, offset: msg.offset })
+          readPage({ method: "image", hash: msg.hash, original: msg.original === true, offset: msg.offset })
             .then(r => send({ imageId, chunk: r.type === "image" ? r : null }))
             .catch(() => send({ imageId, chunk: null }));
           return;
@@ -237,14 +348,14 @@ async function serve() {
             (typeof msg.before === "string" && /^[a-f0-9-]{36}$/.test(msg.before)))) {
           // Checkpoint I/O must not delay approval heartbeats from this peer.
           const historyId = msg.historyId;
-          ask({ method: "history", before: msg.before })
-            .then((data) => send({ historyId, history: data.type === "history" ? data : null,
+          readPage({ method: "history", before: msg.before })
+            .then((data) => send({ historyId, history: data.type === "history" ? maskEvent(data) : null,
               expired: data.type === "history_expired" }))
             .catch(() => send({ historyId, history: null }));
           return;
         }
         if (Number.isSafeInteger(msg.stopTurn) && msg.stopTurn > 0) {
-          const r = await ask({ method: "interrupt", turn: msg.stopTurn });
+          const r = await change({ method: "interrupt", turn: msg.stopTurn });
           return send({
             notice: r.type === "accepted" ? "已请求停止当前任务" : "任务已结束",
           });
@@ -254,7 +365,9 @@ async function serve() {
           /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(msg.gate) &&
           typeof msg.allow === "boolean"
         ) {
-          const r = await ask({
+          if (offered.get(send) !== msg.gate) return send({ notice: "Approval unavailable" });
+          offered.delete(send);
+          const r = await change({
             method: "decide",
             id: msg.gate,
             allow: msg.allow,
@@ -285,7 +398,7 @@ async function serve() {
       if ("questionId" in msg) {
         if (!question || msg.questionId !== question.id)
           return send({ notice: "Question expired" });
-        const result = await ask({
+        const result = await change({
           method: "answer",
           id: question.id,
           text: msg.text,
@@ -297,7 +410,7 @@ async function serve() {
               : "Invalid or stale answer",
         });
       }
-      const result = await ask({
+      const result = await change({
         method: "submit",
         input: {
           text: msg.text,
@@ -325,7 +438,7 @@ async function serve() {
     const { page } = await ask({ method: "wait", cursor });
     if (page.latest) {
       ({ cursor, question } = await ask({ method: "status" }));
-      session.broadcast({ question });
+      session.broadcast({ question: maskEvent(question) });
       decoder.decode();
       session.broadcast({
         gap: true,
@@ -335,7 +448,7 @@ async function serve() {
       cursor = page.cursor;
       for (const { payload: p } of page.events) {
         if (p.kind === "question") question = p.question;
-        projectEvent(p, decoder, (msg) => session.broadcast(msg));
+        projectEvent(p, decoder, (msg) => session.broadcast(maskEvent(msg)));
       }
     }
     setImmediate(() => poll().catch(closed));
@@ -367,6 +480,8 @@ async function join() {
   }
   const session = await connect({
     link,
+    deviceKey,
+    pairing: code => console.error("Verify on the host: " + code),
     rtc,
     closed,
     incompatible() {
@@ -466,9 +581,9 @@ async function join() {
   });
 }
 try {
-  if (action === "serve") await serve();
+  if (action === "serve-paired") await serve();
   else if (action === "join") await join();
-  else throw Error("Expected serve or join");
+  else throw Error("Expected serve-paired or join");
 } catch {
   console.error("Share startup failed. Check invite, host and relay.");
   process.exit(1);

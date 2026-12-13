@@ -4,16 +4,158 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { connect, negotiateVersion } from "./wire.mjs";
 import { incoming, outgoing, savedSuffix } from "./replay.mjs";
+import { maskEvent } from "./privacy.mjs";
+import { auditLog, audited } from "./audit.mjs";
+import { deviceRoster, monitorInvite, readPrivate } from "./devices.mjs";
+import { linkSync, readFileSync, statSync, symlinkSync, unlinkSync, readdirSync } from "node:fs";
+
+test("idle invitation checks slow down only with a working watcher and no guests", t => {
+  const dir = mkdtempSync(tmpdir() + "/i-share-watch-");
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const file = resolve(dir, "invite-view");
+  t.mock.timers.enable({apis:["setInterval"]});
+  for (const mode of ["idle","active","new peer","unavailable","error","missed","event"]) {
+    writeFileSync(file, "saved", {mode:0o600});
+    let revoked = 0;
+    const watcher = new EventEmitter();
+    watcher.close = () => watcher.removeAllListeners();
+    const guard = monitorInvite(file, "saved", () => revoked++, (path, handler) => {
+      if (mode === "unavailable") throw Error("unsupported");
+      assert.equal(path, dir);
+      return watcher.on("change", handler);
+    });
+    if (mode === "active" || mode === "idle") guard.presence(1);
+    if (mode === "idle") guard.presence(-1);
+    if (mode === "error") watcher.emit("error", Error("watch failed"));
+    unlinkSync(file);
+    watcher.emit("change", "rename", "unrelated");
+    assert.equal(revoked, 0);
+    if (mode === "event") watcher.emit("change", "rename", "invite-view");
+    else if (mode === "new peer") guard.presence(1);
+    else {
+      t.mock.timers.tick(1000);
+      if (mode === "idle" || mode === "missed") {
+        assert.equal(revoked, 0);
+        t.mock.timers.tick(14000);
+      }
+    }
+    assert.equal(revoked, 1, mode);
+    assert.equal(guard.check(), false);
+    guard.close();
+  }
+});
+
+test("Share private files reject aliases, broad permissions and oversized data", t => {
+  const dir = mkdtempSync(tmpdir() + "/i-share-file-");
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const file = resolve(dir,"invite");
+  writeFileSync(file,"guest", {mode:0o600});
+  assert.equal(readPrivate(file),"guest");
+  assert.throws(() => readPrivate(file, 4));
+  symlinkSync(file, file+".link");
+  assert.throws(() => readPrivate(file+".link"));
+  linkSync(file, file+".alias");
+  assert.throws(() => readPrivate(file));
+  unlinkSync(file+".alias");
+  chmodSync(file,0o644);
+  assert.throws(() => readPrivate(file));
+});
+
+test("revoking a device updates only its existing slot and a failed grant is not published", t => {
+  const dir = mkdtempSync(tmpdir() + "/i-share-devices-");
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const file = resolve(dir, "trusted");
+  const a = "a".repeat(64), b = "b".repeat(64), c = "c".repeat(64);
+  const devices = deviceRoster(file);
+  devices.grant(a);
+  devices.grant(b);
+  const reconnect = deviceRoster(file);
+  const before = statSync(file);
+  assert.throws(() => devices.revoke("a"), /Invalid/);
+  assert.equal(devices.revoke(b.slice(0,20)), true);
+  assert.equal(statSync(file).ino, before.ino);
+  assert.equal(statSync(file).size, before.size);
+  assert.equal(reconnect.has(b), false);
+  assert.deepEqual(deviceRoster(file).codes(), [a.slice(0,20)]);
+  devices.grant(c);
+  assert.equal(readFileSync(file, "utf8"), a + "\n" + c);
+  writeFileSync(file, a + "\nbroken");
+  assert.throws(() => devices.grant(b), /Invalid/);
+  assert.equal(devices.codes().includes(b.slice(0,20)), false);
+  assert.throws(() => reconnect.has(a), /Invalid/);
+  assert.throws(() => deviceRoster(file), /Invalid/);
+  unlinkSync(file);
+  symlinkSync(resolve(dir, "missing"), file);
+  assert.throws(() => deviceRoster(file));
+});
+
+test("revocation while awaiting a catalog prevents dispatch, not an already submitted task", async () => {
+  const pending = new AbortController(), submitted = new AbortController();
+  const outcomes = [];
+  const audit = (_device, _action, result) => outcomes.push(result);
+  let calls = 0;
+  const dispatch = signal => audited(audit, "a".repeat(20), "submit", async () => {
+    calls++;
+    return { type: "receipt" };
+  }, signal);
+  const delayed = Promise.resolve().then(() => dispatch(pending.signal));
+  pending.abort();
+  await assert.rejects(delayed, {name:"AbortError"});
+  assert.equal(calls, 0);
+  assert.deepEqual(outcomes, []);
+  const sent = dispatch(submitted.signal);
+  submitted.abort();
+  assert.equal((await sent).type, "receipt");
+  assert.deepEqual(outcomes, ["requested","accepted"]);
+  assert.equal(calls, 1);
+});
+
+test("audit fails closed before dispatch, and ambiguous outcomes stay unknown", async t => {
+  const dir = mkdtempSync(tmpdir() + "/i-share-audit-");
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const log = auditLog(dir, "control"), code = "0123456789abcdef0123";
+  const file = resolve(dir, "share-audit.jsonl");
+  await assert.rejects(audited(log, code, "submit", () => { throw Error("secret"); }));
+  const rows = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(row => row.result), ["requested","unknown"]);
+  assert.equal(rows[0].event, rows[1].event);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.doesNotMatch(JSON.stringify(rows), /secret/);
+  unlinkSync(file);
+  const target = resolve(dir, "target");
+  writeFileSync(target, "untouched", {mode:0o600});
+  symlinkSync(target, file);
+  let ran = false;
+  await assert.rejects(audited(log, code, "approve", () => { ran = true; }));
+  assert.equal(ran, false);
+  assert.equal(readFileSync(target, "utf8"), "untouched");
+});
+
+test("Share masks credentials in projected history and tools without editing source", () => {
+  const raw = { items: [{ user: "API_KEY='private value'", tool: {
+    arguments: '{"password":"private value"}', access_token: "private value",
+    result: "Authorization: Bearer private-token-value",
+  } }], next: "cursor" };
+  const masked = maskEvent(raw);
+  assert.doesNotMatch(JSON.stringify(masked), /private/);
+  assert.equal(masked.next, "cursor");
+  assert.equal(raw.items[0].tool.access_token, "private value");
+});
 
 test("wire negotiation rejects malformed and disjoint ranges", () => {
-  assert.equal(negotiateVersion(), 1);
-  assert.equal(negotiateVersion({ min: 1, max: 3 }), 1);
-  for (const range of [null, {}, { min: 2, max: 3 }, { min: 1, max: 0 }, { min: "1", max: 1 }])
+  assert.equal(negotiateVersion(), null);
+  assert.equal(negotiateVersion({ min: 1, max: 3 }), 2);
+  for (const range of [null, {}, { min: 1, max: 1 }, { min: 3, max: 4 }, { min: 1, max: 0 }, { min: "2", max: 2 }])
     assert.equal(negotiateVersion(range), null);
+});
+
+test("no host or guest can silently fall back to bearer mode", async () => {
+  for (const hosting of [true, false])
+    await assert.rejects(connect({ hosting }), /requires device pairing/);
 });
 
 test("reconnect commits only consumed events, bounds replay and isolates new guests",async()=>{
@@ -43,7 +185,7 @@ test("reconnect commits only consumed events, bounds replay and isolates new gue
   source.replay({ticket:crypto.randomUUID(),cursor:0},m=>fresh.push(m));
   assert.deepEqual(fresh,[{baseline:201}]);
 });
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { chromium, firefox, webkit } from "../../clients/web/app/node_modules/playwright/index.mjs";
@@ -62,7 +204,7 @@ test("saved suffix caps a missing anchor at eight chronological pages", () => {
 test("join recovers a gap across pages without mixing interrupted reads or replaying input", t => {
   const cwd = mkdtempSync(tmpdir() + "/i-share-history-");
   t.after(() => rmSync(cwd, {recursive:true,force:true}));
-  for (const name of ["main.mjs", "replay.mjs"])
+  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs"])
     copyFileSync(new URL(name,import.meta.url),resolve(cwd,name));
   writeFileSync(resolve(cwd,"wire.mjs"), `
     export const iceServers=[];
@@ -197,13 +339,33 @@ test(
       API_MODEL: "mock",
       API_KEY: "local",
     };
+    const hosts = new Map();
+    function trust(url, code) {
+      assert.match(code, /^[a-f0-9]{20}$/);
+      hosts.get(url).stdin.write("/share trust " + code + "\n");
+    }
+    async function pair(tab, url) {
+      const request = tab.getByText(/^\/share trust [a-f0-9]{20}$/);
+      await request.waitFor({timeout:5000});
+      trust(url, (await request.textContent()).split(" ").at(-1));
+    }
+    const testDevice = url => ({
+      deviceKey: () => crypto.subtle.generateKey({ name:"ECDH", namedCurve:"P-256" }, false, ["deriveBits"]),
+      pairing: code => trust(url, code),
+    });
     async function launch(bin, ...args) {
       const child = spawn(bin, args, {
         cwd,
         env,
-        stdio: ["pipe", "pipe", "inherit"],
+        stdio: ["pipe", "pipe", args[0] === "join" ? "pipe" : "inherit"],
       });
       t.after(() => child.kill());
+      if (args[0] === "join") {
+        createInterface({input:child.stderr}).on("line", line => {
+          const match = /^Verify on the host: ([a-f0-9]{20})$/.exec(line);
+          if (match) trust(args[1], match[1]);
+        });
+      }
       const lines = createInterface({ input: child.stdout });
       const [line] = await Promise.race([
         once(lines, "line"),
@@ -211,11 +373,19 @@ test(
           throw Error("early exit");
         }),
       ]);
+      if (args[0] === "share") hosts.set(line, child);
       return { line, child, lines };
     }
-    env.I_SHARE_URL = (
-      await launch(process.execPath, resolve(import.meta.dirname, "relay.mjs"))
-    ).line;
+    // Exercise the same archive sent by CI, outside the source dependency tree.
+    const release = mkdtempSync(tmpdir() + "/i-share-release-");
+    t.after(() => rmSync(release, {recursive:true,force:true}));
+    const archive = execFileSync("bash", [resolve(import.meta.dirname, "deploy/archive.sh")]);
+    execFileSync("tar", ["-xzf", "-", "-C", release], {input:archive});
+    env.I_SHARE_URL = (await launch(process.execPath, resolve(release, "relay.mjs"))).line;
+    for (const name of ["viewer.json","relay.mjs","health.mjs","main.mjs","node_modules/ws/package.json"]) {
+      const response = await fetch(env.I_SHARE_URL + "/share/" + name);
+      assert.equal(response.status, 404, name);
+    }
     mkdirSync(env.I_CONFIG_DIR, { recursive: true });
     env.I_SHARE_MODELS = "mock-alt";
     writeFileSync(env.I_CONFIG_DIR + "/share-origin", env.I_SHARE_URL + "/share/\n");
@@ -229,7 +399,7 @@ test(
         const link=env.I_SHARE_URL+"/#"+crypto.randomUUID()+"."+key;
         const config={link,reconnect:false,rtc(){throw Error("relay only");},closed(){}};
         const ready=Promise.withResolvers(),again=Promise.withResolvers(),seen=[];
-        const source=await connect({...config,hosting:true,mode:"write",status:ready.resolve,
+        const source=await connect({...config,hosting:true,mode:"write",status:ready.resolve,authorizeDevice:()=>true,
           receive(msg){
             seen.push(msg.text);
             if(msg.text==="interrupt")throw Error("fixture: stop peer");
@@ -238,7 +408,7 @@ test(
         const received=[[],[]],connected=[0,0],complete=Promise.withResolvers();
         for(const i of [0,1]){
           const online=Promise.withResolvers();
-          const options={...config,reconnect:i===1,
+          const options={...config,reconnect:i===1,deviceKey:testDevice(link).deviceKey,
             status(){if(++connected[i]===1)online.resolve();else again.resolve();},
             receive(msg){
               if(msg.text) received[i].push(msg.text);
@@ -279,9 +449,9 @@ test(
     const exited = once(temporary.child, "exit");
     temporary.child.kill();
     await exited;
-    const saved = await launch(exe, "share", "demo", "view", "--persistent");
-    const view = saved.line;
-    assert.equal(view, temporary.line);
+    let saved = await launch(exe, "share", "demo", "view", "--persistent");
+    assert.equal(saved.line, temporary.line);
+    const view = (await launch(exe, "share", "demo", "view")).line;
     browser = await engine.launch();
     // Exercise the encrypted hello with a future guest, not just the range helper.
     const future = await browser.newPage({ locale: "en-US" });
@@ -290,8 +460,8 @@ test(
     await future.route("**/wire.mjs", async route => {
       const response = await route.fetch();
       const original = await response.text();
-      const body = original.replace("const protocol = { min: 1, max: 1 };",
-        "const protocol = { min: 2, max: 2 };");
+      const body = original.replace("const protocol = { min: 2, max: 2 };",
+        "const protocol = { min: 3, max: 3 };");
       assert.notEqual(body, original);
       await route.fulfill({ response, body });
     });
@@ -304,6 +474,7 @@ test(
     const page = await browser.newPage({ locale: "zh-CN" });
     page.on("pageerror", console.error);
     await page.goto(link);
+    await pair(page, link);
     // Headless WebKit may not produce ICE candidates. Let its real negotiation
     // complete and require a working fallback instead of forcing RTC off.
     const transport = engine === webkit ? /^(P2P|Relay) · 可读写/ : /^P2P · 可读写/;
@@ -321,8 +492,71 @@ test(
         }
       };
     };
+    await t.test("persistent links require device approval and remember only the paired browser", async () => {
+      async function restartBridge() {
+        const stopped = once(saved.child, "exit");
+        saved.child.kill();
+        await stopped;
+        saved = await launch(exe, "share", "demo", "view", "--persistent");
+        assert.equal(saved.line, temporary.line);
+        await tab.reload();
+      }
+      const tab = await browser.newPage({locale:"en-US"});
+      await tab.addInitScript(relayOnly);
+      await tab.goto(saved.line);
+      const prompt = tab.getByText(/^\/share trust [a-f0-9]{20}$/);
+      await prompt.waitFor({ timeout: 5000 });
+      const code = await prompt.textContent();
+      saved.child.stdin.write(code.split(" ").at(-1) + "\n");
+      saved.child.stdin.write("/share trust 00000000000000000000\n");
+      await delay(150);
+      assert.equal(await prompt.textContent(), code);
+      saved.child.stdin.write(code + "\n");
+      await tab.getByText("Relay · Read only").waitFor({ timeout: 5000 });
+      await restartBridge();
+      await tab.getByText("Relay · Read only").waitFor({ timeout: 5000 });
+      const other = await browser.newPage({locale:"en-US"});
+      await other.goto(saved.line);
+      await other.getByText(/^\/share trust [a-f0-9]{20}$/).waitFor({ timeout: 5000 });
+      assert.notEqual(await other.locator("#subtitle").textContent(), code);
+      await other.close();
+      saved.child.stdin.write(code.replace("trust", "untrust") + "\n");
+      await prompt.waitFor({ timeout: 5000 });
+      assert.equal(await prompt.textContent(), code);
+      await restartBridge();
+      await prompt.waitFor({ timeout: 5000 });
+      assert.equal(await prompt.textContent(), code);
+      await tab.close();
+    });
+    await t.test("tampered invitations cannot reconnect; unavailable storage never saves plaintext", async () => {
+      const tab = await browser.newPage({locale:"en-US"});
+      await tab.addInitScript(relayOnly);
+      await tab.goto(view);
+      await pair(tab, view);
+      await tab.getByText("Relay · Read only").waitFor({ timeout: 5000 });
+      await tab.evaluate(() => {
+        const [p] = JSON.parse(sessionStorage["share.projects"]);
+        p.sealed = (p.sealed[0] === "A" ? "B" : "A") + p.sealed.slice(1);
+        sessionStorage["share.projects"] = JSON.stringify([p]);
+      });
+      let dials = 0;
+      tab.on("websocket", () => dials++);
+      await tab.reload();
+      await tab.locator("#invite").waitFor({ timeout: 5000 });
+      assert.equal(dials, 0);
+      assert.equal(await tab.evaluate(() => sessionStorage["share.projects"]), "[]");
+      await tab.goto("about:blank");
+      await tab.addInitScript(() => Object.defineProperty(window, "indexedDB", {value:undefined}));
+      await tab.goto(view);
+      await pair(tab, view);
+      await tab.getByText("Relay · Read only").waitFor({ timeout: 5000 });
+      assert.equal(await tab.evaluate(() => sessionStorage["share.projects"]), "[]");
+      assert.equal(new URL(tab.url()).hash, "");
+      await tab.close();
+    });
     await reader.addInitScript(relayOnly);
     await reader.goto(view);
+    await pair(reader, view);
     await reader.getByText("Relay · 只读").waitFor({ timeout: 4000 });
     assert.ok(await reader.locator("#message").isDisabled());
     if (engine !== webkit) await t.test("relay upgrades to a live direct channel",async()=>{
@@ -343,6 +577,7 @@ test(
         };
       });
       await recovery.goto(view);
+      await pair(recovery, view);
       await recovery.getByText("Relay · Read only").waitFor({timeout:4000});
       await recovery.evaluate(() => window.recover());
       await recovery.getByText("P2P · Read only").waitFor({timeout:8000});
@@ -356,6 +591,7 @@ test(
     // Bypass the disabled form: permission must be checked by the bridge.
     const denied = Promise.withResolvers();
     const rogue = await connect({
+      ...testDevice(view),
       reconnect: false,
       link: view,
       rtc() {
@@ -441,19 +677,20 @@ test(
     assert.ok(submissionId);
     const duplicate = Promise.withResolvers();
     const retry = await connect({
+      ...testDevice(link),
       link, reconnect: false, rtc() { throw Error(); }, closed() {},
       status() { retry.broadcast({ submissionId, text: "second" }); },
       receive(msg) { if (msg.submissionId === submissionId) duplicate.resolve(msg); },
     });
     assert.equal((await duplicate.promise).notice, "Queued #2");
-    await page.evaluate(id => {
-      const current = JSON.parse(sessionStorage["share.projects"]).find(p => p.id === history.state.projectId);
-      const room = new URL(current.url).hash.split(".")[0];
+    assert.equal(await page.evaluate(secret => JSON.stringify(sessionStorage).includes(secret), new URL(link).hash.slice(38)),
+      false, "session storage should not contain a full invitation");
+    await page.evaluate(({id, room}) => {
       sessionStorage.setItem("share.outbox." + room, JSON.stringify([
         {payload:{submissionId:id,text:"second"}},
         {payload:{submissionId:crypto.randomUUID(),text:"unsent draft"}}
       ]));
-    },submissionId);
+    },{id:submissionId, room:new URL(link).hash.split(".")[0]});
     await page.reload();
     await page.getByText(/#2 已完成/).waitFor({ timeout: 16000 });
     await page.getByText(/恢复草稿.*unsent draft/).click({ timeout: 3000 });
@@ -481,6 +718,7 @@ test(
     const late = await browser.newPage({ locale: "zh-CN" });
     await late.addInitScript(relayOnly);
     await late.goto(link);
+    await pair(late, link);
     await late.getByRole("button",{name:"B. Scenic"}).waitFor({ timeout: 5000 });
     await late.locator("section input").fill("quiet");
     await late.evaluate(() => window.socket.close());
@@ -514,6 +752,7 @@ test(
           }`,
         }));
         await tab.goto(link);
+        await tab.waitForFunction(() => !!window.driver, null, {polling: 20, timeout: 5000});
         const checks=()=>tab.evaluate(()=>window.driver.checks);
         await tab.evaluate(()=>window.driver.status("relay","write"));
         await tab.clock.runFor(59999);
@@ -640,6 +879,7 @@ test(
     owner.on("pageerror", console.error);
     await owner.addInitScript(relayOnly);
     await owner.goto(control);
+    await pair(owner, control);
     owner.setDefaultTimeout(7500);
     try {
       await owner.getByText("Relay · 可控制").waitFor();
@@ -669,6 +909,7 @@ test(
       await restored.addInitScript(relayOnly);
       restored.setDefaultTimeout(7500);
       await restored.goto(link);
+      await pair(restored, link);
       await restored.getByText("Preview image #1").first().click();
       await restored.getByText("View original #1").first().click();
       await restored.getByText("Hide image #1").first().waitFor();
@@ -706,12 +947,14 @@ test(
       await mobile.locator('html[data-tone="dark"]').waitFor();
       await mobile.fill("#invite", view);
       await mobile.press("#invite", "Enter");
+      await pair(mobile, view);
       await mobile.getByText("Relay · Read only").waitFor();
       await mobile.selectOption("#theme", "light");
       await mobile.selectOption("#lang", "zh");
       await mobile.click("#projects");
       await mobile.fill("#another", link);
       await mobile.press("#another", "Enter");
+      await pair(mobile, link);
       await mobile.getByText("Relay · 可读写").waitFor();
       await mobile.reload();
       await mobile.getByText("Relay · 可读写").waitFor();
@@ -738,9 +981,17 @@ test(
       await mobile.locator("#list .row button:first-child").first().click();
       await mobile.getByText("Relay · 只读").waitFor();
       assert.ok(await mobile.locator("#message").isDisabled());
-      const revoked = once(saved.child, "exit");
+      const revoked = once(saved.child, "exit", {signal: AbortSignal.timeout(5000)});
       execFileSync(exe, ["share", "demo", "view", "--revoke"], { env, cwd });
-      await revoked;
+      assert.deepEqual(await revoked, [0, null]);
+      const log = readdirSync(cwd, {recursive:true}).find(p => p.endsWith("share-audit.jsonl"));
+      assert.ok(log);
+      const raw = readFileSync(resolve(cwd, log), "utf8");
+      assert.doesNotMatch(raw, /demo\.txt|create a file|Scenic|answer-1|https?:|base64/);
+      const records = raw.trim().split("\n").map(line => JSON.parse(line));
+      for (const action of ["trust","untrust","submit","approve","answer","interrupt"])
+        assert.ok(records.some(row => row.action === action &&
+          ["accepted","revoked"].includes(row.result) && /^[a-f0-9]{20}$/.test(row.device)), action);
     } catch (error) {
       console.log(count, (await owner.locator("body").innerText()).slice(-900));
       throw error;

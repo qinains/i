@@ -458,6 +458,20 @@ fn child_output_coalesces_wakes_and_rearms_after_consumption() {
     assert!(matches!(ui.input.try_recv(), Ok(RawInput::Wake)));
 }
 
+#[test]
+fn losing_focus_suspends_theme_queries_and_refocus_requests_a_fresh_color() {
+    let mut ui = decoder();
+    let (sender, input) = mpsc::sync_channel(1);
+    ui.input = input;
+    ui.last_theme_probe = Some(Instant::now());
+    sender.send(RawInput::Bytes(b"\x1b[O".to_vec())).unwrap();
+    ui.next(Duration::ZERO).unwrap();
+    assert!(ui.unfocused && ui.last_theme_probe.is_some());
+    sender.send(RawInput::Bytes(b"\x1b[I".to_vec())).unwrap();
+    ui.next(Duration::ZERO).unwrap();
+    assert!(!ui.unfocused && ui.last_theme_probe.is_none());
+}
+
 fn decoder() -> Ui {
     let (sender, output) = mpsc::sync_channel(128);
     let (wake, input) = mpsc::sync_channel(1);
@@ -478,6 +492,7 @@ fn decoder() -> Ui {
         markdown: false,
         panel: None,
         last_theme_probe: None,
+        unfocused: false,
         markdown_fence: None,
         markdown_line: Vec::new(),
         markdown_style: markdown::Style { color: false },

@@ -17,9 +17,9 @@ test('one-shot browser verification withholds proposals, repairs once, and audit
         }]},
     }]}}));
     await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
     const result=await page.evaluate(async()=>{
-        const {default:init,BrowserAgent}=await import('/pkg/i.js'),fs=await import('/platform.js');
-        await init();
+        const {BrowserAgent}=await import('/pkg/i.js'),fs=await import('/platform.js');
         const id=crypto.randomUUID(),root=await fs.opfsOpenWorkspace(id),events=[];
         await fs.opfsWrite(root,'result.json',new TextEncoder().encode('{"count":"bad","contract":"SECRET_FILE_TEXT"}'));
         const agent=await BrowserAgent.create_workspace(id,event=>events.push(event),description=>description.startsWith('TOOL write\n'),()=>{},async()=>{});
@@ -75,9 +75,9 @@ test('browser blocker reporting is opt-in and distinct from host observations',a
         return route.fulfill({json:{choices:[{finish_reason:bodies.length===1?'tool_calls':'stop',message}]}});
     });
     await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
     const results=await page.evaluate(async()=>{
-        const {default:init,BrowserAgent}=await import('/pkg/i.js');
-        await init();
+        const {BrowserAgent}=await import('/pkg/i.js');
         const events=[];
         const agent=await BrowserAgent.create_workspace(crypto.randomUUID(),event=>events.push(event),()=>false,()=>{},async()=>{});
         const config={base_url:location.origin+'/blocker-fixture',model:'fixture',stream:false,max_steps:2};

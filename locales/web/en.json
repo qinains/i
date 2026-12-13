@@ -207,6 +207,7 @@
   "Theme applied for this page; browser storage is unavailable.": "Theme applied for this page; browser storage is unavailable.",
   "Pending messages": "Pending messages",
   "Pending messages ({count})": "Pending messages ({count})",
+  "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.",
   "Queue message": "Queue message",
   "Queue paused": "Queue paused",
   "Sends after the current task": "Sends after the current task",

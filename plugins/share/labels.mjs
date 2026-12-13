@@ -1,4 +1,6 @@
 export const words = {
+  pairing: ["请在主机上核对设备指纹，90 秒内输入下方命令", "Verify this fingerprint on the host and enter the command within 90 seconds"],
+  storageUnavailable: ["无法安全保存邀请，请允许浏览器存储后重试", "Cannot save the invitation securely. Enable browser storage and retry."],
   incompatible: ["工具或推理强度不兼容", "Incompatible tools or effort"],
   noVision: ["模型不支持图片", "Images unsupported"],
   priorInput: ["上次输入约占", "Last input ≈"],

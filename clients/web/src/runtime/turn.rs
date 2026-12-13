@@ -90,6 +90,7 @@ impl BrowserAgent {
         };
         let mut host = BrowserHost {
             config,
+            read_versions: Default::default(),
             workspace: self.workspace.clone(),
             terminal: self.terminal.clone(),
             cancelled: self.cancelled.clone(),

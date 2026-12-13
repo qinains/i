@@ -3,7 +3,8 @@ import {createHash,randomBytes} from 'node:crypto';
 import {createReadStream,mkdtempSync,mkdirSync,readFileSync,renameSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {homedir,tmpdir} from 'node:os';
 import {isAbsolute,join,resolve} from 'node:path';
-import {estimateCost} from './eval_lean_summary.mjs';
+import {readTaskUsage,cacheObservation} from './eval_lean_summary.mjs';
+import {tally} from './compare_cache_prefix.mjs';
 
 const [mode,...args]=process.argv.slice(2);
 let sameSession=false,attemptBudget,reportPath,turns;
@@ -96,10 +97,9 @@ const invoke=(args,{model=false,withWorkspace=true}={})=>new Promise(resolveInvo
 function parse(text){
     try{return JSON.parse(text);}catch{return null;}
 }
-function readUsage(path){
-    try{return parse(readFileSync(path,'utf8'))?.usage??null;}catch{return null;}
+function readReport(path){
+    try{return parse(readFileSync(path,'utf8'));}catch{return null;}
 }
-const countOrNull=value=>Number.isSafeInteger(value)&&value>=0?value:null;
 async function workerFingerprint(){
     const executable=source.exec[0],info=statSync(executable);
     if(!info.isFile()||info.size>64*1024*1024)throw new Error('Invalid worker executable for fingerprinting.');
@@ -122,7 +122,8 @@ try{
     const settings={protocol:config.protocol,base_url:config.base_url,model:config.model,
         provider:{completion:'plugin',managed_connection:'chatgpt',exec:source.exec,
             ...(source.cwd?{cwd:resolve(configDir,source.cwd)}:{})},
-        tool_policy:{deny:disabled.map(tool=>({tool}))},resources:{max_requests:1},max_tokens:1024};
+        tool_policy:{deny:disabled.map(tool=>({tool}))},
+        resources:{max_requests:1,rates:rate?{[config.model]:rate}:{}},max_tokens:1024};
     for(const [index,phase] of plan.order.entries()){
         if(cancelled)break;
         if(await workerFingerprint().catch(()=>null)!==report.connection_worker_sha256){
@@ -147,20 +148,22 @@ try{
             input],{model:true});
         const stderr=outcome.stderr??'';
         const resources=parse(stderr.match(/\[task resources: (.+)\]/u)?.[1]);
-        const usage=readUsage(taskReport),responses=countOrNull(usage?.responses);
+        const savedReport=readReport(taskReport);
+        const usage=readTaskUsage(savedReport,config.model),responses=usage?.responses??null;
         const tokens={input:null,cached:null,output:null};
         if(responses===1){
-            tokens.input=countOrNull(usage?.input?.tokens);tokens.cached=countOrNull(usage?.cached_input?.tokens);
-            tokens.output=countOrNull(usage?.output?.tokens);
+            tokens.input=usage.input.tokens;tokens.cached=usage.cached_input.tokens;
+            tokens.output=usage.output.tokens;
         }
-        if(tokens.cached!==null&&tokens.input!==null&&tokens.cached>tokens.input)tokens.cached=null;
-        Object.assign(run,{responses,logical_requests:resources?.requests??null,tokens,
-            cache_observation:tokens.cached===null?'unknown':tokens.cached===0?'reported_zero':'reported_hit',
-            reference_usd:estimateCost(Object.values(tokens).every(value=>value!==null)?tokens:null,rate),network:resources?.network??null});
-        const count=resources?.network?.managed_worker_attempts;
-        if(resources?.requests===1&&Number.isSafeInteger(count)&&count>=0&&count<=allowance&&
-            (count>0||outcome.status!==0)&&resources.network.managed_attempt_limit===allowance&&
-            Array.isArray(resources.network.attempts)&&resources.network.attempts.length===count){
+        const network=savedReport?.network;
+        Object.assign(run,{responses,logical_requests:usage?.requests??null,tokens,
+            cache_observation:cacheObservation(usage),
+            cache_paired:responses===1 && usage.cache_hit.input!==null,
+            reference_usd:rate&&usage?.complete_cost?usage.api_equivalent_usd:null,network:network??null});
+        const count=network?.managed_worker_attempts;
+        if(usage?.requests===1&&Number.isSafeInteger(count)&&count>=0&&count<=allowance&&
+            (count>0||outcome.status!==0)&&network.managed_attempt_limit===allowance&&
+            Array.isArray(network.attempts)&&network.attempts.length===count){
             report.managed_attempts_observed+=count;
             report.managed_attempts_reserved=before+count;
         }else{
@@ -192,17 +195,15 @@ try{
     rmSync(root,{recursive:true,force:true});
     const sum=(rows,fn)=>rows.reduce((n,row)=>n+fn(row),0);
     function summarize(rows){
-        const metered=rows.filter(row=>row.tokens?.input!=null&&row.tokens.input>0&&row.tokens.cached!=null);
-        const priced=rows.filter(row=>row.reference_usd!=null);
+        const stats=tally(rows);
         const known=(key)=>{const values=rows.map(row=>row.tokens?.[key]).filter(value=>value!=null);
             return values.length?sum(values,value=>value):null;};
-        const input=sum(metered,row=>row.tokens.input),cached=sum(metered,row=>row.tokens.cached);
-        return {responses:sum(rows,row=>row.responses??0),metered:metered.length,priced:priced.length,
+        return {responses:sum(rows,row=>row.responses??0),metered:stats.cache_paired_runs,priced:stats.priced_runs,
             cache_observations:Object.fromEntries(['reported_zero','reported_hit','unknown']
                 .map(status=>[status,rows.filter(row=>(row.cache_observation??'unknown')===status).length])),
             input:known('input'),cached_input:known('cached'),
-            output:known('output'),cache_hit_ratio:input?cached/input:null,cache_paired_input:input||null,
-            reference_usd:priced.length?sum(priced,row=>row.reference_usd):null};
+            output:known('output'),cache_hit_ratio:stats.cache_hit_ratio,cache_paired_input:stats.cache_paired_input,
+            recorded_reference_usd:stats.recorded_reference_usd,reference_usd:stats.reference_usd};
     }
     report.usage={all:summarize(report.runs),cold:summarize(report.runs.slice(0,1)),warm:summarize(report.runs.slice(1))};
     report.passed=report.runs.length===plan.max_model_requests&&report.runs.every(row=>row.status==='passed');

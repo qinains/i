@@ -353,14 +353,18 @@ pub(super) fn start(
     let token = uuid::Uuid::new_v4().simple().to_string();
     let cancel_file = runtime.join(format!("cancel-{token}"));
     let mut command = task_command(binary, args, &task)?;
+    // A durable submission can outlive the bridge or be recovered on restart.
+    command.env_remove("I_CONSOLE_GATE");
+    #[cfg(unix)]
+    if task.submission.is_some() {
+        command
+            .env("I_CONSOLE_SHARED_TASK", "1")
+            .env("I_CONSOLE_GATE", "1");
+    }
     command.env(
         "I_CONSOLE_APPROVAL_MODE_FILE",
         runtime.join("approval-mode.json"),
     );
-    command.env_remove("I_CONSOLE_GATE");
-    if env::var_os("I_SHARE_BACKGROUND").is_some() {
-        command.env("I_CONSOLE_GATE", "1");
-    }
     command.env_remove("I_CONSOLE_QUESTIONS");
     command.env_remove("I_CONSOLE_TOOL_DETAILS");
     command.env_remove(image_markers::ENV);

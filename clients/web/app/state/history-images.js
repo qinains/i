@@ -51,9 +51,9 @@ export function historyImageReferences(record){
     return refs;
 }
 
-export function restoreHistoryImage(parts,entry){
+export async function restoreHistoryImage(hash,parts,entry){
     const url=entry?.url;
-    if(typeof url!=='string'||url.length>IMAGE_LIMIT||!url.startsWith('data:image/'))
+    if(typeof url!=='string'||url.length>IMAGE_LIMIT||!url.startsWith('data:image/')||await hashUrl(url)!==hash)
         throw new Error('Session image blob is missing or invalid.');
     for(const ref of parts)ref.url=url;
 }
