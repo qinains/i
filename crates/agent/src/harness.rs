@@ -97,6 +97,7 @@ pub struct Run {
     summary_attempted: bool,
     pub context: Value,
     pressure_note: Option<String>,
+    pressure: super::usage::Pressure,
     advisor: Option<Box<dyn advice::Advisor>>,
     advice: Option<&'static str>,
 }
@@ -171,6 +172,7 @@ impl Run {
             summary_attempted: false,
             context: Value::Null,
             pressure_note: None,
+            pressure: Default::default(),
             advisor: Some(Box::new(advice::RepeatedRead::default())),
             advice: None,
         }
@@ -186,7 +188,7 @@ impl Run {
     // Keep structured tool responses parseable and original archives unchanged.
     pub fn begin_batch(&mut self, usage: &super::usage::TaskUsage) {
         self.advice = None;
-        self.pressure_note = usage.feedback(&self.context, self.elapsed());
+        self.pressure_note = usage.feedback(&self.context, self.elapsed(), &mut self.pressure);
     }
 
     // Advisory only. A matching signature never skips execution or approval.

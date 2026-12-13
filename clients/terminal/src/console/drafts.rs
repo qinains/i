@@ -1,5 +1,7 @@
 use super::*;
 pub(super) struct Task {
+    pub(super) verification: Option<tempfile::NamedTempFile>,
+    pub(super) terminal: bool,
     pub(super) model: Option<String>,
     #[cfg(unix)]
     pub(super) submission: Option<uuid::Uuid>,
@@ -52,6 +54,8 @@ impl MemoryDraft {
 impl From<String> for Task {
     fn from(text: String) -> Self {
         Self {
+            verification: None,
+            terminal: false,
             text,
             images: Vec::new(),
             image_markers: Vec::new(),
@@ -146,6 +150,8 @@ pub(super) fn image_task(
         files.push((file, relative));
     }
     Ok(Task {
+        verification: None,
+        terminal: false,
         text,
         images: files,
         image_markers: markers,

@@ -1,6 +1,69 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn terminal_is_explicit_control_only_and_input_is_single_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::open(dir.path().join("journal")).unwrap();
+    assert!(
+        host.grant_terminal(1, || Some("test".into()), None)
+            .is_err()
+    );
+    host.foreground_share(Some(Access::Control));
+    host.grant_terminal(1, || Some("test".into()), None)
+        .unwrap();
+    assert!(matches!(
+        host.request(Access::Control, Request::TerminalTail),
+        Response::Terminal { ticket: None, .. }
+    ));
+    let (tx, rx) = std::sync::mpsc::channel();
+    host.grant_terminal(
+        1,
+        || Some("test".into()),
+        Some(Box::new(move |line| tx.send(line.to_owned()).is_ok())),
+    )
+    .unwrap();
+    let Response::Terminal {
+        ticket: Some(ticket),
+        ..
+    } = host.request(Access::Control, Request::TerminalTail)
+    else {
+        panic!()
+    };
+    let send = |line: &str| Request::TerminalInput {
+        ticket,
+        line: line.to_string(),
+    };
+    for role in [Access::Owner, Access::Submit, Access::View] {
+        assert!(matches!(
+            host.request(role, Request::TerminalTail),
+            Response::Rejected { .. }
+        ));
+        assert!(matches!(
+            host.request(role, send("bad")),
+            Response::Rejected { .. }
+        ));
+    }
+    assert!(matches!(
+        host.request(Access::Control, send("bad\nline")),
+        Response::Rejected { .. }
+    ));
+    assert_eq!(
+        host.request(Access::Control, send("ok")),
+        Response::Accepted
+    );
+    assert!(matches!(
+        host.request(Access::Control, send("twice")),
+        Response::Rejected { .. }
+    ));
+    host.foreground_share(Some(Access::Control));
+    assert!(matches!(
+        host.request(Access::Control, Request::TerminalTail),
+        Response::Rejected { .. }
+    ));
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["ok"]);
+}
+
 fn input(text: &str, intent: Intent) -> Input {
     Input {
         id: uuid::Uuid::new_v4(),

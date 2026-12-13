@@ -121,7 +121,9 @@ impl Workspace {
         };
         let description =
             format!("TOOL {name} ({boundary})\nArguments: {args}\nPlugin: {plugin:?}");
-        let ask = if console_requires_ask() {
+        // A newly generated call may repeat an effect lost between execution
+        // and journal commit, even if its ID or arguments have changed.
+        let ask = if self.recovering_effects || console_requires_ask() {
             !read_only || plugin.is_some() || mandatory || decision == "ask"
         } else {
             (decision == "ask" || mandatory) && !plugins.allow_all

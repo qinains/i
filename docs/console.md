@@ -1,4 +1,4 @@
-# Console editing without new crates
+# Console editing and task controls
 
 The optional `i --runtime console` frontend (also used by `scripts/start.sh`)
 owns terminal input and redraws the input area after background output.
@@ -16,15 +16,61 @@ An answer does not prove completion: use `/goal done` to confirm or
 `/goal clear` to clear the objective (not prior chat). Ordinary turns do not
 silently restart the goal. The same approval and per-task limits apply.
 
+`/goal auto N TEXT` opts into 1–12 turns including the first. N counts
+turns, not provider requests. An explicit `/goal resume` starts a fresh
+allowance of N turns for an auto goal. Only a successful turn with a matching
+saved prompt, nonempty tool output (excluding errors, interrupted output
+and unsuccessful shell status lines), and a new final
+`GOAL_PROGRESS: evidence` line can continue. This is a progress heuristic,
+not independent proof of tool success. A question, missing marker, changed
+prompt, failed checkpoint, queued work or exhausted allowance stops automatic
+continuation. `GOAL_VERIFIED: evidence` ends the run for human review, never
+marks it done. No automatic dispatch on startup or session selection.
+
 `/bg run COMMAND` directly runs a **local, unsandboxed** shell command in
 the workspace, not a model tool. Use it for foreground programs such as a
 dev server, without a trailing `&`. It inherits the local environment, has
 no stdin or PTY, and does not ask the model for permission. The interactive
 host shows a running count; use `/bg` to list, `/bg tail 1` for the latest
 16 KiB of combined output or `/bg stop 1` to terminate a running group.
+
+`/bg pty COMMAND` instead starts a local unsandboxed pseudo-terminal
+(80x24, TERM=dumb). Use `/bg resize 1 120 40`, `/bg send 1 hello` (one
+line including Enter, up to 4096 bytes), or `/bg send 1` for Enter.
+Do not enter secrets: commands may appear in history and PTYs can echo.
+Input is queued without blocking the console. For either mode use
+`/bg follow 1` to print new output and `/bg unfollow 1` to detach the
+display without stopping the command. A slow viewer sees a gap notice.
+This is a text log, not a full-screen terminal emulator.
+
 Up to eight jobs run concurrently. The last 16 entries are held in memory
 across session switches, not persisted. Normal console exit stops tracked
-groups. Detached daemons are not managed. No remote Share command is added.
+groups. Detached daemons are not managed.
+
+**Model access is off by default.** At the idle local prompt, use
+`/bg model on` to offer `background_terminal` to eligible local tasks.
+The model can start unsandboxed PTYs, list, tail, send a line to, or stop
+only jobs created under this grant. Start and send also pass shell policy.
+With `--allow-all`, commands may execute without a prompt. Logs returned to
+the model can enter saved history. Do not send secrets. `/bg model off`
+revokes access, not the processes; use `/bg stop ID` to stop them.
+Re-enabling does not restore access to old jobs.
+
+**Share is separate.** In a foreground Unix control share, use
+`/bg share 1 read` for the log or `/bg share 1 input` for the log and line
+input to that job. Input can execute commands as you. Revoke with
+`/bg share off`. See [Share permissions](local-session-share.md).
+
+## Checked goals
+
+`/goal verify plan.json TEXT` selects a workspace-relative JSON plan (no
+spaces in the path) for a checked turn. This uses the native `--verify`
+checks, approvals and optional repair attempts, not an automatic turn loop.
+Example: `{"checks":[{"kind":"file_contains","path":"result.txt","text":"expected"}]}`.
+The runner receives a private copy. If the file changes, resume refuses the
+new bytes. Review before clearing and creating a new goal. Each explicit
+resume starts a fresh attempt. Only the most recent matching host pass
+allows `/goal done`; a model claim or a previous attempt is not enough.
 
 ## Input
 
@@ -86,6 +132,14 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   Long text is archived once per completed
   tool batch, not as output arrives. Keep the adjacent `.outputs` directory
   when moving a session file. It may contain sensitive local tool output.
+- `/cache` shows task diagnostics without a provider lookup. Only responses with
+  valid input and cached token counts contribute to the weighted hit rate.
+  Tokens not read from cache may include cache writes. The signed read
+  discount covers priced responses only; it is already reflected in the
+  reference cost, not an extra credit. Local system/tool/history comparisons
+  cannot establish a provider cache hit. The agent's temporary pressure
+  reminder refreshes on changes in 5-point bands starting at 70% context,
+  at 80/90/95/100% of the cost limit, and at each of the last two requests.
 - `/meter` separates task and summary requests, reference cost, and provider-reported
   cache coverage. The wire-prefix comparison is structural, not proof of a cache hit.
   Both `/meter` and `/usage` show session totals for recorded non-private turns

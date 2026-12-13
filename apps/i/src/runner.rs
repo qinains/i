@@ -231,12 +231,14 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     let (mut messages, folds, card) =
         if let Some(path) = session_path.filter(|_| args.analyze.is_none() && !args.private_turn) {
             let writer = i_session::session_log::Writer::open(path, &workspace.root)?;
+            workspace.recovering_effects = !writer.state()["journal"].is_null();
             let (messages, folds) = recovered_session(writer.state(), &workspace.root)?;
             let card = task_card::TaskCard::parse(&writer.state()["task_card"])?;
             *api.session_writer.lock().unwrap() = Some(writer);
             (messages, folds, card)
         } else if let Some(path) = session_path.filter(|path| args.private_turn && path.is_file()) {
             let state = i_session::session_log::read(path)?;
+            workspace.recovering_effects = !state["journal"].is_null();
             let (messages, folds) = recovered_session(&state, &workspace.root)?;
             (
                 messages,
@@ -299,8 +301,15 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     let configured = api
         .plugins
         .emit("system_prompt", json!({"prompt":i::agent::LEAN_PROMPT}))?;
+    if workspace.recovering_effects {
+        eprintln!(
+            "[interrupted tool batch recovered; inspect results before repeating actions. Changes require fresh approval this turn]"
+        );
+    }
     let shell_approval = if share_sandbox::shared() {
         "Shared task: Shell and external tools require approval and run offline in read-only snapshots, empty by default. Use native file tools for workspace access."
+    } else if workspace.recovering_effects {
+        "Shell is not sandboxed. Interrupted batch: inspect outcomes first. Changes, shell and external tools require fresh approval."
     } else if args.allow_all {
         "Shell is not sandboxed. Tool prompts are pre-approved in auto mode; denials still apply."
     } else if args.allow_unsandboxed_shell {

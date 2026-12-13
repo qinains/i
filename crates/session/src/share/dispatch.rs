@@ -14,7 +14,33 @@ impl Access {
 }
 
 impl Host {
+    pub fn grant_terminal(
+        &mut self,
+        job: u64,
+        tail: impl Fn() -> Option<String> + Send + 'static,
+        input: Option<super::TerminalInput>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.foreground == Some(Access::Control)
+                && !self.private_turn()
+                && !self.stop_when_idle,
+            "start a foreground control share first"
+        );
+        self.terminal = Some(super::TerminalGrant {
+            job,
+            tail: Box::new(tail),
+            input,
+            ticket: uuid::Uuid::new_v4(),
+        });
+        Ok(())
+    }
+
+    pub fn revoke_terminal(&mut self) {
+        self.terminal = None;
+    }
+
     pub fn foreground_share(&mut self, access: Option<Access>) {
+        self.revoke_terminal();
         self.foreground = access.filter(|a| matches!(a, Access::Submit | Access::Control));
         self.controller = None;
         self.gate = None;
@@ -59,6 +85,9 @@ impl Host {
                 | Request::Control
                 | Request::Interrupt { .. } => access.writable(),
                 Request::Decide { .. } => access.operator(),
+                Request::TerminalTail | Request::TerminalInput { .. } => {
+                    access == Access::Control && self.foreground == Some(Access::Control)
+                }
                 _ => false,
             }
     }
@@ -136,6 +165,37 @@ impl Host {
         self.last_contact = std::time::Instant::now();
         let owner = self.allows_remote_data(access, &request);
         match request {
+            Request::TerminalTail if owner => {
+                if let Some(grant) = &self.terminal
+                    && let Some(text) = (grant.tail)()
+                {
+                    return Response::Terminal {
+                        job: grant.job,
+                        text,
+                        ticket: grant.input.as_ref().map(|_| grant.ticket),
+                    };
+                }
+                Response::Rejected {
+                    reason: "terminal unavailable".into(),
+                }
+            }
+            Request::TerminalInput { ticket, line } if owner => {
+                if let Some(grant) = &mut self.terminal
+                    && ticket == grant.ticket
+                    && line.len() <= 4096
+                    && !line.chars().any(char::is_control)
+                    && let Some(input) = &grant.input
+                {
+                    // Spend before queuing: an uncertain acknowledgement cannot replay input.
+                    grant.ticket = uuid::Uuid::new_v4();
+                    if input(&line) {
+                        return Response::Accepted;
+                    }
+                }
+                Response::Rejected {
+                    reason: "terminal input unavailable".into(),
+                }
+            }
             Request::Control if owner => {
                 if access.operator() {
                     self.controller = Some(std::time::Instant::now());
@@ -166,6 +226,8 @@ impl Host {
                 Response::Accepted
             }
             Request::Models
+            | Request::TerminalTail
+            | Request::TerminalInput { .. }
             | Request::History { .. }
             | Request::Image { .. }
             | Request::Control

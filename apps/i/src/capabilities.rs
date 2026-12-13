@@ -80,6 +80,9 @@ impl Plugins {
                 if interactive_question() {
                     schemas.push(i::agent::question::schema());
                 }
+                if i_services::terminal::enabled() {
+                    schemas.push(i_services::terminal::schema());
+                }
                 if self.defer_file_tools {
                     // Discovery appends definitions without changing the existing prefix.
                     schemas.sort_by_key(|s| extended_file_tool(&s["function"]));
@@ -289,7 +292,8 @@ pub(super) fn validate(manifest: &Value, path: Option<&Path>) -> Result<Plugins>
         ensure!(
             !names.iter().any(|n| n == name)
                 && !lean::is_query(name)
-                && name != i::agent::question::TOOL,
+                && name != i::agent::question::TOOL
+                && name != i_services::terminal::TOOL,
             "duplicate or reserved plugin name: {name}"
         );
         names.push(name.into());

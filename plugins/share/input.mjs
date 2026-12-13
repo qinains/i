@@ -87,3 +87,53 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
   };
   return {restorePreview};
 }
+export function terminalPanel({$,send,tr}) {
+  const panel = $("#terminal"), toggle = $("#terminal-toggle");
+  const log = $("#terminal pre"), line = $("#terminal input"), submit = $("#terminal-send");
+  let ticket, seq = 0, timer;
+  function clear(){
+    clearTimeout(timer);
+    seq++;
+    line.hidden = submit.hidden = true;
+    line.value = log.textContent = "";
+    ticket = null;
+  }
+  function request(data){
+    clear();
+    const id = seq;
+    timer = setTimeout(()=> {
+      clear();
+      log.textContent = tr("terminalUnknown");
+    }, 10000);
+    send({...data, terminalId:id});
+  }
+  $("#terminal-refresh").onclick = ()=>request({terminal:"tail"});
+  toggle.onclick = ()=> {
+    panel.hidden = !panel.hidden;
+    if (panel.hidden) clear();
+    else request({terminal:"tail"});
+  };
+  submit.onclick = ()=> {
+    if (ticket) request({terminal:"input",ticket,line:line.value});
+  };
+  return {
+    reset(enabled=false){
+      clear();
+      panel.hidden = true;
+      toggle.hidden = !enabled;
+    },
+    receive({terminalId,terminal}){
+      if (terminalId!==seq || panel.hidden || toggle.hidden) return;
+      clearTimeout(timer);
+      seq++;
+      if (!terminal) log.textContent=tr("terminalOff");
+      else if ("accepted" in terminal) log.textContent=tr(terminal.accepted?"terminalSent":"terminalUnknown");
+      else {
+        log.textContent="#"+terminal.job+"\n"+terminal.text;
+        log.scrollTop=log.scrollHeight;
+        ticket=terminal.ticket;
+        line.hidden=submit.hidden=!ticket;
+      }
+    },
+  };
+}

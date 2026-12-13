@@ -1,5 +1,16 @@
 # Share: one executor, multiple clients
 
+Foreground Unix hosts can explicitly expose **one** local background job
+to paired control browsers. After starting a control bridge, use
+`/bg share 1 read` for the last 16 KiB, or `/bg share 1 input` for a running
+PTY. Input can execute commands as the host user, without another prompt.
+Only grant it for a trusted job and trusted controllers. Use `/bg share off`
+to revoke; changing bridges clears the grant. It is not persisted.
+The Terminal panel fetches on demand; refresh after sending. Each input ticket
+is consumed once, not replayed after disconnect. A queued line cannot be
+recalled. Terminal output masking is best effort. View and write links,
+detached hosts and private turns cannot use this channel.
+
 Use a bundled Unix build. In a workspace, run `i host demo` to start an independent
 background console. Check it with `i host demo status`, attach with
 `i start --session-name demo` or `/resume demo` (once saved), detach with
@@ -75,7 +86,7 @@ The writer stores one UUID per appended message range (new seed on suffix
 replacement); entry ordinal and event kind distinguish tool calls and results.
 This metadata never enters model messages. The browser uses provisional live
 events until the committed history is available. After a successful turn or
-stream gap the browser searches up to eight pages for its last saved
+stream gap the browser follows snapshot cursors for its last saved
 message ID and replaces only the live suffix. Without overlap it rebuilds
 from those pages. A late initial history page is inserted before live events.
 If the connection drops during catch-up, the browser keeps the displayed
@@ -278,7 +289,7 @@ machine and paste it at the prompt. With write or control access, enter
 `/history` for the latest saved messages or `/history older` to page back.
 These commands never submit a task. An interrupted read resumes from the
 latest saved page on reconnect, not a cursor into an outdated snapshot.
-After a live gap, both guests search up to eight saved pages backwards for
+After a live gap, both guests search saved pages backwards for
 the last known message ID and display the missing suffix oldest first.
 The CLI needs an initial `/history` read to establish an anchor; without it
 the first gap fetches the latest page. Live output may overlap saved text.
@@ -393,7 +404,11 @@ issue new ones. Never forward invitation fragments to another origin.
   A continuing guest acknowledges only consumed sequence numbers, skips
   duplicates, and gets a gap notice when the retained suffix is insufficient.
   Questions are refreshed separately. Tickets are not access grants.
-  Inputs are not replayed. Write and control viewers refresh saved history on a gap,
+  Inputs are not replayed. During catch-up, CLI and browser clients include the
+  last saved message ID. The bridge checks it within each already authorized,
+  redacted checkpoint page and returns only newer rows on a match. Missing
+  anchors rebuild from the authorized snapshot. Both guests deduplicate
+  overlapping message IDs and reject cursor cycles. Write and control viewers refresh saved history on a gap,
   deferring replacement during an active turn. Unsaved output lost outside
   the replay buffer cannot be reconstructed. Check progress before resubmitting anything.
 - Test: build `cargo build --release --features bundled --bin i`, install

@@ -1,4 +1,9 @@
 export const words = {
+  terminal: ["终端", "Terminal"],
+  terminalSend: ["发送到终端", "Send to PTY"],
+  terminalOff: ["终端未共享，请在主机上执行 /bg share ID read 或 input", "Not shared. On host: /bg share ID read or input"],
+  terminalSent: ["输入已排队，刷新查看结果", "Input queued. Refresh for output."],
+  terminalUnknown: ["无法确认，请刷新核对后再操作", "Unconfirmed. Refresh and verify before retrying."],
   pairing: ["请在主机上核对设备指纹，90 秒内输入下方命令", "Verify this fingerprint on the host and enter the command within 90 seconds"],
   storageUnavailable: ["无法安全保存邀请，请允许浏览器存储后重试", "Cannot save the invitation securely. Enable browser storage and retry."],
   incompatible: ["工具或推理强度不兼容", "Incompatible tools or effort"],

@@ -1,0 +1,20 @@
+# Runtime acceptance plan
+
+Only mark a row complete after its checks pass. Keep live requests, publishing
+and installation separate from offline validation.
+
+| Priority | Acceptance | Evidence required |
+|---|---|---|
+| P0 | Goal acceptance uses the host verification policy; repeated work, refusal and decisions pause | Fixture turns, changed files, failing and denied checks, explicit resume |
+| P0 | Recovery describes pending and uncertain effects without replay | Kill before and after dispatch, inspect checkpoint and restart |
+| P0 | Detached owner keeps jobs alive | Disconnect, attach twice, read log and stop once |
+| P0 | Share catches up beyond eight pages | Stable IDs, overlap, reconnect, lost anchor and concurrent clients |
+| P1 | History and pixels load on demand; overflow fallback preserves current input | Context and image fixtures |
+| P1 | Prefix changes identify messages/tools; budgets span turns | Paired usage, partial prices, restart and limit tests |
+| P1 | Completion wakes opted-in model; tools discovered on demand | No idle model polling or extra default schemas |
+| P2 | Clients share permissions, decisions, context and terminal events | Revocation, reconnect, read-only and control tests |
+| P2 | Plugin lifecycle stays out of agent core | Load, unload, fault isolation, architecture tests |
+| P2 | Native platform coverage | macOS, Linux, Windows PTY and abnormal exit |
+| P3 | Offline baselines | Four ignored benchmarks, fmt, Clippy, unit and end-to-end tests |
+| P3 | Online evaluation | Sol/Luna matched tasks, request totals, paired cache, priced coverage and cost |
+| P3 | Release | CI, cross-device smoke, local and Share version checks, rollback |

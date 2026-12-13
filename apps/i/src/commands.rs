@@ -25,6 +25,7 @@ pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
     let workspace = Workspace {
         root,
         yes: args.yes,
+        recovering_effects: false,
         timeout: Duration::from_secs(args.timeout),
         io_limit: 0,
         meter: meter.clone(),

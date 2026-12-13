@@ -1,0 +1,22 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {meterDetails} from '../meter.js';
+
+test('paired tokens use only paired responses; prefix is not a cache hit',()=>{
+    const text=meterDetails({data:{requests:2,priced_responses:1,cache_read_discount_usd:-.01,
+        model:{requests:2,responses:2,cache_paired_responses:1,cache_basis_points:2500,paired_cached:10,paired_input:40},
+        prefix:{compared_prefix_items:0,input_items:6,first_changed_item:0,system_unchanged:true,tool_schema_unchanged:false,first_change:'tools'}}});
+    assert.match(text,/25.0% \(1\/2 responses\)/);
+    assert.match(text,/10 cached \/ 40 input; 30 not read/);
+    assert.ok(text.includes('$-0.01000000 (already included; priced 1/2)'));
+    assert.match(text,/system unchanged; tools changed/);
+    assert.match(text,/first differing index 0/);
+});
+
+test('zero, missing and unsafe integers are distinct',()=>{
+    const task={requests:1,responses:1};
+    assert.match(meterDetails({data:{model:task}}),/provider cache not reported/);
+    const data={model:{...task,cache_zero_reads:1,cache_zero_after_append:1,cache_paired_responses:1,cache_basis_points:0,paired_input:2**54,paired_cached:0}};
+    assert.match(meterDetails({data}),/1 after append-only/);
+    assert.doesNotMatch(meterDetails({data}),/paired tokens|discount/);
+});

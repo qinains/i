@@ -250,6 +250,7 @@ impl ContextMeter {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Resources {
     requests: u64,
+    cache_read_discount_usd: Option<f64>,
     request_limit: Option<u64>,
     estimated_usd: Option<f64>,
     priced_responses: u64,
@@ -267,6 +268,8 @@ struct ImageUsage {
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 struct Lane {
+    paired_input: Option<u64>,
+    paired_cached: Option<u64>,
     requests: u64,
     responses: u64,
     cache_basis_points: Option<u16>,
@@ -280,6 +283,8 @@ struct Lane {
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 struct Prefix {
+    system_unchanged: Option<bool>,
+    tool_schema_unchanged: Option<bool>,
     compared_prefix_items: Option<u64>,
     input_items: u64,
     prefix_scan_capped: bool,
@@ -396,14 +401,40 @@ pub fn detail(context: Option<ContextMeter>, resources: Option<Resources>) -> St
                     "{label}: {} requests; provider cache {cache}{cost}",
                     lane.requests
                 ));
+                if let (Some(input), Some(cached)) = (lane.paired_input, lane.paired_cached)
+                    && input > 0
+                    && cached <= input
+                    && lane.cache_paired_responses > 0
+                {
+                    lines.push(format!("{label} paired tokens: {cached} cached / {input} input; {} not read from cache", input - cached));
+                }
                 if lane.cache_zero_reads > 0 {
                     lines.push(format!("{label}: {} responses with zero cached tokens; {} after append-only changes",lane.cache_zero_reads,lane.cache_zero_after_append));
                 }
             }
         }
+        if let Some(delta) = resources
+            .cache_read_discount_usd
+            .filter(|_| resources.priced_responses > 0)
+        {
+            lines.push(format!(
+                "Cache read discount: ${delta:.8} (already included; priced {}/{})",
+                resources.priced_responses, resources.requests
+            ));
+        }
         if let Some(prefix) = resources.prefix
             && let Some(shared) = prefix.compared_prefix_items
         {
+            let change = |flag| match flag {
+                Some(true) => "unchanged",
+                Some(false) => "changed",
+                None => "unknown",
+            };
+            lines.push(format!(
+                "Local comparison (not a cache hit): system {}; tools {}",
+                change(prefix.system_unchanged),
+                change(prefix.tool_schema_unchanged)
+            ));
             let reason = match prefix.first_change {
                 Some(PrefixChange::System) => "system instructions changed",
                 Some(PrefixChange::Tools) => "tool schemas changed",
@@ -651,6 +682,18 @@ mod tests {
             output,
             "Ctx unknown \u{b7} Req 2/8 \u{b7} Est. $0.0140 \u{b7} Priced 1/2 \u{b7} Soft cap $0.0500"
         );
+    }
+
+    #[test]
+    fn cache_diagnostics_separate_partial_usage_and_structural_match() {
+        let report = json!({"requests":2,"priced_responses":1,"cache_read_discount_usd":-0.01,
+            "model":{"requests":2,"responses":2,"cache_paired_responses":1,"cache_basis_points":2500,"paired_cached":10,"paired_input":40},
+            "prefix":{"compared_prefix_items":4,"input_items":6,"prefix_scan_capped":false,"system_unchanged":true,"tool_schema_unchanged":false,"first_change":"tools"}});
+        let text = detail(None, Resources::parse(report.to_string().as_bytes()));
+        assert!(text.contains("25.0% (1/2 responses)"));
+        assert!(text.contains("10 cached / 40 input; 30 not read"));
+        assert!(text.contains("$-0.01000000 (already included; priced 1/2)"));
+        assert!(text.contains("system unchanged; tools changed"));
     }
 
     #[test]

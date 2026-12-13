@@ -78,7 +78,7 @@ keep explicit source file overrides in the same directory, including in tests.
 | i-kernel | Cordis-style scopes, services and shutdown | none |
 | i-session | Single writer, journal, history, Share protocol and dispatch | i-protocol, i-context-budget |
 | i-tools | File operations, platform traits, tool schemas | i-protocol |
-| i-services | Native plugin catalog, provider adapters and observers | i-session, i-context-budget |
+| i-services | Native plugin catalog, provider adapters, goal policy, terminal jobs and observers | i-session, i-context-budget |
 | i-terminal | Editor, console, local Share commands | i-session, i-services, i-context-budget |
 | i-plugins | Native command and worker entry points | i-terminal, i-services, i-session |
 | i-web | Browser adapter, OPFS and WASM bindings | i-tools, i-agent, i-context-budget, optional i-wasm-protocol |
@@ -131,6 +131,14 @@ are high risk. Process separation and registration grants are not an OS
 sandbox: install only trusted executables and declarations.
 
 ## Runtime map
+
+The console owns the session lock protocol, user decisions and task dispatch.
+`plugins/services/goal.rs` evaluates bounded continuation without starting
+tasks or reading files. `plugins/tools/native/terminal.rs` defines the validated
+model protocol; its optional `background` feature hosts the PTY jobs in the
+long-lived console, not in the agent loop. Share dispatch receives revocable
+callbacks instead of process handles. Web meter formatting lives in
+`clients/web/app/meter.js`, not in the model provider.
 
 The CLI starts one native runner per task. The foreground console or background
 Share host can outlive that runner. A Web guest connected to Share is a client,

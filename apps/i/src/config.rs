@@ -230,7 +230,7 @@ pub(super) struct Args {
     pub(super) allow_unsandboxed_shell: bool,
     #[arg(
         long,
-        help = "Pre-approve all tool prompts (including unsandboxed Shell) for this launch; deny rules still apply"
+        help = "Pre-approve tool prompts (including unsandboxed Shell); denials and interrupted-batch recovery checks still apply"
     )]
     pub(super) allow_all: bool,
     #[arg(long, default_value_t = usize::MAX)]

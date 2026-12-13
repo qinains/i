@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""POSIX pseudo-terminal regressions; production console uses no Python or new crates."""
+"""POSIX pseudo-terminal regressions; production console uses no Python."""
 import codecs
 import fcntl
 import json
@@ -89,7 +89,7 @@ class Screen:
         self.x, self.y = x, max(0, y - removed)
 
 class Console:
-    def __init__(self, root, backend, session='pty'):
+    def __init__(self, root, backend, session='pty', extra=()):
         self.root = root; self.screen = Screen(); self.data = bytearray()
         self.master,self.slave = os.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH',10,32,0,0))
@@ -98,9 +98,10 @@ class Console:
         for key in ('API_KEY','DEEPSEEK_API_KEY','DEEPSEEK_TEST_API_KEY','OPENAI_API_KEY'):
             env.pop(key,None)
         env.update(TERM='xterm-256color', I_FIXED_COMPOSER='0', UI_TEST_ROOT=str(root), PYTHONIOENCODING='utf-8')
+        env.update(NO_PROXY='127.0.0.1,localhost', no_proxy='127.0.0.1,localhost')
         for name in ('CONFIG','DATA','CACHE','RUNTIME'): env[f'I_{name}_DIR'] = str(root/name.lower())
         self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo','--no-statusline','--ask',f'--bin={backend}',
-            f'--dir={root}',f'--session-name={session}'], stdin=self.slave,stdout=self.slave,stderr=self.slave,
+            f'--dir={root}',f'--session-name={session}',*extra], stdin=self.slave,stdout=self.slave,stderr=self.slave,
             env=env,start_new_session=True)
         self.wait(lambda: b'\x1b[?2004h' in self.data and self.screen.line() == '>')
         assert not termios.tcgetattr(self.slave)[3] & (termios.ECHO | termios.ICANON)
@@ -126,12 +127,67 @@ class Console:
         self.wait(lambda:self.child.poll() is not None); self.pump()
         assert self.child.returncode==code,(self.child.returncode,bytes(self.data[-1000:]))
         restored = termios.tcgetattr(self.slave)
+        if sys.platform == 'darwin':
+            # Darwin can set this kernel state bit when switching back to canonical mode.
+            restored[3] &= ~termios.PENDIN
+            self.original[3] &= ~termios.PENDIN
         assert restored==self.original, (scenario, 'terminal attributes not restored', self.original, restored, bytes(self.data[-400:]))
         assert b'\x1b[?2004l' in self.data, 'bracketed paste not disabled'
     def close(self):
         if self.child.poll() is None: self.child.kill(); self.child.wait()
         termios.tcsetattr(self.slave,termios.TCSANOW,self.original)
         os.close(self.master);os.close(self.slave)
+
+def check_terminal_tool():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    requests=[]
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            actions=[None,dict(action='start',command='read -r line && echo seen:$line && touch ready'),
+                     dict(action='send',job=1,line='abc'),dict(action='tail',job=1),None,None]
+            i=len(requests)-1
+            if i==3:
+                deadline=time.monotonic()+3
+                while not (Path(root)/'ready').exists() and time.monotonic()<deadline:
+                    time.sleep(.02)
+            action=actions[i] if i<len(actions) else None
+            message={'role':'assistant','content':'fixture-complete'}
+            if action:
+                message={'role':'assistant','tool_calls':[{'id':'t'+str(i),'type':'function',
+                    'function':{'name':'background_terminal','arguments':json.dumps(action)}}]}
+            data=json.dumps({'choices':[{'message':message,'finish_reason':'tool_calls' if action else 'stop'}]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.end_headers()
+            self.wfile.write(data)
+    with tempfile.TemporaryDirectory(prefix='i-terminal-') as root, ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
+        Thread(target=server.serve_forever,daemon=True).start()
+        console=Console(Path(root),BINARY,extra=['--base-url',f'http://127.0.0.1:{server.server_port}/v1','--protocol','openai','--model','offline-fixture'])
+        try:
+            console.send('before\r')
+            console.wait(lambda:console.finished(1))
+            console.send('/bg model on\r')
+            console.send('interactive\r')
+            for _ in range(6):
+                console.wait(lambda:console.finished(2) or '[y/N]' in console.screen.line())
+                if console.finished(2): break
+                console.send('y\r')
+            console.wait(lambda:console.finished(2))
+            console.send('/bg model off\r')
+            console.send('after\r')
+            console.wait(lambda:console.finished(3))
+            assert [any(t['function']['name']=='background_terminal' for t in r['tools']) for r in requests]==[False,True,True,True,True,False]
+            assert 'seen:abc' in requests[4]['messages'][-1]['content'], requests[4]['messages'][-1]
+            console.send('/exit\r')
+            console.finish(0)
+        finally:
+            console.close()
+            server.shutdown()
+
+check_terminal_tool()
 
 with tempfile.TemporaryDirectory(prefix='i-console-check-') as temporary:
     root=Path(temporary)
@@ -255,6 +311,13 @@ else: print('任务完成',flush=True)
         console.wait(lambda:b'background terminal running' in console.data)
         console.send('/bg tail 1\r')
         console.wait(lambda:b'bg-ok' in console.data)
+        console.send('/bg pty test -t 0 && read -r line && echo answer:$line\r')
+        console.wait(lambda:b'#2 running' in console.data)
+        console.send('/bg follow 2\r')
+        console.wait(lambda:b'#2 follow' in console.data)
+        console.send('/bg send 2 hello\r')
+        console.wait(lambda:b'answer:hello' in console.data)
+        console.wait(lambda:b'#2 Success' in console.data)
         console.send('/new\r')
         console.wait(lambda:b'new session:' in console.data)
         console.send('/goal slow\r')

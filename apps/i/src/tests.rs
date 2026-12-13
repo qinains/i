@@ -77,6 +77,7 @@ fn workspace() -> (TempDir, Workspace) {
     let workspace = Workspace {
         root: dunce::canonicalize(dir.path()).unwrap(),
         yes: true,
+        recovering_effects: false,
         timeout: Duration::from_millis(100),
         io_limit: 24000,
         meter: Default::default(),
@@ -422,6 +423,7 @@ fn native_file_reads_reject_pipes_without_blocking() {
         let workspace = Workspace {
             root,
             yes: false,
+            recovering_effects: false,
             io_limit: 24000,
             timeout: Duration::from_secs(1),
             meter: Default::default(),

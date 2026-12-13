@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { EventEmitter, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { connect, negotiateVersion } from "./wire.mjs";
-import { incoming, outgoing, savedSuffix } from "./replay.mjs";
+import { incoming, outgoing, savedDelta, savedSuffix } from "./replay.mjs";
 import { maskEvent } from "./privacy.mjs";
 import { auditLog, audited } from "./audit.mjs";
 import { deviceRoster, monitorInvite, readPrivate } from "./devices.mjs";
@@ -192,11 +192,36 @@ import { chromium, firefox, webkit } from "../../clients/web/app/node_modules/pl
 const engine = {chromium, firefox, webkit}[process.env.I_SHARE_TEST_BROWSER ?? "chromium"];
 assert.ok(engine, "Expected I_SHARE_TEST_BROWSER=chromium|firefox|webkit");
 
-test("saved suffix caps a missing anchor at eight chronological pages", () => {
+test("saved delta only transmits newer rows and retains pending pages in order", () => {
+  const original = { items:[{messageId:"old",output:"private"},{messageId:"seen"},{messageId:"new"}], next:"older" };
+  const collect = savedSuffix("seen");
+  assert.deepEqual(collect({items:[{messageId:"head"}],next:"cursor"}), {cursor:"cursor"});
+  const delta = savedDelta(original,"seen");
+  assert.ok(!JSON.stringify(delta).includes("private"));
+  assert.deepEqual(collect(delta),{pages:[[{messageId:"new"}],[{messageId:"head"}]],merged:true});
+  assert.deepEqual(savedSuffix("new")(savedDelta(original,"new")),{pages:[[]],merged:true});
+  for (const bad of [null, {}, "gone", "x".repeat(257)]) assert.equal(savedDelta(original,bad),original);
+  assert.equal(original.items.length,3);
+});
+
+test("saved suffix crosses long gaps, deduplicates overlap and rejects cursor cycles", () => {
+  const collect = savedSuffix("anchor");
+  const row = n => ({messageId:String(n)});
+  for (let n=64; n>0; n--)
+    assert.deepEqual(collect({items:[row(n),row(n+1)],next:String(n)}), {cursor:String(n)});
+  const result = collect({items:[row("anchor"),row(1)],next:null});
+  assert.equal(result.merged,true);
+  assert.deepEqual(result.pages.flat(),Array.from({length:65},(_,i)=>row(i+1)));
+  const cycle = savedSuffix("gone");
+  cycle({items:[],next:"same"});
+  assert.throws(()=>cycle({items:[],next:"same"}),/cycle/);
+});
+
+test("saved suffix rebuilds a missing anchor from the full snapshot", () => {
   const collect = savedSuffix("gone");
   for (let n = 8; n > 1; n--)
     assert.deepEqual(collect({items:[n],next:n-1}), {cursor:n-1});
-  assert.deepEqual(collect({items:[1],next:"more"}), {
+  assert.deepEqual(collect({items:[1],next:null}), {
     pages:[[1],[2],[3],[4],[5],[6],[7],[8]], merged:false,
   });
 });
@@ -211,7 +236,9 @@ test("join recovers a gap across pages without mixing interrupted reads or repla
     export async function connect({status,receive,offline}) {
       status("relay","write");
       let n=0;
-      return {broadcast({historyId,before,...extra}) {
+      return {broadcast({historyId,before,after,...extra}) {
+        if (after !== [undefined,undefined,"anchor","anchor","anchor","anchor","newest"][n])
+          throw Error("unexpected history anchor");
         if (Object.keys(extra).length || before !== [null,"old",null,"partial",null,"fresh",null][n++])
           throw Error("unexpected command or cursor");
         const page=(names,next)=>receive({historyId,history:{
@@ -807,6 +834,17 @@ test(
     historyView.setDefaultTimeout(5000);
     await historyView.goto(control);
     await historyView.getByText("› page-0-31", {exact:true}).waitFor();
+    await historyView.click("#terminal-toggle");
+    await historyView.evaluate(()=>{
+      const {terminalId}=window.sent.findLast(m=>m.terminal==="tail");
+      window.inject({terminalId,terminal:{job:7,text:"<b>output</b>",ticket:"once"}});
+    });
+    assert.equal(await historyView.locator("#terminal pre").textContent(),"#7\n<b>output</b>");
+    await historyView.fill("#terminal input","hello");
+    await historyView.click("#terminal-send");
+    assert.deepEqual(await historyView.evaluate(()=>window.sent.filter(m=>m.terminal==="input").map(m=>[m.ticket,m.line])),[["once","hello"]]);
+    assert.ok(await historyView.locator("#terminal input").isHidden());
+    await historyView.click("#terminal-toggle");
     assert.match(await historyView.locator("main").textContent(), /page-0-31.*early-live/s);
     await historyView.evaluate(() => window.inject({gap:true}));
     assert.equal(await historyView.getByText("› early-live", {exact:true}).count(),0);
@@ -883,6 +921,10 @@ test(
     owner.setDefaultTimeout(7500);
     try {
       await owner.getByText("Relay · 可控制").waitFor();
+      assert.ok(await page.locator("#terminal-toggle").isHidden());
+      await owner.click("#terminal-toggle");
+      await owner.getByText(/终端未共享/).waitFor();
+      await owner.click("#terminal-toggle");
       await owner.getByText(/answer-1/).waitFor();
       const chooser = page.waitForEvent("filechooser");
       await page.click("#attach");

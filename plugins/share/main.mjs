@@ -5,7 +5,7 @@ import { join as pathJoin } from "node:path";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline/promises";
 import { connect, iceServers } from "./wire.mjs";
-import { savedSuffix } from "./replay.mjs";
+import { savedDelta, savedSuffix } from "./replay.mjs";
 import { maskEvent, maskText } from "./privacy.mjs";
 import { auditLog, audited } from "./audit.mjs";
 
@@ -267,6 +267,7 @@ async function serve() {
     catalogTime = 0;
   let announced = false;
   const offered = new WeakMap();
+  const terminalTickets = new WeakMap();
   const audit = auditLog(dir, mode);
   let reading = 0;
   function readPage(request) {
@@ -305,6 +306,22 @@ async function serve() {
       const change = (request) => audited(audit, device,
         request.method === "decide" ? (request.allow ? "approve" : "deny") : request.method,
         () => ask(request), signal);
+      if (Number.isSafeInteger(msg.terminalId)) {
+        const reply = terminal => send({terminalId:msg.terminalId,terminal});
+        if (mode !== "control") return reply(null);
+        const ticket = terminalTickets.get(send);
+        terminalTickets.delete(send);
+        if (msg.terminal === "tail") {
+          const result = await readPage({method:"terminal_tail"});
+          if (result.type !== "terminal") return reply(null);
+          if (result.ticket) terminalTickets.set(send, result.ticket);
+          return reply({job:result.job,text:maskText(result.text),ticket:result.ticket});
+        }
+        if (msg.terminal !== "input" || !ticket || ticket !== msg.ticket ||
+            typeof msg.line !== "string" || Buffer.byteLength(msg.line)>4096) return reply(null);
+        const result = await change({method:"terminal_input",ticket,line:msg.line});
+        return reply({accepted:result.type === "accepted"});
+      }
       if (typeof msg.lookup === "string" && mode !== "view" &&
           /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(msg.lookup)) {
         const result = await ask({ method: "lookup", id: msg.lookup });
@@ -349,7 +366,7 @@ async function serve() {
           // Checkpoint I/O must not delay approval heartbeats from this peer.
           const historyId = msg.historyId;
           readPage({ method: "history", before: msg.before })
-            .then((data) => send({ historyId, history: data.type === "history" ? maskEvent(data) : null,
+            .then((data) => send({ historyId, history: data.type === "history" ? savedDelta(maskEvent(data), msg.after) : null,
               expired: data.type === "history_expired" }))
             .catch(() => send({ historyId, history: null }));
           return;
@@ -468,7 +485,7 @@ async function join() {
   let anchor, collect, readingOlder = false, recovering = false;
   function requestHistory(cursor) {
     loading = true;
-    session.broadcast({ historyId: ++historyId, before: cursor });
+    session.broadcast({ historyId: ++historyId, before: cursor, ...(collect ? {after:anchor} : {}) });
   }
   function recover(older = false, catchUp = false) {
     if (!writable) return console.error("History requires write or control");

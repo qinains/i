@@ -37,6 +37,11 @@ impl Phase {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    TerminalTail,
+    TerminalInput {
+        ticket: uuid::Uuid,
+        line: String,
+    },
     Models,
     Image {
         hash: String,
@@ -81,6 +86,11 @@ pub enum Request {
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    Terminal {
+        job: u64,
+        text: String,
+        ticket: Option<uuid::Uuid>,
+    },
     Models {
         caps: Value,
         current: String,

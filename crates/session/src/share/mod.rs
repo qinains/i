@@ -148,8 +148,17 @@ impl Drop for HostLease {
     }
 }
 
+pub type TerminalInput = Box<dyn Fn(&str) -> bool + Send>;
+struct TerminalGrant {
+    job: u64,
+    tail: Box<dyn Fn() -> Option<String> + Send>,
+    input: Option<TerminalInput>,
+    ticket: uuid::Uuid,
+}
+
 /// One owner serializes changes. Durable state and the live event buffer are separate.
 pub struct Host {
+    terminal: Option<TerminalGrant>,
     models: Vec<String>,
     history_source: Option<(PathBuf, PathBuf)>,
     controller: Option<std::time::Instant>,
@@ -217,6 +226,7 @@ impl Host {
             question: None,
             reply: None,
             console_wake: None,
+            terminal: None,
             wake: Default::default(),
             background: false,
             foreground: None,

@@ -31,7 +31,7 @@ use launch::{manifest, validate_args};
 mod timing;
 use timing::{TurnTiming, elapsed_label, idle_labels, remember_turn};
 
-mod background;
+use i_services::terminal as background;
 mod commands;
 mod goal;
 mod process;
@@ -307,7 +307,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     let allow_all = backend.iter().any(|arg| arg == "--allow-all");
     let shell_opt_in = allow_all || backend.iter().any(|arg| arg == "--allow-unsandboxed-shell");
     if allow_all {
-        ui.note("[--allow-all: auto pre-approves ALL tool prompts, including unsandboxed Shell and high-risk tools. Denials still apply. /approval ask restores prompts.]")?;
+        ui.note("[--allow-all: auto pre-approves tool prompts, including unsandboxed Shell and high-risk tools. Denials and interrupted-batch recovery checks still apply. /approval ask restores prompts.]")?;
     } else if shell_opt_in {
         ui.note("[unsandboxed Shell can run without a prompt in auto mode; explicit policy still applies]")?;
     }
@@ -336,7 +336,24 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
     loop {
         for event in terminals.poll()? {
-            ui.note(&format!("[background {event}]"))?;
+            ui.note(&event)?;
+        }
+        if let Some(task) = &mut running
+            && let Some(args) = task.signals.terminal.lock().unwrap().take()
+            && let Some(stdin) = task.child.inner().stdin.as_mut()
+        {
+            let reply = if task.draft.as_ref().is_some_and(|t| t.terminal) && !exiting {
+                terminals
+                    .model_request(&workspace, &args)
+                    .unwrap_or_else(|e| format!("ERROR: {e}"))
+            } else {
+                "ERROR: terminal not enabled for this task".into()
+            };
+            if let Err(error) = writeln!(stdin, "{}", serde_json::to_string(&reply)?) {
+                ui.note(&format!(
+                    "[terminal result unavailable: {error}; check /bg before retrying]"
+                ))?;
+            }
         }
         if let Some(task) = &running {
             task.show_tools(&mut ui)?;
@@ -473,9 +490,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             .then(|| task.draft.take())
             .flatten();
             running = None;
-            if std::mem::take(&mut goal_running) {
-                ui.note("[goal saved; /goal resume to continue or /goal done to finish]")?;
-            }
+            let finished_goal = std::mem::take(&mut goal_running);
             ui.drain()?;
             #[cfg(unix)]
             if let Some(host) = &shared {
@@ -521,6 +536,21 @@ pub fn run(args: &[String]) -> Result<i32> {
                     "[task failed: {status}; no automatic task replay; enter a task to continue]"
                 ))?;
             }
+            if finished_goal {
+                if status == 0 && !exiting && !eof && followups.is_empty() && held.is_empty() {
+                    match goal::next(&store, &current_session, &workspace) {
+                        Ok(Some(next)) => {
+                            goal_running = true;
+                            followups.push_back(next);
+                        }
+                        Ok(None) => {}
+                        Err(error) => ui.note(&format!("[goal paused: {error:#}]"))?,
+                    }
+                }
+                if !goal_running {
+                    ui.note("[goal saved; /goal resume to continue or /goal done to finish]")?;
+                }
+            }
             if status == 0 {
                 ui.finish_tool_turn()?;
             }
@@ -531,7 +561,15 @@ pub fn run(args: &[String]) -> Result<i32> {
             if exiting || (eof && followups.is_empty()) {
                 break;
             }
-            if let Some(task) = followups.pop_front() {
+            if let Some(mut task) = followups.pop_front() {
+                task.terminal = terminals.model_enabled()
+                    && ui.is_interactive()
+                    && !eof
+                    && task.memory.is_empty();
+                #[cfg(unix)]
+                if task.submission.is_some() || bridge.access().is_some() {
+                    task.terminal = false;
+                }
                 let task_args = backend.clone();
                 #[cfg(unix)]
                 let mut task_args = task_args;
@@ -1155,6 +1193,37 @@ pub fn run(args: &[String]) -> Result<i32> {
                 if !ui.is_interactive() {
                     ui.note("[background commands require a local interactive terminal]")?;
                 } else {
+                    if arg == "model off" {
+                        terminals.disable_model();
+                        ui.note("[model terminals disabled; existing jobs remain local]")?;
+                        continue;
+                    }
+                    if arg == "model on" {
+                        #[cfg(unix)]
+                        if bridge.access().is_some() {
+                            ui.note("[stop writable sharing before enabling model terminals]")?;
+                            continue;
+                        }
+                        if running.is_some() || !followups.is_empty() {
+                            ui.note("[enable model terminals only while idle]")?;
+                        } else {
+                            terminals.enable_model();
+                            ui.note("[model terminals enabled for local tasks: unsandboxed, shell policy applies; /bg model off revokes access]")?;
+                        }
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    if let Some(args) = arg.strip_prefix("share ") {
+                        let grant = shared
+                            .as_ref()
+                            .context("no Share host")
+                            .and_then(|host| terminals.share(&mut *host.state()?, args));
+                        match grant {
+                            Ok(message) => ui.note(&message)?,
+                            Err(error) => ui.note(&format!("[background: {error:#}]"))?,
+                        }
+                        continue;
+                    }
                     match terminals.command(&workspace, arg) {
                         Ok(message) => ui.note(&message)?,
                         Err(error) => ui.note(&format!("[background: {error:#}]"))?,
@@ -1200,6 +1269,9 @@ pub fn run(args: &[String]) -> Result<i32> {
             let previous = bridge.access();
             let result = bridge.control(&store, &current_session, args);
             if previous != bridge.access() {
+                if bridge.access().is_some() {
+                    terminals.disable_model();
+                }
                 host.state()?.foreground_share(bridge.access());
                 if bridge.access().is_none() && approval::mode(&mode)? == "ask" {
                     ui.note("[Approval stays in ask mode. Review queued work before using /approval auto.]")?;
@@ -1223,14 +1295,14 @@ pub fn run(args: &[String]) -> Result<i32> {
         {
             ui.note(&totals.detail())?;
         }
-        if command_name == Some("/meter") {
+        if matches!(command_name, Some("/meter" | "/cache")) {
             if command.len() == 1 {
                 ui.note(&statusline::detail(
                     *last_context.borrow(),
                     *last_resources.borrow(),
                 ))?;
             } else {
-                ui.note("[usage: /meter]")?;
+                ui.note("[usage: /meter or /cache]")?;
             }
             continue;
         }
@@ -1724,6 +1796,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                     rewind_preview = None;
                     backend = without(&without(&backend, "--session"), "--session-name");
                     backend.extend(["--session".into(), path.to_string_lossy().into_owned()]);
+                    terminals.disable_model();
                     current_session = path;
                     session_elapsed = console_sessions::elapsed(&store, &current_session);
                     last_turn = None;

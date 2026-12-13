@@ -3779,7 +3779,16 @@ json.dump(d,sys.stdout)
             "user change after interruption",
         )
         .unwrap();
-        let (base, resumed) = server(vec![(200, final_reply())]);
+        let (base, resumed) = server(vec![
+            (
+                200,
+                tool_reply(
+                    "write",
+                    json!({"path":"repeat.txt","content":"unexpected replay"}),
+                ),
+            ),
+            (200, final_reply()),
+        ]);
         let output = run(
             dir.path(),
             &base,
@@ -3787,6 +3796,7 @@ json.dump(d,sys.stdout)
                 "--session",
                 session.to_str().unwrap(),
                 "--yolo",
+                "--allow-all",
                 "inspect outcome, do not repeat",
             ],
         );
@@ -3796,6 +3806,20 @@ json.dump(d,sys.stdout)
             String::from_utf8_lossy(&output.stderr)
         );
         let requests = resumed.join().unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("interrupted tool batch recovered")
+        );
+        assert!(!dir.path().join("repeat.txt").exists());
+        assert!(
+            requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "tool"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("ERROR:")))
+        );
         let tool = requests[0]["messages"]
             .as_array()
             .unwrap()

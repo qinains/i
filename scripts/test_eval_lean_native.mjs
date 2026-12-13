@@ -121,6 +121,78 @@ test('concurrent goal writers elect one objective; only explicit resume submits 
     assert.equal(requests.length,2);
 });
 
+test('bounded goal continues only after a committed tool turn, then awaits acceptance',{skip:!native},async t=>{
+    const root=await realpath(await mkdtemp(join(tmpdir(),'i-auto-')));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    for(const key of ['CONFIG','DATA','CACHE','RUNTIME'])env['I_'+key+'_DIR']=join(root,key);
+    await writeFile(join(root,'fixture.txt'),'fixture-value');
+    const requests=[];
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req)body+=chunk;
+        requests.push(JSON.parse(body));
+        const content=requests.length===2?'GOAL_PROGRESS: inspected fixture':'GOAL_VERIFIED: fixture-value';
+        const response=requests.length===1?call('read',{files:[{path:'fixture.txt'}]},'inspect'):
+            {choices:[{finish_reason:'stop',message:{role:'assistant',content}}]};
+        response.usage={prompt_tokens:160,completion_tokens:10,prompt_tokens_details:{cached_tokens:40}};
+        res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(response));
+    });
+    await new Promise(done=>server.listen(0,'127.0.0.1',done));
+    t.after(()=>{server.closeAllConnections();return new Promise(done=>server.close(done));});
+    const child=exec(resolve(native),['start','--no-logo','--session-name','auto-goal',
+        '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--protocol','openai',
+        '--model','offline-fixture','--max-steps','3'],{cwd:root,env,timeout:15000});
+    let output='';
+    const collect=chunk=>{
+        output+=chunk;
+        if(output.includes('[goal saved;')&&!child.child.stdin.writableEnded)child.child.stdin.end('/cache\n/goal\n/exit\n');
+    };
+    child.child.stdout.on('data',collect);
+    child.child.stderr.on('data',collect);
+    child.child.stdin.write('/goal auto 3 inspect fixture\n');
+    await child;
+    assert.equal(requests.length,3,output);
+    assert.match(requests[2].messages.at(-1).content,/turn 2\/3/);
+    assert.match(output,/40 cached \/ 160 input; 120 not read/);
+    assert.match(output,/Goal \(open, auto 2\/3\)/);
+});
+
+test('verified goal requires a committed host pass, not a model claim',{skip:!native},async t=>{
+    const root=await realpath(await mkdtemp(join(tmpdir(),'i-verify-')));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    for(const key of ['CONFIG','DATA','CACHE','RUNTIME'])env['I_'+key+'_DIR']=join(root,key);
+    await writeFile(join(root,'plan.json'),JSON.stringify({checks:[{kind:'file_contains',path:'result.txt',text:'expected'}]}));
+    let count=0;
+    const server=createServer((req,res)=>{
+        count++;
+        req.resume();
+        res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({
+            choices:[{finish_reason:'stop',message:{role:'assistant',content:'GOAL_VERIFIED: trust me'}}]
+        }));
+    });
+    await new Promise(done=>server.listen(0,'127.0.0.1',done));
+    t.after(()=>{server.closeAllConnections();return new Promise(done=>server.close(done));});
+    for(const success of [false,true]){
+        await writeFile(join(root,'result.txt'),success?'expected':'missing');
+        const child=exec(resolve(native),['start','--no-logo','--session-name','checked',
+            '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--protocol','openai',
+            '--model','offline-fixture'],{cwd:root,env,timeout:15000});
+        let output='';
+        const collect=chunk=>{
+            output+=chunk;
+            if(output.includes('[goal saved;')&&!child.child.stdin.writableEnded)child.child.stdin.end('/goal done\n/exit\n');
+        };
+        child.child.stdout.on('data',collect);
+        child.child.stderr.on('data',collect);
+        child.child.stdin.write(success?'/goal resume\n':'/goal verify plan.json inspect fixture\n');
+        await child.catch(error=>{if(success||!error.code)throw error;});
+        assert.match(output,success?/Goal marked done/:/goal checks not passed/);
+    }
+    assert.equal(count,2);
+});
+
 test('console allow-all preapproves tool confirmations but respects ask and deny', {skip:!native}, async t=>{
     const root=await realpath(await mkdtemp(join(tmpdir(),'i-approval-')));
     t.after(()=>rm(root,{recursive:true,force:true}));

@@ -53,9 +53,11 @@ mod tools {
         use crate::{configured, state, text};
 
         pub mod search;
+        pub mod terminal;
         pub mod web;
     }
 }
+pub use tools::native::terminal;
 use tools::native::{search, web};
 mod memory {
     pub(crate) use src::memory::handle;
@@ -100,6 +102,7 @@ mod services {
     #[cfg(test)]
     pub mod approval_tests;
     pub mod desktop;
+    pub mod goal;
     pub mod installation;
     #[cfg(test)]
     pub mod optimization_tests;
@@ -114,7 +117,7 @@ mod services {
 }
 pub use budget::managed_anchor as managed_budget_anchor;
 pub use fs2::available_space;
-pub use services::{approval, desktop, paths};
+pub use services::{approval, desktop, goal, paths};
 use services::{installation, prompts, reflection, smoke};
 pub fn existing_workspace_store(
     root: &std::path::Path,

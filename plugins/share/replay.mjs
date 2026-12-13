@@ -1,14 +1,33 @@
+// Only trim within a host-authorized, redacted checkpoint page. The anchor
+// cannot select a session or authorize a read. Misses retain the normal cursor.
+export function savedDelta(page, after) {
+  if (typeof after !== "string" || !after.length || after.length > 256) return page;
+  const index = page.items.findIndex(item => item.messageId === after);
+  if (index < 0) return page;
+  return { type: "history", after, items: page.items.slice(index + 1), next: null };
+}
+
 // Snapshot cursors run backwards; consumers need the recovered suffix in order.
 // Discard this accumulator on disconnect rather than mixing snapshot generations.
 export function savedSuffix(id) {
-  const pending = [];
-  return ({items, next}) => {
-    const match = items.findIndex(item => item.messageId === id);
-    if (match >= 0)
-      return { pages: [items.slice(match + 1), ...pending], merged: true };
-    pending.unshift(items);
-    if (next && pending.length < 8) return { cursor: next };
-    return { pages: pending, merged: false };
+  const pending = [], cursors = new Set(), seen = new Set();
+  function finish(merged) {
+    // Pages arrive newest first. Keep the newest copy at overlapping boundaries.
+    return {pages: pending.reverse(), merged};
+  }
+  return ({items, next, after}) => {
+    const match = items.findLastIndex(item => item.messageId === id);
+    pending.push(items.slice(match + 1).filter(({messageId}) => {
+      if (!messageId) return true;
+      if (seen.has(messageId)) return false;
+      seen.add(messageId);
+      return true;
+    }));
+    if (match >= 0 || (after === id && typeof id === "string")) return finish(true);
+    if (!next) return finish(false);
+    if (cursors.has(next)) throw Error("Share history cursor cycle");
+    cursors.add(next);
+    return { cursor: next };
   };
 }
 

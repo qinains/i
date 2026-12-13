@@ -102,6 +102,8 @@ impl Lane {
             "input":self.input.snapshot(),"cached_input":self.cached.snapshot(),"output":self.output.snapshot(),
             "cache_zero_reads":self.zero_reads,"cache_zero_after_append":self.zero_reads_after_append,
             "cache_basis_points":self.ratio.basis_points(),"cache_paired_responses":self.ratio.paired,
+            "paired_input":u64::try_from(self.ratio.denominators).ok().filter(|_| self.ratio.paired>0),
+            "paired_cached":u64::try_from(self.ratio.numerators).ok().filter(|_| self.ratio.paired>0),
             "estimated_usd":(self.priced_responses>0).then_some(self.estimated_usd),
             "priced_responses":self.priced_responses})
     }
@@ -129,8 +131,20 @@ impl Ratio {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Pressure {
+    context: u64,
+    price: u8,
+    requests: Option<u64>,
+}
+
 impl TaskUsage {
-    pub(super) fn feedback(&self, context: &Value, seconds: u64) -> Option<String> {
+    pub(super) fn feedback(
+        &self,
+        context: &Value,
+        seconds: u64,
+        previous: &mut Pressure,
+    ) -> Option<String> {
         let percent = context["estimated_input_tokens"]
             .as_u64()
             .zip(
@@ -140,10 +154,21 @@ impl TaskUsage {
             )
             .and_then(|(used, window)| used.saturating_mul(100).checked_div(window));
         let remaining = self.max_requests.map(|n| n.saturating_sub(self.requests));
-        let near_price_limit = self
-            .max_estimated_usd
-            .is_some_and(|max| self.estimated_usd >= max * 0.8);
-        if percent.is_none_or(|p| p < 70) && remaining.is_none_or(|n| n > 2) && !near_price_limit {
+        let price = self.max_estimated_usd.map_or(0, |max| {
+            [0.8, 0.9, 0.95, 1.0]
+                .into_iter()
+                .filter(|fraction| self.estimated_usd >= max * fraction)
+                .count() as u8
+        });
+        // This note is transient: changing it every batch breaks an otherwise
+        // append-only request prefix. Keep exact values in the UI instead.
+        let current = Pressure {
+            context: percent.filter(|p| *p >= 70).unwrap_or(0) / 5,
+            price,
+            requests: remaining.filter(|n| *n <= 2),
+        };
+        let old = std::mem::replace(previous, current);
+        if current == old || current == Pressure::default() {
             return None;
         }
         let mut fields = Vec::new();
@@ -153,7 +178,9 @@ impl TaskUsage {
         if let Some(n) = remaining {
             fields.push(format!("requests left: {n}"));
         }
-        if near_price_limit && let Some(max) = self.max_estimated_usd {
+        if price > 0
+            && let Some(max) = self.max_estimated_usd
+        {
             fields.push(format!("limit ${max:.4}"));
         }
         if let Some(bps) = self.cache_pairs.basis_points() {
@@ -304,6 +331,7 @@ impl TaskUsage {
         json!({"requests": self.requests,"request_limit":self.max_requests,
             "remaining_requests":self.max_requests.map(|max| max.saturating_sub(self.requests)),
             "estimated_usd":(self.priced_responses > 0).then_some(self.estimated_usd),
+            "cache_read_discount_usd":(self.priced_responses > 0).then_some(self.cache_read_discount_usd),
             "estimated_usd_breakdown":(self.priced_responses > 0).then(|| json!({
                 "uncached_input":self.cost_components[0], "cached_input":self.cost_components[1],
                 "output":self.cost_components[2], "cache_write":self.cost_components[3]
@@ -508,6 +536,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pressure_is_edge_triggered_and_rearms_after_recovery() {
+        let mut usage = TaskUsage::default();
+        let mut previous = Pressure::default();
+        for (used, show) in [
+            (70, true),
+            (71, false),
+            (74, false),
+            (75, true),
+            (60, false),
+            (75, true),
+        ] {
+            assert_eq!(
+                usage
+                    .feedback(
+                        &json!({"estimated_input_tokens":used,"capacity":100}),
+                        used,
+                        &mut previous
+                    )
+                    .is_some(),
+                show
+            );
+        }
+        usage.max_requests = Some(2);
+        for left in [2, 1, 0] {
+            usage.requests = 2 - left;
+            let note = usage.feedback(&Value::Null, 3, &mut previous).unwrap();
+            assert!(note.contains(&format!("requests left: {left}")));
+        }
+    }
+
+    #[test]
     fn host_caps_only_tighten_and_count_summaries() {
         let policy = serde_json::from_value(json!({
             "max_requests": 3, "max_estimated_usd": 1.0,
@@ -538,14 +597,19 @@ mod tests {
         let mut usage = TaskUsage::default();
         assert!(
             usage
-                .feedback(&json!({"estimated_input_tokens":60,"window":100}), 1)
+                .feedback(
+                    &json!({"estimated_input_tokens":60,"window":100}),
+                    1,
+                    &mut Pressure::default()
+                )
                 .is_none()
         );
         assert!(
             usage
                 .feedback(
                     &json!({"estimated_input_tokens":60,"window":100,"capacity":75}),
-                    1
+                    1,
+                    &mut Pressure::default()
                 )
                 .unwrap()
                 .contains("80%")
@@ -553,14 +617,18 @@ mod tests {
         usage.responses = 10;
         assert!(
             usage
-                .feedback(&json!({"estimated_input_tokens":10,"window":100}), 10)
+                .feedback(
+                    &json!({"estimated_input_tokens":10,"window":100}),
+                    10,
+                    &mut Pressure::default()
+                )
                 .is_none()
         );
         usage.max_requests = Some(2);
         usage.begin_request().unwrap();
         assert!(
             usage
-                .feedback(&json!({}), 1)
+                .feedback(&json!({}), 1, &mut Pressure::default())
                 .unwrap()
                 .contains("requests left: 1")
         );
@@ -608,6 +676,9 @@ mod tests {
         );
         usage.record(&json!({"input_tokens":18,"output_tokens":3}), "responses");
         usage.record(&Value::Null, "responses");
+        assert_eq!(usage.resources()["model"]["paired_input"], 16);
+        assert_eq!(usage.resources()["model"]["paired_cached"], 0);
+        assert!(usage.resources()["cache_read_discount_usd"].is_null());
         assert_eq!(
             usage.summary().unwrap(),
             "[task tokens | 3 provider responses: input 34 (2/3 reported); cached input 0 (1/3 reported); output 7 (2/3 reported)]"
@@ -733,6 +804,10 @@ mod tests {
         );
         let meter = usage.resources();
         assert_eq!(meter["remaining_requests"], 0);
+        assert_eq!(
+            meter["cache_read_discount_usd"],
+            usage.snapshot()["cache_read_discount_usd"]
+        );
         assert_eq!(meter["unpriced_requests"], 0);
         assert!((meter["estimated_usd"].as_f64().unwrap() - 0.00149).abs() < 1e-12);
         assert!(

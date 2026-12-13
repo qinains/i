@@ -10,7 +10,7 @@ sha2 = "0.10"
 anyhow = "1"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
-i-services = { path = "../../plugins" }
+i-services = { path = "../../plugins", features = ["background"] }
 i-session = { path = "../../crates/session" }
 dirs-next = "2"
 rustyline = "17"

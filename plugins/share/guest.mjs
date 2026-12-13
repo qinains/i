@@ -2,7 +2,7 @@ import { connect } from "./wire.mjs";
 import {validInvite, link, project, projectMenu, saveProjects, storedKey} from "./projects.mjs";
 import {node, renderer} from "./render.mjs";
 import {transcript} from "./history.mjs";
-import {composer} from "./input.mjs";
+import {composer,terminalPanel} from "./input.mjs";
 import {words} from "./labels.mjs";
 const main = document.querySelector("main"),
   label = document.querySelector("small");
@@ -258,6 +258,7 @@ function refreshControl() {
   session.broadcast({ control: true });
 }
 function reset() {
+  terminal.reset();
   clearTimeout(heartbeatTimer);
   for (const resolve of imageReads.values()) resolve(null);
   timeline.reset();
@@ -315,6 +316,7 @@ for (const b of gate.querySelectorAll("button"))
     session.broadcast({ gate: gateId, allow: b.id === "allow" });
   };
 const canControl=()=>control, send=msg=>session.broadcast(msg);
+const terminal = terminalPanel({$,send,tr});
 const {render, imageReads}=renderer({tr, notice, canControl,send});
 const timeline=transcript({main,older,tr,render,displayPhase,send,canControl,activeTurn:()=>turn});
 const {restorePreview}=composer({$,input,button,image,attach,renderModels,tr,state:{
@@ -476,6 +478,7 @@ if (new URL(link).hash)
         displayPhase();
       },
       status(path, mode) {
+        if (permission !== mode || !control) terminal.reset(mode === "control");
         control = mode === "control" || mode === "write";
         transport = path;
         permission = mode;
@@ -494,6 +497,7 @@ if (new URL(link).hash)
         }
       },
       receive(msg) {
+        if ("terminalId" in msg) return terminal.receive(msg);
         if (typeof msg.lifecycle === "string") {
           main.dataset.lifecycle = msg.lifecycle;
           return;

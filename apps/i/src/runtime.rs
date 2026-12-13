@@ -4,6 +4,7 @@ pub(super) struct Workspace {
     pub(super) io_limit: usize,
     pub(super) root: PathBuf,
     pub(super) yes: bool,
+    pub(super) recovering_effects: bool,
     pub(super) timeout: Duration,
     pub(super) meter: task_meter::Meter,
     pub(super) read_versions: i::workspace::ReadVersions,

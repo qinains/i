@@ -25,6 +25,7 @@ pub(crate) struct RunSignals {
     pub(super) gate: Mutex<Option<String>>,
     pub(super) model_started: Mutex<Option<Instant>>,
     pub(super) question: Mutex<Option<Value>>,
+    pub(super) terminal: Mutex<Option<Value>>,
     pub(super) question_announced: AtomicBool,
     pub(super) tool_views: Mutex<VecDeque<Value>>,
     pub(super) draft_context_limit: AtomicBool,
@@ -99,6 +100,9 @@ pub(crate) fn relay(
                                         .and_then(|name| std::str::from_utf8(name).ok())
                                         .filter(|name| valid_session_name(name))
                                         .map(str::to_owned);
+                                } else if let Some(payload) = event.strip_prefix(b":terminal:") {
+                                    *signals.terminal.lock().unwrap() =
+                                        Some(serde_json::from_slice(payload).unwrap_or_default());
                                 } else if event == b":question-done" {
                                     *signals.question.lock().unwrap() = None;
                                 } else if let Some(question) = event
@@ -148,6 +152,7 @@ pub(crate) fn relay(
                     }
                     Some(suffix) if suffix.starts_with(b":gate:") => 100 * 1024,
                     Some(suffix) if suffix.starts_with(b":question:") => 4096,
+                    Some(suffix) if suffix.starts_with(b":terminal:") => 16384,
                     Some(suffix) if suffix.starts_with(b":resources:") => 16 * 1024,
                     _ => 1024,
                 };
@@ -321,6 +326,9 @@ impl Drop for Running {
 pub(super) fn task_command(binary: &str, args: &[String], task: &Task) -> Result<Command> {
     let mut command = Command::new(binary);
     command.args(args);
+    if let Some(plan) = &task.verification {
+        command.arg("--verify").arg(plan.path());
+    }
     if let Some(id) = &task.model {
         command.arg("--model").arg(id);
     }
@@ -355,6 +363,10 @@ pub(super) fn start(
     let mut command = task_command(binary, args, &task)?;
     // A durable submission can outlive the bridge or be recovered on restart.
     command.env_remove("I_CONSOLE_GATE");
+    command.env_remove(i_services::terminal::ENV);
+    if task.terminal && ui.is_interactive() && !eof && task.memory.is_empty() {
+        command.env(i_services::terminal::ENV, "1");
+    }
     #[cfg(unix)]
     if task.submission.is_some() {
         command

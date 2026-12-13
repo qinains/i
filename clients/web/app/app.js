@@ -1,3 +1,4 @@
+import {meterDetails} from './meter.js';
 import {downloadBlob,publishArchive} from './download.js';
 import {DEFAULT_CONFIGURATION,saveConfiguration,clearConfiguration,deleteProfile,getProfileNames,modelMaximum,modelSuggestions,harnessControls,parseHarnessControls,bindContextBudget} from './config.js';
 import {loadConnections,saveConnection} from './connections.js';
@@ -480,23 +481,10 @@ async function submit(text){
         else if(result.text)append(record,result.text,'system');
         return;
     }
-    if(text.trim()==='/meter'){
+    if(['/meter','/cache'].includes(text.trim())){
         if(record.composerBlocks?.length)throw appError('Remove attachments before using /meter.');
         $('input').value='';$('input').dispatchEvent(new Event('input',{bubbles:true}));commandMenu?.hide();
-        const {data,context}=record.resourceMeter??{},lines=[];
-        if(context?.capacity)lines.push(`Context estimate: ${context.estimated_input_tokens}/${context.capacity} (${context.source??'estimate'})`);
-        if(data?.reported_image_input?.tokens!=null)lines.push(`Provider-reported image input: ${data.reported_image_input.tokens} tokens (${data.reported_image_input.reported_responses} responses)`);
-        for(const [name,lane] of [['Task',data?.model],['Summary',data?.summary]]){
-            if(!lane?.requests)continue;
-            const cache=lane.cache_basis_points==null?'not reported':`${(lane.cache_basis_points/100).toFixed(1)}% (${lane.cache_paired_responses}/${lane.responses} responses)`;
-            const coverage=lane.priced_responses!=null && lane.priced_responses<lane.requests?` (priced ${lane.priced_responses}/${lane.requests})`:'';
-            const cost=lane.estimated_usd==null?'':`; reference cost $${lane.estimated_usd.toFixed(6)}${coverage}`;
-            lines.push(`${name}: ${lane.requests} requests; provider cache ${cache}${cost}`);
-            if(lane.cache_zero_reads>0)lines.push(`${name}: ${lane.cache_zero_reads} responses with zero cached tokens; ${lane.cache_zero_after_append} after append-only changes`);
-        }
-        const prefix=data?.prefix;
-        if(prefix?.compared_prefix_items!=null)lines.push(`Wire prefix: ${prefix.compared_prefix_items}/${prefix.input_items} items (${prefix.first_change?.replaceAll('_',' ')??'no change'}${prefix.prefix_scan_capped?'; scan capped':''})`);
-        append(record,lines.join('\n')||'No usage reported for the current task.','system');
+        append(record,meterDetails(record.resourceMeter),'system');
         return;
     }
     if(text.trim()==='/memory'){

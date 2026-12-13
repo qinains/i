@@ -560,6 +560,15 @@
       overflow: auto;
       overflow-wrap: anywhere;
     }
+    #terminal pre {
+      max-height: 22dvh;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      overflow: auto;
+      margin: 4px 0;
+    }
+    #terminal div { display: flex; gap: 6px; }
+    #terminal input { flex: 1; min-width: 0; }
     #models {
       display: flex;
       align-items: center;
@@ -728,7 +737,16 @@
     <button class="primary" id="allow" data-t="allow"></button>
   </aside>
   <footer hidden>
+    <div id="terminal" hidden>
+      <pre></pre>
+      <div>
+        <button id="terminal-refresh" data-t="refresh"></button>
+        <input hidden autocomplete="off" spellcheck="false" maxlength="4096" aria-label="PTY"/>
+        <button hidden id="terminal-send" data-t="terminalSend"></button>
+      </div>
+    </div>
     <div id="models" hidden>
+      <button hidden id="terminal-toggle" type="button" data-t="terminal"></button>
       <button type="button" id="catalog" data-t="models"></button
       ><select id="model" hidden></select
       ><span></span>

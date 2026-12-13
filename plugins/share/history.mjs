@@ -86,7 +86,8 @@ export function transcript({ main, older, tr, render, displayPhase, send, canCon
     requestedVersion = liveVersion;
     const id = ++historyId;
     historyTimer = setTimeout(() => historyPage({ historyId: id }), 32000);
-    send({ historyId: id, before: refreshNeeded ? recovery?.cursor ?? null : before });
+    send({ historyId: id, before: refreshNeeded ? recovery?.cursor ?? null : before,
+      ...(refreshNeeded && recovery ? {after: recovery.id} : {}) });
   }
   older.onclick = loadHistory;
   function recoverHistory(expired = false) {

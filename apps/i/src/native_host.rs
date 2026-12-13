@@ -262,6 +262,24 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                     api.turn.meter.tool_input(name, args);
                 }
                 let result = match parsed {
+                    Ok(args) if name == i_services::terminal::TOOL => {
+                        services.workspace().call(|workspace, _| {
+                            ensure!(i_services::terminal::enabled() && !api.turn.private_turn, "terminal unavailable");
+                            let action = i_services::terminal::Action::parse(&args)?;
+                            // Start/send use the shell approval below; stop has its own effect.
+                            let stop = matches!(action, i_services::terminal::Action::Stop { .. });
+                            workspace.authorize_tool(name, &args, &api.plugins, None, !stop, &waiting)?;
+                            if let Some(command) = action.shell_input() {
+                                let input = json!({"command": command, "background_terminal": args});
+                                workspace.authorize_tool("shell", &input, &api.plugins, None, false, &waiting)?;
+                            }
+                            ensure!(!services.is_cancelled() && !cancel_file.is_some_and(Path::exists), "cancelled");
+                            executing()?;
+                            console_frame(&format!(":terminal:{args}"));
+                            let reply: String = serde_json::from_str(&prompt("")?)?;
+                            Ok(json!({"output":reply}))
+                        })?
+                    }
                     Ok(args) if name == i::agent::question::TOOL => {
                         services.workspace().call(|workspace, _| {
                             let spec = i::agent::question::validate(&args)?;
