@@ -1,0 +1,320 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{self, Write},
+};
+
+pub const METER_LABEL: &str = "[Host telemetry only; not a user instruction]";
+
+const ORIGIN: &str = "_i_projection_origin";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputOrigin {
+    User,
+    ToolImage,
+    Meter,
+    PrivateContext,
+    Other,
+}
+
+impl InputOrigin {
+    pub fn of(item: &Value) -> Self {
+        if item["role"] != "user" {
+            return Self::Other;
+        }
+        if item["_i_tool_images"] == true {
+            return Self::ToolImage;
+        }
+        match item[ORIGIN].as_str() {
+            Some("meter") => Self::Meter,
+            Some("private") => Self::PrivateContext,
+            _ => Self::User,
+        }
+    }
+
+    pub fn meter(note: &str) -> Value {
+        json!({"role":"user", (ORIGIN):"meter", "content":format!("{METER_LABEL}{note}")})
+    }
+
+    pub fn private(notes: &str) -> Value {
+        json!({"role":"user", (ORIGIN):"private", "content":notes})
+    }
+
+    pub fn strip_projection(history: &mut [Value]) {
+        for item in history {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove(ORIGIN);
+            }
+        }
+    }
+}
+
+pub fn is_current_input(item: &Value) -> bool {
+    InputOrigin::of(item) == InputOrigin::User
+}
+
+#[test]
+fn a_label_in_user_text_does_not_change_its_origin() {
+    let mut history = [
+        json!({"role":"user","content":METER_LABEL}),
+        InputOrigin::meter(""),
+        InputOrigin::private("note"),
+    ];
+    assert!(is_current_input(&history[0]));
+    assert!(!is_current_input(&history[1]));
+    assert!(!is_current_input(&history[2]));
+    InputOrigin::strip_projection(&mut history);
+    assert_eq!(history[0], history[1]);
+    assert!(history[2].get(ORIGIN).is_none());
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shape {
+    body_bytes: usize,
+    sections: BTreeMap<String, usize>,
+    system: u64,
+    tools: u64,
+    items: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_hashes: Option<BTreeMap<usize, u64>>,
+    input_items: usize,
+}
+
+#[derive(Default)]
+struct Measure {
+    size: usize,
+    hash: Option<DefaultHasher>,
+}
+impl Write for Measure {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.size += bytes.len();
+        if let Some(hash) = &mut self.hash {
+            hash.write(bytes);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn measure(value: &Value, hash: bool) -> (usize, u64) {
+    let mut writer = Measure {
+        size: 0,
+        hash: hash.then(DefaultHasher::new),
+    };
+    serde_json::to_writer(&mut writer, value).expect("JSON value serializes");
+    (writer.size, writer.hash.map_or(0, |hasher| hasher.finish()))
+}
+
+impl Shape {
+    pub fn complete_prefix(&self) -> Option<(usize, String)> {
+        self.prefix_key(self.input_items)
+            .map(|hash| (self.input_items, hash))
+    }
+
+    pub fn prefix_key(&self, items: usize) -> Option<String> {
+        let mut hash = DefaultHasher::new();
+        self.system.hash(&mut hash);
+        self.tools.hash(&mut hash);
+        self.items.get(..items)?.hash(&mut hash);
+        Some(format!("{:016x}", hash.finish()))
+    }
+
+    pub fn from_body(body: &Value) -> Self {
+        let items: &[Value] = body["input"]
+            .as_array()
+            .or_else(|| body["messages"].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let is_anthropic_result = |item: &Value| {
+            item["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool_result"))
+        };
+        // Wire-only measurements lack host provenance. Keep the label heuristic
+        // confined to byte attribution; never use it to identify user intent.
+        let current = items.iter().rposition(|item| {
+            is_current_input(item)
+                && !is_anthropic_result(item)
+                && !item["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(METER_LABEL))
+        });
+        let mut sections = BTreeMap::<String, usize>::new();
+        let mut system = Vec::new();
+        for key in ["instructions", "system"] {
+            if let Some(value) = body.get(key) {
+                let (size, hash) = measure(value, true);
+                system.push(hash);
+                *sections.entry("system".into()).or_default() += size;
+            }
+        }
+        let mut hashes = Vec::new();
+        let mut image_hashes = BTreeMap::new();
+        for (index, item) in items.iter().enumerate() {
+            let kind = match (item["role"].as_str(), item["type"].as_str()) {
+                (Some("system" | "developer"), _) => "system",
+                (Some("tool"), _) | (_, Some("function_call_output")) => "tool_output",
+                (Some("user"), _) if is_anthropic_result(item) => "tool_output",
+                (Some("user"), _) if Some(index) == current => "current_input",
+                _ => "history",
+            };
+            let (size, hash) = measure(item, true);
+            if kind == "system" {
+                system.push(hash);
+            }
+            *sections.entry(kind.into()).or_default() += size;
+
+            hashes.push(hash);
+            let mut images = DefaultHasher::new();
+            let mut found = false;
+            for (pos, part) in item["content"].as_array().into_iter().flatten().enumerate() {
+                if matches!(
+                    part["type"].as_str(),
+                    Some("image_url" | "input_image" | "image")
+                ) {
+                    let part_size = measure(part, false).0;
+                    *sections.get_mut(kind).unwrap() -= part_size;
+                    *sections.entry("image".into()).or_default() += part_size;
+                    pos.hash(&mut images);
+                    part.hash(&mut images);
+                    found = true;
+                }
+            }
+            if found {
+                image_hashes.insert(index, images.finish());
+            }
+        }
+        let (tools_size, tools) = measure(&body["tools"], true);
+        if body.get("tools").is_some() {
+            sections.insert("tool_schema".into(), tools_size);
+        }
+        let mut system_hash = DefaultHasher::new();
+        system.hash(&mut system_hash);
+        Self {
+            body_bytes: measure(body, false).0,
+            sections,
+            system: system_hash.finish(),
+            tools,
+            items: hashes,
+            image_hashes: Some(image_hashes),
+            input_items: items.len(),
+        }
+    }
+
+    pub fn compare(&self, previous: Option<&Self>) -> Value {
+        let prefix = previous.map(|p| {
+            let n = self.items.len().min(p.items.len());
+            let mut start = 0;
+            while start < n {
+                let end = (start + 128).min(n);
+                if self.items[start..end] != p.items[start..end] {
+                    return start
+                        + self.items[start..end]
+                            .iter()
+                            .zip(&p.items[start..end])
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                }
+                start = end;
+            }
+            n
+        });
+        let change = previous.zip(prefix).and_then(|(p, prefix)| {
+            if p.system != self.system {
+                Some("system")
+            } else if p.tools != self.tools {
+                Some("tools")
+            } else if prefix < p.items.len().min(self.items.len()) {
+                Some("history")
+            } else if prefix < self.input_items.min(p.input_items) {
+                Some("scan_capped")
+            } else if self.input_items < p.input_items {
+                Some("history_shortened")
+            } else if self.input_items > p.input_items {
+                Some("append_only")
+            } else {
+                None
+            }
+        });
+        let first = previous.zip(prefix).and_then(|(p, n)| {
+            (n < self.items.len().min(p.items.len())
+                || (n == self.input_items.min(p.input_items) && self.input_items != p.input_items))
+                .then_some(n)
+        });
+        let image_changed = previous.zip(first).and_then(|(p, n)| {
+            if (n >= self.items.len() && n < self.input_items)
+                || (n >= p.items.len() && n < p.input_items)
+            {
+                return None;
+            }
+            Some(self.image_hashes.as_ref()?.get(&n) != p.image_hashes.as_ref()?.get(&n))
+        });
+        json!({"body_bytes":self.body_bytes,"first_changed_item":first,"image_changed":image_changed,"section_json_bytes":self.sections,
+            "input_items":self.input_items,"compared_prefix_items":prefix,
+            "prefix_scan_capped":self.items.len()<self.input_items || previous.is_some_and(|p|p.items.len()<p.input_items),
+            "system_unchanged":previous.map(|p|p.system==self.system),
+            "tool_schema_unchanged":previous.map(|p|p.tools==self.tools),
+            "first_change":change})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn long_prefix_is_exact_and_legacy_truncation_stays_unknown() {
+        let mut rows = vec![json!({"role":"user","content":"row"}); 400];
+        let before = Shape::from_body(&json!({"messages":rows}));
+        rows[332]["content"] = json!("edited");
+        let after = Shape::from_body(&json!({"messages":rows}));
+        assert_eq!(after.compare(Some(&before))["first_changed_item"], 332);
+        assert_eq!(before.prefix_key(332), after.prefix_key(332));
+        assert_ne!(before.complete_prefix(), after.complete_prefix());
+        let mut legacy = before;
+        legacy.items.truncate(128);
+        let audit = after.compare(Some(&legacy));
+        assert_eq!(audit["first_change"], "scan_capped");
+        assert!(audit["first_changed_item"].is_null());
+    }
+
+    #[test]
+    fn distinguishes_text_and_pixel_changes() {
+        let shape = |text: &str, img: &str| {
+            Shape::from_body(
+                &json!({"messages":[{"role":"user","content":[{"type":"text","text":text},{"type":"image_url","image_url":{"url":img}}]}]}),
+            )
+        };
+        let old = shape("a", "private");
+        let text = shape("b", "private").compare(Some(&old));
+        assert_eq!(text["image_changed"], false);
+        let image = shape("a", "other").compare(Some(&old));
+        assert_eq!(image["first_changed_item"], 0);
+        assert_eq!(image["image_changed"], true);
+        assert!(image["section_json_bytes"]["image"].as_u64().unwrap() > 0);
+        assert!(!image.to_string().contains("private"));
+        assert!(old.compare(None)["image_changed"].is_null());
+        let mut legacy = serde_json::to_value(&old).unwrap();
+        legacy.as_object_mut().unwrap().remove("image_hashes");
+        let legacy = serde_json::from_value(legacy).unwrap();
+        assert!(shape("b", "other").compare(Some(&legacy))["image_changed"].is_null());
+    }
+
+    #[test]
+    fn reports_changes_without_exporting_text_or_fingerprints() {
+        let first = Shape::from_body(
+            &json!({"instructions":"SECRET","input":[{"role":"user","content":"one"}],"tools":[{"name":"read"}]}),
+        );
+        let next = Shape::from_body(
+            &json!({"instructions":"SECRET","input":[{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"three"}],"tools":[]}),
+        );
+        let report = next.compare(Some(&first));
+        assert_eq!(report["compared_prefix_items"], 1);
+        assert_eq!(report["system_unchanged"], true);
+        assert_eq!(report["tool_schema_unchanged"], false);
+        assert!(!report.to_string().contains("SECRET"));
+    }
+}

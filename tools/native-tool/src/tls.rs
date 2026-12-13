@@ -14,20 +14,25 @@ fn client_hello(socket: &TcpStream) -> Result<bool> {
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut first = [0];
-    Ok(socket.peek(&mut first).is_ok_and(|n| n == 1 && first[0] == 0x16))
+    Ok(socket
+        .peek(&mut first)
+        .is_ok_and(|n| n == 1 && first[0] == 0x16))
 }
 pub fn check(binary: &Path, web: bool) -> Result<()> {
     for worker in [false, true].into_iter().filter(|worker| !*worker || web) {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])?;
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-            )?;
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])?;
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )?;
         let server = TcpListener::bind("127.0.0.1:0")?;
         let port = server.local_addr()?.port();
         server.set_nonblocking(true)?;
@@ -37,7 +42,10 @@ pub fn check(binary: &Path, web: bool) -> Result<()> {
                 match server.accept() {
                     Ok((socket, _)) => break socket,
                     Err(_) => {
-                        ensure!(start.elapsed() < Duration::from_secs(12), "TLS fixture received no connection");
+                        ensure!(
+                            start.elapsed() < Duration::from_secs(12),
+                            "TLS fixture received no connection"
+                        );
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
@@ -62,21 +70,36 @@ pub fn check(binary: &Path, web: bool) -> Result<()> {
         } else {
             let config = root.join("api.json");
             fs::write(&config,json!({"base_url":format!("https://127.0.0.1:{port}"),"model":"offline-fixture","api_key_env":"I_TLS_NO_KEY","proxy":"","network_retries":5}).to_string())?;
-            command.args(["--config", config.to_str().unwrap(), "-C", root.to_str().unwrap(), "offline fixture"]);
+            command.args([
+                "--config",
+                config.to_str().unwrap(),
+                "-C",
+                root.to_str().unwrap(),
+                "offline fixture",
+            ]);
             String::new()
         };
         let output = crate::run(&mut command, input.as_bytes())?;
         let (hello, http) = task.join().unwrap()?;
-        ensure!(hello && !http, "TLS fixture requires ClientHello and no HTTP over untrusted TLS");
+        ensure!(
+            hello && !http,
+            "TLS fixture requires ClientHello and no HTTP over untrusted TLS"
+        );
         let stderr = String::from_utf8(output.stderr)?;
-        ensure!(!stderr.contains("panicked") && !stderr.contains("network retry"), "Invalid TLS failure path");
+        ensure!(
+            !stderr.contains("panicked") && !stderr.contains("network retry"),
+            "Invalid TLS failure path"
+        );
         let diagnostic = if worker {
             ensure!(output.status.success(), "Web worker exited abnormally");
             let reply: Value = serde_json::from_slice(&output.stdout)?;
             ensure!(reply["id"] == 1, "Invalid worker reply");
             reply["error"].as_str().unwrap_or("").to_owned()
         } else {
-            ensure!(output.status.code() == Some(1), "Expected certificate rejection");
+            ensure!(
+                output.status.code() == Some(1),
+                "Expected certificate rejection"
+            );
             stderr
         };
         ensure!(

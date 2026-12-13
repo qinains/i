@@ -40,7 +40,8 @@ fn origin(value: &str) -> Result<()> {
     ensure!(
         url.origin().ascii_serialization() == value
             && (url.scheme() == "https"
-                || url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
+                || url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
         "Use an exact HTTPS website origin, or an HTTP loopback origin"
     );
     Ok(())
@@ -49,7 +50,9 @@ fn allowed(method: &Method, headers: &hyper::HeaderMap, state: &State) -> bool {
     headers.get("host").and_then(|v| v.to_str().ok()) == Some(state.host.as_str())
         && headers.get("origin").and_then(|v| v.to_str().ok()) == Some(state.origin.as_str())
         && (method == Method::OPTIONS
-            || headers.get("x-i-local-token").is_some_and(|v| bool::from(v.as_bytes().ct_eq(state.token.as_bytes()))))
+            || headers
+                .get("x-i-local-token")
+                .is_some_and(|v| bool::from(v.as_bytes().ct_eq(state.token.as_bytes()))))
 }
 fn reply(status: StatusCode, value: Value) -> Response<Body> {
     Response::builder()
@@ -57,21 +60,42 @@ fn reply(status: StatusCode, value: Value) -> Response<Body> {
         .header("content-type", "application/json")
         .header("cache-control", "no-store")
         .header("x-content-type-options", "nosniff")
-        .body(Full::new(Bytes::from(value.to_string())).map_err(|never| match never {}).boxed_unsync())
+        .body(
+            Full::new(Bytes::from(value.to_string()))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
         .unwrap()
 }
 fn cors(response: &mut Response<Body>, origin: &str) {
     let headers = response.headers_mut();
     headers.insert("access-control-allow-origin", origin.parse().unwrap());
     headers.insert("vary", "Origin".parse().unwrap());
-    headers.insert("access-control-allow-methods", "GET, POST, OPTIONS".parse().unwrap());
-    headers.insert("access-control-allow-headers", "content-type, x-i-local-token".parse().unwrap());
-    headers.insert("access-control-allow-private-network", "true".parse().unwrap());
+    headers.insert(
+        "access-control-allow-methods",
+        "GET, POST, OPTIONS".parse().unwrap(),
+    );
+    headers.insert(
+        "access-control-allow-headers",
+        "content-type, x-i-local-token".parse().unwrap(),
+    );
+    headers.insert(
+        "access-control-allow-private-network",
+        "true".parse().unwrap(),
+    );
 }
 fn operation_failure(error: &anyhow::Error) -> Response<Body> {
+    if crate::inference::worker_context_rejection(error) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":{
+                "code":"context_length_exceeded","message":"The model rejected the input because its context was too long."
+            }}),
+        );
+    }
     let diagnostic = error
         .chain()
-        .find_map(|error| error.downcast_ref::<i_chatgpt::inference::SafeDiagnostic>())
+        .find_map(|error| error.downcast_ref::<crate::inference::SafeDiagnostic>())
         .map(ToString::to_string)
         .unwrap_or_else(|| {
             "Local connection plugin operation failed. Check the local service and selected account/model; credentials were not cleared.".into()
@@ -80,7 +104,10 @@ fn operation_failure(error: &anyhow::Error) -> Response<Body> {
 }
 async fn dispatch(request: Request<Incoming>, state: Arc<State>) -> Result<Response<Body>> {
     if !allowed(request.method(), request.headers(), &state) {
-        return Ok(reply(StatusCode::FORBIDDEN, json!({"error":"Local plugin authorization required"})));
+        return Ok(reply(
+            StatusCode::FORBIDDEN,
+            json!({"error":"Local plugin authorization required"}),
+        ));
     }
     if request.method() == Method::OPTIONS {
         let mut response = reply(StatusCode::NO_CONTENT, Value::Null);
@@ -111,32 +138,48 @@ async fn process(request: Request<Incoming>, state: Arc<State>) -> Result<Respon
         return Ok(reply(StatusCode::OK, state.backend.models().await?));
     }
     ensure!(
-        post && request.headers().get("content-type").is_some_and(|v| v == "application/json"),
+        post && request
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v == "application/json"),
         "Expected JSON POST"
     );
-    let bytes =
-        tokio::time::timeout(Duration::from_secs(30), Limited::new(request.into_body(), 16 * 1024 * 1024).collect())
-            .await?
-            .map_err(|_| anyhow::anyhow!("Invalid plugin request body"))?
-            .to_bytes();
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(30),
+        Limited::new(request.into_body(), 16 * 1024 * 1024).collect(),
+    )
+    .await?
+    .map_err(|_| anyhow::anyhow!("Invalid plugin request body"))?
+    .to_bytes();
     let body: Value = serde_json::from_slice(&bytes)?;
     ensure!(body.is_object(), "Expected object");
     if path == "/v1/cancel" {
-        ensure!(body.as_object().unwrap().is_empty(), "Unexpected cancel fields");
+        ensure!(
+            body.as_object().unwrap().is_empty(),
+            "Unexpected cancel fields"
+        );
         if let Some((_, handle)) = state.login.lock().await.take() {
             handle.abort();
         }
         return Ok(reply(StatusCode::OK, json!({})));
     }
     if matches!(path.as_str(), "/v1/login" | "/v1/select" | "/v1/logout") {
-        ensure!(body.as_object().unwrap().keys().all(|key| key == "account"), "Unexpected account fields");
-        let account =
-            body.get("account").map(|v| v.as_str().ok_or_else(|| anyhow::anyhow!("Invalid account"))).transpose()?;
+        ensure!(
+            body.as_object().unwrap().keys().all(|key| key == "account"),
+            "Unexpected account fields"
+        );
+        let account = body
+            .get("account")
+            .map(|v| v.as_str().ok_or_else(|| anyhow::anyhow!("Invalid account")))
+            .transpose()?;
         let operation = state.operations.clone().try_acquire_owned()?;
         if path == "/v1/select" {
             return Ok(reply(
                 StatusCode::OK,
-                state.backend.select(account.ok_or_else(|| anyhow::anyhow!("Missing account"))?).await?,
+                state
+                    .backend
+                    .select(account.ok_or_else(|| anyhow::anyhow!("Missing account"))?)
+                    .await?,
             ));
         }
         if path == "/v1/logout" {
@@ -161,26 +204,41 @@ async fn process(request: Request<Incoming>, state: Arc<State>) -> Result<Respon
         drop(pending);
         return Ok(reply(StatusCode::OK, result???));
     }
-    let protocol = state.backend.manifest()["protocol"].as_str().unwrap().to_owned();
-    ensure!(path == if protocol == "anthropic" { "/v1/messages" } else { "/v1/responses" }, "Unknown plugin route");
+    let protocol = state.backend.manifest()["protocol"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ensure!(
+        path == if protocol == "anthropic" {
+            "/v1/messages"
+        } else {
+            "/v1/responses"
+        },
+        "Unknown plugin route"
+    );
     let response = state.backend.response(body).await?;
     ensure!(
         response
             .headers()
             .get("content-type")
-            .is_some_and(|value| value.to_str().unwrap_or("").starts_with("text/event-stream")),
+            .is_some_and(|value| value
+                .to_str()
+                .unwrap_or("")
+                .starts_with("text/event-stream")),
         "Expected provider stream"
     );
-    let stream = futures_util::stream::unfold(Some((response, 0usize, permit)), |state| async move {
-        let (mut response, size, permit) = state?;
-        match tokio::time::timeout(Duration::from_secs(1800), response.chunk()).await {
-            Ok(Ok(Some(chunk))) if size + chunk.len() <= 48 * 1024 * 1024 => {
-                Some((Ok(Frame::data(chunk.clone())), Some((response, size + chunk.len(), permit))))
+    let stream =
+        futures_util::stream::unfold(Some((response, 0usize, permit)), |state| async move {
+            let (mut response, size, permit) = state?;
+            match tokio::time::timeout(Duration::from_secs(1800), response.chunk()).await {
+                Ok(Ok(Some(chunk))) if size + chunk.len() <= 48 * 1024 * 1024 => Some((
+                    Ok(Frame::data(chunk.clone())),
+                    Some((response, size + chunk.len(), permit)),
+                )),
+                Ok(Ok(None)) => None,
+                _ => Some((Err(io::Error::other("Provider stream interrupted")), None)),
             }
-            Ok(Ok(None)) => None,
-            _ => Some((Err(io::Error::other("Provider stream interrupted")), None)),
-        }
-    });
+        });
     Ok(Response::builder()
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-store")
@@ -192,8 +250,11 @@ pub async fn serve(backend: Backend, website: String, port: u16) -> Result<()> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let host = listener.local_addr()?.to_string();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let pair = URL_SAFE_NO_PAD.encode(json!({"url":format!("http://{host}"),"token":token}).to_string());
-    println!("Open this private pairing link on this computer (do not share):\n{website}/app/#connection-plugin={pair}\nKeep this plugin running. Press Ctrl+C to stop.");
+    let pair =
+        URL_SAFE_NO_PAD.encode(json!({"url":format!("http://{host}"),"token":token}).to_string());
+    println!(
+        "Open this private pairing link on this computer (do not share):\n{website}/app/#connection-plugin={pair}\nKeep this plugin running. Press Ctrl+C to stop."
+    );
     let state = Arc::new(State {
         backend,
         origin: website,
@@ -222,7 +283,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn operation_failures_expose_only_safe_diagnostics_not_error_context() {
-        let error = anyhow::Error::new(i_chatgpt::inference::SafeDiagnostic::stage(
+        let error = anyhow::Error::new(crate::inference::SafeDiagnostic::stage(
             "response connection",
             "connection/TLS/proxy failure",
         ))
@@ -230,7 +291,10 @@ mod tests {
         let response = operation_failure(&error);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(value["error"].as_str().unwrap().contains("connection/TLS/proxy failure"));
+        assert!(value["error"]
+            .as_str()
+            .unwrap()
+            .contains("connection/TLS/proxy failure"));
         assert!(!value.to_string().contains("PRIVATE_TOKEN_AND_PROMPT"));
         let fallback = operation_failure(&anyhow::anyhow!("PRIVATE_TOKEN_AND_PROMPT"));
         let bytes = fallback.into_body().collect().await.unwrap().to_bytes();
@@ -245,7 +309,11 @@ mod tests {
     }
     #[test]
     fn origins_are_exact_and_loopback_is_not_an_arbitrary_proxy() {
-        for value in ["https://i.lninl.com", "http://127.0.0.1:4173", "http://localhost:8080"] {
+        for value in [
+            "https://i.lninl.com",
+            "http://127.0.0.1:4173",
+            "http://localhost:8080",
+        ] {
             assert!(origin(value).is_ok());
         }
         for value in [
@@ -263,7 +331,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().canonicalize().unwrap();
         let state = State {
-            backend: Backend::Chatgpt(i_chatgpt::Auth::at(path).unwrap()),
+            backend: Backend::Chatgpt(crate::Auth::at(path).unwrap()),
             origin: "https://i.lninl.com".into(),
             host: "127.0.0.1:1456".into(),
             token: "synthetic-capability-test".into(),

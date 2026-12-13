@@ -53,11 +53,11 @@ async function execute(workspace, runId) {
     let web, cli;
     try {
         const root = await realpath(workspace);
-        web = join(root, 'web');
-        cli = await requireFile(root, join('web', CLI));
-        await requireFile(root, join('web', SPEC));
-        await requireFile(root, 'web/playwright.config.mjs');
-        await requireFile(root, 'web/pkg/i_bg.wasm');
+        web = join(root, 'clients/web/app');
+        cli = await requireFile(root, join('clients/web/app', CLI));
+        await requireFile(root, join('clients/web/app', SPEC));
+        await requireFile(root, 'clients/web/app/playwright.config.mjs');
+        await requireFile(root, 'clients/web/app/pkg/i_bg.wasm');
     } catch {
         return {status: 'not_run', reason: 'Use a trusted i source checkout with built WASM and web dependencies.'};
     }

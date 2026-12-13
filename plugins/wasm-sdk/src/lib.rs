@@ -14,7 +14,13 @@ pub struct Machine<P: Plugin> {
 }
 impl<P: Plugin> Default for Machine<P> {
     fn default() -> Self {
-        Self { plugin: P::default(), started: false, finished: false, pending: None, last_id: 0 }
+        Self {
+            plugin: P::default(),
+            started: false,
+            finished: false,
+            pending: None,
+            last_id: 0,
+        }
     }
 }
 impl<P: Plugin> Machine<P> {
@@ -80,7 +86,13 @@ impl<P: Plugin> Machine<P> {
     }
 }
 pub fn host_call(id: u32, op: &str, args: Value) -> StepOutput {
-    StepOutput::HostCall { request: HostRequest { id, op: op.into(), args } }
+    StepOutput::HostCall {
+        request: HostRequest {
+            id,
+            op: op.into(),
+            args,
+        },
+    }
 }
 pub fn host_read(id: u32, path: &str) -> StepOutput {
     host_call(id, "fs.read", json!({"path":path}))

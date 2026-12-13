@@ -3,12 +3,18 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub fn validate_schema(schema: &Value) -> Result<()> {
-    ensure!(schema["type"] == "object", "tool parameters must be an object schema");
+    ensure!(
+        schema["type"] == "object",
+        "tool parameters must be an object schema"
+    );
     walk(schema, 0, &mut 0)
 }
 fn walk(schema: &Value, depth: usize, nodes: &mut usize) -> Result<()> {
     *nodes += 1;
-    ensure!(depth <= 16 && *nodes <= 1024, "schema complexity limit exceeded");
+    ensure!(
+        depth <= 16 && *nodes <= 1024,
+        "schema complexity limit exceeded"
+    );
     let object = schema.as_object().context("schema must be an object")?;
     let kind = schema["type"].as_str().context("schema type required")?;
     let extra: &[&str] = match kind {
@@ -20,19 +26,26 @@ fn walk(schema: &Value, depth: usize, nodes: &mut usize) -> Result<()> {
         _ => bail!("unsupported schema type"),
     };
     ensure!(
-        object
-            .keys()
-            .all(|k| ["type", "description", "title", "enum"].contains(&k.as_str()) || extra.contains(&k.as_str())),
+        object.keys().all(
+            |k| ["type", "description", "title", "enum"].contains(&k.as_str())
+                || extra.contains(&k.as_str())
+        ),
         "unsupported schema keyword"
     );
     for field in ["description", "title"] {
         if let Some(v) = object.get(field) {
-            ensure!(v.as_str().is_some_and(|v| v.len() <= 4096), "invalid schema description/title");
+            ensure!(
+                v.as_str().is_some_and(|v| v.len() <= 4096),
+                "invalid schema description/title"
+            );
         }
     }
     if let Some(values) = object.get("enum") {
         let values = values.as_array().context("enum must be array")?;
-        ensure!(!values.is_empty() && values.len() <= 256, "enum exceeds limit");
+        ensure!(
+            !values.is_empty() && values.len() <= 256,
+            "enum exceeds limit"
+        );
         let mut seen = BTreeSet::new();
         for value in values {
             ensure!(seen.insert(value.to_string()), "duplicate enum value");
@@ -43,7 +56,10 @@ fn walk(schema: &Value, depth: usize, nodes: &mut usize) -> Result<()> {
         "object" => {
             if let Some(props) = object.get("properties") {
                 for (name, child) in props.as_object().context("properties must be object")? {
-                    ensure!(!name.is_empty() && name.len() <= 128, "invalid property name");
+                    ensure!(
+                        !name.is_empty() && name.len() <= 128,
+                        "invalid property name"
+                    );
                     walk(child, depth + 1, nodes)?;
                 }
             }
@@ -62,7 +78,11 @@ fn walk(schema: &Value, depth: usize, nodes: &mut usize) -> Result<()> {
             }
         }
         "array" => {
-            walk(object.get("items").context("array items required")?, depth + 1, nodes)?;
+            walk(
+                object.get("items").context("array items required")?,
+                depth + 1,
+                nodes,
+            )?;
             bounds(schema, "minItems", "maxItems", true)?;
         }
         "string" => bounds(schema, "minLength", "maxLength", true)?,
@@ -87,7 +107,10 @@ fn bounds(schema: &Value, min: &str, max: &str, unsigned: bool) -> Result<()> {
 }
 pub fn validate_arguments(schema: &Value, value: &Value) -> Result<()> {
     validate_schema(schema)?;
-    ensure!(serde_json::to_vec(value)?.len() <= crate::FRAME_LIMIT, "arguments exceed frame limit");
+    ensure!(
+        serde_json::to_vec(value)?.len() <= crate::FRAME_LIMIT,
+        "arguments exceed frame limit"
+    );
     check(schema, value, 0, true)
 }
 fn check(schema: &Value, value: &Value, depth: usize, enumeration: bool) -> Result<()> {
@@ -110,7 +133,10 @@ fn check(schema: &Value, value: &Value, depth: usize, enumeration: bool) -> Resu
                 if let Some(child) = schema["properties"].get(name) {
                     check(child, v, depth + 1, true)?;
                 } else {
-                    ensure!(schema["additionalProperties"] != false, "unexpected argument");
+                    ensure!(
+                        schema["additionalProperties"] != false,
+                        "unexpected argument"
+                    );
                 }
             }
         }
@@ -121,9 +147,12 @@ fn check(schema: &Value, value: &Value, depth: usize, enumeration: bool) -> Resu
                 check(&schema["items"], v, depth + 1, true)?;
             }
         }
-        "string" => {
-            length(schema, value.as_str().context("expected string")?.chars().count(), "minLength", "maxLength")?
-        }
+        "string" => length(
+            schema,
+            value.as_str().context("expected string")?.chars().count(),
+            "minLength",
+            "maxLength",
+        )?,
         "boolean" => ensure!(value.is_boolean(), "expected boolean"),
         "number" | "integer" => {
             let n = value.as_f64().context("expected number")?;

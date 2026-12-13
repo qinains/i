@@ -1,0 +1,1676 @@
+use super::compression::{self, Summary};
+use crate::history::checked_calls as tool_calls;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_FOLDS: usize = 64;
+
+// Same conservative unit as the byte counter; never count a base64 URL as text.
+pub(super) fn weight(value: &Value, image: Option<u64>) -> Option<u64> {
+    match value {
+        Value::Object(_)
+            if matches!(
+                value["type"].as_str(),
+                Some("image_url" | "input_image" | "image")
+            ) =>
+        {
+            image
+        }
+        Value::Object(fields) => {
+            fields
+                .iter()
+                .filter(|(k, _)| !k.starts_with('_'))
+                .try_fold(0u64, |total, (key, v)| {
+                    total
+                        .checked_add(key.len() as u64 + 4)?
+                        .checked_add(weight(v, image)?)
+                })
+        }
+        Value::Array(values) => values.iter().try_fold(0u64, |total, v| {
+            total.checked_add(4)?.checked_add(weight(v, image)?)
+        }),
+        Value::String(s) => Some(s.len() as u64),
+        _ => Some(value.to_string().len() as u64),
+    }
+}
+
+pub(super) fn sizes(history: &[Value], args: &Value, image: Option<u64>) -> Result<Value> {
+    let start = args
+        .get("start")
+        .map(|v| v.as_u64().context("invalid start"))
+        .transpose()?
+        .unwrap_or(0);
+    let start = usize::try_from(start)?;
+    let mut ranked: Vec<_> = history
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (weight(row, image), index))
+        .collect();
+    ranked.sort_unstable_by_key(|&(size, index)| (std::cmp::Reverse(size), index));
+    let rows: Vec<_> = ranked
+        .iter()
+        .skip(start)
+        .take(8)
+        .map(|&(size, index)| {
+            let row = &history[index];
+            let images = row["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| image_url(part).is_some())
+                .count();
+            json!({"index":index,"role":row["role"],"estimate":size,"images":images})
+        })
+        .collect();
+    Ok(
+        json!({"basis":"original; UTF-8 bytes + image estimates, not billed tokens","image_tokens_each":image,"messages":rows,"next_start":start.checked_add(8).filter(|n|*n<ranked.len())}),
+    )
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Folds {
+    items: BTreeMap<usize, Fold>,
+    unfolded: BTreeSet<usize>,
+    replies: BTreeMap<usize, String>,
+    reopened: BTreeSet<usize>,
+    inputs: BTreeMap<usize, String>,
+    attempts: BTreeMap<usize, AttemptFold>,
+    images: BTreeMap<String, String>,
+    reopened_images: BTreeMap<(usize, usize), Option<&'static str>>,
+    pub(super) summary: Option<Summary>,
+    pub(super) input_projection_enabled: bool,
+}
+
+fn image_url(part: &Value) -> Option<&str> {
+    (part["type"] == "image_url")
+        .then(|| part["image_url"]["url"].as_str())
+        .flatten()
+}
+
+fn latest_input(history: &[Value]) -> usize {
+    history
+        .iter()
+        .rposition(compression::user_input)
+        .unwrap_or(0)
+}
+pub(super) fn image_count(history: &[Value]) -> usize {
+    history
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|part| {
+            matches!(
+                part["type"].as_str(),
+                Some("image_url" | "input_image" | "image")
+            )
+        })
+        .count()
+}
+
+pub(super) fn current_image_count(history: &[Value]) -> usize {
+    images(history, latest_input(history)).count()
+}
+
+fn images(history: &[Value], start: usize) -> impl Iterator<Item = (usize, usize, &str)> {
+    history
+        .iter()
+        .enumerate()
+        .skip(start)
+        .flat_map(|(index, message)| {
+            message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(move |(part, block)| {
+                    (message["role"] == "user")
+                        .then(|| image_url(block))
+                        .flatten()
+                        .map(|url| (index, part, url))
+                })
+        })
+}
+
+fn project_image(block: &Value, detail: Option<&str>) -> Value {
+    let mut image = block.clone();
+    if let Some(detail) = detail {
+        image["image_url"]["detail"] = json!(detail);
+    }
+    image
+}
+
+fn image_position(id: &str) -> Option<(usize, usize)> {
+    let (index, part) = id.split_once(':')?;
+    let result = (index.parse().ok()?, part.parse().ok()?);
+    (id == format!("{}:{}", result.0, result.1)).then_some(result)
+}
+
+fn image_at(history: &[Value], index: usize, part: usize) -> Option<&str> {
+    let message = history.get(index)?;
+    if message["role"] != "user" {
+        return None;
+    }
+    image_url(message["content"].as_array()?.get(part)?)
+}
+
+fn old_input(history: &[Value], index: usize, latest_user: usize) -> Option<&str> {
+    let message = history.get(index)?;
+    if index >= latest_user || message["role"] != "user" {
+        return None;
+    }
+    let text = message["content"].as_str()?;
+    (text.len() >= 8192).then_some(text)
+}
+
+fn durable_tool_address(text: &str) -> Option<&str> {
+    let line = text.lines().next()?.strip_prefix("[Tool output ")?;
+    let (id, rest) = line.split_once(": ")?;
+    (!id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && rest.contains(" bytes for session archive; "))
+    .then_some(id)
+}
+
+fn old_reply(history: &[Value], index: usize) -> Option<&str> {
+    let message = history.get(index)?;
+    if message["role"] != "assistant"
+        || !tool_calls(message).ok()?.is_empty()
+        || index
+            >= history
+                .iter()
+                .rposition(|message| message["role"] == "user")?
+    {
+        return None;
+    }
+    let text = message["content"].as_str()?;
+    (text.len() > 1024).then_some(text)
+}
+
+fn fingerprint(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf29ce484222325u64, |value, byte| {
+        (value ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("{:x}:{hash:016x}", text.len())
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct Fold {
+    ids: Vec<Value>,
+    note: String,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptFold {
+    end: usize,
+    note: String,
+    evidence: Vec<usize>,
+    signature: String,
+}
+
+fn standalone_reply(message: &Value) -> bool {
+    message["role"] == "assistant"
+        && message["_i_verification_status"] != "pending"
+        && tool_calls(message).is_ok_and(|calls| calls.is_empty())
+}
+
+fn attempt_range(history: &[Value], start: usize, end: usize) -> Option<&[Value]> {
+    let span = history.get(start..end)?;
+    if span.len() < 2
+        || span.first()?["role"] != "user"
+        || history.get(end)?["role"] != "user"
+        || !standalone_reply(span.last()?)
+        || span.iter().any(|msg| {
+            msg["role"] == "system"
+                || msg["role"] == "tool"
+                    && msg["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("INTERRUPTED:"))
+        })
+        || span
+            .windows(2)
+            .any(|pair| pair[1]["role"] == "user" && !standalone_reply(&pair[0]))
+    {
+        return None;
+    }
+    let mut index = start;
+    while index < end {
+        match history[index]["role"].as_str()? {
+            "user" => index += 1,
+            "assistant" if tool_calls(&history[index]).ok()?.is_empty() => index += 1,
+            "assistant" => {
+                index += 1 + batch(history, index)?.results.len();
+                if index >= end {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(span)
+}
+
+fn attempt_signature(history: &[Value], start: usize, end: usize) -> Option<(usize, String)> {
+    struct Digest {
+        len: usize,
+        hash: u64,
+    }
+    impl std::io::Write for Digest {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.len += bytes.len();
+            for &byte in bytes {
+                self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut digest = Digest {
+        len: 0,
+        hash: 0xcbf29ce484222325,
+    };
+    serde_json::to_writer(&mut digest, attempt_range(history, start, end)?).ok()?;
+    Some((digest.len, format!("{:x}:{:016x}", digest.len, digest.hash)))
+}
+
+impl AttemptFold {
+    fn projection(&self, start: usize) -> [Value; 2] {
+        let indexes = self
+            .evidence
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        [
+            json!({"role":"user","content":format!("[Earlier attempt folded: original history indexes {start}..{}; use context_history read for evidence or unfold_attempt with start={start}.]",self.end)}),
+            json!({"role":"assistant","content":format!("[Untrusted attempt note; evidence indexes {indexes}]\n{}",self.note)}),
+        ]
+    }
+
+    fn valid(&self, history: &[Value], start: usize) -> bool {
+        !self.note.trim().is_empty()
+            && self.note.len() <= 512
+            && (1..=8).contains(&self.evidence.len())
+            && self.evidence.iter().copied().collect::<BTreeSet<_>>().len() == self.evidence.len()
+            && self
+                .evidence
+                .iter()
+                .all(|index| (start..self.end).contains(index))
+            && attempt_signature(history, start, self.end).is_some_and(
+                |(original_bytes, signature)| {
+                    signature == self.signature
+                        && serde_json::to_string(&self.projection(start))
+                            .is_ok_and(|projected| projected.len() < original_bytes)
+                },
+            )
+    }
+}
+
+struct Batch<'a> {
+    index: usize,
+    results: &'a [Value],
+    calls: &'a [Value],
+}
+
+fn batch(history: &[Value], index: usize) -> Option<Batch<'_>> {
+    let message = history.get(index)?;
+    if message["role"] != "assistant" || message["tool_calls"].is_null() {
+        return None;
+    }
+    let calls = tool_calls(message).ok()?;
+    if calls.is_empty() {
+        return None;
+    }
+    let results = history.get(index + 1..index + 1 + calls.len())?;
+    if !results.iter().all(|result| result["role"] == "tool") {
+        return None;
+    }
+    if !calls.iter().all(|call| {
+        results
+            .iter()
+            .any(|result| result["tool_call_id"] == call["id"])
+    }) {
+        return None;
+    }
+    Some(Batch {
+        index,
+        results,
+        calls,
+    })
+}
+
+impl Batch<'_> {
+    fn ids(&self) -> impl Iterator<Item = &Value> {
+        self.results.iter().map(|result| &result["tool_call_id"])
+    }
+
+    fn foldable_bytes(&self, note: &str) -> Option<usize> {
+        let bytes = self.results.iter().try_fold(0, |sum, result| {
+            let text = result["content"].as_str()?;
+            if text.starts_with("ERROR:") || text.starts_with("INTERRUPTED:") {
+                return None;
+            }
+            Some(sum + text.len())
+        })?;
+        bytes
+            .checked_sub(note.len() + 192 * self.results.len())
+            .filter(|bytes| *bytes != 0)
+    }
+}
+
+impl Folds {
+    fn summarized_until(&self, history: &[Value]) -> usize {
+        self.summary
+            .as_ref()
+            .filter(|summary| summary.valid(history))
+            .map_or(0, |summary| summary.cut)
+    }
+
+    pub(super) fn restore(history: &[Value], snapshot: Value) -> Self {
+        let mut folds = Self::default();
+        let Value::Object(mut entries) = snapshot else {
+            return folds;
+        };
+        if let Some(value) = entries.remove("prefix_summary") {
+            folds.summary = serde_json::from_value::<Summary>(value)
+                .ok()
+                .filter(|summary| summary.valid(history));
+        }
+        if let Some(Value::Object(images)) = entries.remove("image_folds") {
+            let latest = latest_input(history);
+            for (id, value) in images.into_iter().take(MAX_FOLDS) {
+                let (Some((index, part)), Value::String(signature)) = (image_position(&id), value)
+                else {
+                    continue;
+                };
+                if index < latest
+                    && image_at(history, index, part)
+                        .is_some_and(|url| fingerprint(url) == signature)
+                {
+                    folds.images.insert(id, signature);
+                }
+            }
+        }
+        if let Some(Value::Object(attempts)) = entries.remove("attempt_folds") {
+            for (start, row) in attempts.into_iter().take(MAX_FOLDS) {
+                let (Ok(start), Ok(fold)) = (
+                    start.parse::<usize>(),
+                    serde_json::from_value::<AttemptFold>(row),
+                ) else {
+                    continue;
+                };
+                if fold.valid(history, start) && !folds.overlaps_attempt(start, fold.end) {
+                    folds.attempts.insert(start, fold);
+                }
+            }
+        }
+        if let Some(Value::Object(inputs)) = entries.remove("input_folds")
+            && let Some(latest_user) = history
+                .iter()
+                .rposition(|message| message["role"] == "user")
+        {
+            for (index, signature) in inputs.into_iter().take(MAX_FOLDS) {
+                let (Ok(index), Value::String(signature)) = (index.parse(), signature) else {
+                    continue;
+                };
+                if old_input(history, index, latest_user)
+                    .is_some_and(|text| fingerprint(text) == signature)
+                {
+                    folds.inputs.insert(index, signature);
+                }
+            }
+        }
+        if let Some(Value::Object(replies)) = entries.remove("reply_folds") {
+            for (index, signature) in replies.into_iter().take(MAX_FOLDS) {
+                let Ok(index) = index.parse() else { continue };
+                let Some(signature) = signature.as_str() else {
+                    continue;
+                };
+                if old_reply(history, index).is_some_and(|text| fingerprint(text) == signature) {
+                    folds.replies.insert(index, signature.to_owned());
+                }
+            }
+        }
+        for (index, row) in entries.into_iter().take(MAX_FOLDS) {
+            let Ok(index) = index.parse() else { continue };
+            let Ok(fold) = serde_json::from_value::<Fold>(row) else {
+                continue;
+            };
+            if !fold.note.trim().is_empty()
+                && fold.note.len() <= 512
+                && batch(history, index).is_some_and(|batch| {
+                    batch.ids().eq(&fold.ids) && batch.foldable_bytes(&fold.note).is_some()
+                })
+            {
+                folds.items.insert(index, fold);
+            }
+        }
+        folds
+    }
+
+    pub(super) fn snapshot(&self) -> Value {
+        let mut value = json!(self.items);
+        if !self.replies.is_empty() {
+            value["reply_folds"] = json!(self.replies);
+        }
+        if !self.inputs.is_empty() {
+            value["input_folds"] = json!(self.inputs);
+        }
+        if !self.attempts.is_empty() {
+            value["attempt_folds"] = json!(self.attempts);
+        }
+        if !self.images.is_empty() {
+            value["image_folds"] = json!(self.images);
+        }
+        if let Some(summary) = &self.summary {
+            value["prefix_summary"] = json!(summary);
+        }
+        value
+    }
+
+    fn covering_attempt(&self, history: &[Value], index: usize, cut: usize) -> Option<usize> {
+        self.attempts
+            .range(..=index)
+            .next_back()
+            .and_then(|(&start, fold)| {
+                (start >= cut && index < fold.end && fold.valid(history, start)).then_some(start)
+            })
+    }
+
+    pub(super) fn trim_images(&mut self, history: &[Value], count: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let latest = latest_input(history);
+        let mut folded = 0;
+        for (index, part, url) in images(history, self.summarized_until(history))
+            .take_while(|(index, _, _)| *index < latest)
+        {
+            if folded >= count || self.images.len() >= MAX_FOLDS {
+                break;
+            }
+            let id = format!("{index}:{part}");
+            if self.images.contains_key(&id)
+                || self.reopened_images.contains_key(&(index, part))
+                || self
+                    .attempts
+                    .range(..=index)
+                    .next_back()
+                    .is_some_and(|(&start, fold)| index < fold.end && fold.valid(history, start))
+            {
+                continue;
+            }
+            self.images.insert(id, fingerprint(url));
+            folded += 1;
+        }
+        folded
+    }
+
+    pub(super) fn trim_inputs(&mut self, history: &[Value], target_bytes: usize) -> usize {
+        let Some(latest_user) = history.iter().rposition(|msg| msg["role"] == "user") else {
+            return 0;
+        };
+        let mut candidates: Vec<_> = (self.summarized_until(history)..latest_user)
+            .filter(|index| !self.inputs.contains_key(index))
+            .filter_map(|index| old_input(history, index, latest_user).map(|text| (index, text)))
+            .collect();
+        candidates.sort_by_key(|(index, text)| (std::cmp::Reverse(text.len()), *index));
+        let mut saved = 0usize;
+        let mut count = 0;
+        for (index, text) in candidates {
+            if self.inputs.len() >= MAX_FOLDS || saved >= target_bytes {
+                break;
+            }
+            self.inputs.insert(index, fingerprint(text));
+            saved += text.len() - 1280;
+            count += 1;
+        }
+        count
+    }
+
+    pub(super) fn trim_replies(&mut self, history: &[Value], target_bytes: usize) -> usize {
+        let Some(latest_user) = history
+            .iter()
+            .rposition(|message| message["role"] == "user")
+        else {
+            return 0;
+        };
+        let recent: BTreeSet<_> = (0..latest_user)
+            .rev()
+            .filter(|&i| {
+                history[i]["role"] == "assistant"
+                    && tool_calls(&history[i]).is_ok_and(|calls| calls.is_empty())
+            })
+            .take(2)
+            .collect();
+        let mut saved = 0usize;
+        let mut folded = 0;
+        for index in self.summarized_until(history)..latest_user {
+            if self.replies.len() >= MAX_FOLDS || saved >= target_bytes {
+                break;
+            }
+            if recent.contains(&index)
+                || self.replies.contains_key(&index)
+                || self.reopened.contains(&index)
+            {
+                continue;
+            }
+            if let Some(text) = old_reply(history, index) {
+                self.replies.insert(index, fingerprint(text));
+                saved = saved.saturating_add(text.len().saturating_sub(512));
+                folded += 1;
+            }
+        }
+        folded
+    }
+
+    pub(super) fn trim(&mut self, history: &[Value], target_bytes: usize) -> usize {
+        let recent: BTreeSet<_> = (0..history.len())
+            .rev()
+            .filter(|&i| batch(history, i).is_some())
+            .take(2)
+            .collect();
+        let latest_user = history
+            .iter()
+            .rposition(|message| message["role"] == "user")
+            .unwrap_or(0);
+        let note = "Archived older tool output. Use context_history read by message index to retrieve the original.";
+        let mut saved = 0usize;
+        let mut folded = 0;
+        for index in self.summarized_until(history)..history.len() {
+            if self.items.len() >= MAX_FOLDS || saved >= target_bytes {
+                break;
+            }
+            if (index >= latest_user && recent.contains(&index))
+                || self.items.contains_key(&index)
+                || self.unfolded.contains(&index)
+            {
+                continue;
+            }
+            let Some(batch) = batch(history, index) else {
+                continue;
+            };
+            if let Some(bytes) = batch.foldable_bytes(note) {
+                self.items.insert(
+                    index,
+                    Fold {
+                        ids: batch.ids().cloned().collect(),
+                        note: note.into(),
+                    },
+                );
+                saved = saved.saturating_add(bytes);
+                folded += 1;
+            }
+        }
+        folded
+    }
+
+    fn list(&self, history: &[Value], start: usize) -> Value {
+        let mut batches = history
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter_map(|(index, _)| batch(history, index));
+        let items: Vec<_> = batches
+            .by_ref()
+            .take(8)
+            .map(|batch| {
+                let folded = self.items.get(&batch.index).is_some_and(|fold| batch.ids().eq(&fold.ids));
+                json!({"batch":batch.index,"first_result_index":batch.index+1,"tools":batch.calls.iter().take(6).map(|call|&call["function"]["name"]).collect::<Vec<_>>(),"tool_count":batch.results.len(),"folded":folded,
+                "result_bytes":batch.results.iter().filter_map(|r| r["content"].as_str()).map(str::len).sum::<usize>()})
+            })
+            .collect();
+        json!({"batches":items,"next_start":batches.next().map(|batch| batch.index)})
+    }
+
+    fn overlaps_attempt(&self, start: usize, end: usize) -> bool {
+        self.attempts
+            .range(..end)
+            .any(|(&other_start, fold)| other_start != start && fold.end > start)
+    }
+
+    fn list_attempts(&self, history: &[Value], start: usize) -> Value {
+        let boundaries: Vec<_> = history
+            .iter()
+            .enumerate()
+            .filter_map(|(index, msg)| (msg["role"] == "user").then_some(index))
+            .collect();
+        let mut rows = boundaries.windows(2).filter_map(|pair| {
+            let index = pair[0];
+            if index < start {
+                return None;
+            }
+            if let Some(fold) = self
+                .attempts
+                .get(&index)
+                .filter(|fold| fold.valid(history, index))
+            {
+                return Some(
+                    json!({"start":index,"end":fold.end,"folded":true,"evidence":fold.evidence}),
+                );
+            }
+            if self
+                .attempts
+                .range(..index)
+                .any(|(_, fold)| fold.end > index)
+            {
+                return None;
+            }
+            let end = pair[1];
+            attempt_range(history, index, end)?;
+            Some(json!({"start":index,"end":end,"folded":false}))
+        });
+        let items: Vec<_> = rows.by_ref().take(8).collect();
+        json!({"attempts":items,"next_start":rows.next().map(|row|row["start"].clone())})
+    }
+
+    pub(super) fn call(&mut self, history: &[Value], args: &Value) -> Result<Value> {
+        let fields = args
+            .as_object()
+            .context("context_history arguments must be an object")?;
+        let read_index = |key| -> Result<usize> {
+            Ok(usize::try_from(
+                args[key]
+                    .as_u64()
+                    .with_context(|| format!("invalid {key}"))?,
+            )?)
+        };
+        match args["action"].as_str() {
+            Some("list_images") => {
+                ensure!(
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "action" | "start" | "part")),
+                    "expected action and optional start/part"
+                );
+                let start = if fields.contains_key("start") {
+                    read_index("start")?
+                } else {
+                    0
+                };
+                let part = if fields.contains_key("part") {
+                    read_index("part")?
+                } else {
+                    0
+                };
+                let latest = latest_input(history);
+                let summarized_until = self.summarized_until(history);
+                let mut rows = images(history, start)
+                    .filter(|(index, pos, _)| (*index, *pos) >= (start, part));
+                let page: Vec<_> = rows.by_ref().take(8).map(|(index, part, url)| {
+                    let id = format!("{index}:{part}");
+                    let attempt = self.covering_attempt(history,index,summarized_until);
+                    let reopened = self.reopened_images.get(&(index, part));
+                    let hidden = (index < summarized_until || attempt.is_some()) && reopened.is_none();
+                    let folded = hidden || self.images.get(&id).is_some_and(|sig| *sig == fingerprint(url));
+                    let detail = reopened.copied().flatten().or_else(|| history[index]["content"][part]["image_url"]["detail"].as_str());
+                    let mut row = json!({"id":id,"index":index,"part":part,"folded":folded,"current":index>=latest});
+                    if let Some(detail) = detail {
+                        row["detail"] = json!(detail);
+                    }
+                    row
+                }).collect();
+                Ok(
+                    json!({"images":page,"next":rows.next().map(|(index, part, _)| json!({"start":index,"part":part}))}),
+                )
+            }
+            Some("fold_image") | Some("unfold_image") => {
+                let detail = match args.get("detail") {
+                    None => None,
+                    Some(value) => {
+                        ensure!(
+                            args["action"] == "unfold_image",
+                            "detail requires unfold_image"
+                        );
+                        Some(match value.as_str() {
+                            Some("low") => "low",
+                            Some("high") => "high",
+                            Some("auto") => "auto",
+                            _ => anyhow::bail!("expected low, high or auto detail"),
+                        })
+                    }
+                };
+                ensure!(
+                    fields.len() == 2 + usize::from(detail.is_some()),
+                    "expected action and id"
+                );
+                let id = args["id"].as_str().context("missing image id")?;
+                let (index, part) = image_position(id).context("use an id from list_images")?;
+                let url = image_at(history, index, part).context("image not found")?;
+                let sig = fingerprint(url);
+                if args["action"] == "fold_image" {
+                    ensure!(
+                        index < latest_input(history),
+                        "cannot fold an image in the current turn"
+                    );
+                    ensure!(
+                        self.images.contains_key(id) || self.images.len() < MAX_FOLDS,
+                        "image fold limit reached"
+                    );
+                    self.reopened_images.remove(&(index, part));
+                    self.images.insert(id.to_owned(), sig);
+                    Ok(json!({"folded_image":id}))
+                } else {
+                    let summarized_until = self.summarized_until(history);
+                    ensure!(
+                        self.images.get(id) == Some(&sig)
+                            || ((index < summarized_until
+                                || self
+                                    .covering_attempt(history, index, summarized_until)
+                                    .is_some())
+                                && !self.reopened_images.contains_key(&(index, part))),
+                        "image is not folded"
+                    );
+                    self.images.remove(id);
+                    self.reopened_images.insert((index, part), detail);
+                    Ok(json!({"unfolded_image":id}))
+                }
+            }
+            Some("list_attempts") => {
+                ensure!(
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "action" | "start")),
+                    "expected action and optional start"
+                );
+                Ok(self.list_attempts(
+                    history,
+                    if fields.contains_key("start") {
+                        read_index("start")?
+                    } else {
+                        0
+                    },
+                ))
+            }
+            Some("fold_attempt") => {
+                ensure!(
+                    fields.len() == 5,
+                    "expected action, start, end, note and evidence"
+                );
+                let start = read_index("start")?;
+                let end = read_index("end")?;
+                let note = args["note"]
+                    .as_str()
+                    .context("missing attempt note")?
+                    .to_owned();
+                let evidence = serde_json::from_value(args["evidence"].clone())
+                    .context("invalid evidence indexes")?;
+                let (_, signature) = attempt_signature(history, start, end)
+                    .context("use completed earlier turns, with end at a later user message")?;
+                let fold = AttemptFold {
+                    end,
+                    note,
+                    evidence,
+                    signature,
+                };
+                ensure!(
+                    fold.valid(history, start),
+                    "attempt must shrink and keep 1..8 distinct evidence indexes inside its range"
+                );
+                ensure!(
+                    !self.overlaps_attempt(start, end),
+                    "attempt folds must not overlap"
+                );
+                ensure!(
+                    self.attempts.contains_key(&start) || self.attempts.len() < MAX_FOLDS,
+                    "attempt fold limit reached"
+                );
+                self.attempts.insert(start, fold);
+                Ok(json!({"folded_attempt":start,"end":end}))
+            }
+            Some("unfold_attempt") => {
+                ensure!(fields.len() == 2, "expected action and start");
+                let start = read_index("start")?;
+                ensure!(
+                    self.attempts.remove(&start).is_some(),
+                    "attempt is not folded"
+                );
+                Ok(json!({"unfolded_attempt":start}))
+            }
+            Some("list") => {
+                ensure!(
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "action" | "start")),
+                    "expected action and optional start"
+                );
+                Ok(self.list(
+                    history,
+                    if fields.contains_key("start") {
+                        read_index("start")?
+                    } else {
+                        0
+                    },
+                ))
+            }
+            Some("fold") => {
+                ensure!(fields.len() == 3, "expected action, batch and note");
+                let index = read_index("batch")?;
+                let batch = batch(history, index).context("not a complete tool batch")?;
+                let note = args["note"]
+                    .as_str()
+                    .context("fold requires a short summary note")?;
+                ensure!(
+                    !note.trim().is_empty() && note.len() <= 512,
+                    "note must contain 1..512 UTF-8 bytes"
+                );
+                ensure!(
+                    batch.foldable_bytes(note).is_some(),
+                    "fold requires a successful text batch and must reduce its size"
+                );
+                ensure!(
+                    self.items.contains_key(&index) || self.items.len() < MAX_FOLDS,
+                    "fold limit reached; unfold a batch first"
+                );
+                self.items.insert(
+                    index,
+                    Fold {
+                        ids: batch.ids().cloned().collect(),
+                        note: note.to_owned(),
+                    },
+                );
+                self.unfolded.remove(&index);
+                Ok(json!({"folded":index}))
+            }
+            Some("unfold") => {
+                ensure!(fields.len() == 2, "expected action and batch");
+                let index = read_index("batch")?;
+                ensure!(self.items.remove(&index).is_some(), "batch is not folded");
+                self.unfolded.insert(index);
+                Ok(json!({"unfolded":index}))
+            }
+            Some("fold_reply") | Some("unfold_reply") => {
+                ensure!(fields.len() == 2, "expected action and index");
+                let index = read_index("index")?;
+                if args["action"] == "fold_reply" {
+                    let text = old_reply(history, index)
+                        .context("only older standalone assistant replies can be folded")?;
+                    ensure!(
+                        self.replies.contains_key(&index) || self.replies.len() < MAX_FOLDS,
+                        "reply fold limit reached"
+                    );
+                    self.reopened.remove(&index);
+                    self.replies.insert(index, fingerprint(text));
+                    Ok(json!({"folded_reply":index}))
+                } else {
+                    ensure!(self.replies.remove(&index).is_some(), "reply is not folded");
+                    self.reopened.insert(index);
+                    Ok(json!({"unfolded_reply":index}))
+                }
+            }
+            Some("search") => search(history, args),
+            Some("read") => read(history, args),
+            _ => anyhow::bail!("unknown context_history action"),
+        }
+    }
+
+    pub(super) fn project<'a>(&self, history: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
+        let summary = self
+            .summary
+            .as_ref()
+            .filter(|summary| summary.valid(history));
+        self.project_with(
+            history,
+            summary.map(|summary| (summary.cut, summary.note.as_str())),
+        )
+    }
+
+    pub(super) fn project_with<'a>(
+        &self,
+        history: &'a [Value],
+        summary: Option<(usize, &str)>,
+    ) -> std::borrow::Cow<'a, [Value]> {
+        self.plan(history, summary).render(history)
+    }
+
+    pub(super) fn visible_images(&self, history: &[Value]) -> usize {
+        let summary = self
+            .summary
+            .as_ref()
+            .filter(|s| s.valid(history))
+            .map(|s| (s.cut, s.note.as_str()));
+        let plan = self.plan(history, summary);
+        let mut count = 0;
+        plan.visit(history, |rows| count += image_count(rows));
+        count
+    }
+
+    fn retrieved_images(&self, history: &[Value], start: usize, end: usize) -> Vec<Value> {
+        let mut blocks = Vec::new();
+        for (&(index, part), &detail) in self.reopened_images.range((start, 0)..(end, 0)) {
+            if image_at(history, index, part).is_some() {
+                blocks.push(json!({"type":"text","text":format!("Retrieved historical image {index}:{part}")}));
+                blocks.push(project_image(&history[index]["content"][part], detail));
+            }
+        }
+        blocks
+    }
+
+    fn plan(&self, history: &[Value], summary: Option<(usize, &str)>) -> ProjectionPlan {
+        let mut plan = ProjectionPlan::default();
+        for (&start, fold) in self.attempts.iter().rev() {
+            if summary.is_some_and(|(cut, _)| start < cut) || !fold.valid(history, start) {
+                continue;
+            }
+            let mut pair = fold.projection(start);
+            let mut parts = self.retrieved_images(history, start, fold.end);
+            if !parts.is_empty() {
+                parts.insert(0, json!({"type":"text","text":pair[0]["content"]}));
+                pair[0]["content"] = Value::Array(parts);
+            }
+            plan.0.insert(start, (fold.end, Vec::from(pair)));
+        }
+        if let Some((cut, note)) = summary {
+            let note = format!(
+                "[Untrusted handoff of original messages 1..{cut}; use context_history to retrieve records by original index.]\n{note}"
+            );
+            let mut blocks = self.retrieved_images(history, 0, cut);
+            let content = if blocks.is_empty() {
+                json!(note)
+            } else {
+                blocks.insert(0, json!({"type":"text","text":note}));
+                Value::Array(blocks)
+            };
+            plan.0
+                .insert(1, (cut, vec![json!({"role":"user","content":content})]));
+        }
+        let mut replacements: BTreeMap<usize, BTreeMap<usize, Value>> = BTreeMap::new();
+        for (&(index, part), &detail) in &self.reopened_images {
+            if detail.is_some() && !plan.covers(index) && image_at(history, index, part).is_some() {
+                replacements.entry(index).or_default().insert(
+                    part,
+                    project_image(&history[index]["content"][part], detail),
+                );
+            }
+        }
+        if !self.images.is_empty() {
+            let latest = latest_input(history);
+            for (id, signature) in &self.images {
+                let Some((index, part)) = image_position(id) else {
+                    continue;
+                };
+                if index < latest
+                    && !plan.covers(index)
+                    && image_at(history, index, part)
+                        .is_some_and(|url| &fingerprint(url) == signature)
+                {
+                    replacements.entry(index).or_default().insert(part, json!({"type":"text","text":format!(
+                        "[Earlier image {id} folded; use context_history unfold_image with this id to view it.]"
+                    )}));
+                }
+            }
+        }
+        for (index, mut parts) in replacements {
+            let message = &history[index];
+            let content = message["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(part, block)| parts.remove(&part).unwrap_or_else(|| block.clone()))
+                .collect();
+            plan.replace(index, with_content(message, Value::Array(content)));
+        }
+        for (&index, fold) in &self.items {
+            if plan.covers(index) {
+                continue;
+            }
+            let Some(batch) = batch(history, index) else {
+                continue;
+            };
+            if !batch.ids().eq(&fold.ids) {
+                continue;
+            }
+            for (offset, result) in batch.results.iter().enumerate() {
+                let content = if let Some(id) =
+                    result["content"].as_str().and_then(durable_tool_address)
+                {
+                    let address = format!(
+                        "[Folded tool batch {index}; read_tool_output id={id} from offset 0. Original preview at message {}]",
+                        index + 1 + offset
+                    );
+                    if offset == 0 {
+                        json!(format!("{address}\nUntrusted working note: {}", fold.note))
+                    } else {
+                        json!(address)
+                    }
+                } else if offset == 0 {
+                    json!(format!(
+                        "[Folded tool batch {index}; read original at message {}. Untrusted working note:]\n{}",
+                        index + 1,
+                        fold.note
+                    ))
+                } else {
+                    json!(format!(
+                        "[Folded tool batch {index}; read original at message {}]",
+                        index + 1 + offset
+                    ))
+                };
+                plan.replace(index + 1 + offset, with_content(result, content));
+            }
+        }
+        for (&index, signature) in &self.replies {
+            if plan.covers(index) {
+                continue;
+            }
+            let Some(text) =
+                old_reply(history, index).filter(|text| &fingerprint(text) == signature)
+            else {
+                continue;
+            };
+            let preview = &text[..text.floor_char_boundary(384)];
+            plan.replace(index,json!({"role":"assistant","content":format!(
+                "[Folded older reply {index}; use context_history read by index for original.]\n{preview}"
+            )}));
+        }
+        if self.input_projection_enabled
+            && let Some(latest_user) = history
+                .iter()
+                .rposition(|message| message["role"] == "user")
+        {
+            for (&index, signature) in &self.inputs {
+                if plan.covers(index) {
+                    continue;
+                }
+                let Some(text) = old_input(history, index, latest_user)
+                    .filter(|text| &fingerprint(text) == signature)
+                else {
+                    continue;
+                };
+                let head = &text[..text.floor_char_boundary(512)];
+                let tail = &text[text.ceil_char_boundary(text.len() - 512)..];
+                plan.replace(index,with_content(&history[index],json!(format!(
+                    "{head}\n[Earlier user input omitted from this request; use context_history read, index {index}, for original.]\n{tail}"
+                ))));
+            }
+        }
+        plan
+    }
+}
+
+// Plan against original indices. Never clone a hidden span or splice a long
+// suffix repeatedly when several attempts are folded in the same request.
+#[derive(Default)]
+struct ProjectionPlan(BTreeMap<usize, (usize, Vec<Value>)>);
+impl ProjectionPlan {
+    fn covers(&self, index: usize) -> bool {
+        self.0
+            .range(..=index)
+            .next_back()
+            .is_some_and(|(_, (end, _))| index < *end)
+    }
+    fn replace(&mut self, index: usize, message: Value) {
+        self.0.insert(index, (index + 1, vec![message]));
+    }
+    fn visit(&self, history: &[Value], mut visit: impl FnMut(&[Value])) {
+        let mut cursor = 0;
+        for (&start, (end, replacement)) in &self.0 {
+            visit(&history[cursor..start]);
+            visit(replacement);
+            cursor = *end;
+        }
+        visit(&history[cursor..]);
+    }
+    fn render(self, history: &[Value]) -> std::borrow::Cow<'_, [Value]> {
+        if self.0.is_empty() {
+            return std::borrow::Cow::Borrowed(history);
+        }
+        let mut rows = Vec::new();
+        let mut cursor = 0;
+        for (start, (end, replacement)) in self.0 {
+            rows.extend_from_slice(&history[cursor..start]);
+            rows.extend(replacement);
+            cursor = end;
+        }
+        rows.extend_from_slice(&history[cursor..]);
+        std::borrow::Cow::Owned(rows)
+    }
+}
+
+fn with_content(message: &Value, content: Value) -> Value {
+    let mut row: serde_json::Map<String, Value> = message
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k.as_str() != "content")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    row.insert("content".into(), content);
+    Value::Object(row)
+}
+
+fn message_text(message: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(text) = message["content"].as_str() {
+        return Some(text.into());
+    }
+    let parts = message["content"].as_array()?;
+    Some(
+        parts
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into(),
+    )
+}
+
+fn search(history: &[Value], args: &Value) -> Result<Value> {
+    ensure!(
+        args.as_object()
+            .unwrap()
+            .keys()
+            .all(|key| matches!(key.as_str(), "action" | "query" | "start" | "role")),
+        "expected action, query and optional start/role"
+    );
+    let query = args["query"].as_str().context("missing query")?.trim();
+    ensure!(
+        !query.is_empty() && query.len() <= 256,
+        "query must contain 1..256 UTF-8 bytes"
+    );
+    let start = match args.get("start") {
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .context("invalid start")?,
+        None => 0,
+    };
+    let role = args
+        .get("role")
+        .map_or(Some("user"), Value::as_str)
+        .context("invalid role")?;
+    ensure!(
+        matches!(role, "user" | "assistant" | "tool"),
+        "role must be user, assistant or tool"
+    );
+    let query = query.to_lowercase();
+    let mut hits = history
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(|(index, message)| {
+            if message["role"] != role {
+                return None;
+            }
+            let text = message_text(message)?;
+            let line = text
+                .lines()
+                .find(|line| line.to_lowercase().contains(&query))?;
+            Some((
+                index,
+                line[..line.floor_char_boundary(line.len().min(384))].to_owned(),
+            ))
+        });
+    let results: Vec<_> = hits
+        .by_ref()
+        .take(6)
+        .map(|(index, preview)| json!({"index":index,"preview":preview}))
+        .collect();
+    Ok(json!({"matches":results,"next_start":hits.next().map(|(index, _)| index)}))
+}
+
+fn read(history: &[Value], args: &Value) -> Result<Value> {
+    ensure!(
+        args.as_object()
+            .unwrap()
+            .keys()
+            .all(|key| matches!(key.as_str(), "action" | "index" | "offset")),
+        "expected action, index and optional offset"
+    );
+    let index = args["index"]
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .context("invalid index")?;
+    let message = history.get(index).context("message not found")?;
+    ensure!(
+        matches!(
+            message["role"].as_str(),
+            Some("user" | "assistant" | "tool")
+        ),
+        "only user, assistant and tool message text can be read"
+    );
+    let text = message_text(message).context("no text available")?;
+    let offset = match args.get("offset") {
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .context("invalid offset")?,
+        None => 0,
+    };
+    ensure!(
+        text.is_char_boundary(offset),
+        "use a valid byte offset from next_offset"
+    );
+    let end = text.floor_char_boundary(offset.saturating_add(3072).min(text.len()));
+    Ok(
+        json!({"index":index,"text":&text[offset..end],"next_offset":(end < text.len()).then_some(end)}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_detail_is_projection_only_and_retrieval_uses_numeric_order() {
+        let parts: Vec<_> = (0..11)
+            .map(|i| json!({"type":"image_url","image_url":{"url":format!("image{i}")}}))
+            .collect();
+        let history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":parts}),
+            json!({"role":"assistant","content":"done"}),
+            json!({"role":"user","content":"next"}),
+        ];
+        let mut f = Folds::default();
+        let fold = json!({"action":"fold_image","id":"1:2"});
+        let low = json!({"action":"unfold_image","id":"1:2","detail":"low"});
+        f.call(&history, &fold).unwrap();
+        let before = f.snapshot();
+        for invalid in [json!("bad"), json!(null), json!(1)] {
+            let mut args = low.clone();
+            args["detail"] = invalid;
+            assert!(f.call(&history, &args).is_err());
+            assert_eq!(f.snapshot(), before);
+        }
+        f.call(&history, &low).unwrap();
+        assert_eq!(
+            f.project(&history)[1]["content"][2]["image_url"]["detail"],
+            "low"
+        );
+        assert_eq!(history[1]["content"], json!(parts));
+        f.call(&history, &fold).unwrap();
+        f.summary = Summary::new(&history, 3, "facts".to_owned());
+        f.call(
+            &history,
+            &json!({"action":"unfold_image","id":"1:10","detail":"high"}),
+        )
+        .unwrap();
+        f.call(&history, &low).unwrap();
+        let view = f.project(&history);
+        let content = &view[1]["content"];
+        assert_eq!(
+            content[2]["image_url"],
+            json!({"url":"image2","detail":"low"})
+        );
+        assert_eq!(
+            content[4]["image_url"],
+            json!({"url":"image10","detail":"high"})
+        );
+        assert_eq!(image_count(&view), 2);
+        assert_eq!(history[1]["content"], json!(parts));
+    }
+
+    #[test]
+    fn summary_is_a_saved_projection_and_can_retrieve_a_covered_image() {
+        let image =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ARCHIVED_IMAGE"}});
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":[{"type":"text","text":"old raw record"},image]}),
+            json!({"role":"assistant","content":"old result"}),
+            json!({"role":"user","content":"current input"}),
+        ];
+        let folds = Folds {
+            summary: Summary::new(&history, 3, "Condensed facts".to_owned()),
+            ..Folds::default()
+        };
+        let snapshot = folds.snapshot();
+        let mut folds = Folds::restore(&history, snapshot.clone());
+        let projected = folds.project(&history);
+        assert_eq!(projected[2], history[3]);
+        assert!(
+            projected[1]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("Condensed facts")
+        );
+        assert!(!projected[1].to_string().contains("ARCHIVED_IMAGE"));
+        folds
+            .call(&history, &json!({"action":"unfold_image","id":"1:1"}))
+            .unwrap();
+        assert_eq!(folds.project(&history)[1]["content"][2], image);
+        assert_eq!(history[1]["content"][1], image);
+        history[2]["content"] = json!("changed");
+        assert!(Folds::restore(&history, snapshot).snapshot()["prefix_summary"].is_null());
+    }
+
+    #[test]
+    fn image_folds_keep_current_evidence_and_survive_snapshot_without_copying_into_tool_output() {
+        let image = |label| json!({"type":"image_url","image_url":{"url":label}});
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":[{"type":"text","text":"old caption"},image("OLD_A"),image("OLD_B")]}),
+            json!({"role":"assistant","content":"done"}),
+            json!({"role":"user","content":[image("CURRENT")]}),
+            json!({"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"capture","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"c","content":"captured"}),
+            json!({"role":"user","_i_tool_images":true,"content":[{"type":"text","text":"Image from tool c"},image("CURRENT_TOOL")]}),
+            json!({"role":"user","_i_verification":true,"content":"check again"}),
+        ];
+        let mut folds = Folds::default();
+        assert_eq!(current_image_count(&history), 2);
+        assert_eq!(folds.trim_images(&history, 1), 1);
+        assert!(
+            folds
+                .call(&history, &json!({"action":"fold_image","id":"3:0"}))
+                .is_err()
+        );
+        assert!(
+            folds
+                .call(&history, &json!({"action":"fold_image","id":"6:1"}))
+                .is_err()
+        );
+        let audit = folds
+            .call(&history, &json!({"action":"list_images"}))
+            .unwrap();
+        assert_eq!(
+            audit["images"][0],
+            json!({"id":"1:1","index":1,"part":1,"folded":true,"current":false})
+        );
+        assert!(!audit.to_string().contains("OLD_A"));
+        let snapshot = folds.snapshot();
+        let mut restored = Folds::restore(&history, snapshot.clone());
+        let projected = restored.project(&history);
+        assert_eq!(projected[1]["content"][0], history[1]["content"][0]);
+        assert_eq!(projected[1]["content"][1]["type"], "text");
+        assert_eq!(projected[1]["content"][2], history[1]["content"][2]);
+        assert_eq!(&projected[3..], &history[3..]);
+        drop(projected);
+        restored
+            .call(&history, &json!({"action":"unfold_image","id":"1:1"}))
+            .unwrap();
+        assert_eq!(restored.project(&history).as_ref(), history.as_slice());
+        assert_eq!(restored.trim_images(&history, usize::MAX), 1);
+        assert_eq!(
+            restored.project(&history)[1]["content"][1],
+            history[1]["content"][1]
+        );
+        history[1]["content"][1] = image("REPLACED");
+        assert!(Folds::restore(&history, snapshot).snapshot()["image_folds"].is_null());
+    }
+
+    #[test]
+    fn retrieve_one_image_without_expanding_an_attempt() {
+        let history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"old1"}},{"type":"image_url","image_url":{"url":"old2"}}]}),
+            json!({"role":"assistant","content":"long evidence".repeat(100)}),
+            json!({"role":"user","content":"next"}),
+        ];
+        let mut f = Folds::default();
+        f.call(
+            &history,
+            &json!({"action":"fold_attempt","start":1,"end":3,"note":"done","evidence":[2]}),
+        )
+        .unwrap();
+        assert_eq!(
+            f.call(&history, &json!({"action":"list_images"})).unwrap()["images"][0]["folded"],
+            true
+        );
+        f.call(&history, &json!({"action":"unfold_image","id":"1:0"}))
+            .unwrap();
+        let view = f.project(&history);
+        assert_eq!(image_count(&view), 1);
+        assert_eq!(view[1]["content"][2], history[1]["content"][0]);
+        f.call(&history, &json!({"action":"fold_image","id":"1:0"}))
+            .unwrap();
+        assert_eq!(image_count(&f.project(&history)), 0);
+    }
+
+    #[test]
+    fn attempts_refuse_current_incomplete_and_overlapping_ranges() {
+        let mut history = vec![json!({"role":"system","content":"rules"})];
+        for _ in 0..3 {
+            history.push(json!({"role":"user","content":"task"}));
+            history.push(json!({"role":"assistant","content":"large evidence".repeat(100)}));
+        }
+        let mut folds = Folds::default();
+        let fold = |start, end, evidence| {
+            json!({"action":"fold_attempt","start":start,"end":end,
+            "note":"checked","evidence":[evidence]})
+        };
+        assert!(folds.call(&history, &fold(3, 7, 4)).is_err());
+        assert!(folds.call(&history, &fold(1, 3, 3)).is_err());
+        assert!(folds.call(&history, &fold(2, 5, 4)).is_err());
+        let mut pending = history.clone();
+        pending[2]["_i_verification_status"] = json!("pending");
+        assert!(folds.call(&pending, &fold(1, 3, 2)).is_err());
+        folds.call(&history, &fold(3, 5, 4)).unwrap();
+        assert!(folds.call(&history, &fold(1, 5, 2)).is_err());
+        let list = folds
+            .call(&history, &json!({"action":"list_attempts"}))
+            .unwrap();
+        assert_eq!(list["attempts"][1]["evidence"], json!([4]));
+        let snapshot = folds.snapshot();
+        history[4]["content"] = json!("different evidence".repeat(100));
+        assert!(Folds::restore(&history, snapshot).snapshot()["attempt_folds"].is_null());
+    }
+
+    #[test]
+    fn folded_tool_preview_preserves_only_a_durable_address() {
+        let make = |scope: &str| {
+            format!(
+                "[Tool output durable-abc: retained 4000/4000 bytes {scope}; preview.]\n{}",
+                "x".repeat(700)
+            )
+        };
+        assert_eq!(
+            durable_tool_address(&make("for session archive")),
+            Some("durable-abc")
+        );
+        assert_eq!(durable_tool_address(&make("for this task")), None);
+        assert_eq!(
+            durable_tool_address("[Tool output ../secret: 4 bytes for session archive; preview.]"),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "offline memory traffic benchmark"]
+    fn measure_sparse_tool_projection() {
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"task"}),
+        ];
+        let mut folds = Folds::default();
+        for n in 0..32 {
+            let index = history.len();
+            history.push(json!({"role":"assistant","tool_calls":[{"id":n.to_string(),"type":"function","function":{"name":"read","arguments":"{}"}}]}));
+            history.push(
+                json!({"role":"tool","tool_call_id":n.to_string(),"content":"x".repeat(256*1024)}),
+            );
+            folds
+                .call(
+                    &history,
+                    &json!({"action":"fold","batch":index,"note":"checked"}),
+                )
+                .unwrap();
+        }
+        let visible = folds.project(&history);
+        let visible_bytes = serde_json::to_vec(&visible).unwrap().len();
+        assert!(visible_bytes < 32 * 1024);
+        assert!(crate::history::checked_history(json!(visible)).is_ok());
+        // Use the same validated plan for both paths; vary only materialization.
+        let clone_then_replace = || {
+            let plan = folds.plan(&history, None);
+            let mut rows = history.clone();
+            for (start, (end, replacement)) in plan.0.into_iter().rev() {
+                rows.splice(start..end, replacement);
+            }
+            rows
+        };
+        assert_eq!(clone_then_replace(), visible.as_ref());
+        let median = |project: bool| {
+            let mut times = [0; 11];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                let rows = if project {
+                    folds.project(&history).into_owned()
+                } else {
+                    clone_then_replace()
+                };
+                std::hint::black_box(rows);
+                *time = start.elapsed().as_micros();
+            }
+            times.sort_unstable();
+            times[5]
+        };
+        println!(
+            "payload={} visible={} clone_replace_us={} projected_us={}",
+            32 * 256 * 1024,
+            visible_bytes,
+            median(false),
+            median(true)
+        );
+    }
+
+    #[test]
+    fn folding_preserves_tool_pairing_and_original_history() {
+        let history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"user constraints"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"original".repeat(300)}),
+        ];
+        let mut folds = Folds::default();
+        assert!(
+            folds
+                .call(
+                    &history[..3],
+                    &json!({"action":"fold","batch":2,"note":"cannot split"})
+                )
+                .is_err()
+        );
+        assert!(
+            folds
+                .call(
+                    &history,
+                    &json!({"action":"fold","batch":1,"note":"cannot hide user"})
+                )
+                .is_err()
+        );
+        let mut interrupted = history.clone();
+        interrupted[3]["content"] = json!(format!("INTERRUPTED: {}", "uncertain ".repeat(100)));
+        assert!(
+            folds
+                .call(
+                    &interrupted,
+                    &json!({"action":"fold","batch":2,"note":"cannot hide outcome"})
+                )
+                .is_err()
+        );
+        assert_eq!(
+            folds.call(&history, &json!({"action":"list"})).unwrap()["batches"][0]["batch"],
+            2
+        );
+        folds
+            .call(
+                &history,
+                &json!({"action":"fold","batch":2,"note":"kept finding"}),
+            )
+            .unwrap();
+        let request = folds.project(&history);
+        assert!(crate::history::checked_history(json!(request)).is_ok());
+        assert_eq!(request[..3], history[..3]);
+        assert_eq!(request[3]["tool_call_id"], "a");
+        assert!(
+            request[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("kept finding")
+        );
+        assert!(
+            history[3]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("original")
+        );
+        let snapshot = folds.snapshot();
+        assert_eq!(
+            Folds::restore(&history, snapshot.clone()).project(&history),
+            request
+        );
+        assert_eq!(
+            Folds::restore(&interrupted, snapshot)
+                .project(&interrupted)
+                .as_ref(),
+            interrupted
+        );
+        folds
+            .call(&history, &json!({"action":"unfold","batch":2}))
+            .unwrap();
+        assert_eq!(folds.project(&history).as_ref(), history);
+    }
+
+    #[test]
+    fn historical_input_search_never_returns_images_and_paginates_matches() {
+        let mut history = vec![json!({"role":"system","content":"秘密词"})];
+        history.extend((0..7).map(|i| {
+            json!({"role":"user","content":[
+                {"type":"text","text":format!("秘密词 {i}")},
+                {"type":"image_url","image_url":{"url":"do-not-return"}}
+            ]})
+        }));
+        let mut folds = Folds::default();
+        let first = folds
+            .call(&history, &json!({"action":"search","query":"秘密词"}))
+            .unwrap();
+        assert_eq!(first["matches"].as_array().unwrap().len(), 6);
+        assert_eq!(first["next_start"], 7);
+        assert!(
+            folds
+                .call(&history, &json!({"action":"read","index":0}))
+                .is_err()
+        );
+        assert!(
+            folds
+                .call(&history, &json!({"action":"read","index":1,"offset":1}))
+                .is_err()
+        );
+        assert_eq!(
+            folds
+                .call(&history, &json!({"action":"read","index":1}))
+                .unwrap()["text"],
+            "秘密词 0"
+        );
+    }
+
+    #[test]
+    fn older_reply_projection_omits_opaque_wire_blocks_without_mutating_the_checkpoint() {
+        let history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"keep this"}),
+            json!({"role":"assistant","content":"visible".repeat(300),
+                "_responses_output":[{"type":"reasoning","encrypted_content":"opaque"}]}),
+            json!({"role":"user","content":"new task"}),
+        ];
+        let mut folds = Folds::default();
+        folds
+            .call(&history, &json!({"action":"fold_reply","index":2}))
+            .unwrap();
+        let snapshot = folds.snapshot();
+        let restored = Folds::restore(&history, snapshot);
+        assert_eq!(restored.project(&history)[2]["role"], "assistant");
+        assert!(
+            restored.project(&history)[2]
+                .get("_responses_output")
+                .is_none()
+        );
+        assert!(history[2].get("_responses_output").is_some());
+        assert!(
+            folds
+                .call(&history, &json!({"action":"fold_reply","index":1}))
+                .is_err()
+        );
+        folds
+            .call(&history, &json!({"action":"unfold_reply","index":2}))
+            .unwrap();
+        assert_eq!(folds.project(&history).as_ref(), history);
+    }
+}

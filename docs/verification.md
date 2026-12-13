@@ -1,5 +1,83 @@
 # Cross-platform verification
 
+## Fast checks before native CI
+
+With the corresponding Rust targets installed, the following checks exercise
+target-specific branches (including test code) without linking or accessing
+credential stores. They catch issues that a macOS-only Clippy run misses:
+
+```sh
+cargo clippy --locked --target x86_64-pc-windows-msvc -p i-terminal -p i-services -p i-session -p i-tools -p i-agent --all-targets -- -D warnings
+cargo clippy --locked --target aarch64-pc-windows-msvc -p i-terminal -p i-services -p i-session -p i-tools -p i-agent --all-targets -- -D warnings
+cargo clippy --locked --target x86_64-unknown-linux-gnu -p i-session -p i-tools -p i-agent --all-targets -- -D warnings
+```
+
+These are not native execution results. Linux services also need target
+OpenSSL headers and libraries; the Windows bundled executable needs a C
+toolchain and target SDK for ring. Run the full native CI matrix on the
+revision being released. The historical results below do not verify a
+modified working tree. Share's local socket and guest command entry points
+are Unix-only; a Windows build does not verify those paths.
+
+## Share browser verification
+
+Use the bundled native binary, the locked npm dependencies in `plugins/share`
+and `clients/web/app`, and the Playwright browsers installed for the latter.
+From the repository root on macOS:
+
+```sh
+export I_SHARE_TEST_BINARY=target/release/i
+I_SHARE_TEST_BROWSER=chromium node --test plugins/share/test.mjs
+I_SHARE_TEST_BROWSER=firefox node --test plugins/share/test.mjs
+I_SHARE_TEST_BROWSER=webkit node --test plugins/share/test.mjs
+bash plugins/share/deploy/test.sh
+```
+
+In the local run Chromium and Firefox each passed eight checks including
+direct WebRTC and relay-to-direct upgrade. WebKit passed seven over the
+encrypted relay after native ICE negotiation did not yield a direct path.
+All three exercised write/control/view, reconnect, approvals, images, idle
+timers, theme changes and a 320 x 395 viewport. Firefox uses a touch viewport
+without mobile user-agent emulation. These are local loopback tests with a
+fixture model, not physical phones, cross-network NAT or production traffic.
+Deployment tests restart real local relays with a simulated service manager;
+they do not exercise production SSH permissions or systemd.
+
+## Native file-tool cost smoke test
+
+Historical run, **not** a measurement of every subsequent build. The same
+two synthetic tasks ran once per model and tool set, three steps per arm,
+without automatic retries (21 of 24 authorized requests). The Sol model
+was the configured connection default. Reference USD per million input /
+cached input / output tokens: Sol 2 / 0.1 / 10, Luna 0.2 / 0.02 / 1.2.
+All 21 responses were priced and reported zero cached tokens. This run
+therefore cannot estimate savings from warm caches or actual account charges.
+
+| Model | Task | Tools | Result | Requests | Input | Output | Reference USD |
+|---|---|---|---|---:|---:|---:|---:|
+| gpt-6.2-sol | evidence | full | step limit | 3 | 5958 | 112 | 0.0130360 |
+| gpt-6.2-sol | evidence | deferred | correct | 3 | 5829 | 89 | 0.0125480 |
+| gpt-5.6-luna | evidence | deferred | correct | 3 | 6158 | 140 | 0.0013996 |
+| gpt-5.6-luna | evidence | full | correct | 3 | 6899 | 126 | 0.0015310 |
+| gpt-6.2-sol | cross-file | deferred | correct | 2 | 3190 | 36 | 0.0067400 |
+| gpt-6.2-sol | cross-file | full | correct | 2 | 3700 | 36 | 0.0077600 |
+| gpt-5.6-luna | cross-file | full | correct | 2 | 3816 | 108 | 0.0008928 |
+| gpt-5.6-luna | cross-file | deferred | correct | 3 | 5144 | 174 | 0.0012376 |
+
+Including the unfinished run, full cost $0.0232198 (3/4 correct) and
+deferred cost $0.0219252 (4/4). On the three jointly correct pairs the
+totals were $0.0101838 and $0.0093772 respectively. Luna used one more
+request on cross-file with deferred tools; neither strategy always wins.
+
+Reproduction parameters for `scripts/eval_lean.mjs`: `--compare-file-tools
+--steps 3 --max-requests 24 --rates scripts/eval_lean_rates.json`, smoke
+suite, one repeat. A live rerun needs separate authorization. SHA-256:
+
+- Binary: `a851e78c439259b3ff776e13c95fbefe94730beda1a621c80a9b38b7fe6817da`
+- Controls: `c8a249cbeb304d809edf910755284f61d881d2170a71fd94d30065834b117e92`
+- Evidence: `3dc0c327be1c289004a0e0edd282764fb65a0bf468e579e423b380879ba4d077`
+- Cross-file: `bc730b196a1711935b0774f7c3836d33d625d6ade393911b75325851bb775417`
+
 ## Cordis integration baseline
 
 [Integration CI](https://github.com/qinains/i/actions/runs/46425739823) on
@@ -62,7 +140,7 @@ emulation. They are not a bare-metal performance benchmark.
 All six native jobs passed. Each test matrix also retains one explicitly
 ignored historical 1,024-line guard. Platform-specific test counts differ.
 The jobs additionally check strict Clippy, formatting, minimal features,
-documentation tests, upstream globset tests, and Python script regressions.
+documentation tests and Python script regressions.
 Unix runners also pass real PTY editing/setup restoration and offline TLS
 rejection checks; those dedicated checks are not run by Windows CI.
 

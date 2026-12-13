@@ -1,0 +1,730 @@
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn token_total(sum: u128) -> Value {
+    match u64::try_from(sum) {
+        Ok(sum) => json!(sum),
+        Err(_) => json!(sum.to_string()),
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResourcePolicy {
+    max_requests: Option<u64>,
+    max_estimated_usd: Option<f64>,
+    rates: BTreeMap<String, Rates>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rates {
+    input: f64,
+    cached: f64,
+    output: f64,
+    cache_write: Option<f64>,
+}
+
+#[derive(Default)]
+struct Tokens {
+    sum: u128,
+    reported: u64,
+}
+
+impl Tokens {
+    fn add(&mut self, value: Option<u64>) {
+        if let Some(value) = value {
+            self.sum += u128::from(value);
+            self.reported += 1;
+        }
+    }
+
+    fn display(&self, responses: u64) -> String {
+        match self.reported {
+            0 => "not reported".into(),
+            n if n == responses => self.sum.to_string(),
+            n => format!("{} ({n}/{responses} reported)", self.sum),
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        let tokens = match self.reported {
+            0 => Value::Null,
+            _ => token_total(self.sum),
+        };
+        json!({"tokens":tokens,"reported_responses":self.reported})
+    }
+}
+
+#[derive(Default)]
+pub struct TaskUsage {
+    responses: u64,
+    input: Tokens,
+    cached: Tokens,
+    output: Tokens,
+    image_input: Tokens,
+    cache_pairs: Ratio,
+    slots: BTreeMap<String, Ratio>,
+    requests: u64,
+    max_requests: Option<u64>,
+    max_estimated_usd: Option<f64>,
+    rates: Option<Rates>,
+    estimated_usd: f64,
+    cost_components: [f64; 4],
+    cache_read_discount_usd: f64,
+    priced_responses: u64,
+    last: Option<[Option<u64>; 3]>,
+    summary_request: bool,
+    model_lane: Lane,
+    summary_lane: Lane,
+    prefix: Option<Value>,
+    last_model_input: Option<u64>,
+}
+
+#[derive(Default)]
+struct Lane {
+    requests: u64,
+    responses: u64,
+    input: Tokens,
+    cached: Tokens,
+    output: Tokens,
+    ratio: Ratio,
+    zero_reads: u64,
+    zero_reads_after_append: u64,
+    estimated_usd: f64,
+    priced_responses: u64,
+}
+
+impl Lane {
+    fn snapshot(&self) -> Value {
+        json!({"requests":self.requests,"responses":self.responses,
+            "input":self.input.snapshot(),"cached_input":self.cached.snapshot(),"output":self.output.snapshot(),
+            "cache_zero_reads":self.zero_reads,"cache_zero_after_append":self.zero_reads_after_append,
+            "cache_basis_points":self.ratio.basis_points(),"cache_paired_responses":self.ratio.paired,
+            "estimated_usd":(self.priced_responses>0).then_some(self.estimated_usd),
+            "priced_responses":self.priced_responses})
+    }
+}
+
+#[derive(Default)]
+struct Ratio {
+    label: String,
+    numerators: u128,
+    denominators: u128,
+    paired: u64,
+}
+
+impl Ratio {
+    fn add(&mut self, numerator: u64, denominator: u64) {
+        self.numerators += u128::from(numerator);
+        self.denominators += u128::from(denominator);
+        self.paired += 1;
+    }
+
+    fn basis_points(&self) -> Option<u64> {
+        (self.denominators != 0).then(|| {
+            ((self.numerators * 10_000 + self.denominators / 2) / self.denominators) as u64
+        })
+    }
+}
+
+impl TaskUsage {
+    pub(super) fn feedback(&self, context: &Value, seconds: u64) -> Option<String> {
+        let percent = context["estimated_input_tokens"]
+            .as_u64()
+            .zip(
+                context["capacity"]
+                    .as_u64()
+                    .or_else(|| context["window"].as_u64()),
+            )
+            .and_then(|(used, window)| used.saturating_mul(100).checked_div(window));
+        let remaining = self.max_requests.map(|n| n.saturating_sub(self.requests));
+        let near_price_limit = self
+            .max_estimated_usd
+            .is_some_and(|max| self.estimated_usd >= max * 0.8);
+        if percent.is_none_or(|p| p < 70) && remaining.is_none_or(|n| n > 2) && !near_price_limit {
+            return None;
+        }
+        let mut fields = Vec::new();
+        if let Some(p) = percent {
+            fields.push(format!("ctx ~{p}%"));
+        }
+        if let Some(n) = remaining {
+            fields.push(format!("requests left: {n}"));
+        }
+        if near_price_limit && let Some(max) = self.max_estimated_usd {
+            fields.push(format!("limit ${max:.4}"));
+        }
+        if let Some(bps) = self.cache_pairs.basis_points() {
+            let partial = if self.cache_pairs.paired == self.responses {
+                ""
+            } else {
+                " partial"
+            };
+            fields.push(format!("cache {:.1}%{partial}", bps as f64 / 100.0));
+        }
+        if self.priced_responses > 0 && self.priced_responses == self.requests {
+            fields.push(format!("est ${:.4}", self.estimated_usd));
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        fields.push(format!("{seconds}s"));
+        Some(format!("\n[meter {}]", fields.join(" | ")))
+    }
+
+    pub fn limit_hint(&self, max_steps: usize) -> Option<String> {
+        let mut limits = Vec::new();
+        if max_steps != usize::MAX {
+            limits.push(format!("at most {max_steps} agent steps"));
+        }
+        if let Some(requests) = self.max_requests {
+            limits.push(format!("at most {requests} model requests"));
+        }
+        if let Some(usd) = self.max_estimated_usd {
+            limits.push(format!("the host stops before the next request at a USD ${usd} reference-cost threshold or if pricing is incomplete"));
+        }
+        (!limits.is_empty()).then(|| {
+            format!(
+                "Task limits: {}. These are host limits, not targets or a live countdown.",
+                limits.join("; ")
+            )
+        })
+    }
+
+    pub fn with_policy(policy: &ResourcePolicy, model: &str) -> Result<Self> {
+        ensure!(
+            policy
+                .max_requests
+                .is_none_or(|value| (1..=1_000_000).contains(&value)),
+            "invalid resources.max_requests"
+        );
+        ensure!(
+            policy
+                .max_estimated_usd
+                .is_none_or(|value| value.is_finite() && value > 0.0),
+            "invalid resources.max_estimated_usd"
+        );
+        let rates = policy.rates.get(model).copied();
+        if let Some(rate) = rates {
+            ensure!(
+                [
+                    Some(rate.input),
+                    Some(rate.cached),
+                    Some(rate.output),
+                    rate.cache_write
+                ]
+                .into_iter()
+                .flatten()
+                .all(|value| value.is_finite() && (0.0..=1e9).contains(&value)),
+                "invalid reference token rates"
+            );
+        }
+        ensure!(
+            policy.max_estimated_usd.is_none() || rates.is_some(),
+            "estimated cost limit requires rates for the selected model"
+        );
+        Ok(Self {
+            max_requests: policy.max_requests,
+            max_estimated_usd: policy.max_estimated_usd,
+            rates,
+            ..Self::default()
+        })
+    }
+
+    pub fn begin_request(&mut self) -> Result<()> {
+        self.begin_kind(false)
+    }
+
+    pub fn begin_summary(&mut self) -> Result<()> {
+        self.begin_kind(true)
+    }
+
+    fn begin_kind(&mut self, summary: bool) -> Result<()> {
+        ensure!(
+            self.max_requests.is_none_or(|max| self.requests < max),
+            super::blockers::Kind::RequestLimit
+        );
+        if let Some(limit) = self.max_estimated_usd {
+            ensure!(
+                self.priced_responses == self.requests,
+                super::blockers::Kind::CostIncomplete
+            );
+            ensure!(self.estimated_usd < limit, super::blockers::Kind::CostLimit);
+        }
+        self.requests = self.requests.saturating_add(1);
+        self.summary_request = summary;
+        if !summary {
+            self.prefix = None;
+        }
+        self.lane().requests += 1;
+        Ok(())
+    }
+
+    fn lane(&mut self) -> &mut Lane {
+        if self.summary_request {
+            &mut self.summary_lane
+        } else {
+            &mut self.model_lane
+        }
+    }
+
+    pub fn observe_prefix(&mut self, prefix: Value) {
+        if !self.summary_request {
+            self.prefix = Some(prefix);
+        }
+    }
+
+    pub fn last_provider_input(&self) -> Option<u64> {
+        self.last_model_input.filter(|input| *input > 0)
+    }
+
+    pub fn has_request_slots(&self, count: u64) -> bool {
+        self.max_requests
+            .is_none_or(|max| count <= max.saturating_sub(self.requests))
+    }
+
+    pub fn resources(&self) -> Value {
+        json!({"requests": self.requests,"request_limit":self.max_requests,
+            "remaining_requests":self.max_requests.map(|max| max.saturating_sub(self.requests)),
+            "estimated_usd":(self.priced_responses > 0).then_some(self.estimated_usd),
+            "estimated_usd_breakdown":(self.priced_responses > 0).then(|| json!({
+                "uncached_input":self.cost_components[0], "cached_input":self.cost_components[1],
+                "output":self.cost_components[2], "cache_write":self.cost_components[3]
+            })),
+            "price_limit_usd":self.max_estimated_usd,"priced_responses":self.priced_responses,
+            "last_usage":self.last.map(|[input,cached,output]| json!({"input":input,"cached":cached,"output":output})),
+            "unpriced_requests":self.requests.saturating_sub(self.priced_responses),
+            "model":self.model_lane.snapshot(),"summary":self.summary_lane.snapshot(),
+            "prefix":self.prefix,"reported_image_input":self.image_input.snapshot()})
+    }
+
+    pub fn resource_frame(&self) -> String {
+        format!(":resources:{}", self.resources())
+    }
+
+    pub fn snapshot(&self) -> Value {
+        json!({"responses":self.responses,"input":self.input.snapshot(),"cached_input":self.cached.snapshot(),
+            "output":self.output.snapshot(),"reported_image_input":self.image_input.snapshot(),
+            "cache_hit":{"basis_points":self.cache_pairs.basis_points(),"paired_responses":self.cache_pairs.paired,
+                "input_tokens":token_total(self.cache_pairs.denominators),
+                "cached_input_tokens":token_total(self.cache_pairs.numerators)},
+            "cache_read_discount_usd":(self.priced_responses>0).then_some(self.cache_read_discount_usd),
+            "resources":self.resources()})
+    }
+
+    pub fn cache_frame(&self) -> Option<String> {
+        (self.responses > 0).then(|| {
+            format!(
+                ":slots:{}",
+                json!([{"label":"cache","bps":self.cache_pairs.basis_points(),
+                "paired":self.cache_pairs.paired,"responses":self.responses}])
+            )
+        })
+    }
+
+    pub fn reference_cost_summary(&self) -> Option<String> {
+        (self.priced_responses > 0).then(|| {
+            let [input, cached, output, written] = self.cost_components;
+            format!(
+                "[reference cost | ${:.6} (priced {}/{}): uncached input ${input:.6}; cached input ${cached:.6}; output ${output:.6}; cache write ${written:.6}]",
+                self.estimated_usd, self.priced_responses, self.requests
+            )
+        })
+    }
+
+    pub fn record(&mut self, usage: &Value, protocol: &str) {
+        let prior_cost = self.estimated_usd;
+        let prior_priced = self.priced_responses;
+        let counts = i_context_budget::accounting::cache_usage(usage);
+        let cached = counts.map(|c| c.read);
+        let creation = counts.map(|c| c.write);
+        let chat = usage.get("prompt_tokens").is_some() || usage.get("completion_tokens").is_some();
+        let output = usage[if chat {
+            "completion_tokens"
+        } else {
+            "output_tokens"
+        }]
+        .as_u64();
+        let input = counts.map(|c| c.input).or_else(|| {
+            if chat {
+                return usage["prompt_tokens"].as_u64();
+            }
+            let raw = usage["input_tokens"].as_u64()?;
+            if protocol == "anthropic" || usage.get("cache_read_input_tokens").is_some() {
+                // Invalid component totals cannot calibrate a future request.
+                if usage.get("cache_read_input_tokens").is_some() {
+                    return None;
+                }
+                return raw.checked_add(
+                    usage
+                        .get("cache_creation_input_tokens")
+                        .map_or(Some(0), Value::as_u64)?,
+                );
+            }
+            Some(raw)
+        });
+        if !self.summary_request {
+            self.last_model_input = input;
+        }
+        self.responses += 1;
+        self.input.add(input);
+        self.image_input.add(
+            usage["input_tokens_details"]["image_tokens"]
+                .as_u64()
+                .or_else(|| usage["prompt_tokens_details"]["image_tokens"].as_u64())
+                .filter(|value| input.is_none_or(|total| *value <= total)),
+        );
+        self.last = Some([input, cached, output]);
+        self.cached.add(cached);
+        self.output.add(output);
+        if let (Some(rate), Some(input), Some(cached), Some(output), Some(written)) =
+            (self.rates, input, cached, output, creation)
+            && let Some(normal) = input
+                .checked_sub(cached)
+                .and_then(|n| n.checked_sub(written))
+            && (written == 0 || rate.cache_write.is_some())
+        {
+            self.cache_read_discount_usd += cached as f64 * (rate.input - rate.cached) / 1e6;
+            for (total, cost) in self.cost_components.iter_mut().zip([
+                normal as f64 * rate.input,
+                cached as f64 * rate.cached,
+                output as f64 * rate.output,
+                written as f64 * rate.cache_write.unwrap_or(0.0),
+            ]) {
+                let cost = cost / 1e6;
+                *total += cost;
+                self.estimated_usd += cost;
+            }
+            self.priced_responses += 1;
+        }
+        if let (Some(input), Some(cached)) = (input.filter(|value| *value > 0), cached) {
+            self.cache_pairs.add(cached, input);
+        }
+        let cost = self.estimated_usd - prior_cost;
+        let priced = self.priced_responses - prior_priced;
+        let appended = !self.summary_request
+            && self.prefix.as_ref().is_some_and(|p| {
+                p["first_change"] == "append_only"
+                    && p["prefix_scan_capped"] == false
+                    && p["compared_prefix_items"]
+                        .as_u64()
+                        .is_some_and(|items| items > 0)
+            });
+        let lane = self.lane();
+        lane.responses += 1;
+        lane.input.add(input);
+        lane.cached.add(cached);
+        lane.output.add(output);
+        lane.estimated_usd += cost;
+        lane.priced_responses += priced;
+        if let (Some(input), Some(cached)) = (input.filter(|value| *value > 0), cached) {
+            lane.ratio.add(cached, input);
+            if cached == 0 {
+                lane.zero_reads += 1;
+                lane.zero_reads_after_append += u64::from(appended);
+            }
+        }
+    }
+
+    pub fn slot_frame(&mut self, samples: &Value) -> Option<String> {
+        let mut seen = BTreeSet::new();
+        for sample in samples.as_array().into_iter().flatten().take(4) {
+            let (Some(id), Some(label)) = (sample["id"].as_str(), sample["label"].as_str()) else {
+                continue;
+            };
+            if id.is_empty()
+                || id.len() > 24
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                || label.trim().is_empty()
+                || label.len() > 20
+                || !label.bytes().all(|c| c.is_ascii_graphic() || c == b' ')
+                || !seen.insert(id)
+                || (self.slots.len() == 4 && !self.slots.contains_key(id))
+            {
+                continue;
+            }
+            let ratio = self.slots.entry(id.to_owned()).or_insert_with(|| Ratio {
+                label: label.to_owned(),
+                ..Ratio::default()
+            });
+            if let (Some(numerator), Some(denominator)) =
+                (sample["numerator"].as_u64(), sample["denominator"].as_u64())
+                && numerator <= denominator
+                && denominator > 0
+            {
+                ratio.add(numerator, denominator);
+            }
+        }
+        let reports: Vec<_> = self
+            .slots
+            .values()
+            .map(|ratio| {
+                json!({"label":ratio.label,"bps":ratio.basis_points(),"paired":ratio.paired,"responses":self.responses})
+            })
+            .collect();
+        (!reports.is_empty()).then(|| format!(":slots:{}", json!(reports)))
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        let n = self.responses;
+        (n > 0).then(|| {
+            format!(
+                "[task tokens | {n} provider responses: input {}; cached input {}; output {}]",
+                self.input.display(n),
+                self.cached.display(n),
+                self.output.display(n)
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_pressure_uses_usable_capacity_and_remaining_requests() {
+        let mut usage = TaskUsage::default();
+        assert!(
+            usage
+                .feedback(&json!({"estimated_input_tokens":60,"window":100}), 1)
+                .is_none()
+        );
+        assert!(
+            usage
+                .feedback(
+                    &json!({"estimated_input_tokens":60,"window":100,"capacity":75}),
+                    1
+                )
+                .unwrap()
+                .contains("80%")
+        );
+        usage.responses = 10;
+        assert!(
+            usage
+                .feedback(&json!({"estimated_input_tokens":10,"window":100}), 10)
+                .is_none()
+        );
+        usage.max_requests = Some(2);
+        usage.begin_request().unwrap();
+        assert!(
+            usage
+                .feedback(&json!({}), 1)
+                .unwrap()
+                .contains("requests left: 1")
+        );
+    }
+
+    #[test]
+    fn separates_summary_usage_and_provider_reported_images_from_wire_prefix() {
+        let mut usage = TaskUsage::default();
+        usage.begin_request().unwrap();
+        usage.observe_prefix(json!({"compared_prefix_items":4,"input_items":6}));
+        usage.record(&json!({"input_tokens":120,"input_tokens_details":{"cached_tokens":80,"image_tokens":20},"output_tokens":4}),"responses");
+        usage.begin_summary().unwrap();
+        usage.observe_prefix(json!({"compared_prefix_items":0,"input_items":2}));
+        usage.record(&json!({"input_tokens":200,"input_tokens_details":{"cached_tokens":0},"output_tokens":30}),"responses");
+        let report = usage.resources();
+        assert_eq!(usage.last_provider_input(), Some(120));
+        assert_eq!(report["model"]["cache_basis_points"], 6667);
+        assert_eq!(report["summary"]["cache_basis_points"], 0);
+        assert_eq!(report["summary"]["output"]["tokens"], 30);
+        assert_eq!(report["prefix"]["compared_prefix_items"], 4);
+        assert_eq!(report["reported_image_input"]["tokens"], 20);
+        assert_eq!(report["reported_image_input"]["reported_responses"], 1);
+    }
+    use serde_json::json;
+
+    #[test]
+    fn limit_hint_announces_only_configured_backstops_without_remaining_values() {
+        assert!(TaskUsage::default().limit_hint(usize::MAX).is_none());
+        let policy = serde_json::from_value(json!({"max_requests":3})).unwrap();
+        let mut usage = TaskUsage::with_policy(&policy, "test").unwrap();
+        let hint = usage.limit_hint(8).unwrap();
+        assert!(hint.contains("at most 8 agent steps"));
+        assert!(hint.contains("at most 3 model requests"));
+        usage.begin_request().unwrap();
+        assert_eq!(usage.limit_hint(8), Some(hint));
+    }
+
+    #[test]
+    fn task_usage_distinguishes_zero_missing_and_partial_counts() {
+        let mut usage = TaskUsage::default();
+        assert_eq!(usage.summary(), None);
+        usage.record(
+            &json!({"input_tokens":16,"input_tokens_details":{"cached_tokens":0},"output_tokens":4}),
+            "responses",
+        );
+        usage.record(&json!({"input_tokens":18,"output_tokens":3}), "responses");
+        usage.record(&Value::Null, "responses");
+        assert_eq!(
+            usage.summary().unwrap(),
+            "[task tokens | 3 provider responses: input 34 (2/3 reported); cached input 0 (1/3 reported); output 7 (2/3 reported)]"
+        );
+        assert_eq!(
+            usage.snapshot()["cache_hit"],
+            json!({"basis_points":0,"paired_responses":1,"input_tokens":16,"cached_input_tokens":0})
+        );
+        let mut unknown = TaskUsage::default();
+        unknown.record(&Value::Null, "responses");
+        assert!(
+            unknown
+                .summary()
+                .unwrap()
+                .contains("cached input not reported")
+        );
+    }
+
+    #[test]
+    fn task_usage_normalizes_chat_completions_and_anthropic() {
+        let mut usage = TaskUsage::default();
+        usage.record(
+            &json!({"prompt_tokens":50,"prompt_cache_hit_tokens":15,"completion_tokens":4}),
+            "deepseek",
+        );
+        usage.record(
+            &json!({"input_tokens":1,"cache_read_input_tokens":9,"cache_creation_input_tokens":2,"output_tokens":3}),
+            "anthropic",
+        );
+        assert!(
+            usage
+                .summary()
+                .unwrap()
+                .ends_with("input 62; cached input 24; output 7]")
+        );
+        assert_eq!(
+            usage.snapshot()["cache_hit"],
+            json!({"basis_points":3871,"paired_responses":2,"input_tokens":62,"cached_input_tokens":24})
+        );
+    }
+
+    #[test]
+    fn cache_diagnostics_require_matched_response_and_uncapped_comparison() {
+        let mut usage = TaskUsage::default();
+        for (capped, cached) in [
+            (false, Some(0)),
+            (true, Some(0)),
+            (false, None),
+            (false, Some(5)),
+        ] {
+            usage.begin_request().unwrap();
+            usage.observe_prefix(json!({"compared_prefix_items":1,"first_change":"append_only","prefix_scan_capped":capped}));
+            usage.record(
+                &json!({"input_tokens":10,"input_tokens_details":{"cached_tokens":cached}}),
+                "responses",
+            );
+        }
+        usage.begin_summary().unwrap();
+        usage.record(
+            &json!({"input_tokens":10,"input_tokens_details":{"cached_tokens":0}}),
+            "responses",
+        );
+        let report = usage.resources();
+        assert_eq!(report["model"]["cache_paired_responses"], 3);
+        assert_eq!(report["model"]["cache_zero_reads"], 2);
+        assert_eq!(report["model"]["cache_zero_after_append"], 1);
+        assert_eq!(report["summary"]["cache_zero_after_append"], 0);
+        usage.begin_request().unwrap();
+        assert!(usage.resources()["prefix"].is_null());
+    }
+
+    #[test]
+    fn contradictory_or_unpriced_write_usage_never_invents_cost() {
+        let policy = serde_json::from_value(
+            json!({"rates":{"test":{"input":2.0,"cached":0.1,"output":10.0}}}),
+        )
+        .unwrap();
+        let mut usage = TaskUsage::with_policy(&policy, "test").unwrap();
+        usage.begin_request().unwrap();
+        usage.record(&json!({"prompt_tokens":100,"completion_tokens":1,"prompt_cache_hit_tokens":50,"prompt_cache_miss_tokens":51}),"deepseek");
+        assert!(usage.snapshot()["cache_hit"]["basis_points"].is_null());
+        usage.begin_request().unwrap();
+        usage.record(&json!({"input_tokens":100,"input_tokens_details":{"cached_tokens":30,"cache_write_tokens":20},"output_tokens":1}),"responses");
+        assert_eq!(usage.resources()["unpriced_requests"], 2);
+        assert_eq!(usage.resources()["model"]["cache_basis_points"], 3000);
+    }
+
+    #[test]
+    fn metric_slots_use_weighted_rates_and_distinguish_missing_from_zero() {
+        let mut usage = TaskUsage::default();
+        assert!(usage.slot_frame(&Value::Null).is_none());
+        for (n, d, bps, paired, responses) in [
+            (None, 10, None, 0, 1),
+            (Some(0), 100, Some(0), 1, 2),
+            (Some(200), 300, Some(5000), 2, 3),
+            (Some(22), 20, Some(5000), 2, 4),
+        ] {
+            usage.record(&Value::Null, "responses");
+            let frame = usage
+                .slot_frame(
+                    &json!([{"id":"sample_metric","label":"Metric","numerator":n,"denominator":d}]),
+                )
+                .unwrap();
+            let report: Value =
+                serde_json::from_str(frame.strip_prefix(":slots:").unwrap()).unwrap();
+            assert_eq!(
+                report,
+                json!([{"label":"Metric","bps":bps,"paired":paired,"responses":responses}])
+            );
+        }
+    }
+    #[test]
+    fn limits_stop_new_requests_and_reference_cost_is_cache_weighted() {
+        let policy: ResourcePolicy = serde_json::from_value(json!({"max_requests":1,"rates":{
+            "fixture":{"input":2.0,"cached":0.1,"output":10.0}
+        }}))
+        .unwrap();
+        let mut usage = TaskUsage::with_policy(&policy, "fixture").unwrap();
+        usage.begin_request().unwrap();
+        usage.record(
+            &json!({"input_tokens":1000,"input_tokens_details":{"cached_tokens":400},"output_tokens":25}),
+            "responses",
+        );
+        let meter = usage.resources();
+        assert_eq!(meter["remaining_requests"], 0);
+        assert_eq!(meter["unpriced_requests"], 0);
+        assert!((meter["estimated_usd"].as_f64().unwrap() - 0.00149).abs() < 1e-12);
+        assert!(
+            (usage.snapshot()["cache_read_discount_usd"]
+                .as_f64()
+                .unwrap()
+                - 0.00076)
+                .abs()
+                < 1e-12
+        );
+        let costs = &meter["estimated_usd_breakdown"];
+        for (key, expected) in [
+            ("uncached_input", 0.0012),
+            ("cached_input", 0.00004),
+            ("output", 0.00025),
+            ("cache_write", 0.),
+        ] {
+            assert!((costs[key].as_f64().unwrap() - expected).abs() < 1e-12);
+        }
+        assert!(usage.begin_request().is_err());
+        let policy: ResourcePolicy = serde_json::from_value(json!({"max_estimated_usd":1.0,
+            "rates":{"fixture":{"input":2.0,"cached":0.1,"output":10.0}}}))
+        .unwrap();
+        let mut usage = TaskUsage::with_policy(&policy, "fixture").unwrap();
+        usage.begin_request().unwrap();
+        usage.record(
+            &json!({"input_tokens":1000,"output_tokens":10}),
+            "responses",
+        );
+        assert!(usage.resources()["estimated_usd"].is_null());
+        assert!(usage.resources()["estimated_usd_breakdown"].is_null());
+        assert_eq!(usage.resources()["unpriced_requests"], 1);
+        assert!(
+            usage
+                .begin_request()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete")
+        );
+        assert!(TaskUsage::with_policy(&policy, "different-model").is_err());
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "i-tools"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+i-protocol = { path = "../../crates/protocol" }
+base64 = "0.23"
+globset = { version = "0.4", default-features = false }
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+zip = { version = "9.0.5", default-features = false }
+similar = "=2.7.0"
+sha2 = "0.10"
+image = { version = "0.25.10", default-features = false, features = ["png","jpeg","webp","gif"], optional = true }
+
+[features]
+native = ["dep:image"]
+wasm = ["dep:image"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dunce = "1"
+tempfile = "3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+similar = { version = "=2.7.0", features = ["wasm32_web_time"] }

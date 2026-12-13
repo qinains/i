@@ -18,7 +18,7 @@ DeepSeek 缓存默认开启，无需添加 OpenAI 的 `prompt_cache_key`、reten
 
 `observe` 不修改请求体；0.99只是统计目标，不会强制达标或触发重试/预热。
 此文件不会补齐模型配置或凭据，也不意味着所有自定义清单自动加载 cache hook。
-`standard/full` 已包含 cache；已有个人清单不会被更新程序自动覆盖。
+`full` 已包含 cache；默认 `lean` 不自动加载 cache worker，核心仍统计 provider 用量。已有个人清单不会被更新程序自动覆盖。
 
 ## 历史保存与请求生成
 
@@ -29,7 +29,7 @@ HTTP 请求结构中的键顺序与服务商的模型 token 序列不是同一�
 测试覆盖：
 
 - 多次 JSON 快照保存/恢复后，原生 OpenAI、Anthropic 请求构造器输出字节一致。
-- standard 插件链（提示词、记忆、Skills、预算、审批、cache 等）及本地 HTTP fixture：
+- `lean` 组合独立 `cache` worker 及本地 HTTP fixture：
   工具循环、退出进程、改变会话文件排版、恢复后继续请求，旧 messages 前缀字节一致且 tools 不变。
 - 带空格的工具参数字符串、中文和工具结果文本不会被会话排版改变。
 - 修改文本或请求设置能触发本地差异诊断；统计元数据不发送给模型。
@@ -41,7 +41,7 @@ HTTP 请求结构中的键顺序与服务商的模型 token 序列不是同一�
 
 依据 [思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode)、
 [图像理解](https://api-docs.deepseek.com/zh-cn/guides/vision) 和
-[多轮对话](https://api-docs.deepseek.com/zh-cn/guides/multi_round_chat)。以下针对原生 Chat Completions / standard 插件链，不泛化到其他协议适配器。
+[多轮对话](https://api-docs.deepseek.com/zh-cn/guides/multi_round_chat)。以下针对原生 Chat Completions 和显式启用的 cache worker，不泛化到其他协议适配器。
 
 - thinking 通过 API 配置 `extra_body.thinking` 透传，未显式配置时遵循服务商默认。
 - 当前官方规则区分是否携带 tools：带 tools 时历史 reasoning_content 应完整回传，即使某次回答没有调用工具；不带 tools 时回传的该字段会被忽略。
@@ -99,6 +99,45 @@ i --runtime cache-report -C /absolute/project
 完整请求哈希在正常追加消息时也会变化；比较前缀应看 prefix_diagnostic，而不是要求整包哈希相等。
 只存哈希和计数，不把提示词、历史正文、凭据写进缓存统计；哈希不等于匿名化，已知候选内容可能通过猜测比对识别，不应对外随意分享。
 
-standard/full 把 cache 的 before_request 放在请求处理链最后。自定义清单应同样把它放在所有改写请求的 hook 之后；
+`full` 把 cache 的 before_request 放在请求处理链最后。自定义清单应同样把它放在所有改写请求的 hook 之后；
 否则它只能描述自己观察到的中间请求，不能代表之后被其他插件改写的最终请求。核心不会为了诊断新增传输或日志必需逻辑。
 已有统计仍保留；此次请求设置指纹算法升级后，同一旧 stream 第一次可能显示一次 reset，不能将它解释为实际缓存未命中。
+## 用托管 ChatGPT 验证固定长前缀
+
+`node scripts/eval_cache_prefix.mjs --plan` 只预览测试计划，不调用模型。真实模式必须显式提供尝试预算：
+
+```sh
+node scripts/eval_cache_prefix.mjs --run "$(command -v i)" --attempt-budget 4 --report ./fresh.json
+node scripts/eval_cache_prefix.mjs --run "$(command -v i)" --same-session --attempt-budget 4 --report ./continuation.json
+```
+
+第一条在同一临时工作区中新建四个会话，复用一段合成长前缀，只改短后缀。预算等于轮数，不允许重试。
+跨会话模式也可加 `--turns 3 --attempt-budget 3`，与同会话模式对齐为首轮加两次续轮。
+第二条在一个临时会话内最多推理三次，首轮发长前缀，后两轮只发短指令。多出的一次尝试只可用于
+明确未提交推理的临时错误，在同一个模型步骤内原样重试，不重新写入用户输入。每轮最多两次尝试；
+提交状态不明、尝试计数缺失或达到预算时停止。Ctrl-C 可取消退避并保留部分报告。
+
+报告用新文件逐轮保存，区分首轮和后续轮、明确回报为零与未知用量；命中率只对同时有输入与缓存数据的
+响应加权，参考成本只统计费率和用量齐全的响应。测试不读取真实备忘、项目指令或历史会话，不改代理设置。
+这是一次冒烟测试，不代表生产环境一定命中。离线回归：`node --test scripts/test_eval_cache_prefix.mjs`。
+
+用 `node scripts/compare_cache_prefix.mjs ./fresh.json ./continuation.json` 离线对照两份报告。
+只比较两边同样多的续轮，不拿不同轮数的总成本直接相减。缺样本、模型或构建不一致时不出差值；
+费率快照不一致时不比较参考成本。两次独立运行不是配对实验，差值仅供描述观察结果。
+
+报告也记录已配置的连接 worker 的二进制 SHA-256（不记录路径或凭据）。worker 缺少指纹或两份指纹
+不同，不计算差值；如果评测过程中 worker 文件发生变化，则停止并保留已观测用量。
+当前交互控制台每个任务都启动独立的 CLI 子进程，与脚本的续轮一样不会跨任务保留 worker；
+同一任务的多个模型步骤才可能复用连接。不要把同会话评测当成跨任务复用 TCP/TLS 的实验。
+
+### 计量与上下文校准
+
+原生 ChatGPT 在已选账号、已验证插件、代理、模型和工具定义均未变化时，允许同一个会话跨任务和恢复后继续用服务端输入量校准预算。Web 直连也可以复用保存的计量锚点，但必须匹配连接及实际请求前缀；无法确定上游账号的 Web 中继或本地桥接保守回退。预估只用于预算保护，不代表缓存命中。
+
+只有服务端明确报告了单图请求的图片 token 数、并且之后仍能确认请求前缀及图片完全一致时，才用该样本估算重复的同一张图。新图、未知字段和不同图片细节继续用已配置的图片估值。不通过总输入减去文本估算来推断图片账单。
+
+CLI 和 Web 都可用 `/meter` 分看任务与自动摘要的请求数、实际报告的缓存命中及参考成本。前缀比较按请求结构给出共享项和变化位置，同实际缓存命中分开显示；默认不保存完整请求副本。
+
+用 `node scripts/compare_request_audit.mjs before.json after.json` 离线比较已有的 CLI
+`--task-report` 或 Web 审计结果。脚本只读取两个指定的本地报告，输出请求结构、
+上下文预算、折叠与工具计数的差异；不会重发请求、执行工具或打印原始提示。

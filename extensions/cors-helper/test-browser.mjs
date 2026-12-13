@@ -3,7 +3,7 @@ import {createServer} from 'node:http';
 import {mkdtemp,cp,readFile,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {chromium} from '../../web/node_modules/playwright/index.mjs';
+import {chromium} from '../../clients/web/app/node_modules/playwright/index.mjs';
 
 const temporary=await mkdtemp(join(tmpdir(),'harness-cors-test-'));
 const listen=async server=>{await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));return `http://127.0.0.1:${server.address().port}`;};

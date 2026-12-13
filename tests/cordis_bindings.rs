@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-use i::module::kernel::{Component, Context, FiberState, ServiceKey};
+use i::kernel::{Component, Context, FiberState, ServiceKey};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
@@ -23,7 +23,11 @@ async fn disposing_consumer_unregisters_before_cleanup_but_still_pins_its_bindin
                             Ok(move || async move {
                                 entered.add_permits(1);
                                 release.acquire().await.unwrap().forget();
-                                assert_eq!(ctx.service(ServiceKey::<u32>::new("resource"))?.call(|v, _| *v)?, 7);
+                                assert_eq!(
+                                    ctx.service(ServiceKey::<u32>::new("resource"))?
+                                        .call(|v, _| *v)?,
+                                    7
+                                );
                                 Ok(())
                             })
                         })
@@ -45,8 +49,14 @@ async fn disposing_consumer_unregisters_before_cleanup_but_still_pins_its_bindin
     release.add_permits(1);
     closing.await.unwrap().unwrap();
     retiring.await.unwrap().unwrap();
-    assert!(registered.is_empty(), "disposing instance remained publicly registered");
-    assert!(!retired_early, "unregistered consumer lost its admitted binding before cleanup");
+    assert!(
+        registered.is_empty(),
+        "disposing instance remained publicly registered"
+    );
+    assert!(
+        !retired_early,
+        "unregistered consumer lost its admitted binding before cleanup"
+    );
     root.shutdown().await;
 }
 
@@ -59,7 +69,11 @@ async fn provider_own_view_uses_newest_provision_after_manual_replacement() {
                 let lease = ctx.provide(ServiceKey::<u32>::new("own"), 1)?;
                 lease.withdraw().await?;
                 ctx.provide(ServiceKey::<u32>::new("own"), 2)?;
-                assert_eq!(ctx.service(ServiceKey::<u32>::new("own"))?.call(|value, _| *value)?, 2);
+                assert_eq!(
+                    ctx.service(ServiceKey::<u32>::new("own"))?
+                        .call(|value, _| *value)?,
+                    2
+                );
                 Ok(())
             })),
             json!({}),
@@ -117,7 +131,10 @@ async fn dropping_binding_retirement_waiter_does_not_abandon_resource_release() 
         }
     })
     .await;
-    assert!(released.is_ok(), "retirement cleanup depended on polling the caller's waiter");
+    assert!(
+        released.is_ok(),
+        "retirement cleanup depended on polling the caller's waiter"
+    );
     root.shutdown().await;
 }
 
@@ -161,10 +178,18 @@ async fn unloading_provider_cannot_publish_a_late_binding_after_retirement_snaps
         async move { provider.dispose().await }
     });
     entered.acquire().await.unwrap().forget();
-    let published = saved.lock().unwrap().as_ref().unwrap().provide(ServiceKey::<u32>::new("late"), 2);
+    let published = saved
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .provide(ServiceKey::<u32>::new("late"), 2);
     release.add_permits(1);
     closing.await.unwrap().unwrap();
-    assert!(published.is_err(), "closing activation leaked a late provision");
+    assert!(
+        published.is_err(),
+        "closing activation leaked a late provision"
+    );
 }
 
 #[tokio::test]
@@ -180,7 +205,8 @@ async fn access_retained_after_consumer_disposal_cannot_escape_into_live_service
                     move |ctx, _| {
                         let saved = saved.clone();
                         async move {
-                            *saved.lock().unwrap() = Some(ctx.service(ServiceKey::<u32>::new("foo"))?);
+                            *saved.lock().unwrap() =
+                                Some(ctx.service(ServiceKey::<u32>::new("foo"))?);
                             Ok(())
                         }
                     }
@@ -192,7 +218,15 @@ async fn access_retained_after_consumer_disposal_cannot_escape_into_live_service
         .unwrap();
     fiber.settled().await.unwrap();
     fiber.dispose().await.unwrap();
-    assert!(saved.lock().unwrap().as_ref().unwrap().call(|value, _| *value).is_err());
+    assert!(
+        saved
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .call(|value, _| *value)
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -201,7 +235,7 @@ async fn definition_site_dependency_is_distinct_from_caller_dependency_and_effec
     let root = Context::new();
     let foo = ServiceKey::<u32>::new("foo");
     root.provide(foo.clone(), 10).unwrap();
-    let isolated = root.isolate(foo.clone(), i::module::kernel::RealmId::new());
+    let isolated = root.isolate(foo.clone(), i::kernel::RealmId::new());
     isolated.provide(foo, 20).unwrap();
     let provider = root
         .mount(
@@ -225,10 +259,17 @@ async fn definition_site_dependency_is_distinct_from_caller_dependency_and_effec
                     move |ctx, _| {
                         let values = values.clone();
                         async move {
-                            let observed = ctx.service(ServiceKey::<Counter>::new("counter"))?.call(|_, call| {
-                                let defined =
-                                    call.definition.service(ServiceKey::<u32>::new("foo"))?.call(|v, _| *v)?;
-                                let called = call.caller.service(ServiceKey::<u32>::new("foo"))?.call(|v, _| *v)?;
+                            let observed = ctx
+                                .service(ServiceKey::<Counter>::new("counter"))?
+                                .call(|_, call| {
+                                let defined = call
+                                    .definition
+                                    .service(ServiceKey::<u32>::new("foo"))?
+                                    .call(|v, _| *v)?;
+                                let called = call
+                                    .caller
+                                    .service(ServiceKey::<u32>::new("foo"))?
+                                    .call(|v, _| *v)?;
                                 anyhow::Ok((defined, called))
                             })??;
                             *values.lock().unwrap() = Some(observed);
@@ -263,8 +304,10 @@ async fn provider_cleanup_retains_own_provision_during_terminal_shutdown() {
                         ctx.effects()
                             .acquire(|| async move {
                                 Ok(move || async move {
-                                    *observed.lock().unwrap() =
-                                        Some(ctx.service(ServiceKey::<u32>::new("own"))?.call(|value, _| *value)?);
+                                    *observed.lock().unwrap() = Some(
+                                        ctx.service(ServiceKey::<u32>::new("own"))?
+                                            .call(|value, _| *value)?,
+                                    );
                                     Ok(())
                                 })
                             })
@@ -347,8 +390,9 @@ async fn child_mount_is_owned_and_inherits_admitted_view_without_inventing_a_rea
                                 Arc::new(Component::new(move |ctx, _| {
                                     let trace = trace.clone();
                                     async move {
-                                        let value =
-                                            ctx.service(ServiceKey::<u32>::new("foo"))?.call(|value, _| *value)?;
+                                        let value = ctx
+                                            .service(ServiceKey::<u32>::new("foo"))?
+                                            .call(|value, _| *value)?;
                                         trace.lock().unwrap().push(value);
                                         Ok(())
                                     }
@@ -369,7 +413,10 @@ async fn child_mount_is_owned_and_inherits_admitted_view_without_inventing_a_rea
     parent.settled().await.unwrap();
     assert_eq!(*trace.lock().unwrap(), [7]);
     parent.dispose().await.unwrap();
-    assert_eq!(child_slot.lock().unwrap().as_ref().unwrap().state(), FiberState::Disposed);
+    assert_eq!(
+        child_slot.lock().unwrap().as_ref().unwrap().state(),
+        FiberState::Disposed
+    );
 }
 
 #[tokio::test]
@@ -391,7 +438,9 @@ async fn retired_binding_pins_old_view_until_consumer_cleanup_finishes() {
                         let entered = entered.clone();
                         let release = release.clone();
                         async move {
-                            let value = ctx.service(ServiceKey::<u32>::new("foo"))?.call(|value, _| *value)?;
+                            let value = ctx
+                                .service(ServiceKey::<u32>::new("foo"))?
+                                .call(|value, _| *value)?;
                             events.lock().unwrap().push(format!("load({value})"));
                             ctx.effects()
                                 .acquire(|| async move {
@@ -400,8 +449,9 @@ async fn retired_binding_pins_old_view_until_consumer_cleanup_finishes() {
                                             entered.add_permits(1);
                                             release.acquire().await.unwrap().forget();
                                         }
-                                        let value =
-                                            ctx.service(ServiceKey::<u32>::new("foo"))?.call(|value, _| *value)?;
+                                        let value = ctx
+                                            .service(ServiceKey::<u32>::new("foo"))?
+                                            .call(|value, _| *value)?;
                                         events.lock().unwrap().push(format!("unload({value})"));
                                         Ok(())
                                     })
@@ -528,7 +578,10 @@ async fn sibling_binding_withdrawal_does_not_wait_for_unrelated_consumer() {
             json!({}),
         )
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(1), a.withdraw()).await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), a.withdraw())
+        .await
+        .unwrap()
+        .unwrap();
     release.add_permits(1);
     consumer.settled().await.unwrap();
     consumer.dispose().await.unwrap();

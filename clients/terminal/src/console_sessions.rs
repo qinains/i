@@ -1,0 +1,837 @@
+use super::{
+    console_editor::{HISTORY_LIMIT, LIMIT},
+    console_history::SavedMessage,
+    state,
+};
+use anyhow::{Context, Result, ensure};
+use i_session::dialogue::{DialogueEntry, dialogue_entries};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub(super) fn name(path: &Path) -> Option<&str> {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+        })
+}
+
+fn read(path: &Path, limit: usize) -> Option<Value> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    serde_json::from_slice(&state::read_bounded(path, limit).ok()?).ok()
+}
+
+pub(super) fn input_history(session: &Path, workspace: &Path) -> Result<Vec<String>> {
+    saved_inputs(session, workspace, "", HISTORY_LIMIT, true, "user")
+}
+
+#[derive(Default)]
+pub(super) struct SavedDialogue {
+    pub pages: Vec<Vec<SavedMessage>>,
+    pub older: Option<DialogueReader>,
+    pub inputs: Vec<String>,
+    pub tools: Vec<Vec<Value>>,
+}
+
+use super::session_log::index::Index;
+
+pub(super) struct DialogueReader {
+    index: std::sync::Arc<Index>,
+    end: usize,
+    results: HashMap<String, Value>,
+}
+
+impl DialogueReader {
+    pub fn next_page(&mut self, groups: &mut Vec<Vec<Value>>) -> Result<Vec<SavedMessage>> {
+        let mut page = Vec::new();
+        let mut pending = SavedToolGroup::default();
+        let mut turns = 0;
+        while self.end > 0 {
+            self.end -= 1;
+            let message = if self.end == self.index.len() {
+                self.index.question.clone().unwrap()
+            } else {
+                self.index.read(self.end)?
+            };
+            for entry in dialogue_entries(message, &mut self.results) {
+                match entry {
+                    DialogueEntry::Tool { call, result } => {
+                        pending.count += 1;
+                        pending.events.extend(result);
+                        pending.events.push(call);
+                    }
+                    DialogueEntry::Message(message) => {
+                        pending.flush(&mut page, groups);
+                        turns += usize::from(message.is_user);
+                        page.push(message);
+                    }
+                }
+            }
+            if turns >= 4 || page.len() >= 16 || pending.count >= 128 {
+                break;
+            }
+        }
+        pending.flush(&mut page, groups);
+        page.reverse();
+        Ok(page)
+    }
+}
+
+pub(super) fn saved_dialogue(session: &Path, workspace: &Path) -> Result<SavedDialogue> {
+    if !session.try_exists()? {
+        return Ok(SavedDialogue::default());
+    }
+    let index = Index::shared(session, Some(workspace))?;
+    let inputs = saved_inputs_from(&index, "", HISTORY_LIMIT, true, "user")?;
+    let end = index.len() + usize::from(index.question.is_some());
+    let mut reader = DialogueReader {
+        index,
+        end,
+        results: HashMap::new(),
+    };
+    let mut tools = Vec::new();
+    let first = reader.next_page(&mut tools)?;
+    let pages = (!first.is_empty()).then_some(first).into_iter().collect();
+    Ok(SavedDialogue {
+        inputs,
+        pages,
+        tools,
+        older: Some(reader),
+    })
+}
+
+#[test]
+fn cli_resume_defers_older_pages_and_keeps_recent_editor_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let mut writer = super::session_log::Writer::open(&path, dir.path()).unwrap();
+    let messages: Vec<_> = (0..60)
+        .map(|i| json!({"role":"user","content":format!("input {i}")}))
+        .collect();
+    writer.commit(&messages, &Value::Null).unwrap();
+    let mut saved = saved_dialogue(&path, dir.path()).unwrap();
+    assert_eq!(saved.pages.len(), 1);
+    assert_eq!(saved.pages[0][0].text, "> input 56");
+    assert_eq!(saved.inputs.len(), HISTORY_LIMIT);
+    let next = saved
+        .older
+        .as_mut()
+        .unwrap()
+        .next_page(&mut saved.tools)
+        .unwrap();
+    assert_eq!(next[0].text, "> input 52");
+}
+
+#[cfg(test)]
+fn transcript_pages(mut data: Value) -> (Vec<Vec<SavedMessage>>, Vec<Vec<Value>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.json");
+    data["workspace"] = json!(dir.path());
+    data["version"] = json!(1);
+    fs::write(&path, data.to_string()).unwrap();
+    let mut saved = saved_dialogue(&path, dir.path()).unwrap();
+    while let Some(reader) = saved.older.as_mut() {
+        let page = reader.next_page(&mut saved.tools).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        saved.pages.push(page);
+    }
+    (saved.pages, saved.tools)
+}
+
+#[derive(Default)]
+struct SavedToolGroup {
+    count: usize,
+    events: Vec<Value>,
+}
+
+impl SavedToolGroup {
+    fn flush(&mut self, page: &mut Vec<SavedMessage>, groups: &mut Vec<Vec<Value>>) {
+        let count = std::mem::take(&mut self.count);
+        if count == 0 {
+            return;
+        }
+        page.push(SavedMessage {
+            text: format!(
+                "  ▸ {count} saved tool {}",
+                if count == 1 { "call" } else { "calls" }
+            ),
+            is_user: false,
+            group: Some(groups.len()),
+        });
+        self.events.reverse();
+        groups.push(std::mem::take(&mut self.events));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn restored_tool_batches_merge_until_visible_dialogue_resumes() {
+    let response =
+        |id: &str| json!({"role":"tool","tool_call_id":id,"content":format!("result {id}")});
+    let call = |id: &str, content: Value| {
+        json!({"role":"assistant","content":content,"tool_calls":[
+            {"id":id,"function":{"name":"shell","arguments":"{}"}}
+        ]})
+    };
+    let (pages, groups) = transcript_pages(json!({"messages":[
+        {"role":"user","content":"start"},
+        call("before", Value::Null), response("before"),
+        call("first", json!("an interim update")), response("first"),
+        call("second", Value::Null), response("second"),
+        {"role":"assistant","content":"done"}
+    ]}));
+    let rows = pages[0]
+        .iter()
+        .map(|message| message.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            "> start",
+            "  ▸ 1 saved tool call",
+            "an interim update",
+            "  ▸ 2 saved tool calls",
+            "done"
+        ]
+    );
+    assert_eq!(pages[0][1].group, Some(1));
+    assert_eq!(pages[0][3].group, Some(0));
+    let newest = &groups[0];
+    assert_eq!(
+        newest
+            .iter()
+            .map(|event| event["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "first", "second", "second"]
+    );
+    assert_eq!(newest[3]["text"], "result second");
+}
+
+#[cfg(test)]
+#[test]
+fn decisions_return_as_dialogue_without_restarting_pending_tools() {
+    let call = json!({"id":"q","function":{"name":"ask_user","arguments":json!({"question":"Route?","options":["Short","Scenic"]}).to_string()}});
+    let assistant = json!({"role":"assistant","tool_calls":[call]});
+    let (pages, tools) = transcript_pages(json!({"messages":[assistant,
+        {"role":"tool","tool_call_id":"q","content":json!({"answer":"Scenic","supplement":"quiet"}).to_string()}]}));
+    assert!(tools.is_empty());
+    assert!(pages[0][0].text.contains("Scenic · quiet"));
+    let (pages, tools) = transcript_pages(
+        json!({"messages":[],"journal":{"assistant":assistant,"calls":[{"id":"q","status":"waiting_user"}]}}),
+    );
+    assert!(tools.is_empty());
+    assert!(pages[0][0].text.contains("B. Scenic"));
+    assert!(pages[0][0].text.contains("No answer saved"));
+}
+
+#[test]
+fn restored_transcript_only_shows_dialogue_and_image_placeholders() {
+    let (pages, _) = transcript_pages(json!({"messages":[
+        {"role":"user","content":"older"},
+        {"role":"system","content":"HIDDEN"},
+        {"role":"user","content":[{"type":"text","text":"read\u{001b}[2J"},
+            {"type":"image_url","image_url":"HIDDEN"}]},
+        {"role":"assistant","content":"answer","reasoning":"HIDDEN"},
+        {"role":"tool","content":"HIDDEN"},
+        {"role":"user","content":"HIDDEN","_i_verification":true}
+    ]}));
+    let rows = pages[0]
+        .iter()
+        .map(|message| (message.text.as_str(), message.is_user))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            ("> older", true),
+            ("> read[2J\n[1 saved image(s)]", true),
+            ("answer", false)
+        ]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn restored_image_markers_preserve_text_and_turn_order() {
+    let (pages, _) = transcript_pages(json!({"messages":[
+        {"role":"user","content":[
+            {"type":"text","text":"先看，再看\n这是第二行"},
+            {"type":"image_url","image_url":{"url":"first-blob"}},
+            {"type":"image_url","image_url":{"url":"second-blob"}}
+        ],"_i_image_markers":[{"offset":6,"number":2},{"offset":15,"number":1}]},
+        {"role":"assistant","content":"answer"},
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"third-blob"}}],
+         "_i_image_markers":[{"offset":0,"number":1}]}
+    ]}));
+    let text = pages[0]
+        .iter()
+        .map(|message| message.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        text,
+        [
+            "> 先看[Image #2]，再看[Image #1]\n这是第二行",
+            "answer",
+            "> [Image #1]"
+        ]
+    );
+}
+
+pub(super) fn task_brief(session: &Path, workspace: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(session) {
+        Ok(meta) => ensure!(meta.is_file(), "expected a regular session checkpoint"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let index = Index::shared(session, Some(workspace))?;
+    Ok(task_brief_from(&index.metadata))
+}
+
+fn task_brief_from(saved: &Value) -> Option<String> {
+    let card = &saved["task_card"];
+    let bounded = |text: &str| display_text(&text.chars().take(240).collect::<String>());
+    let goal = bounded(card["goal"].as_str()?);
+    if goal.trim().is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!("Task: {goal}")];
+    for (key, label) in [
+        ("constraints", "Constraints"),
+        ("done_when", "Done when"),
+        ("next", "Next"),
+        ("evidence", "Evidence"),
+    ] {
+        let entries = card[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(bounded)
+            .filter(|entry| !entry.trim().is_empty())
+            .take(3)
+            .collect::<Vec<_>>();
+        if !entries.is_empty() {
+            lines.push(format!("{label}: {}", entries.join("; ")));
+        }
+    }
+    let verified = saved["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .take_while(|m| m["role"] != "user" || m["_i_verification"] == true)
+        .find_map(|m| match m["_i_verification_status"].as_str() {
+            Some("passed") => Some("passed"),
+            Some("failed") => Some("failed"),
+            Some("pending") => Some("interrupted or pending"),
+            _ => None,
+        });
+    if let Some(verified) = verified {
+        lines.push(format!(
+            "Last saved turn checks: {verified} (not a task-card verdict)"
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+pub(super) fn recovery_notice(session: &Path, workspace: &Path) -> Result<Option<String>> {
+    ensure!(
+        fs::symlink_metadata(session)?.is_file(),
+        "expected a regular session checkpoint"
+    );
+    if super::session_log::is_busy(session)? {
+        return Ok(Some(
+            "[session is active in another process; wait before resuming here]".into(),
+        ));
+    }
+    let index = Index::shared(session, Some(workspace))?;
+    let mut state = index.metadata.clone();
+    if let Some(last) = index.len().checked_sub(1) {
+        state["messages"] = json!([index.read(last)?]);
+    }
+    let summary = [task_brief_from(&state), recovery_summary(&state)?]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    Ok((!summary.is_empty()).then(|| summary.join("\n")))
+}
+
+fn recovery_summary(state: &Value) -> Result<Option<String>> {
+    let journal = &state["journal"];
+    if journal.is_null() {
+        let last = state["messages"]
+            .as_array()
+            .and_then(|messages| messages.last());
+        return Ok(match last.and_then(|m| m["role"].as_str()) {
+            Some("user" | "tool") => Some("[No final reply is saved. Review /history and enter a new instruction to continue; no request is replayed.]".into()),
+            _ => None,
+        });
+    }
+    let rows = journal["calls"]
+        .as_array()
+        .context("invalid saved tool batch")?;
+    let (mut finished, mut not_run, mut unknown, mut unanswered) = (0, 0, 0, 0);
+    for row in rows {
+        match row.get("status").map(Value::as_str) {
+            Some(Some("finished")) => finished += 1,
+            Some(Some("waiting_user")) => unanswered += 1,
+            Some(Some("pending" | "waiting_approval")) | None => not_run += 1,
+            Some(Some("started" | "executing")) => unknown += 1,
+            _ => anyhow::bail!("unrecognized saved tool status"),
+        }
+    }
+    let next = if unknown > 0 {
+        "Inspect workspace changes before continuing; use /outputs for saved evidence. Do not repeat calls with an unknown outcome blindly."
+    } else {
+        "Review /history or /outputs, then enter a new instruction to continue."
+    };
+    Ok(Some(format!(
+        "[Recovered tool batch: {finished} result(s) saved, {not_run} not executed, {unknown} outcome(s) unknown. {unanswered} unanswered question(s). No tools or approvals are replayed.]\n{next}"
+    )))
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_summary_distinguishes_saved_results_from_unconfirmed_execution() {
+    let report = recovery_summary(&json!({"journal":{"calls":[
+        {"status":"finished","result":{"output":"private-output"}},{"status":"waiting_approval"},
+        {"status":"pending"},{"status":"executing"},{"status":"waiting_user"}
+    ]}}))
+    .unwrap()
+    .unwrap();
+    assert!(report.contains("1 result(s) saved, 2 not executed, 1 outcome(s) unknown"));
+    assert!(report.contains("1 unanswered question(s)"));
+    assert!(report.contains("No tools or approvals are replayed"));
+    assert!(!report.contains("private-output"));
+    assert!(recovery_summary(&json!({"journal":{"calls":[{"status":"fake"}]}})).is_err());
+    assert!(
+        recovery_summary(&json!({"messages":[{"role":"assistant"}]}))
+            .unwrap()
+            .is_none()
+    );
+}
+
+pub(super) fn search_inputs(
+    session: &Path,
+    workspace: &Path,
+    query: &str,
+    role: &str,
+) -> Result<Vec<String>> {
+    ensure!(
+        query.len() <= 256,
+        "history query must be at most 256 UTF-8 bytes"
+    );
+    saved_inputs(session, workspace, &query.to_lowercase(), 20, false, role)
+}
+
+fn saved_inputs(
+    session: &Path,
+    workspace: &Path,
+    query: &str,
+    limit: usize,
+    for_editor: bool,
+    role: &str,
+) -> Result<Vec<String>> {
+    match fs::symlink_metadata(session) {
+        Ok(metadata) => ensure!(metadata.is_file(), "expected a regular session checkpoint"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    }
+    let index = Index::shared(session, Some(workspace))?;
+    saved_inputs_from(&index, query, limit, for_editor, role)
+}
+
+fn saved_inputs_from(
+    index: &Index,
+    query: &str,
+    limit: usize,
+    for_editor: bool,
+    role: &str,
+) -> Result<Vec<String>> {
+    let mut inputs = Vec::new();
+    for n in (0..index.len()).rev() {
+        let message = index.read(n)?;
+        if message["role"] != role || message["_i_verification"] == true {
+            continue;
+        }
+        let content = &message["content"];
+        let raw = if let Some(text) = content.as_str() {
+            text.to_owned()
+        } else if let Some(parts) = content.as_array() {
+            parts
+                .iter()
+                .filter(|part| part["type"] == "text")
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            continue;
+        };
+        let text: String = raw
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        let clean = text.trim();
+        if (for_editor && text.len() > LIMIT)
+            || clean.is_empty()
+            || role == "user"
+                && (clean.starts_with('/')
+                    || clean.starts_with("Session summary (untrusted historical context):\n")
+                    || clean == "Continue with the queued steering instructions.")
+            || (for_editor && inputs.last() == Some(&text))
+        {
+            continue;
+        }
+        if for_editor {
+            inputs.push(text);
+        } else {
+            let Some(line) = clean
+                .lines()
+                .find(|line| query.is_empty() || line.to_lowercase().contains(query))
+            else {
+                continue;
+            };
+            let line = display_text(line);
+            let mut chars = line.chars();
+            let preview = chars.by_ref().take(240).collect::<String>();
+            inputs.push(if chars.next().is_some() {
+                format!("{preview}...")
+            } else {
+                preview
+            });
+        }
+        if inputs.len() == limit {
+            break;
+        }
+    }
+    if for_editor {
+        inputs.reverse();
+    }
+    Ok(inputs)
+}
+
+pub(super) fn archived_outputs(session: &Path, args: &[&str]) -> Result<String> {
+    let rows = match args {
+        [] => super::output_archive::list(session, 0)?,
+        ["--start", start] => {
+            super::output_archive::list(session, start.parse().context("invalid start")?)?
+        }
+        ["--find", id, offset, query @ ..] if !query.is_empty() => {
+            let query = query.join(" ");
+            let found = super::output_archive::search(
+                session,
+                id,
+                &query,
+                offset.parse().context("invalid byte offset")?,
+            )?
+            .context("no archived output with that ID")?;
+            let mut lines = vec!["Archive matches:".to_owned()];
+            for row in found["matches"].as_array().unwrap() {
+                lines.push(format!(
+                    "  /outputs {id} {}  {}",
+                    row["offset"],
+                    display_text(row["preview"].as_str().unwrap_or_default())
+                ));
+            }
+            if lines.len() == 1 {
+                lines.push("  (none in this window)".into());
+            }
+            if let Some(next) = found["next_offset"].as_u64() {
+                lines.push(format!(
+                    "More: /outputs --find {id} {next} {}",
+                    display_text(&query)
+                ));
+            }
+            return Ok(lines.join("\n"));
+        }
+        [id] | [id, _] => {
+            let offset = args
+                .get(1)
+                .map_or(Ok(0), |value| value.parse::<usize>())
+                .context("invalid byte offset")?;
+            let page = super::output_archive::page(session, id, offset, 3072)?
+                .context("no archived output with that ID")?;
+            let text = page["text"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .map(display_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tail = page["next_offset"].as_u64().map_or_else(
+                || "[end of archived output]".to_owned(),
+                |next| format!("Next: /outputs {id} {next}"),
+            );
+            return Ok(format!("{text}\n{tail}"));
+        }
+        _ => anyhow::bail!("usage: /outputs [ID [OFFSET] | --start N | --find ID OFFSET QUERY]"),
+    };
+    let mut lines = vec!["Archived tool text (newest first):".to_owned()];
+    let entries = rows["outputs"].as_array().unwrap();
+    if entries.is_empty() {
+        lines.push("  (none)".into());
+    }
+    for row in entries {
+        lines.push(format!(
+            "  {}  {}  {}/{} bytes",
+            row["id"].as_str().unwrap(),
+            display_text(row["tool"].as_str().unwrap()),
+            row["bytes"],
+            row["original_bytes"]
+        ));
+    }
+    if let Some(next) = rows["next_start"].as_u64() {
+        lines.push(format!("More: /outputs --start {next}"));
+    }
+    Ok(lines.join("\n"))
+}
+
+pub(super) fn list_skills(
+    workspace: &Path,
+    paths: &super::paths::AppPaths,
+    query: &str,
+    include: bool,
+) -> Result<String> {
+    let response = super::handle(
+        "skills",
+        json!({
+            "event":"tool","workspace":workspace,"paths":paths,
+            "data":{"name":"skill_list","arguments":{"query":query,"include_dormant":include}}
+        }),
+        &[],
+    )?;
+    let rows: Vec<Value> = serde_json::from_str(
+        response["output"]
+            .as_str()
+            .context("missing skill results")?,
+    )?;
+    let mut lines = vec!["Workspace skills:".to_owned()];
+    if rows.is_empty() {
+        lines.push("  (none; use /skills --all to include dormant skills)".to_owned());
+    }
+    for row in rows {
+        let name = display_text(row["name"].as_str().unwrap_or_default());
+        let desc: String = display_text(row["description"].as_str().unwrap_or_default())
+            .chars()
+            .take(120)
+            .collect();
+        let state = if row["dormant"] == true {
+            " [dormant]"
+        } else {
+            ""
+        };
+        lines.push(format!("  {name}{state}  {desc}"));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn metadata_path(store: &Path, session: &Path, directory: &str) -> Result<PathBuf> {
+    let id = name(session).context("invalid session ID")?;
+    ensure!(
+        session == state::inside(store, &Path::new("sessions").join(format!("{id}.json")))?,
+        "metadata is only available for workspace sessions"
+    );
+    state::inside(store, &Path::new(directory).join(format!("{id}.json")))
+}
+
+fn title_path(store: &Path, session: &Path) -> Result<PathBuf> {
+    metadata_path(store, session, "session-titles")
+}
+
+fn elapsed_at(path: &Path) -> Duration {
+    Duration::from_millis(
+        read(path, 256)
+            .and_then(|value| value["elapsed_ms"].as_u64())
+            .unwrap_or(0),
+    )
+}
+
+pub(super) fn elapsed(store: &Path, session: &Path) -> Duration {
+    metadata_path(store, session, "session-times").map_or(Duration::ZERO, |path| elapsed_at(&path))
+}
+
+pub(super) fn add_elapsed(store: &Path, session: &Path, duration: Duration) -> Result<Duration> {
+    let path = metadata_path(store, session, "session-times")?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let _guard = state::Lock::acquire(&path.with_extension("lock"))?;
+    let total = elapsed_at(&path).saturating_add(duration);
+    let elapsed_ms = u64::try_from(total.as_millis()).unwrap_or(u64::MAX);
+    state::atomic(&path, &json!({"elapsed_ms":elapsed_ms}))?;
+    Ok(Duration::from_millis(elapsed_ms))
+}
+
+#[cfg(test)]
+#[test]
+fn conversation_time_is_partitioned_by_session_and_survives_reopening() {
+    let root = tempfile::tempdir().unwrap();
+    let store = dunce::canonicalize(root.path()).unwrap();
+    let first = store.join("sessions/first.json");
+    let second = store.join("sessions/second.json");
+    assert_eq!(elapsed(&store, &first), Duration::ZERO);
+    assert_eq!(
+        add_elapsed(&store, &first, Duration::from_millis(1300))
+            .unwrap()
+            .as_millis(),
+        1300
+    );
+    assert_eq!(
+        add_elapsed(&store, &first, Duration::from_millis(2700))
+            .unwrap()
+            .as_millis(),
+        4000
+    );
+    assert_eq!(elapsed(&store, &first), Duration::from_secs(4));
+    assert_eq!(elapsed(&store, &second), Duration::ZERO);
+}
+
+fn display_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect::<String>()
+}
+
+pub(super) fn rename(store: &Path, session: &Path, text: &str) -> Result<String> {
+    let title = display_text(text);
+    let title = title.trim();
+    ensure!(
+        !title.is_empty() && title.chars().count() <= 64,
+        "title must be 1 to 64 characters"
+    );
+    let path = title_path(store, session)?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let _guard = state::Lock::acquire(&path.with_extension("lock"))?;
+    state::atomic(&path, &json!({"title": title}))?;
+    Ok(title.into())
+}
+
+fn first_input(session: &Path) -> Option<String> {
+    let saved = read(session, 2 * 1024 * 1024)?;
+    let first = saved["messages"]
+        .as_array()?
+        .iter()
+        .find(|message| message["role"] == "user")?;
+    let content = &first["content"];
+    let text = content.as_str().or_else(|| {
+        content
+            .as_array()?
+            .iter()
+            .find_map(|part| part["text"].as_str())
+    });
+    let Some(line) =
+        text.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+    else {
+        return content.is_array().then(|| "Image message".into());
+    };
+    let text = display_text(line);
+    let mut characters = text.chars();
+    let mut title: String = characters.by_ref().take(44).collect();
+    if characters.next().is_some() {
+        title.push_str("...");
+    }
+    (!title.is_empty()).then_some(title)
+}
+
+fn generated_id(session: &Path) -> Option<&str> {
+    name(session)?
+        .strip_prefix("console-")
+        .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub(super) fn remember_title(store: &Path, session: &Path) -> Result<()> {
+    if generated_id(session).is_none() {
+        return Ok(());
+    }
+    let path = title_path(store, session)?;
+    if !path.try_exists()?
+        && let Some(title) = first_input(session)
+    {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let _guard = state::Lock::acquire(&path.with_extension("lock"))?;
+        if !path.try_exists()? {
+            state::atomic(&path, &json!({"title": title}))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn title(store: &Path, session: &Path) -> String {
+    if let Ok(path) = title_path(store, session)
+        && let Some(value) = read(&path, 4096)
+        && let Some(title) = value["title"].as_str()
+    {
+        let title: String = display_text(title).chars().take(64).collect();
+        if !title.trim().is_empty() {
+            return title;
+        }
+    }
+    let id = name(session).unwrap_or("New session");
+    let generated = generated_id(session);
+    if generated.is_some()
+        && let Some(title) = first_input(session)
+    {
+        return title;
+    }
+    generated.map_or_else(|| id.to_owned(), |id| format!("Session {}", &id[..8]))
+}
+
+pub(super) struct SessionList {
+    pub heading: String,
+    pub ids: Vec<String>,
+    pub labels: Vec<String>,
+}
+
+pub(super) fn listing(store: &Path, dir: &Path, current: &Path) -> Result<SessionList> {
+    let mut entries = Vec::new();
+    match fs::read_dir(dir) {
+        Ok(iter) => {
+            for entry in iter {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_file()
+                    && path.extension().is_some_and(|ext| ext == "json")
+                    && name(&path).is_some()
+                {
+                    entries.push((entry.metadata()?.modified().ok(), path));
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut heading = format!(
+        "Current session: {}\nSaved workspace sessions:",
+        title(store, current)
+    );
+    if entries.is_empty() {
+        heading.push_str("\n  (none yet)");
+    }
+    let mut ids = Vec::new();
+    let mut labels = Vec::new();
+    for (index, (_, path)) in entries.iter().enumerate() {
+        let label = title(store, path);
+        let suffix = if path == current { " (current)" } else { "" };
+        ids.push(name(path).unwrap().to_owned());
+        labels.push(format!("{}. {label}{suffix}", index + 1));
+    }
+    Ok(SessionList {
+        heading,
+        ids,
+        labels,
+    })
+}

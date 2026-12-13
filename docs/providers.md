@@ -5,12 +5,12 @@
 核心不再包含 OpenAI/Anthropic 的端点拼接、鉴权格式、图片块转换、工具 schema 转换或响应解析分支。
 这些实现位于可替换的 `provider` worker：
 
-- `plugins/runtime/src/provider.rs`：选择适配器、构造请求计划、解析响应入口。
-- `plugins/runtime/src/provider_wire.rs`：Chat Completions / Anthropic Messages 编码与回放。
-- `plugins/runtime/src/provider_files.rs`：显式 DeepSeek Files、上传状态和 file_id 映射；网络仍由核心执行。
-- `plugins/runtime/src/provider_manage.rs`：远端列表、查询、删除与显式恢复映射；不调用模型。
-- `plugins/runtime/src/provider_file_api.rs` / `provider_lifecycle.rs`：各厂商 Files 格式、可选刷新和受限自动垃圾回收。
-- `plugins/runtime/src/responses.rs`：Responses 输入、输出及不透明推理状态回放，也保留旧 hook 入口。
+- `plugins/providers/adapter/provider.rs`：选择适配器、构造请求计划、解析响应入口。
+- `plugins/providers/adapter/provider_wire.rs`：Chat Completions / Anthropic Messages 编码与回放。
+- `plugins/providers/adapter/provider_files.rs`：显式 DeepSeek Files、上传状态和 file_id 映射；网络仍由核心执行。
+- `plugins/providers/adapter/provider_manage.rs`：远端列表、查询、删除与显式恢复映射；不调用模型。
+- `plugins/providers/adapter/provider_file_api.rs` / `provider_lifecycle.rs`：各厂商 Files 格式、可选刷新和受限自动垃圾回收。
+- `plugins/providers/adapter/responses.rs`：Responses 输入、输出及不透明推理状态回放，也保留旧 hook 入口。
 
 核心仍拥有凭据读取/注入、同源检查、HTTP/TLS/代理/重试和大小限制、worker 隔离环境/期限、工具审批/执行、完整批次和会话检查点。
 请求/响应的内部回合结构沿用既有 messages/tool_calls/choices 字段，属于宿主与 provider 的内部协议，不意味着远端必须使用 OpenAI API。
@@ -43,7 +43,11 @@ API 地址和模型仍由用户配置，不猜测服务商/模型支持哪些 th
 }
 ```
 
-上面是提供商选择字段示意，不是完整的预算配置。若 desktop/standard 清单启用了 budget，还必须填写与所选模型匹配的 `budget.context_window` 等预算元数据；不要为绕过配置错误而关闭预算检查。
+上面是提供商选择字段示意，不是完整的预算配置。启用上下文预算时，要填写与连接和模型匹配的窗口，例如
+`"budget":{"connections":{"managed:chatgpt":{"my-model":{"context_window":32000}}}}`。
+直连作用域是 `协议:基础 URL`（去掉 URL 末尾斜杠），托管连接用 `managed:连接 ID`。
+已有的单一 `budget.context_window` 仍可用，切换设置时会绑定到切换前的连接和模型。
+新组合没有元数据时显示 `Ctx unknown`，不猜测窗口，也不启用基于窗口的折叠或超限保护。
 
 其他协议可分别选择 `openai`、`responses`、`anthropic`，并填写相应 endpoint、model、api_key_env。
 extra_body 的服务商字段校验现在由内置 provider 执行；保留禁止覆盖模型、历史、工具、输出上限、stream、服务端会话状态等控制字段的检查。
@@ -53,7 +57,7 @@ extra_body 的服务商字段校验现在由内置 provider 执行；保留禁�
 ### Responses 兼容注意
 
 新的 `protocol: responses` 已完成转换，不应再注册旧 `responses` hook，否则明确报错，不能双重编码。
-推荐搭配 standard 清单；旧 full/responses 清单继续支持原来的 `protocol: openai` + responses hook 用法。
+默认搭配 `lean` 清单；显式 `full` / `responses` 清单继续支持 `protocol: openai` + responses hook 用法。
 Responses 默认 `store:false` 并显式请求 `reasoning.encrypted_content`，完整保存/回传 output 项，包括 reasoning、encrypted_content、function_call/call_id。
 可读 summary 不能替代不透明推理状态；incomplete 响应不能执行工具。
 

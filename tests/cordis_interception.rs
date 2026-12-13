@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use anyhow::Result;
-use i::module::kernel::{Component, Context, ServiceCall, ServiceKey};
+use i::kernel::{Component, Context, ServiceCall, ServiceKey};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +10,12 @@ struct Tagged;
 struct Tags(Vec<&'static str>);
 
 fn tags(call: ServiceCall) -> Result<Vec<&'static str>> {
-    call.metadata::<Tags, _>(|layers| layers.iter().flat_map(|tags| tags.0.iter().copied()).collect())
+    call.metadata::<Tags, _>(|layers| {
+        layers
+            .iter()
+            .flat_map(|tags| tags.0.iter().copied())
+            .collect()
+    })
 }
 
 #[tokio::test]
@@ -32,7 +37,8 @@ async fn metadata_merges_declared_then_outer_to_inner_without_creating_an_owner(
                         async move {
                             let inner = ctx.context().intercept(key.clone(), Tags(vec!["inner"]));
                             assert_eq!(inner.owner_id(), ctx.context().owner_id());
-                            *observed.lock().unwrap() = inner.service(key)?.call(|_, call| tags(call))??;
+                            *observed.lock().unwrap() =
+                                inner.service(key)?.call(|_, call| tags(call))??;
                             Ok(())
                         }
                     }
@@ -44,8 +50,22 @@ async fn metadata_merges_declared_then_outer_to_inner_without_creating_an_owner(
         .unwrap();
     fiber.settled().await.unwrap();
     assert_eq!(*observed.lock().unwrap(), ["inject", "outer", "inner"]);
-    assert!(root.service(key.clone()).unwrap().call(|_, call| tags(call)).unwrap().unwrap().is_empty());
-    assert!(root.intercept(key.clone(), 42_u32).service(key).unwrap().call(|_, call| tags(call)).unwrap().is_err());
+    assert!(
+        root.service(key.clone())
+            .unwrap()
+            .call(|_, call| tags(call))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        root.intercept(key.clone(), 42_u32)
+            .service(key)
+            .unwrap()
+            .call(|_, call| tags(call))
+            .unwrap()
+            .is_err()
+    );
     root.shutdown().await;
 }
 
@@ -78,9 +98,12 @@ async fn nested_service_call_keeps_definition_injection_but_uses_caller_intercep
                     move |ctx, _| {
                         let observed = observed.clone();
                         async move {
-                            let value = ctx.service(ServiceKey::<Facade>::new("facade"))?.call(|_, call| {
-                                call.service(ServiceKey::<Tagged>::new("tagged"))?.call(|_, call| tags(call))?
-                            })??;
+                            let value = ctx.service(ServiceKey::<Facade>::new("facade"))?.call(
+                                |_, call| {
+                                    call.service(ServiceKey::<Tagged>::new("tagged"))?
+                                        .call(|_, call| tags(call))?
+                                },
+                            )??;
                             *observed.lock().unwrap() = value;
                             Ok(())
                         }
@@ -121,7 +144,8 @@ async fn nearest_injection_wins_and_own_provision_does_not_inherit_dependency_me
                                         let observed = observed.clone();
                                         let key = key.clone();
                                         async move {
-                                            let value = ctx.service(key)?.call(|_, call| tags(call))??;
+                                            let value =
+                                                ctx.service(key)?.call(|_, call| tags(call))??;
                                             observed.lock().unwrap().push(value);
                                             Ok(())
                                         }
@@ -132,11 +156,19 @@ async fn nearest_injection_wins_and_own_provision_does_not_inherit_dependency_me
                                 } else {
                                     child
                                 };
-                                ctx.context().mount(Arc::new(child), json!({}))?.settled().await?;
+                                ctx.context()
+                                    .mount(Arc::new(child), json!({}))?
+                                    .settled()
+                                    .await?;
                             }
-                            let isolated = ctx.context().isolate(key.clone(), i::module::kernel::RealmId::new());
+                            let isolated = ctx
+                                .context()
+                                .isolate(key.clone(), i::kernel::RealmId::new());
                             isolated.provide(key.clone(), Tagged)?;
-                            observed.lock().unwrap().push(isolated.service(key)?.call(|_, call| tags(call))??);
+                            observed
+                                .lock()
+                                .unwrap()
+                                .push(isolated.service(key)?.call(|_, call| tags(call))??);
                             Ok(())
                         }
                     }
@@ -147,6 +179,9 @@ async fn nearest_injection_wins_and_own_provision_does_not_inherit_dependency_me
         )
         .unwrap();
     parent.settled().await.unwrap();
-    assert_eq!(*observed.lock().unwrap(), [vec!["outer"], vec!["nearest"], vec![]]);
+    assert_eq!(
+        *observed.lock().unwrap(),
+        [vec!["outer"], vec!["nearest"], vec![]]
+    );
     root.shutdown().await;
 }

@@ -7,9 +7,12 @@ use std::{
 
 fn command(root: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_i-plugins"));
-    for (key, name) in
-        [("I_CONFIG_DIR", "config"), ("I_DATA_DIR", "data"), ("I_CACHE_DIR", "cache"), ("I_RUNTIME_DIR", "runtime")]
-    {
+    for (key, name) in [
+        ("I_CONFIG_DIR", "config"),
+        ("I_DATA_DIR", "data"),
+        ("I_CACHE_DIR", "cache"),
+        ("I_RUNTIME_DIR", "runtime"),
+    ] {
         command.env(key, root.join(name));
     }
     command
@@ -17,18 +20,37 @@ fn command(root: &std::path::Path) -> Command {
 #[test]
 fn desktop_init_preserves_files_and_separates_portable_and_executable_configuration() {
     let root = tempfile::tempdir().unwrap();
-    assert!(command(root.path()).arg("init").output().unwrap().status.success());
+    assert!(
+        command(root.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let config = root.path().join("config");
     let portable = std::fs::read_to_string(config.join("plugins.json")).unwrap();
-    assert!(!portable.contains("exec") && portable.contains("standard"));
-    let manifest: Value = serde_json::from_slice(&std::fs::read(config.join("desktop.json")).unwrap()).unwrap();
+    assert!(!portable.contains("exec") && portable.contains("lean"));
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(config.join("desktop.json")).unwrap()).unwrap();
     for entry in manifest["hooks"].as_array().unwrap() {
         assert_ne!(entry["exec"][1], "responses");
         assert_eq!(entry["cwd"], config.to_string_lossy().as_ref());
     }
     std::fs::write(config.join("config.json"), r#"{"model":"keep-me"}"#).unwrap();
-    assert!(command(root.path()).arg("init").output().unwrap().status.success());
-    assert!(std::fs::read_to_string(config.join("config.json")).unwrap().contains("keep-me"));
+    assert!(
+        command(root.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        std::fs::read_to_string(config.join("config.json"))
+            .unwrap()
+            .contains("keep-me")
+    );
 }
 #[test]
 fn console_rejects_missing_values_before_initializing_storage() {
@@ -42,7 +64,12 @@ fn console_rejects_missing_values_before_initializing_storage() {
         vec!["--config", ""],
     ] {
         let root = tempfile::tempdir().unwrap();
-        let output = command(root.path()).arg("console").args(&args).stdin(Stdio::null()).output().unwrap();
+        let output = command(root.path())
+            .arg("console")
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
         assert!(!output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains("requires a value"), "{args:?}: {error}");
@@ -75,7 +102,13 @@ fn console_auto_aliases_start_in_auto_and_old_yes_is_rejected() {
     for flag in ["--yolo", "--dangerously-skip-permissions", "--yes"] {
         let root = tempfile::tempdir().unwrap();
         let out = command(root.path())
-            .args(["console", "--no-logo", flag, "-C", root.path().to_str().unwrap()])
+            .args([
+                "console",
+                "--no-logo",
+                flag,
+                "-C",
+                root.path().to_str().unwrap(),
+            ])
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -94,7 +127,14 @@ fn console_auto_aliases_start_in_auto_and_old_yes_is_rejected() {
 fn console_rejects_no_argument_command_arguments_without_starting_backend() {
     let root = tempfile::tempdir().unwrap();
     let mut child = command(root.path())
-        .args(["console", "--no-logo", "--bin", "/nonexistent-backend", "-C", root.path().to_str().unwrap()])
+        .args([
+            "console",
+            "--no-logo",
+            "--bin",
+            "/nonexistent-backend",
+            "-C",
+            root.path().to_str().unwrap(),
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -104,16 +144,29 @@ fn console_rejects_no_argument_command_arguments_without_starting_backend() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"/help extra\n/approve garbage\n/deny x\n/exit x\n/mode auto nope\n/mode status\n/help\n/exit\n")
+        .write_all(b"/help extra\n/approve garbage\n/deny x\n/exit x\n/approval ask nope\n/mode status\n/approval status\n/help\n/exit\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{error}");
-    assert_eq!(error.matches("invalid slash command arguments").count(), 4, "{error}");
-    assert!(error.contains("usage: /mode") && error.contains("Show available commands"), "{error}");
-    assert_eq!(error.matches("[mode: ask;").count(), 2, "{error}");
+    assert_eq!(
+        error.matches("invalid slash command arguments").count(),
+        4,
+        "{error}"
+    );
     assert!(
-        !error.contains("[task:") && !error.contains("steering queued") && !error.contains("mode: auto"),
+        error.contains("usage: /approval") && error.contains("Show available commands"),
+        "{error}"
+    );
+    assert!(
+        error.contains("unknown or multiline slash command"),
+        "{error}"
+    );
+    assert_eq!(error.matches("[mode: auto;").count(), 2, "{error}");
+    assert!(
+        !error.contains("[task:")
+            && !error.contains("steering queued")
+            && !error.contains("[mode: ask;"),
         "{error}"
     );
 }
@@ -135,6 +188,7 @@ fn console_wrong_arguments_preserve_a_pending_approval() {
         .args([
             "console",
             "--no-logo",
+            "--ask",
             "--task",
             "fixture",
             "--bin",
@@ -159,15 +213,21 @@ fn console_wrong_arguments_preserve_a_pending_approval() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"/approve garbage\n/deny x\n/help x\n/exit x\n/mode auto nope\n/mode status\n/approve\n/exit\n")
+        .write_all(b"/approve garbage\n/deny x\n/help x\n/exit x\n/approval auto nope\n/approval status\n/approve\n/exit\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{error}");
-    assert_eq!(error.matches("invalid slash command arguments").count(), 4, "{error}");
+    assert_eq!(
+        error.matches("invalid slash command arguments").count(),
+        4,
+        "{error}"
+    );
     assert_eq!(error.matches("[mode: ask;").count(), 2, "{error}");
     assert!(
-        !error.contains("no pending approval") && !error.contains("steering queued") && !error.contains("mode: auto"),
+        !error.contains("no pending approval")
+            && !error.contains("steering queued")
+            && !error.contains("mode: auto"),
         "{error}"
     );
     assert_eq!(std::fs::read_to_string(answer).unwrap(), "y");
@@ -185,14 +245,26 @@ fn native_worker_serves_multiple_frames_and_reports_errors_with_ids() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     for id in 1..=3 {
-        let data = if id == 2 { json!([]) } else { json!({"seed":id}) };
-        writeln!(input, "{}", json!({"id":id,"event":"future_event","workspace":root.path(),"data":data})).unwrap();
+        let data = if id == 2 {
+            json!([])
+        } else {
+            json!({"seed":id})
+        };
+        writeln!(
+            input,
+            "{}",
+            json!({"id":id,"event":"future_event","workspace":root.path(),"data":data})
+        )
+        .unwrap();
     }
     drop(input);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    let frames: Vec<Value> =
-        String::from_utf8(output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let frames: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[0]["data"]["seed"], 1);
     assert_eq!(frames[1]["id"], 2);
@@ -209,9 +281,21 @@ fn production_plugins_run_without_interpreters_or_path() {
             "context_budget",
             json!({"history":[],"model":"fixture","max_tokens":100,"policy":{"context_window":1000}}),
         ),
-        ("compact", "before_compact", json!({"messages":[],"policy":{"images":"omit"}})),
-        ("responses", "after_response", json!({"response":{"status":"completed","output":[]}})),
-        ("memory", "before_turn", json!({"messages":[{"role":"system","content":"base"}]})),
+        (
+            "compact",
+            "before_compact",
+            json!({"messages":[],"policy":{"images":"omit"}}),
+        ),
+        (
+            "responses",
+            "after_response",
+            json!({"response":{"status":"completed","output":[]}}),
+        ),
+        (
+            "memory",
+            "before_turn",
+            json!({"messages":[{"role":"system","content":"base"}]}),
+        ),
         (
             "cache",
             "before_request",
@@ -219,9 +303,21 @@ fn production_plugins_run_without_interpreters_or_path() {
             "body":{"model":"fixture","messages":[],"tools":[]}}),
         ),
         ("prompts", "system_prompt", json!({"prompt":"base"})),
-        ("search", "tool", json!({"name":"search","arguments":{"query":"needle"}})),
-        ("skills", "before_turn", json!({"messages":[{"role":"system","content":"base"}]})),
-        ("steering", "before_turn", json!({"messages":[{"role":"system","content":"base"}]})),
+        (
+            "search",
+            "tool",
+            json!({"name":"search","arguments":{"query":"needle"}}),
+        ),
+        (
+            "skills",
+            "before_turn",
+            json!({"messages":[{"role":"system","content":"base"}]}),
+        ),
+        (
+            "steering",
+            "before_turn",
+            json!({"messages":[{"role":"system","content":"base"}]}),
+        ),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_i-plugins"));
         command
@@ -255,7 +351,11 @@ fn production_plugins_run_without_interpreters_or_path() {
             )
             .unwrap();
         let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{plugin}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{plugin}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(reply["id"], 1);
         assert!(reply["data"].is_object(), "{reply}");
@@ -277,8 +377,12 @@ fn executable_generates_self_contained_manifest() {
         for item in value[section].as_array().unwrap() {
             assert!(std::path::Path::new(item["exec"][0].as_str().unwrap()).is_absolute());
             assert_eq!(
-                std::path::Path::new(item["exec"][0].as_str().unwrap()).canonicalize().unwrap(),
-                std::path::Path::new(env!("CARGO_BIN_EXE_i-plugins")).canonicalize().unwrap()
+                std::path::Path::new(item["exec"][0].as_str().unwrap())
+                    .canonicalize()
+                    .unwrap(),
+                std::path::Path::new(env!("CARGO_BIN_EXE_i-plugins"))
+                    .canonicalize()
+                    .unwrap()
             );
         }
     }

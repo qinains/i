@@ -1,9 +1,10 @@
 #[cfg(unix)]
 pub fn run(binary: &str) {
     use std::{
-        fs::File,
+        fs::{self, File},
         io::Write,
         os::fd::{AsRawFd, FromRawFd},
+        os::unix::fs::PermissionsExt,
         path::Path,
         process::{Command, Stdio},
         thread,
@@ -25,14 +26,21 @@ pub fn run(binary: &str) {
             let end = Instant::now() + duration;
             let mut output = Vec::new();
             while Instant::now() < end {
-                let mut descriptor = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let mut descriptor = libc::pollfd {
+                    fd: self.master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 let remaining = end.saturating_duration_since(Instant::now());
                 // The descriptor remains owned by self throughout poll/read.
-                if unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis().max(1) as i32) } <= 0 {
+                if unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis().max(1) as i32) }
+                    <= 0
+                {
                     break;
                 }
                 let mut bytes = [0u8; 65536];
-                let count = unsafe { libc::read(descriptor.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+                let count =
+                    unsafe { libc::read(descriptor.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
                 if count <= 0 {
                     break;
                 }
@@ -44,6 +52,15 @@ pub fn run(binary: &str) {
             self.master.write_all(bytes).unwrap();
             String::from_utf8_lossy(&self.read(Duration::from_millis(250))).into_owned()
         }
+        fn await_cursor_report(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut output = Vec::new();
+            while !output.windows(4).any(|bytes| bytes == b"\x1b[6n") {
+                assert!(Instant::now() < deadline, "cursor report not requested");
+                output.extend(self.read(Duration::from_millis(10)));
+            }
+        }
+        #[track_caller]
         fn expect(&mut self, bytes: &[u8], ready: impl Fn(&str) -> bool) -> String {
             self.master.write_all(bytes).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -54,78 +71,691 @@ pub fn run(binary: &str) {
                 if ready(&text) {
                     return text.into_owned();
                 }
-                assert!(Instant::now() < deadline, "console response timed out: {text}");
+                assert!(
+                    Instant::now() < deadline,
+                    "console response timed out for {bytes:?}: {text}"
+                );
             }
         }
+        fn click(
+            &mut self,
+            drawn: &str,
+            label: &str,
+            column: usize,
+            ready: impl Fn(&str) -> bool,
+        ) -> String {
+            let frame = self.pointer(drawn, label, column, "0", 'M', ready);
+            let released = self.send(format!("\x1b[<0;{column};10m").as_bytes());
+            assert!(!released.contains("\x1b[6n"), "{released}");
+            frame
+        }
+        fn fixed_click(
+            &mut self,
+            drawn: &str,
+            label: &str,
+            column: usize,
+            ready: impl Fn(&str) -> bool,
+        ) -> String {
+            let before = drawn.rsplit_once(label).unwrap().0;
+            let origin = before.rsplit_once("\x1b[2K").unwrap().0;
+            let row = origin
+                .rsplit_once("\x1b[")
+                .unwrap()
+                .1
+                .strip_suffix(";1H")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            self.expect(
+                format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes(),
+                ready,
+            )
+        }
+        fn pointer(
+            &mut self,
+            drawn: &str,
+            label: &str,
+            column: usize,
+            button: &str,
+            suffix: char,
+            ready: impl Fn(&str) -> bool,
+        ) -> String {
+            let tail = drawn.rsplit_once(label).expect("clickable row rendered").1;
+            let before_column = tail
+                .rsplit_once("\x1b[3G")
+                .expect("caret restored after draw")
+                .0;
+            let up = before_column
+                .rsplit_once("\x1b[")
+                .and_then(|(_, movement)| movement.strip_suffix('A'))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            let cursor = 10 + before_column.matches("\r\n").count() - up;
+            self.expect(
+                format!("\x1b[<{button};{column};10{suffix}").as_bytes(),
+                |text| text.contains("\x1b[6n"),
+            );
+            self.expect(format!("\x1b[{cursor};3R").as_bytes(), ready)
+        }
     }
-    let binary = Path::new(binary).canonicalize().expect("build i-plugins before the PTY test");
+    let binary = Path::new(binary)
+        .canonicalize()
+        .expect("build i-plugins before the PTY test");
     let root = tempfile::tempdir().unwrap();
+    let backend = root.path().join("questions");
+    fs::write(&backend, r#"#!/bin/sh
+[ "$I_CONSOLE_QUESTIONS" = 1 ] || exit 1
+case "$*" in
+*'Show tool details'*)
+printf '\036%s:tool-view:%s\036' "$I_APPROVAL_TOKEN" '{"type":"step","step":3}' >&2
+printf '\036%s:tool-view:%s\036' "$I_APPROVAL_TOKEN" '{"type":"tool","id":"edit-1","name":"edit","arguments":"{\"path\":\"notes.txt\",\"edits\":[{\"old\":\"ORIGINAL\",\"new\":\"REPLACED\"}]}"}' >&2
+printf '\036%s:tool-view:%s\036' "$I_APPROVAL_TOKEN" '{"type":"tool_result","id":"edit-1","display":{"output":"Edited notes.txt","diff":{"path":"notes.txt","rows":[{"kind":"remove","old":2,"text":"ORIGINAL"},{"kind":"add","new":2,"text":"REPLACED"},{"kind":"context","old":3,"new":3,"text":"first context line"},{"kind":"context","old":4,"new":4,"text":"second context line"},{"kind":"context","old":5,"new":5,"text":"third context line"}]}}}' >&2
+sleep 0.15
+printf 'Tool transcript marker.\n'
+exit 0 ;;
+*'Finish without tools'*)
+printf 'No tools needed.\n'
+exit 0 ;;
+*'Wait for model clock'*)
+printf '\036%s:tool-done:90\036' "$I_APPROVAL_TOKEN" >&2
+printf '\036%s:model\036' "$I_APPROVAL_TOKEN" >&2
+sleep 4
+printf '\036%s:model-done\036' "$I_APPROVAL_TOKEN" >&2
+printf 'Model clock finished.\n'
+exit 0 ;;
+*'Show scroll history'*)
+n=1
+while [ "$n" -le 60 ]; do
+  printf 'history line %02d\n' "$n"
+  n=$((n + 1))
+done
+exit 0 ;;
+esac
+case "$*" in
+*'Ask for text'*) printf '\036%s:question:%s\036' "$I_APPROVAL_TOKEN" '{"question":"Which route?"}' >&2 ;;
+*)
+printf '\036%s:question:%s\036' "$I_APPROVAL_TOKEN" '{"question":"Choose a route","options":["Short","Scenic"]}' >&2
+;;
+esac
+IFS= read -r response || exit 1
+case "$*" in
+*'Ask for details'*) [ "$response" = '{"choice":1,"text":"quiet"}' ] || exit 1 ;;
+*'Ask for text'*) [ "$response" = '{"text":"custom route"}' ] || exit 1 ;;
+*) [ "$response" = '{"choice":1}' ] || exit 1 ;;
+esac
+printf '\036%s:question-done\036' "$I_APPROVAL_TOKEN" >&2
+printf 'Saved choice.\n'
+"#).unwrap();
+    fs::set_permissions(&backend, fs::Permissions::from_mode(0o700)).unwrap();
     let mut master = -1;
     let mut slave = -1;
-    let mut size = libc::winsize { ws_row: 30, ws_col: 110, ws_xpixel: 0, ws_ypixel: 0 };
+    let mut size = libc::winsize {
+        ws_row: 30,
+        ws_col: 110,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
     // openpty initializes two new owned descriptors on success.
     assert_eq!(
-        unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size) },
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut size,
+            )
+        },
         0
     );
     let master = unsafe { File::from_raw_fd(master) };
     let slave = unsafe { File::from_raw_fd(slave) };
+    let color = std::env::var_os("I_TEST_CONSOLE_COLOR").is_some();
+    let fixed = std::env::var_os("I_TEST_CONSOLE_FIXED").is_some();
+    let model_fixture = std::env::var("I_TEST_FIXTURE_SHA256")
+        .ok()
+        .filter(|_| !fixed);
+    if let Some(hash) = &model_fixture {
+        let config = root.path().join("config");
+        let data = root.path().join("data");
+        let plugin = data.join("model-fixture");
+        let credentials = data.join("mock-credentials");
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(&credentials).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &plugin).unwrap();
+        let plugin = plugin.canonicalize().unwrap();
+        let credentials = credentials.canonicalize().unwrap();
+        fs::write(
+            config.join("native-plugins.json"),
+            serde_json::json!({
+                "chatgpt": {"enabled": true, "executable": "model-fixture", "sha256": hash}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(config.join("config.json"), serde_json::json!({
+            "model": "fixture-model",
+            "provider": {"managed_connection": "chatgpt", "completion": "plugin", "exec": [plugin.to_str().unwrap(), "--data-dir", credentials.to_str().unwrap(), "worker"]}
+        }).to_string()).unwrap();
+    }
     let mut command = Command::new(binary);
     command
-        .args(["console", "--no-logo", "--bin", "/usr/bin/false", "-C"])
+        .args(["console", "--no-logo", "--bin"])
+        .arg(backend)
+        .arg("-C")
         .arg(root.path())
         .current_dir(root.path())
         .env("HOME", root.path())
         .env("TERM", "xterm-256color")
-        .env("NO_COLOR", "1")
+        .env("TERM_PROGRAM", if fixed { "zed" } else { "pty-fixture" })
+        .env_remove("I_FIXED_COMPOSER")
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave));
-    for (key, name) in
-        [("I_CONFIG_DIR", "config"), ("I_DATA_DIR", "data"), ("I_CACHE_DIR", "cache"), ("I_RUNTIME_DIR", "runtime")]
-    {
+    if color {
+        command.env_remove("NO_COLOR");
+    } else {
+        command.env("NO_COLOR", "1");
+    }
+    for (key, name) in [
+        ("I_CONFIG_DIR", "config"),
+        ("I_DATA_DIR", "data"),
+        ("I_CACHE_DIR", "cache"),
+        ("I_RUNTIME_DIR", "runtime"),
+    ] {
         command.env(key, root.path().join(name));
     }
     let child = command.spawn().unwrap();
     let mut console = Console { master, child };
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut startup = Vec::new();
-    while !(startup.windows(b"\x1b[?2004h".len()).any(|bytes| bytes == b"\x1b[?2004h")
-        && startup.windows(b"lninl>".len()).any(|bytes| bytes == b"lninl>"))
+    let mut dock_ready = false;
+    while !(startup
+        .windows(b"\x1b[?2004h".len())
+        .any(|bytes| bytes == b"\x1b[?2004h")
+        && String::from_utf8_lossy(&startup).contains("approval: auto")
+        && startup.ends_with(if fixed {
+            b"\x1b[29;3H"
+        } else {
+            b"\x1b[1A\x1b[3G"
+        }))
     {
-        assert!(Instant::now() < deadline, "console did not become ready: {}", String::from_utf8_lossy(&startup));
+        assert!(
+            Instant::now() < deadline,
+            "console did not become ready: {}",
+            String::from_utf8_lossy(&startup)
+        );
         startup.extend(console.read(Duration::from_millis(25)));
+        if !dock_ready && startup.windows(4).any(|bytes| bytes == b"\x1b[6n") {
+            console.master.write_all(b"\x1b[2;1R").unwrap();
+            dock_ready = true;
+        }
     }
-    let menu = console.expect(b"/", |text| text.contains("Show available commands") && text.contains("/mode"));
-    assert!(menu.contains("Show available commands") && menu.contains("/mode"), "{menu}");
-    let filtered = console.expect(b"mo", |text| text.contains("/mode"));
-    assert!(filtered.contains("/mode") && !filtered.contains("Show available commands"), "{filtered}");
-    let filled = console.expect(b"\r", |text| text.contains("/mode ask"));
-    assert!(filled.contains("/mode ask") && !filled.contains("[mode:"), "{filled}");
-    let chosen = console.expect(b"\x1b[B\t", |text| text.contains("/mode auto"));
-    assert!(chosen.contains("/mode auto") && !chosen.contains("[mode:"), "{chosen}");
-    assert!(console.expect(b"\r", |text| text.contains("[mode: auto;")).contains("[mode: auto;"));
-    let pasted = console.send(b"\x1b[200~/exit\n/mode ask\x1b[201~");
-    assert!(console.child.try_wait().unwrap().is_none() && !pasted.contains("exit requested"));
-    assert!(!pasted.contains("[mode: ask;"));
-    let rejected = console.expect(b"\r", |text| {
-        text.contains("invalid slash command arguments") || text.contains("unknown or multiline slash command")
+    if fixed {
+        assert!(startup.windows(8).any(|bytes| bytes == b"\x1b[?1049h"));
+        assert!(!dock_ready);
+        console.expect(b"Wait for model clock\r", |text| {
+            text.contains("[Waiting for model]") && text.contains("Turn 0s · Model 0s")
+        });
+        for seconds in [1, 2] {
+            console.expect(b"", |text| {
+                text.contains(&format!("Turn {seconds}s"))
+                    && text.contains(&format!("Model {seconds}s"))
+            });
+        }
+        console.expect(b"", |text| {
+            text.contains("Model clock finished.")
+                && text.contains("[task finished]")
+                && text.contains("Tool 90ms")
+        });
+        console.expect(b"Ask for text\r", |text| {
+            text.contains("Which route?") && text.contains("Type your answer")
+        });
+        console.expect(b"custom route\r", |text| {
+            text.contains("Saved choice.") && text.contains("[task finished]")
+        });
+        console.expect(b"Ask for details\r", |text| text.contains("> A. Short"));
+        console.expect(b"B: quiet\r", |text| {
+            text.contains("Saved choice.") && text.contains("[task finished]")
+        });
+        console.expect(b"Show scroll history\r", |text| {
+            text.contains("history line 60") && text.contains("[task finished]")
+        });
+        console.expect(b"draft", |text| text.contains("> draft"));
+        let frame = console.expect(b"\x1b[<64;2;1M", |text| {
+            text.contains("history line 57") && text.contains("\x1b[29;8H")
+        });
+        assert!(!frame.contains("history line 60"), "{frame}");
+        assert!(
+            !frame.contains("\x1b[29;1H") && frame.ends_with("\x1b[29;8H"),
+            "{frame}"
+        );
+        console.expect(b"\x14", |text| text.contains("\x1b[?1000l"));
+        console.expect(b"\x1b[6~", |text| {
+            text.contains("history line 60") && text.contains("\x1b[29;8H")
+        });
+        let store = fs::read_dir(root.path().join("data/workspaces"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let sessions = store.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let messages = (1..=12).flat_map(|n| [
+            serde_json::json!({"role":"user","content":format!("Saved task {n:02}")}),
+            serde_json::json!({"role":"assistant","content":format!("Saved answer {n:02}")}),
+            serde_json::json!({"role":"tool","content":"INTERNAL_TOOL_FIELD"}),
+        ]).collect::<Vec<_>>();
+        fs::write(
+            sessions.join("before.json"),
+            serde_json::json!({
+                "version": 1,
+                "workspace": fs::canonicalize(root.path()).unwrap(),
+                "messages": messages,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resume = console.expect(b"\x15/resume before\r", |text| {
+            text.contains("Saved task 09") && text.contains("Saved answer 12")
+        });
+        assert!(
+            !resume.contains("Saved task 08") && !resume.contains("INTERNAL_TOOL_FIELD"),
+            "{resume}"
+        );
+        assert!(
+            resume.contains("\x1b[38;5;254;48;5;238m> Saved task 09\x1b[K"),
+            "{resume}"
+        );
+        assert!(resume.contains("\x1b[2KSaved answer 12"), "{resume}");
+        console.expect(b"\x14", |text| text.contains("\x1b[?1000h"));
+        console.expect(b"\x1b[<64;2;1M", |text| {
+            text.contains("Saved task 06") && text.contains("Saved answer 08")
+        });
+        console.expect(b"\x1b[5~", |text| text.contains("Saved task 01"));
+        console.expect(b"\x1b[6~\x1b[6~", |text| text.contains("Saved answer 12"));
+        let collapsed = console.expect(b"Show tool details\r", |text| {
+            text.contains("▸ 1 tool call") && text.contains("[task finished]")
+        });
+        let listed = console.fixed_click(&collapsed, "▸ 1 tool call", 3, |text| {
+            text.contains("▸ #1 edit")
+        });
+        let details = console.fixed_click(&listed, "▸ #1 edit", 5, |text| {
+            text.contains("Changes: notes.txt")
+        });
+        let collapse_item = console.fixed_click(&details, "▼ Step 3 · #1 edit", 5, |text| {
+            text.rfind("▸ #1 edit")
+                .zip(text.rfind("Tool transcript marker."))
+                .is_some_and(|(tool, reply)| tool < reply)
+        });
+        console.fixed_click(&collapse_item, "▼ 1 tool call", 3, |text| {
+            text.rfind("▸ 1 tool call")
+                .zip(text.rfind("Tool transcript marker."))
+                .is_some_and(|(tool, reply)| tool < reply)
+        });
+        fs::write(sessions.join("archived.json"), serde_json::json!({
+            "version":1,"workspace":fs::canonicalize(root.path()).unwrap(),"messages":[
+                {"role":"user","content":"Archived question"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"edit","type":"function",
+                    "function":{"name":"edit","arguments":"{\"path\":\"saved.txt\"}"}}]},
+                {"role":"tool","tool_call_id":"edit","content":"Edited saved.txt",
+                    "_i_tool_diff":{"path":"saved.txt","rows":[
+                        {"kind":"remove","old":1,"text":"BEFORE"},{"kind":"add","new":1,"text":"AFTER"}
+                    ]}},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"shell","type":"function",
+                    "function":{"name":"shell","arguments":"{\"command\":\"pwd\"}"}}]},
+                {"role":"tool","tool_call_id":"shell","content":"Saved command output"},
+                {"role":"assistant","content":"Archived answer"}
+            ]
+        }).to_string()).unwrap();
+        let archive = console.expect(b"/resume archived\r", |text| {
+            text.contains("▸ 2 saved tool calls") && text.contains("Archived answer")
+        });
+        assert!(!archive.contains("▸ 1 saved tool call"), "{archive}");
+        let drawer = console.fixed_click(&archive, "▸ 2 saved tool calls", 3, |text| {
+            text.contains("▼ 2 saved tool calls")
+                && text
+                    .find("▸ #1 edit")
+                    .zip(text.find("▸ #2 shell"))
+                    .zip(text.find("Archived answer"))
+                    .is_some_and(|((first, second), answer)| first < second && second < answer)
+        });
+        console.fixed_click(&drawer, "▸ #1 edit", 5, |text| {
+            text.contains("Changes: saved.txt")
+                && text.contains("- BEFORE")
+                && text.contains("+ AFTER")
+        });
+        console.send(b"\x1b");
+        console.expect(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\", |text| {
+            text.contains("\x1b[39;48;2;224;224;224m> Archived question")
+                && text.contains("\x1b[39;48;2;224;224;224m> \x1b[K")
+        });
+        console.expect(b"\x1b]11;rgb:00/00/00\x07", |text| {
+            text.contains("\x1b[39;48;2;30;30;30m> Archived question")
+                && text.contains("\x1b[39;48;2;30;30;30m> \x1b[K")
+        });
+        let fresh = console.expect(b"/new\r", |text| {
+            text.contains("new session:") && text.contains("next task uses this conversation")
+        });
+        assert!(
+            !fresh
+                .rsplit_once("[new session:")
+                .unwrap()
+                .1
+                .contains("Saved answer")
+        );
+        console.expect(b"\x15/exit\r", |text| {
+            text.split_once("\x1b[?1049l")
+                .is_some_and(|(_, replay)| replay.contains("new session:"))
+        });
+        assert!(console.child.wait().unwrap().success());
+        println!("PASS: fixed composer");
+        return;
+    }
+    assert!(dock_ready);
+    assert!(
+        String::from_utf8_lossy(&startup)
+            .rsplit_once("\x1b[29;1H")
+            .is_some_and(|(_, frame)| frame.contains("> "))
+    );
+    let store = fs::read_dir(root.path().join("data/workspaces"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::create_dir_all(store.join("sessions")).unwrap();
+    fs::write(store.join("sessions/build.json"), serde_json::json!({
+        "version": 1,
+        "workspace": fs::canonicalize(root.path()).unwrap(),
+        "messages": [
+            {"role":"system","content":"ignored system"},
+            {"role":"user","content":"先检查状态"},
+            {"role":"assistant","content":"ignored assistant"},
+            {"role":"user","content":[{"type":"text","text":"继续打包"},{"type":"image_url","image_url":"never recall an image"}]}
+        ],
+    }).to_string()).unwrap();
+    File::open(store.join("sessions/build.json"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100))
+        .unwrap();
+    fs::write(store.join("sessions/review.json"), "{}").unwrap();
+    let listed = console.expect(b"/resume\r", |text| text.contains("Enter resumes"));
+    assert!(
+        listed.contains("> 1. review") && listed.contains("2. build"),
+        "{listed}"
+    );
+    for (sample, style) in [
+        (
+            String::from_utf8_lossy(&startup).as_ref(),
+            "\x1b[38;5;254;48;5;238m> \x1b[K",
+        ),
+        (&listed, "\x1b[38;5;254;48;5;238m\x1b[2K> /resume"),
+        (&listed, "\x1b[1;38;5;231;48;5;24m> 1. review"),
+        (&listed, "\x1b[1;36m"),
+    ] {
+        assert_eq!(sample.contains(style), color, "{sample}");
+    }
+    let rejected = console.expect(b"99\r", |text| {
+        text.contains("enter a listed session number")
     });
     assert!(
-        rejected.contains("invalid slash command arguments") || rejected.contains("unknown or multiline slash command"),
+        rejected.contains("enter a listed session number"),
         "{rejected}"
     );
     assert!(
         console
-            .expect(b"/not-real\r", |text| text.contains("unknown or multiline slash command"))
+            .expect(b"\x1b[B", |text| text.contains("> 2. build"))
+            .contains("> 2. build")
+    );
+    assert!(
+        console
+            .expect(b"\x1b[A", |text| text.contains("> 1. review"))
+            .contains("> 1. review")
+    );
+    let resumed = console.expect(b"\x1b[B\r", |text| {
+        text.contains("next task uses this conversation")
+    });
+    assert!(resumed.contains("session: build"), "{resumed}");
+    assert!(
+        resumed.contains("next task uses this conversation"),
+        "{resumed}"
+    );
+    console.send("未发送草稿".as_bytes());
+    console.expect(b"\x1b[A", |text| text.contains("> 继续打包"));
+    console.expect(b"\x1b[A", |text| text.contains("> 先检查状态"));
+    console.expect(b"\x1b[B", |text| text.contains("> 继续打包"));
+    console.expect(b"\x1b[B", |text| text.contains("> 未发送草稿"));
+    console.send(b"\x15");
+    let history = console.expect("/history 打包\n".as_bytes(), |text| {
+        text.contains("newest first")
+    });
+    assert!(
+        history.contains("1. 继续打包") && !history.contains("never recall an image"),
+        "{history}"
+    );
+    console.expect(b"/resume\r", |text| text.contains("Enter resumes"));
+    let cancelled = console.expect(b"\x1b", |text| text.contains("session selection cancelled"));
+    assert!(cancelled.contains("session: build"), "{cancelled}");
+    let missing = console.expect(b"/resume missing\r", |text| {
+        text.contains("no saved session")
+    });
+    assert!(missing.contains("session: build"), "{missing}");
+    let renamed = console.expect("/rename 打包验证\r".as_bytes(), |text| {
+        text.contains("session: 打包验证")
+    });
+    assert!(renamed.contains("[session renamed: 打包验证]"), "{renamed}");
+    let fresh = console.expect(b"/new\r", |text| {
+        text.contains("next task uses this conversation") && text.contains("session: Session ")
+    });
+    assert!(fresh.contains("[new session:"), "{fresh}");
+    assert!(store.join("sessions/build.json").is_file());
+    let after_new = console.send(b"\x1b[A");
+    assert!(
+        !after_new.contains("继续打包") && !after_new.contains("先检查状态"),
+        "{after_new}"
+    );
+    let menu = console.expect(b"/", |text| {
+        text.contains("Show available commands") && text.contains("/approval")
+    });
+    assert!(
+        menu.contains("Show available commands") && menu.contains("/approval"),
+        "{menu}"
+    );
+    let filtered = console.expect(b"appr", |text| {
+        text.contains("View or change approval mode")
+    });
+    assert!(
+        filtered.contains("/approval") && !filtered.contains("Show available commands"),
+        "{filtered}"
+    );
+    let filled = console.expect(b"\r", |text| text.contains("/approval ask"));
+    assert!(
+        filled.contains("/approval ask") && !filled.contains("[mode:"),
+        "{filled}"
+    );
+    let chosen = console.expect(b"\x1b[B\t", |text| text.contains("/approval auto"));
+    assert!(
+        chosen.contains("/approval auto") && !chosen.contains("[mode:"),
+        "{chosen}"
+    );
+    assert!(
+        console
+            .expect(b"\r", |text| text.contains("[mode: auto;"))
+            .contains("[mode: auto;")
+    );
+    let pasted = console.send(b"\x1b[200~/exit\n/approval ask\x1b[201~");
+    assert!(console.child.try_wait().unwrap().is_none() && !pasted.contains("exit requested"));
+    assert!(!pasted.contains("[mode: ask;"));
+    let rejected = console.expect(b"\r", |text| {
+        text.contains("invalid slash command arguments")
+            || text.contains("unknown or multiline slash command")
+    });
+    assert!(
+        rejected.contains("invalid slash command arguments")
+            || rejected.contains("unknown or multiline slash command"),
+        "{rejected}"
+    );
+    assert!(
+        console
+            .expect(b"/not-real\r", |text| text
+                .contains("unknown or multiline slash command"))
             .contains("unknown or multiline slash command")
     );
     console.send(b"/help");
     console.send(b"\x1b");
     thread::sleep(Duration::from_millis(150));
     console.read(Duration::from_millis(250));
-    assert!(console.expect(b"\r", |text| text.contains("Show available commands")).contains("Show available commands"));
-    console.send(b"/ex\t");
+    assert!(
+        console
+            .expect(b"\r", |text| text.contains("Show available commands"))
+            .contains("Show available commands")
+    );
+    console.expect(b"Ask and cancel\r", |text| {
+        text.contains("Choose a route") && text.contains("kind=question")
+    });
+    console.expect(b"/jobs\r", |text| {
+        text.contains("Waiting for your answer") && text.contains("queued")
+    });
+    console.expect(b"\x1b", |text| text.contains("task interrupted by Esc"));
+    console.expect(b"Ask and answer\r", |text| text.contains("Choose a route"));
+    console.expect(b"\x1b[B", |text| text.contains("> B. Scenic"));
+    console.expect(b"\r", |text| {
+        text.contains("Saved choice.") && text.contains("task finished")
+    });
+    let compact = console.expect(b"Show tool details\r", |text| {
+        text.rfind("#1 edit")
+            .zip(text.rfind("[task finished]"))
+            .is_some_and(|(tools, finished)| tools < finished)
+    });
+    assert!(
+        !compact.contains("ORIGINAL") && !compact.contains("Edited notes.txt"),
+        "{compact}"
+    );
+    assert!(
+        compact.contains("\x1b[?1000h") && !compact.contains("Ctrl+T for tools"),
+        "{compact}"
+    );
+    let open = console.click(&compact, "1 tool call", 7, |text| {
+        text.contains("    ▸ #1 edit")
+    });
+    let first_page = console.click(&open, "    ▸ #1 edit", 9, |text| {
+        text.contains("Step 3 · #1 edit")
+            && text.contains("Changes: notes.txt")
+            && text.contains("- ORIGINAL")
+            && text.contains("+ REPLACED")
+    });
+    assert_eq!(
+        first_page.contains("\x1b[31m") && first_page.contains("\x1b[32m"),
+        color
+    );
+    let next_page = console.pointer(&first_page, "Changes: notes.txt", 15, "65", 'M', |text| {
+        text.contains("Edited notes.txt") && text.contains("2/2")
+    });
+    console.pointer(&next_page, "Edited notes.txt", 15, "64", 'M', |text| {
+        text.contains("Changes: notes.txt") && text.contains("1/2")
+    });
+    console.expect(b"\x1b[<64;15;1M", |text| text.contains("\x1b[6n"));
+    console.expect(b"\x1b[30;3R", |text| {
+        text.contains("\x1b[?1000l") && text.contains("Ctrl+T for tools")
+    });
+    console.expect(b"\x1b[I", |text| text.contains("\x1b[?1000h"));
+    let details = console.expect(b"/tools 1\r", |text| {
+        text.contains("Arguments:") && text.contains("Changes: notes.txt")
+    });
+    assert!(
+        details.contains("ORIGINAL")
+            && details.contains("REPLACED")
+            && details.contains("Edited notes.txt"),
+        "{details}"
+    );
+    console.expect(b"/tools\r", |text| {
+        text.contains("Choose a recent tool call to inspect") && text.contains("> #1 edit")
+    });
+    console.expect(b"\r", |text| {
+        text.contains("Changes: notes.txt") && text.contains("Edited notes.txt")
+    });
+    let next_turn = console.expect(b"Finish without tools\r", |text| {
+        text.contains("No tools needed.") && text.contains("task finished")
+    });
+    assert!(!next_turn.contains("[task:"), "{next_turn}");
+    assert!(next_turn.contains("\x1b[?1000l"), "{next_turn}");
+    let current = next_turn.split_once("No tools needed.").unwrap().1;
+    assert!(!current.contains("1 tool call"), "{current}");
+    assert!(
+        current.contains("Session ") && current.contains("Turn "),
+        "{current}"
+    );
+    console.expect(b"/statusline top turn session\r", |text| {
+        text.contains("[statusline updated]")
+            && text
+                .lines()
+                .any(|line| line.contains("Turn ") && line.contains(" · Session "))
+    });
+    console.expect(b"/statusline bottom project model\r", |text| {
+        text.contains("[statusline updated]") && text.contains("project:")
+    });
+    let prefs: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.path().join("config/statusline.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        prefs,
+        serde_json::json!({"top":["turn","session"],"bottom":["project","model"]})
+    );
+    size.ws_row = 38;
+    // Changing the PTY geometry triggers the console's resize path.
+    assert_eq!(
+        unsafe { libc::ioctl(console.master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+    console.await_cursor_report();
+    console.expect(b"\x1b[24;1R", |text| {
+        text.rsplit_once("\x1b[35;1H").is_some_and(|(_, frame)| {
+            frame.contains("> ") && frame.contains("project:") && frame.ends_with("\x1b[1A\x1b[3G")
+        })
+    });
+    size.ws_row = 30;
+    assert_eq!(
+        unsafe { libc::ioctl(console.master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+    console.await_cursor_report();
+    console.expect(b"\x1b[23;1R", |text| {
+        text.contains("\x1b[27;1H") && text.ends_with("\x1b[1A\x1b[3G")
+    });
+    console.expect(b"abcd", |text| text.contains("> abcd"));
+    console.expect(b"\x14", |text| text.contains("\x1b[?1000h"));
+    console.expect(b"\x1b[<0;5;16M", |text| text.contains("\x1b[6n"));
+    console.expect(b"\x1b[16;7R", |text| text.contains("\x1b[5G"));
+    console.expect(b"X", |text| text.contains("> abXcd"));
+    console.send(b"\x15\x14");
+    if model_fixture.is_some() {
+        console.expect(b"/model\r", |text| {
+            text.contains("> 1  fixture-model  [no reference rate]  (current)")
+                && text.contains("2  gpt-6.2-sol  [$2/10]")
+        });
+        console.expect(b"\x1b[B", |text| text.contains("> 2  gpt-6.2-sol"));
+        console.expect(b"\r", |text| {
+            text.contains("gpt-6.2-sol") && !text.contains("Choose a model, or type")
+        });
+        let config_path = root.path().join("config/config.json");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(saved["model"], "gpt-6.2-sol");
+        console.expect(b"/model list\r", |text| {
+            text.contains("> 2  gpt-6.2-sol  [$2/10]  (current)")
+        });
+        console.expect(b"\x1b", |text| text.contains("plugin operation cancelled"));
+        let unchanged: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(unchanged, saved);
+        console.expect(b"/login\r", |text| {
+            text.contains("Choose a login provider") && text.contains("> 1  ChatGPT")
+        });
+        console.expect(b"\x1b", |text| text.contains("plugin operation cancelled"));
+    }
+    console.send(b"/exi\t");
     assert!(console.child.try_wait().unwrap().is_none());
     console.send(b"\r");
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -137,7 +767,9 @@ pub fn run(binary: &str) {
         assert!(Instant::now() < deadline, "console exit timed out");
         thread::sleep(Duration::from_millis(10));
     }
-    println!("PASS: slash menu, prefix, arrows, fill-only, explicit execution, Escape, unknown command, paste, exit");
+    println!(
+        "PASS: slash menu, prefix, arrows, fill-only, explicit execution, Escape, unknown command, paste, exit"
+    );
 }
 
 #[cfg(not(unix))]

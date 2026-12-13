@@ -1,0 +1,23 @@
+[package]
+name = "i-agent"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+i-protocol = { path = "../protocol" }
+i-policy = { path = "../policy" }
+i-context-budget = { path = "../context" }
+
+[features]
+native = []
+wasm = ["dep:wasm-bindgen", "dep:js-sys"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
+js-sys = { version = "0.3", optional = true }

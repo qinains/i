@@ -72,11 +72,16 @@ pub async fn run(claude: bool) -> Result<()> {
             .join("i")
             .join(if claude { "claude" } else { "chatgpt" }),
     };
-    args.data_dir = Some(resolve_data_directory(args.data_dir.as_deref(), &default_directory)?);
+    args.data_dir = Some(resolve_data_directory(
+        args.data_dir.as_deref(),
+        &default_directory,
+    )?);
     let value = match args.command {
         Command::Login { account } => {
             if claude {
-                eprintln!("Claude Console API billing applies. OAuth avoids manual API-key entry; Claude Pro/Max plan usage is not supported.");
+                eprintln!(
+                    "Claude Console API billing applies. OAuth avoids manual API-key entry; Claude Pro/Max plan usage is not supported."
+                );
             }
             backend.login(account.as_deref()).await?
         }
@@ -101,19 +106,26 @@ pub async fn run(claude: bool) -> Result<()> {
                 args.data_dir
                     .clone()
                     .unwrap_or_else(|| {
-                        dirs_next::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("i").join(if claude {
-                            "claude"
-                        } else {
-                            "chatgpt"
-                        })
+                        dirs_next::config_dir()
+                            .unwrap_or_else(|| PathBuf::from("."))
+                            .join("i")
+                            .join(if claude { "claude" } else { "chatgpt" })
                     })
-                    .join(if claude { "claude.json" } else { "chatgpt.json" })
+                    .join(if claude {
+                        "claude.json"
+                    } else {
+                        "chatgpt.json"
+                    })
             });
             write_config(&output, &value)?;
             json!({"configured":true,"path":output,"billing":if claude {"Claude Console API; not Claude Pro/Max subscription"} else {"ChatGPT authorized plan usage"}})
         }
     };
-    println!("{}", serde_json::to_string_pretty(&value).map_err(|_| anyhow!("Cannot serialize connection result"))?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value)
+            .map_err(|_| anyhow!("Cannot serialize connection result"))?
+    );
     Ok(())
 }
 
@@ -122,13 +134,23 @@ fn config_value(claude: bool, model: &str, exe: &Path) -> Value {
 }
 
 fn resolve_data_directory(explicit: Option<&Path>, default: &Path) -> Result<PathBuf> {
-    explicit.unwrap_or(default).canonicalize().map_err(|_| anyhow!("Cannot resolve plugin data directory"))
+    explicit
+        .unwrap_or(default)
+        .canonicalize()
+        .map_err(|_| anyhow!("Cannot resolve plugin data directory"))
 }
 
-fn config_value_with_directory(claude: bool, model: &str, exe: &Path, directory: Option<&Path>) -> Result<Value> {
+fn config_value_with_directory(
+    claude: bool,
+    model: &str,
+    exe: &Path,
+    directory: Option<&Path>,
+) -> Result<Value> {
     let mut value = config_value(claude, model, exe);
     if let Some(directory) = directory {
-        let canonical = directory.canonicalize().map_err(|_| anyhow!("Cannot resolve plugin data directory"))?;
+        let canonical = directory
+            .canonicalize()
+            .map_err(|_| anyhow!("Cannot resolve plugin data directory"))?;
         value["provider"]["exec"]
             .as_array_mut()
             .ok_or_else(|| anyhow!("Invalid worker configuration"))?
@@ -153,9 +175,11 @@ fn write_config(path: &Path, value: &Value) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file =
-        options.open(path).map_err(|_| anyhow!("Cannot create configuration; output must not already exist"))?;
-    let bytes = serde_json::to_vec_pretty(value).map_err(|_| anyhow!("Cannot encode configuration"))?;
+    let mut file = options
+        .open(path)
+        .map_err(|_| anyhow!("Cannot create configuration; output must not already exist"))?;
+    let bytes =
+        serde_json::to_vec_pretty(value).map_err(|_| anyhow!("Cannot encode configuration"))?;
     file.write_all(&bytes)
         .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.sync_all())
@@ -163,19 +187,27 @@ fn write_config(path: &Path, value: &Value) -> Result<()> {
 }
 
 async fn worker(backend: Backend) -> Result<()> {
+    let mut prefix = crate::backend::InputPrefix::default();
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     loop {
         let mut bytes = Vec::new();
         loop {
-            let available = stdin.fill_buf().await.map_err(|_| anyhow!("Cannot read worker input"))?;
+            let available = stdin
+                .fill_buf()
+                .await
+                .map_err(|_| anyhow!("Cannot read worker input"))?;
             if available.is_empty() {
                 if bytes.is_empty() {
                     return Ok(());
                 }
                 bail!("Worker input was interrupted");
             }
-            let n = available.iter().position(|b| *b == b'\n').map(|n| n + 1).unwrap_or(available.len());
+            let n = available
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|n| n + 1)
+                .unwrap_or(available.len());
             if bytes.len().saturating_add(n) > 16 * 1024 * 1024 {
                 bail!("Worker request is too large");
             }
@@ -185,25 +217,55 @@ async fn worker(backend: Backend) -> Result<()> {
                 break;
             }
         }
-        let request: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid worker request"))?;
+        let request: Value =
+            serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid worker request"))?;
         let id = request
             .get("id")
             .filter(|v| v.is_string() || v.is_number())
             .cloned()
             .ok_or_else(|| anyhow!("Worker request needs an id"))?;
         let result = if request["event"] == "provider_complete" {
-            backend.complete(request["data"].clone()).await.map(|response| json!({"version":1,"response":response}))
+            backend
+                .complete(request["data"].clone(),&mut prefix)
+                .await
+                .map(|(response, audit)| {
+                    let slots = backend.status_slots(&response);
+                    json!({"version":1,"response":response,"status_slots":slots,"request_audit":audit})
+                })
         } else {
             Err(anyhow!("Connection worker supports provider_complete only"))
         };
         let reply = match result {
             Ok(data) => json!({"id":id,"data":data}),
-            Err(error) => json!({"id":id,"error":i_chatgpt::inference::worker_diagnostic(&error)}),
+            Err(error) => {
+                let mut reply =
+                    json!({"id":id,"error":crate::inference::worker_diagnostic(&error)});
+                if let Some(phase) = crate::inference::worker_diagnostic_phase(&error) {
+                    reply["diagnostic_phase"] = json!(phase);
+                }
+                if let Some(kind) = crate::inference::retryable_connection_kind(&error) {
+                    reply["error_kind"] = json!(kind);
+                }
+                if crate::inference::worker_context_rejection(&error) {
+                    reply["error_kind"] = json!("context_length_exceeded");
+                }
+                if let Some(seconds) = crate::inference::refresh_retry_after_seconds(&error) {
+                    reply["retry_after_seconds"] = json!(seconds);
+                }
+                reply
+            }
         };
-        let mut line = serde_json::to_vec(&reply).map_err(|_| anyhow!("Cannot encode worker response"))?;
+        let mut line =
+            serde_json::to_vec(&reply).map_err(|_| anyhow!("Cannot encode worker response"))?;
         line.push(b'\n');
-        stdout.write_all(&line).await.map_err(|_| anyhow!("Cannot write worker response"))?;
-        stdout.flush().await.map_err(|_| anyhow!("Cannot flush worker response"))?;
+        stdout
+            .write_all(&line)
+            .await
+            .map_err(|_| anyhow!("Cannot write worker response"))?;
+        stdout
+            .flush()
+            .await
+            .map_err(|_| anyhow!("Cannot flush worker response"))?;
     }
 }
 
@@ -215,10 +277,18 @@ mod tests {
     fn configured_worker_pins_default_directory_without_an_explicit_override() {
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let actual = resolve_data_directory(None, dir.path()).unwrap();
-        let value =
-            config_value_with_directory(false, "test", Path::new("/app/i-chatgpt-plugin"), Some(&actual)).unwrap();
+        let value = config_value_with_directory(
+            false,
+            "test",
+            Path::new("/app/i-chatgpt-plugin"),
+            Some(&actual),
+        )
+        .unwrap();
         assert_eq!(value["provider"]["exec"][1], "--data-dir");
-        assert_eq!(Path::new(value["provider"]["exec"][2].as_str().unwrap()), dir.path().canonicalize().unwrap());
+        assert_eq!(
+            Path::new(value["provider"]["exec"][2].as_str().unwrap()),
+            dir.path().canonicalize().unwrap()
+        );
         assert_eq!(value["provider"]["exec"][3], "worker");
     }
 
@@ -227,8 +297,13 @@ mod tests {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let relative = std::path::PathBuf::from(dir.path().file_name().unwrap());
         assert!(!relative.is_absolute());
-        let value =
-            config_value_with_directory(false, "test", Path::new("/app/i-chatgpt-plugin"), Some(&relative)).unwrap();
+        let value = config_value_with_directory(
+            false,
+            "test",
+            Path::new("/app/i-chatgpt-plugin"),
+            Some(&relative),
+        )
+        .unwrap();
         let stored = Path::new(value["provider"]["exec"][2].as_str().unwrap());
         assert!(stored.is_absolute());
         assert_eq!(stored, dir.path().canonicalize().unwrap());
@@ -249,6 +324,9 @@ mod tests {
         let path = dir.path().join("config.json");
         write_config(&path, &json!({"model":"first"})).unwrap();
         assert!(write_config(&path, &json!({"model":"second"})).is_err());
-        assert_eq!(serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["model"], "first");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["model"],
+            "first"
+        );
     }
 }

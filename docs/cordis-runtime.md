@@ -12,7 +12,10 @@ alone is not evidence of the full context paradigm or spatiotemporal composabili
 ### Evidence baseline
 
 - Upstream: `cordiverse/cordis`, commit `911b19dc13d7c48475ac015682be4d6677d31491`,
-  core package version `4.0.0-rc.13`. This is the behavioral reference, rather than an unpinned main.
+  core package version `4.0.0-rc.13`. This is the historical audit baseline, rather than an unpinned main.
+  The current browser build uses the official npm release `cordis@4.0.0-rc.15`.
+  The browser oracle explicitly checks its different bail handling for `false` and
+  `UPDATE_SUPERSEDED` outcomes; the historical native contracts are unchanged.
 - Read the core Context, Fiber, Registry, Reflect, Service, Events and traceable-context implementation;
   corresponding effect, service-disposal, isolation, shadow, replacement and update tests; loader entry,
   group and realm reconciliation; timer-service effect ownership; and HMR transaction boundaries.
@@ -108,7 +111,7 @@ See the [verification record](verification.md) for the checks run on the integra
 ## Implemented composition contracts
 
 Browser composition uses the actual pinned upstream Context/Service/Fiber/effect implementation,
-not a handwritten approximation. Native-only `src/module/kernel/` implements the corresponding
+not a handwritten approximation. Native-only `crates/kernel/src/` implements the corresponding
 selected contracts through typed ServiceKey/ServiceAccess and explicit call scopes.
 
 The shared fixture suite executes eighteen scenarios in both implementations, spanning all ten
@@ -121,7 +124,7 @@ cleanup/error/cancellation/ownership regressions. This is case coverage, not ful
 
 ### Actual browser application
 
-`web/application.js` owns a single upstream root. Package-manager composition is a child boundary,
+`clients/web/app/application.js` owns a single upstream root. Package-manager composition is a child boundary,
 with real asynchronous store acquisition and owned manager calls. Workspaces share explicit services;
 sessions isolate record/model/adapter bindings. Runs and asynchronous file operations are dependent
 components, not awaited whole-run setup hooks. Their cancellation/join inverses drain before adapter
@@ -138,7 +141,8 @@ BFCache suspension only cancels; non-persisted page teardown requests shutdown w
 
 ### Actual native application
 
-`src/application/native.rs` owns the native graph. `src/main.rs` uses ApplicationHost and typed
+`apps/i/src/application/native.rs` owns the native graph. `apps/i/src/main.rs` dispatches through `commands.rs` to `runner.rs`;
+`apps/i/src/native_host.rs` implements ApplicationHost and uses typed
 provider/workspace Services for real provider, compaction/cache, approvals, tool dispatch, checkpoint
 and finish hooks. Restored `plugins/runtime` workers remain execution/protocol adapters, not another
 activation authority. Recovery provenance is preserved under `.tasks/recovery/`.
@@ -180,11 +184,11 @@ cargo test --workspace --doc
 cargo clippy --workspace --all-targets --features bundled,packaging -- -D warnings
 cargo check --no-default-features -p i
 cargo check --target wasm32-unknown-unknown --no-default-features --features wasm
-npm ci --prefix web
+npm ci --prefix clients/web/app
 sh scripts/build_web.sh
 sh scripts/build_plugin_fixtures.sh
-npm test --prefix web
-npm run test:browser --prefix web
+npm test --prefix clients/web/app
+npm run test:browser --prefix clients/web/app
 node --test scripts/test_build_cordis.mjs
 node --test server/tests/*.test.mjs
 python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -199,7 +203,7 @@ with no blanket retries or new skips. Historical failed runs remain in the execu
 One independent whole-change review found two important issues (own-provision teardown and native
 per-tool recovery) and one minor listener-resource issue. All three were reproduced and fixed in one
 regression-tested pass; this is not a claim of a second reviewer approval. Native and browser now
-share `src/agent/recovery.rs`; native journals retain unknown outcomes rather than replaying tools.
+share `crates/agent/src/recovery.rs`; native journals retain unknown outcomes rather than replaying tools.
 
 Independent source export regenerated the identical actual core/NOTICE/WASM/PWA (version
 `88828c895325facbc7a0476b`, 71 static resources), with no reference checkout or generated input.

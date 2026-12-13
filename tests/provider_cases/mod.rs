@@ -12,7 +12,12 @@ fn binding(root: &Path, body: &str) -> std::path::PathBuf {
     path
 }
 fn bounded(command: &mut Command) -> Output {
-    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
@@ -42,9 +47,18 @@ print(json.dumps({'version':1,'response':{'choices':[{'finish_reason':'stop','me
     fs::write(&config, settings.to_string()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
     support::isolate(&mut command, dir.path());
-    command.current_dir(dir.path()).arg("--config").arg(&config).arg("hello").env("PROVIDER_TEST_TOKEN", "fixture");
+    command
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&config)
+        .arg("hello")
+        .env("PROVIDER_TEST_TOKEN", "fixture");
     let output = bounded(&mut command);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(String::from_utf8_lossy(&output.stdout).contains("connection result"));
 }
 
@@ -72,11 +86,16 @@ print(json.dumps({'version':1,'response':{'choices':[{'finish_reason':'tool_call
     };
     let result = bounded(command().args(["--yolo", "hello"]));
     assert!(!result.status.success(), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stderr).contains("pending tool calls were not executed"));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("pending tool calls were not executed")
+    );
     assert!(!dir.path().join("should-not-exist").exists());
     let result = bounded(command().args(["--provider-action", r#"{"op":"files.list"}"#]));
     assert!(!result.status.success(), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stderr).contains("connection plugins do not expose provider management"));
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("connection plugins do not expose provider management")
+    );
 }
 
 #[test]
@@ -108,7 +127,9 @@ print(json.dumps(result))"#,
             thread::sleep(Duration::from_millis(10));
         };
         stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut headers = Vec::new();
         let mut byte = [0];
         while !headers.ends_with(b"\r\n\r\n") {
@@ -120,14 +141,19 @@ print(json.dumps(result))"#,
             .lines()
             .find_map(|line| {
                 let (k, v) = line.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().unwrap())
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().unwrap())
             })
             .unwrap();
         let mut body = vec![0; length];
         stream.read_exact(&mut body).unwrap();
         let reply = r#"{"answer":"custom result"}"#;
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
-            .unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
         (headers, serde_json::from_slice::<Value>(&body).unwrap())
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
@@ -148,17 +174,34 @@ print(json.dumps(result))"#,
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1");
     let output = bounded(&mut command);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(String::from_utf8_lossy(&output.stdout).contains("custom result"));
     let (headers, body) = server.join().unwrap();
     assert!(headers.starts_with("POST /v1/custom HTTP/1.1"));
-    assert!(headers.to_lowercase().contains("x-provider-key: Key fixture-token".to_lowercase().as_str()));
+    assert!(
+        headers
+            .to_lowercase()
+            .contains("x-provider-key: Key fixture-token".to_lowercase().as_str())
+    );
     assert!(!headers.to_lowercase().contains("authorization:"));
     assert_eq!(body, json!({"question":"hello","cap":8192}));
 }
 #[test]
 fn provider_failures_cross_origin_and_reserved_headers_never_send_http_or_fall_back() {
-    for fault in ["failure", "origin", "header", "auth_name", "auth_prefix", "auth_collision", "version", "missing"] {
+    for fault in [
+        "failure",
+        "origin",
+        "header",
+        "auth_name",
+        "auth_prefix",
+        "auth_collision",
+        "version",
+        "missing",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -179,11 +222,23 @@ print(json.dumps(r))"#
         );
         let config = binding(dir.path(), &code);
         if fault == "missing" {
-            fs::write(&config, json!({"provider":{"exec":[dir.path().join("missing-worker")]}}).to_string()).unwrap();
+            fs::write(
+                &config,
+                json!({"provider":{"exec":[dir.path().join("missing-worker")]}}).to_string(),
+            )
+            .unwrap();
         }
-        let output = run(dir.path(), &base, &["--config", config.to_str().unwrap(), "hello"]);
+        let output = run(
+            dir.path(),
+            &base,
+            &["--config", config.to_str().unwrap(), "hello"],
+        );
         assert!(!output.status.success(), "accepted {fault}");
-        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "sent HTTP for {fault}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "sent HTTP for {fault}"
+        );
     }
 }
 #[test]
@@ -193,7 +248,11 @@ fn native_responses_provider_works_without_the_legacy_responses_hook() {
         "content":[{"type":"output_text","text":"native response"}]}]});
     let (base, server) = server_route(vec![(200, reply)], "responses");
     let output = run(dir.path(), &base, &["--protocol", "responses", "hello"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let requests = server.join().unwrap();
     assert_eq!(requests[0]["store"], false);
     assert!(requests[0].get("messages").is_none());

@@ -34,7 +34,7 @@ class ExportPolicyTests(unittest.TestCase):
 
     def test_native_runtime_and_pty_helper_are_exported_together(self):
         self.assertIn("tools", release.DIRECTORIES)
-        for name in ["plugins/runtime/Cargo.toml", "plugins/runtime/src/lib.rs", "tools/test-fixtures/Cargo.toml", "tools/test-fixtures/src/main.rs"]:
+        for name in ["plugins/Cargo.toml", "plugins/catalog.rs", "clients/terminal/Cargo.toml", "clients/web/Cargo.toml", "crates/session/Cargo.toml", "plugins/tools/Cargo.toml", "plugins/runtime/Cargo.toml", "plugins/runtime/src/lib.rs", "tools/test-fixtures/Cargo.toml", "tools/test-fixtures/src/main.rs"]:
             self.assertTrue(release.included(Path(name)), name)
 
     def test_top_level_symlink_is_rejected_before_traversal(self):
@@ -46,11 +46,16 @@ class ExportPolicyTests(unittest.TestCase):
                 release.source_files(root / "assets")
 
     def test_private_and_generated_files_are_excluded(self):
-        for name in ["examples/plugins.json", "docs/superpowers/plan.md", "web/node_modules/package/index.js", "web/pkg/i.wasm", "examples/wasm-word-count/target/file", "web/downloads/private.json", "server/.env", "plugins/key.local.json", "site/__pycache__/x.pyc", ".DS_Store"]:
+        for name in ["examples/plugins.json", "docs/superpowers/plan.md", "clients/web/app/node_modules/package/index.js", "clients/web/app/pkg/i.wasm", "examples/wasm-word-count/target/file", "clients/web/app/downloads/private.json", "server/.env", "plugins/key.local.json", "site/__pycache__/x.pyc", ".DS_Store"]:
             self.assertFalse(release.included(Path(name)), name)
 
     def test_source_tests_and_licenses_are_retained(self):
-        for name in ["LICENSE", "vendor/globset/LICENSE-MIT", "web/module-lexer.LICENSE", "tests/network.rs", "examples/wasm-word-count/src/lib.rs", ".github/workflows/pages.yml"]:
+        self.assertIn("THIRD_PARTY_LICENSES.txt", release.FILES)
+        self.assertIn("third_party", release.DIRECTORIES)
+        for directory in ("crates", "apps", "clients", "plugins"):
+            self.assertIn(directory, release.DIRECTORIES)
+        self.assertNotIn("vendor", release.DIRECTORIES)
+        for name in ["LICENSE", "third_party/licenses/index.json", "third_party/licenses/cordis-MIT.txt", "crates/context/Cargo.toml", "clients/web/app/module-lexer.LICENSE", "tests/network.rs", "examples/wasm-word-count/src/lib.rs", ".github/workflows/pages.yml"]:
             self.assertTrue(release.included(Path(name)), name)
 
     def test_generated_protocol_bindings_do_not_enter_source_snapshots(self):

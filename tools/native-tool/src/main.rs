@@ -7,7 +7,12 @@ mod pty;
 mod tls;
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -15,13 +20,17 @@ fn main() -> Result<()> {
         #[cfg(unix)]
         return pty::backend(&args);
     }
-    if std::env::current_exe()?.file_stem().is_some_and(|name| name == "ant") {
+    if std::env::current_exe()?
+        .file_stem()
+        .is_some_and(|name| name == "ant")
+    {
         return connections::fake_ant(&args);
     }
-    let binary = args
-        .get(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root().join("target/debug").join(if cfg!(windows) { "i.exe" } else { "i" }));
+    let binary = args.get(1).map(PathBuf::from).unwrap_or_else(|| {
+        root()
+            .join("target/debug")
+            .join(if cfg!(windows) { "i.exe" } else { "i" })
+    });
     match args.first().map(String::as_str) {
         Some("package-connections") => connections::package(&args[1..]),
         Some("check-connections") => connections::check(),
@@ -59,9 +68,15 @@ fn isolated(command: &mut std::process::Command, root: &Path) {
             command.env(key, value);
         }
     }
-    command.env("HOME", root).env("USERPROFILE", root).env("NO_PROXY", "127.0.0.1,localhost");
+    command
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("NO_PROXY", "127.0.0.1,localhost");
     for name in ["CONFIG", "DATA", "CACHE", "RUNTIME"] {
-        command.env(format!("I_{name}_DIR"), root.join(name.to_ascii_lowercase()));
+        command.env(
+            format!("I_{name}_DIR"),
+            root.join(name.to_ascii_lowercase()),
+        );
     }
 }
 
@@ -69,7 +84,10 @@ fn run(command: &mut std::process::Command, input: &[u8]) -> Result<std::process
     use std::io::Write;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = command.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(input)?;
@@ -96,5 +114,9 @@ fn run(command: &mut std::process::Command, input: &[u8]) -> Result<std::process
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(std::process::Output { status: child.wait()?, stdout: stdout.join().unwrap()?, stderr: stderr.join().unwrap()? })
+    Ok(std::process::Output {
+        status: child.wait()?,
+        stdout: stdout.join().unwrap()?,
+        stderr: stderr.join().unwrap()?,
+    })
 }

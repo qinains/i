@@ -6,13 +6,22 @@
 
 | 命令 | 作用 |
 |---|---|
-| `/mode` 或 `/mode status` | 显示当前请求模式 |
-| `/mode ask` | 默认策略对修改、Shell、外部工具询问；内置 read/view_image/list/glob/search 默认免询问 |
-| `/mode auto` | 默认策略自动允许未被策略拒绝的工具，Shell 仍不在沙箱中 |
+| `/approval` 或 `/approval status` | 显示当前请求模式 |
+| `/approval ask` | 默认策略对修改、Shell、外部工具询问；内置 read/view_image/list/glob/search 默认免询问 |
+| `/approval auto` | 默认策略自动允许未被策略拒绝的工具；无沙箱 Shell 默认仍须逐次确认 |
 
-默认 ask；`--yolo` 与 `--dangerously-skip-permissions` 是同义参数，旧 `--yes` 已移除。控制台只用它们选择初始 auto，不将永久自动审批参数传给核心，之后可用 `/mode ask` 切回 ask。
+控制台默认 auto；用 `i start --ask` 启动询问模式，或输入 `/approval ask` 切换。旧控制台命令 `/mode` 仍兼容，网页端仍用 `/mode`。独立核心的命令行仍默认询问，`--yolo` 与 `--dangerously-skip-permissions` 是同义参数，旧 `--yes` 已移除。
 模式仅在当前控制台及其后续任务内保留，新控制台重新使用默认值/显式参数。
 这些控制命令和审批回答不进入输入历史，也不作为任务/steering 发给模型。
+
+如果信任当前工作目录和任务输入，可以用 `i start --allow-unsandboxed-shell` 启动：在 auto 下，内置 Shell 不再默认逐次确认。此选项仅对本次启动生效，不保存、不适用于 Web。Shell 仍以当前用户权限执行，没有沙箱；显式拒绝、强制确认规则以及策略返回的 ask 仍有效。用 `--ask` 启动或在控制台切到 `/approval ask`，可让后续 Shell 调用重新询问。
+主机通过 `/share` 或 `/share control` 分享时，如果用该参数启动且当前为 auto，持有控制链接的人（包括以前拿到同一持久链接的人）也能触发无需逐次确认的非沙箱 Shell。不要把控制链接发给不信任的人。未传该参数时，可写分享切换到 ask；`/share write` 始终切换到 ask，不能远程审批。关闭分享不会撤销已提交的任务，也不会自动恢复 auto。
+
+在交互终端可以简写为 `i --allow-unsandboxed-shell`。独立 CLI 单任务也可显式传入 `--allow-unsandboxed-shell`；仅传 `--yolo` 不会跳过 Shell 的默认确认。
+
+**本次启动全部工具免确认**：`i --allow-all`（等同于 `i start --allow-all`）。auto 模式下预先批准所有工具确认，包括无沙箱 Shell、高风险插件、显式确认规则、插件的 ask 和下载覆盖。deny、无效策略、路径检查仍生效。此选项不保存，不自动回答模型提问、删除会话或批准远端管理操作。独立 CLI 也可显式使用。
+
+控制台用 `/approval ask` 恢复询问，`/approval auto` 重新启用本次启动的授权。control 链接持有者也能触发免确认执行；write 分享仍强制 ask。不要把 control 链接发给不信任的人。
 
 控制台在私有运行时临时目录原子写入 `{"mode":"ask"}` / `{"mode":"auto"}`。
 每个被选中的 approval worker 会收到 `--mode-file ABSOLUTE_PATH`；内置策略每次重新读取（最多4096字节）。
@@ -33,7 +42,7 @@
 ```
 
 `arguments` 已解析为对象，不同于 `before_tool` 中的 JSON 字符串。输入 decision 是默认决定：
-独立核心 `--yolo`（或其长别名）或内置 read/view_image/list/glob/search 为 allow，其余为 ask。只读工具仍经过策略 hook，可被明确拒绝或要求确认。
+独立核心 `--yolo`（或其长别名）、显式放行的内置 Shell 或内置 read/view_image/list/glob/search 为 allow，其余为 ask。只读工具仍经过策略 hook，可被明确拒绝或要求确认。
 
 worker 返回同一 ID，推荐保留输入 data，只修改 decision：
 
@@ -41,7 +50,7 @@ worker 返回同一 ID，推荐保留输入 data，只修改 decision：
 {"id":1,"data":{"name":"write","arguments":{"path":"a.txt","content":"hello"},"external":false,"decision":"deny"}}
 ```
 
-- `allow`：通过审批，随后仍执行核心路径、参数、I/O 等检查。
+- `allow`：通过策略审批，随后仍执行核心路径、参数、I/O 等检查；未显式设置 `--allow-unsandboxed-shell` 时，内置 Shell 仍须人工确认。
 - `ask`：要求人工确认；即使独立核心带了 `--yolo`，策略的 ask 仍会询问。
 - `deny`：不执行工具。缺失/非字符串/未知 decision 同样不能执行。
 - worker 启动失败、错误、超时、错 ID 或非法帧都不回退默认放行，也不自动重试该调用。
@@ -51,6 +60,28 @@ worker 返回同一 ID，推荐保留输入 data，只修改 decision：
 hook 按清单顺序串联，最终 decision 由核心执行。内置策略保留已有 deny；配置多个自定义策略时，部署者必须审查顺序及组合规则。
 注册 hook/替换 worker 是本机信任操作，不是任意代码沙箱。策略可看到工具参数（其中可能含用户提供的敏感数据），不要无意记录或转发。
 核心原生的手工会话删除命令仍使用自身询问/`--yolo`，不属于模型工具审批事件。
+
+### 宿主强制确认与拒绝
+
+在原生 API 配置（或网页 Harness controls）可声明独立于模型和审批 worker 的规则：
+
+```json
+{
+  "tool_policy": {
+    "require_confirmation": [
+      {"tool":"sql_query"},
+      {"tool":"data_action","when":{"operation":"delete"}}
+    ],
+    "deny": [{"tool":"data_action","when":{"scope":"production","operation":"delete"}}]
+  }
+}
+```
+
+规则只匹配最终执行工具的名字和顶层标量参数，使用精确匹配。无 `when` 就匹配该工具所有调用。
+对于自由格式 SQL、Shell 或接受同义操作名的适配器，不要靠关键词判断权限：应把整个工具加入强制确认，
+或由适配器先把动作规范化并验证它接受的结构。原生 manifest 也能为外部工具声明 `"risk":"high"`。
+拒绝优先；显式强制确认规则不能被 auto、`--yolo`、`--allow-unsandboxed-shell` 或 worker 的 allow 覆盖。宿主确认不授予额外的操作系统权限，
+也不是用来防御已被信任但恶意的本地插件代码的沙箱。
 
 ## 默认策略配置
 
@@ -83,7 +114,7 @@ hook 按清单顺序串联，最终 decision 由核心执行。内置策略保�
 {"tools":[],"hooks":[{"events":["tool_approval"],"exec":["/absolute/custom-approval"],"module":"approval"}]}
 ```
 
-`standard/full` 清单也包含默认 approval 模块。独立核心没有策略 hook 时仍可运行，保留原来的默认审批规则。
+`lean` / `full` 清单也包含默认 approval 模块。独立核心没有策略 hook 时仍可运行，保留核心默认审批规则。
 生成清单不会改写现有配置；替换配置改变后重新生成独立核心使用的清单。
 
 ## 验证范围

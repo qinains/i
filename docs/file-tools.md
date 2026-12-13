@@ -49,6 +49,14 @@ Lines are 1-based; end is inclusive. Default is 200 lines per range, maximum
 the same in-call read, not a persistent cache. Per-file failures are returned
 alongside successful ranges. Invalid ranges/paths reject the whole request.
 
+For opt-in incremental reads set `since: "track"` on a range. Reuse its
+`version` as `since` with the same path and bounds. If `delta: true`, replace
+the listed numbered lines and truncate the old range to `range_lines`; an
+empty delta alone does not mean unchanged. Without `delta`, use the full
+returned range. Omit `since` to force a normal read. Only line fingerprints
+for up to 32 complete ranges are retained in memory. Reads still check the
+current file and permissions. Partial pages have no incremental guarantee.
+
 Batch edits (`edit`):
 
 ```json
@@ -56,11 +64,14 @@ Batch edits (`edit`):
 ```
 
 Up to 64 replacements run sequentially against the evolving text. Each `old`
-must match exactly once; `line_number` disambiguates a single-line occurrence
-in the current text. All replacements and size limits are validated in memory
+must match exactly once; `line_number` selects the starting line of a single- or
+multiline block in the evolving text. Use a short exact block copied from a
+targeted `read`, not a truncated shell preview. Errors name the failed replacement
+and report candidate lines where available; if there is no exact match, reread
+the current range rather than resubmitting the same replacement. All replacements and size limits are validated in memory
 before one write. An invalid replacement leaves the file unchanged. The file
 is reread before committing to detect concurrent changes. Line endings are
-preserved. This is single-file batching, not a multi-file transaction, and the
+preserved, including when an edit uses LF in a uniformly CRLF file. This is single-file batching, not a multi-file transaction, and the
 concurrent-change check is not an OS-level compare-and-swap.
 
 ## Output and scan bounds
@@ -102,7 +113,7 @@ ask for modification approval by default. Native approval hooks still see
 every call and can deny or require confirmation. `edit`/`write` keep their
 normal approval and persistence checks. Browser shell remains disabled.
 
-Native `full`/`standard` manifests no longer advertise the redundant external
+Native built-in manifests no longer advertise the redundant external
 `search`/`find_files` tools. `glob` replaces file discovery; built-in `search`
 uses `pattern`, not the old plugin's `query`. Regenerate old static manifests
 and remove custom entries colliding with built-in names. The `search` profile

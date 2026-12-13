@@ -6,14 +6,14 @@
 ## 本地构建
 
 ```sh
-npm ci --prefix web
+npm ci --prefix clients/web/app
 sh scripts/build_web.sh
 python3 scripts/build_site.py
 python3 -m unittest discover -s site -p test_build.py
 python3 -m http.server 8090 --directory dist/site
 ```
 
-打开 `http://localhost:8090/`。构建器校验 `web/assets.json` 中的 SHA-256，
+打开 `http://localhost:8090/`。构建器校验 `clients/web/app/assets.json` 中的 SHA-256，
 只发布清单中的工作台资源，不复制测试、依赖目录或本地数据。
 
 ## GitHub Pages

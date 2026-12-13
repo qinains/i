@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result, bail, ensure};
-use i::module::kernel::{Context, Event, EventValue, ListenOptions, Subscription};
+use i::kernel::{Context, Event, EventValue, ListenOptions, Subscription};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -23,11 +23,24 @@ impl EventScenarios {
             return Ok(false);
         }
         let name = action["event"].as_str().context("missing event")?;
-        let event = self.events.entry(name.to_owned()).or_insert_with(|| Event::new(name)).clone();
+        let event = self
+            .events
+            .entry(name.to_owned())
+            .or_insert_with(|| Event::new(name))
+            .clone();
         if op == "listen" {
-            let listener = action["listener"].as_str().context("missing listener")?.to_owned();
-            ensure!(!self.subscriptions.lock().unwrap().contains_key(&listener), "duplicate listener");
-            let behavior = action["behavior"].as_str().context("missing behavior")?.to_owned();
+            let listener = action["listener"]
+                .as_str()
+                .context("missing listener")?
+                .to_owned();
+            ensure!(
+                !self.subscriptions.lock().unwrap().contains_key(&listener),
+                "duplicate listener"
+            );
+            let behavior = action["behavior"]
+                .as_str()
+                .context("missing behavior")?
+                .to_owned();
             let events = trace.clone();
             let id = listener.clone();
             let subscription = if matches!(behavior.as_str(), "around" | "twice") {
@@ -60,7 +73,9 @@ impl EventScenarios {
                             "short" => EventValue::Value(json!("short")),
                             "fail" => bail!("failed({listener})"),
                             value => {
-                                let target = value.strip_prefix("remove:").context("unknown listener behavior")?;
+                                let target = value
+                                    .strip_prefix("remove:")
+                                    .context("unknown listener behavior")?;
                                 subscriptions
                                     .upgrade()
                                     .context("listener scope has finished")?
@@ -81,10 +96,17 @@ impl EventScenarios {
         }
         let mode = action["mode"].as_str().context("missing mode")?;
         let result = match mode {
-            "emit" => event.emit(()).map(|()| EventValue::Undefined).map_err(|e| vec![e.to_string()]),
+            "emit" => event
+                .emit(())
+                .map(|()| EventValue::Undefined)
+                .map_err(|e| vec![e.to_string()]),
             "bail" => event.bail(()).map_err(|e| vec![e.to_string()]),
             "serial" => event.serial(()).await.map_err(|e| vec![e.to_string()]),
-            "parallel" => event.parallel(()).await.map(|()| EventValue::Undefined).map_err(|e| e.errors),
+            "parallel" => event
+                .parallel(())
+                .await
+                .map(|()| EventValue::Undefined)
+                .map_err(|e| e.errors),
             "waterfall" => {
                 let trace = trace.clone();
                 let name = name.to_owned();
@@ -108,7 +130,10 @@ impl EventScenarios {
                     EventValue::Undefined => "undefined".to_owned(),
                     EventValue::Value(value) => value.to_string(),
                 };
-                trace.lock().unwrap().push(format!("result({name},{mode},{value})"));
+                trace
+                    .lock()
+                    .unwrap()
+                    .push(format!("result({name},{mode},{value})"));
             }
             Err(failures) => {
                 trace.lock().unwrap().push(format!("error({name},{mode})"));

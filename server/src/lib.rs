@@ -53,7 +53,11 @@ impl Relay {
         }
     }
 
-    async fn request(&self, mut request: Request<Incoming>, connection: watch::Sender<bool>) -> Reply {
+    async fn request(
+        &self,
+        mut request: Request<Incoming>,
+        connection: watch::Sender<bool>,
+    ) -> Reply {
         if request.uri().path_and_query().map(|path| path.as_str()) != Some(&self.config.route) {
             return reply(404, "Not found");
         }
@@ -61,22 +65,39 @@ impl Relay {
             return reply(405, "POST required");
         }
         let headers = request.headers();
-        for key in
-            ["origin", "x-harness-relay-token", "x-harness-upstream", "content-type", "authorization", "x-api-key"]
-        {
+        for key in [
+            "origin",
+            "x-harness-relay-token",
+            "x-harness-upstream",
+            "content-type",
+            "authorization",
+            "x-api-key",
+        ] {
             if headers.get_all(key).iter().count() > 1 {
                 return reply(400, "Duplicate request header");
             }
         }
-        if headers.get("origin").and_then(|value| value.to_str().ok()) != Some(&self.config.origin) {
+        if headers.get("origin").and_then(|value| value.to_str().ok()) != Some(&self.config.origin)
+        {
             return reply(403, "Origin denied");
         }
-        if !self.config.authorized(headers.get("x-harness-relay-token").map_or(&[], HeaderValue::as_bytes)) {
+        if !self.config.authorized(
+            headers
+                .get("x-harness-relay-token")
+                .map_or(&[], HeaderValue::as_bytes),
+        ) {
             return reply(401, "Relay authentication failed");
         }
-        if !headers.get("content-type").and_then(|value| value.to_str().ok()).is_some_and(|value| {
-            value.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-        }) {
+        if !headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+            })
+        {
             return reply(415, "JSON required");
         }
         let target = headers
@@ -105,7 +126,10 @@ impl Relay {
         let activity = Activity::new(self.config.limits.inactivity, connection);
         let mut forward = HeaderMap::new();
         forward.insert("content-type", HeaderValue::from_static("application/json"));
-        forward.insert("accept", HeaderValue::from_static("text/event-stream, application/json"));
+        forward.insert(
+            "accept",
+            HeaderValue::from_static("text/event-stream, application/json"),
+        );
         forward.insert("accept-encoding", HeaderValue::from_static("identity"));
         let credential = if target.path().ends_with("/v1/messages") {
             forward.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
@@ -131,9 +155,14 @@ impl Relay {
         if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
             return reply(400, "Invalid JSON");
         }
-        let host = target.host_str().expect("validated endpoint has a host").to_owned();
+        let host = target
+            .host_str()
+            .expect("validated endpoint has a host")
+            .to_owned();
         let addresses = match activity.run((self.resolve)(host)).await {
-            Ok(Ok(addresses)) if !addresses.is_empty() && addresses.iter().all(|ip| config::is_public(*ip)) => {
+            Ok(Ok(addresses))
+                if !addresses.is_empty() && addresses.iter().all(|ip| config::is_public(*ip)) =>
+            {
                 addresses
             }
             Err(status) => return reply(status, "Relay request failed"),
@@ -149,7 +178,9 @@ impl Relay {
         let upstream = match activity.run((self.connect)(send)).await {
             Ok(Ok(upstream))
                 if !upstream.status.is_redirection()
-                    && upstream.length.is_none_or(|length| length <= self.config.limits.bytes as u64) =>
+                    && upstream
+                        .length
+                        .is_none_or(|length| length <= self.config.limits.bytes as u64) =>
             {
                 upstream
             }
@@ -170,7 +201,10 @@ impl Relay {
                             activity.touch();
                         }
                         let received = received + chunk.len();
-                        Ok(Some((Frame::data(chunk), (source, activity, permit, received))))
+                        Ok(Some((
+                            Frame::data(chunk),
+                            (source, activity, permit, received),
+                        )))
                     }
                     Ok(None) => Ok(None),
                     _ => Err(io::Error::other("Relay stream interrupted")),
@@ -180,8 +214,12 @@ impl Relay {
         let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
         *response.status_mut() = status;
         response.headers_mut().insert("content-type", content_type);
-        response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
-        response.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
+        response
+            .headers_mut()
+            .insert("cache-control", HeaderValue::from_static("no-store"));
+        response
+            .headers_mut()
+            .insert("x-accel-buffering", HeaderValue::from_static("no"));
         response
     }
 }
@@ -205,11 +243,18 @@ async fn read_body(body: &mut Incoming, activity: &Activity, limit: usize) -> Re
 
 fn reply(status: u16, text: &'static str) -> Reply {
     let mut response = Response::new(
-        Full::new(Bytes::from_static(text.as_bytes())).map_err(|never: Infallible| match never {}).boxed_unsync(),
+        Full::new(Bytes::from_static(text.as_bytes()))
+            .map_err(|never: Infallible| match never {})
+            .boxed_unsync(),
     );
     *response.status_mut() = StatusCode::from_u16(status).expect("fixed HTTP status");
-    response.headers_mut().insert("content-type", HeaderValue::from_static("text/plain; charset=utf-8"));
-    response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
     response
 }
 
@@ -220,7 +265,11 @@ impl Drop for Disconnect {
     }
 }
 
-pub async fn serve(listener: TcpListener, relay: Arc<Relay>, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+pub async fn serve(
+    listener: TcpListener,
+    relay: Arc<Relay>,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
     let mut tasks = JoinSet::new();
     let connections = Arc::new(Semaphore::new(128));
     tokio::pin!(shutdown);

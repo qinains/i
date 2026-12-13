@@ -1,0 +1,700 @@
+use super::*;
+use serde_json::json;
+
+fn input(text: &str, intent: Intent) -> Input {
+    Input {
+        id: uuid::Uuid::new_v4(),
+        text: text.into(),
+        png: None,
+        model: None,
+        intent,
+    }
+}
+
+#[test]
+fn concurrent_guests_retry_once_and_claim_in_receipt_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = std::sync::Mutex::new(Host::open(dir.path().join("journal")).unwrap());
+    let barrier = std::sync::Barrier::new(8);
+    let mut receipts = std::thread::scope(|scope| {
+        (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let item = input("same content", Intent::FollowUp);
+                    barrier.wait();
+                    let first = host.lock().unwrap().submit(item.clone()).unwrap();
+                    assert_eq!(host.lock().unwrap().submit(item.clone()).unwrap(), first);
+                    (first.sequence, item.id)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    receipts.sort();
+    let mut host = host.into_inner().unwrap();
+    let claimed = host.claim(Intent::FollowUp, 8).unwrap();
+    assert!(
+        claimed
+            .iter()
+            .map(|item| item.id)
+            .eq(receipts.iter().map(|(_, id)| *id))
+    );
+    assert!(host.claim(Intent::FollowUp, 8).unwrap().is_empty());
+}
+
+#[test]
+fn simultaneous_restarts_grant_one_lease_and_keep_fifo_after_a_torn_append() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "I_TEST_SHARE_CRASH";
+    if let Some(expected) = std::env::var_os(CHILD) {
+        let path = std::env::current_dir().unwrap().join("queue");
+        let mut host = Host::open(path.clone()).unwrap();
+        assert_eq!(
+            host.journal.entries[0].input.id.to_string(),
+            expected.to_str().unwrap()
+        );
+        let item = host.claim(Intent::FollowUp, 1).unwrap().pop().unwrap();
+        host.begin_turn(Some(item.id), false, "").unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        println!("LEASE_HELD");
+        std::io::stdout().flush().unwrap();
+        let mut release = String::new();
+        std::io::stdin().read_line(&mut release).unwrap();
+        std::process::exit(42);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue");
+    let mut host = Host::open(path.clone()).unwrap();
+    let items: Vec<_> = (0..8)
+        .map(|i| input(&format!("job-{i}"), Intent::FollowUp))
+        .collect();
+    for item in &items {
+        host.submit(item.clone()).unwrap();
+    }
+    drop(host);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "share::tests::simultaneous_restarts_grant_one_lease_and_keep_fifo_after_a_torn_append",
+            "--nocapture",
+        ])
+        .env(CHILD, items[0].id.to_string())
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().contains("LEASE_HELD")));
+    assert!(Host::open(path.clone()).is_err());
+    drop(child.stdin.take());
+    assert_eq!(child.wait().unwrap().code(), Some(42));
+    let barrier = std::sync::Barrier::new(8);
+    let mut owners = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    barrier.wait();
+                    Host::open(path.clone())
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .filter_map(|j| j.join().unwrap().ok())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(owners.len(), 1);
+    let mut owner = owners.pop().unwrap();
+    assert_eq!(
+        owner.submit(items[0].clone()).unwrap().delivery,
+        Delivery::Interrupted
+    );
+    for (n, item) in items.iter().enumerate().skip(1) {
+        assert_eq!(owner.submit(item.clone()).unwrap().sequence, n as u64 + 1);
+    }
+    assert_eq!(owner.claim(Intent::FollowUp, 8).unwrap(), items[1..]);
+    drop(owner);
+    assert!(
+        Host::open(path)
+            .unwrap()
+            .claim(Intent::FollowUp, 8)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn low_privilege_events_advance_without_tool_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::open(dir.path().join("journal")).unwrap();
+    let start = host.cursor();
+    host.emit(HostEvent::Tool {
+        tool: json!({"type":"tool","name":"read","args":"private"}),
+    })
+    .unwrap();
+    let after_call = host.cursor();
+    host.emit(HostEvent::Tool {
+        tool: json!({"type":"tool_result","text":"private"}),
+    })
+    .unwrap();
+    {
+        let access = Access::View;
+        for cursor in [start, after_call] {
+            let Response::Events {
+                page:
+                    Events::Page {
+                        events,
+                        cursor: end,
+                    },
+            } = host.request(access, Request::Events { cursor })
+            else {
+                panic!("missing events")
+            };
+            assert_eq!(end, host.cursor());
+            assert_eq!(events.len(), usize::from(cursor == start));
+            assert!(!serde_json::to_string(&events).unwrap().contains("private"));
+        }
+    }
+    let Response::Events {
+        page: Events::Page { events, .. },
+    } = host.request(Access::Submit, Request::Events { cursor: start })
+    else {
+        panic!("missing control events")
+    };
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[1].payload.as_ref(), HostEvent::Tool{tool} if tool["text"]=="private"));
+}
+
+#[test]
+fn wait_turn_is_independent_of_event_retention_and_new_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::open(dir.path().join("journal")).unwrap();
+    let turn = host.start_turn().unwrap();
+    let wait = || Request::WaitTurn { turn };
+    assert_eq!(
+        host.request(Access::Owner, wait()),
+        Response::Turn { status: None }
+    );
+    host.finish_turn(turn, 7, &[]).unwrap();
+    let cursor = host.cursor();
+    for _ in 0..300 {
+        host.emit(HostEvent::OutputEnd).unwrap();
+    }
+    assert!(matches!(
+        host.events.page(cursor, Access::Owner),
+        Events::SnapshotRequired { .. }
+    ));
+    host.start_turn().unwrap();
+    assert_eq!(
+        host.request(Access::Owner, wait()),
+        Response::Turn { status: Some(7) }
+    );
+    assert!(matches!(
+        host.request(Access::Control, wait()),
+        Response::Rejected { .. }
+    ));
+}
+
+#[test]
+fn steering_batch_commits_one_claim_and_one_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = SessionHost::open(dir.path(), None).unwrap();
+    let inbox = dir.path().join("inbox.json");
+    let journal = dir.path().join("submissions.json");
+    owner.begin("task", false, None).unwrap();
+    let turn = owner.state().unwrap().active_turn().unwrap();
+    let inputs = ["first", "second"].map(|text| input(text, Intent::Steer { turn }));
+    for item in &inputs {
+        owner.state().unwrap().submit(item.clone()).unwrap();
+    }
+    let before = std::fs::metadata(&journal).unwrap().len() as usize;
+    assert_eq!(owner.deliver_steering(&inbox).unwrap(), inputs);
+    assert!(owner.deliver_steering(&inbox).unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(journal).unwrap()[before..]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count(),
+        2
+    );
+    assert_eq!(
+        crate::steering::take_pending(&inbox).unwrap(),
+        ["first", "second"]
+    );
+    for item in inputs {
+        assert_eq!(
+            owner.state().unwrap().submit(item).unwrap().delivery,
+            Delivery::Applied { turn }
+        );
+    }
+}
+
+#[test]
+fn begin_turn_is_atomic_with_the_claimed_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut host = Host::open(path.clone()).unwrap();
+    let prompt = input("first", Intent::FollowUp);
+    host.submit(prompt.clone()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(host.begin_turn(Some(prompt.id), true, "").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!host.private_turn());
+    assert_eq!(host.active_turn(), None);
+    host.claim(Intent::FollowUp, 1).unwrap();
+    let start = std::fs::metadata(&path).unwrap().len() as usize;
+    let (turn, key) = host.begin_turn(Some(prompt.id), false, "").unwrap();
+    assert_eq!(turn, 1);
+    assert!(key.is_some());
+    assert_eq!(
+        std::fs::read(path).unwrap()[start..]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count(),
+        1
+    );
+    assert_eq!(
+        host.submit(prompt).unwrap().delivery,
+        Delivery::Applied { turn }
+    );
+}
+
+#[test]
+fn steering_recovery_requires_both_committed_marker_and_turn_key() {
+    for applied in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let session = dir.path().join("session.json");
+        let mut host = Host::open(journal.clone()).unwrap();
+        let (turn, key) = host.begin_turn(None, false, "").unwrap();
+        let saved = input("one", Intent::Steer { turn });
+        let missing = input("two", Intent::Steer { turn });
+        for item in [&saved, &missing] {
+            host.submit(item.clone()).unwrap();
+        }
+        host.claim(Intent::Steer { turn }, 2).unwrap();
+        if applied {
+            host.commit(|j| j.apply(saved.id, turn, key)).unwrap();
+        }
+        let marker = steering_marker(key, saved.id);
+        let mut writer = crate::session_log::Writer::open(&session, dir.path()).unwrap();
+        writer.commit(&[json!({"role":"user","content":"one","_steering_id":marker.simple().to_string()}),
+                json!({"role":"user","content":"two","_steering_id":missing.id.simple().to_string()})],&Value::Null).unwrap();
+        writer
+            .record_turn(
+                &json!({"resources":{"requests":1}}),
+                Some(&key.unwrap().to_string()),
+            )
+            .unwrap();
+        drop(writer);
+        drop(host);
+        let mut host = Host::open_session(journal, Some(&session)).unwrap();
+        assert_eq!(
+            host.submit(saved).unwrap().delivery,
+            Delivery::Completed { turn, status: 0 }
+        );
+        assert_eq!(
+            host.submit(missing).unwrap().delivery,
+            Delivery::Interrupted
+        );
+    }
+}
+
+#[test]
+fn restart_requires_an_exact_durable_completion_key_and_never_redispatches() {
+    for matches in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let session = dir.path().join("session.json");
+        let mut host = Host::open(journal.clone()).unwrap();
+        let item = input("test", Intent::FollowUp);
+        host.submit(item.clone()).unwrap();
+        host.claim(Intent::FollowUp, 1).unwrap();
+        let (turn, key) = host.begin_turn(Some(item.id), false, "").unwrap();
+        let key = key.unwrap();
+        let mut writer = crate::session_log::Writer::open(&session, dir.path()).unwrap();
+        writer
+            .commit(
+                &[serde_json::json!({"role":"user","content":"test"})],
+                &Value::Null,
+            )
+            .unwrap();
+        let saved = if matches { key } else { item.id };
+        writer
+            .record_turn(
+                &serde_json::json!({"resources":{"requests":1}}),
+                Some(&saved.to_string()),
+            )
+            .unwrap();
+        drop(writer);
+        drop(host);
+        let mut host = Host::open_session(journal, Some(&session)).unwrap();
+        let expected = if matches {
+            Delivery::Completed { turn, status: 0 }
+        } else {
+            Delivery::Interrupted
+        };
+        assert_eq!(host.submit(item).unwrap().delivery, expected);
+        assert!(host.claim(Intent::FollowUp, 1).unwrap().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn control_requires_live_owner_and_binds_decisions_to_one_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut host = Host::open(directory.path().join("journal")).unwrap();
+    host.background = true;
+    let turn = host.start_turn().unwrap();
+    {
+        let access = Access::View;
+        assert!(matches!(
+            host.request(access, Request::Control),
+            Response::Rejected { .. }
+        ));
+        assert!(matches!(
+            host.request(access, Request::Interrupt { turn }),
+            Response::Rejected { .. }
+        ));
+    }
+    assert!(matches!(
+        host.request(Access::Submit, Request::Control),
+        Response::Control { gate: None, .. }
+    ));
+    assert!(host.controller.is_none());
+    let prompt = || Some("write".to_string());
+    assert_eq!(host.approval(prompt()), Some(false));
+    host.request(Access::Owner, Request::Control);
+    assert_eq!(host.approval(prompt()), None);
+    assert!(host.ask(&json!({"question":"overlap"})).is_err());
+    let id = host.gate.as_ref().unwrap().0;
+    assert!(matches!(
+        host.request(Access::Submit, Request::Control),
+        Response::Control { gate: None, .. }
+    ));
+    let allow = || Request::Decide { id, allow: true };
+    assert!(matches!(
+        host.request(Access::Submit, allow()),
+        Response::Rejected { .. }
+    ));
+    assert_eq!(host.request(Access::Owner, allow()), Response::Accepted);
+    assert!(matches!(
+        host.request(Access::Owner, allow()),
+        Response::Rejected { .. }
+    ));
+    assert_eq!(host.approval(None), Some(true));
+    assert_eq!(host.approval(prompt()), None);
+    assert!(matches!(
+        host.request(Access::Owner, allow()),
+        Response::Rejected { .. }
+    ));
+    host.controller = None;
+    assert_eq!(host.approval(None), Some(false));
+    host.end_turn(turn).unwrap();
+    host.start_turn().unwrap();
+    assert!(matches!(
+        host.request(Access::Owner, Request::Interrupt { turn }),
+        Response::Rejected { .. }
+    ));
+    assert!(!host.take_interrupt());
+}
+
+#[test]
+fn background_decision_has_one_winner_and_expires_at_turn_end() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut host = Host::open(directory.path().join("journal")).unwrap();
+    host.background = true;
+    let turn = host.start_turn().unwrap();
+    let spec = json!({"question":"Route?","options":["Short","Scenic"]});
+    host.ask(&spec).unwrap();
+    let id = serde_json::from_value(host.question.as_ref().unwrap()["id"].clone()).unwrap();
+    let reply = || Request::Answer {
+        id,
+        text: "B: quiet".into(),
+    };
+    assert!(matches!(
+        host.request(Access::View, reply()),
+        Response::Rejected { .. }
+    ));
+    assert_eq!(
+        host.request(Access::Submit, reply()),
+        Response::AnswerAccepted
+    );
+    assert!(matches!(
+        host.request(Access::Owner, reply()),
+        Response::Rejected { .. }
+    ));
+    assert_eq!(host.take_reply(), Some(json!({"choice":1,"text":"quiet"})));
+    host.ask(&spec).unwrap();
+    assert!(matches!(
+        host.request(Access::Owner, reply()),
+        Response::Rejected { .. }
+    ));
+    host.end_turn(turn).unwrap();
+    assert!(matches!(
+        host.request(Access::Owner, Request::Status),
+        Response::Status { question: None, .. }
+    ));
+    host.begin_turn(None, true, "").unwrap();
+    assert!(host.ask(&spec).is_err());
+}
+
+#[test]
+fn finished_work_frees_capacity_without_replaying_a_duplicate() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("submissions.json");
+    let mut host = Host::open(path.clone()).unwrap();
+    let first = input("first", Intent::FollowUp);
+    host.submit(first.clone()).unwrap();
+    host.commit(|journal| {
+        journal.entries[0].receipt.delivery = Delivery::Interrupted;
+        for _ in 1..MAX_SUBMISSIONS {
+            let mut row = journal.entries[0].clone();
+            std::sync::Arc::make_mut(&mut row.input).id = uuid::Uuid::new_v4();
+            journal.entries.push(row);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let next = input("next", Intent::FollowUp);
+    host.submit(next.clone()).unwrap();
+    drop(host);
+    let mut host = Host::open(path).unwrap();
+    let lookup = || Request::Lookup { id: first.id };
+    assert!(matches!(
+        host.request(Access::View, lookup()),
+        Response::Rejected { .. }
+    ));
+    assert!(matches!(
+        host.request(Access::Submit, lookup()),
+        Response::Receipt {
+            receipt: Receipt {
+                delivery: Delivery::Interrupted,
+                ..
+            }
+        }
+    ));
+    assert_eq!(host.submit(first).unwrap().delivery, Delivery::Interrupted);
+    assert_eq!(host.claim(Intent::FollowUp, 2).unwrap(), vec![next]);
+}
+
+#[test]
+fn restores_waiting_followups_but_never_replays_claimed_work_or_stale_steering() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("submissions.json");
+    let mut host = Host::open(path.clone()).unwrap();
+    assert!(Host::open(path.clone()).is_err());
+    let running = input("first", Intent::FollowUp);
+    let waiting = input("second", Intent::FollowUp);
+    host.submit(running.clone()).unwrap();
+    host.submit(waiting.clone()).unwrap();
+    assert_eq!(
+        host.claim(Intent::FollowUp, 1).unwrap(),
+        std::slice::from_ref(&running)
+    );
+    let turn = host.start_turn().unwrap();
+    let steer = input("old turn only", Intent::Steer { turn });
+    host.submit(steer.clone()).unwrap();
+    let before = host.cursor();
+    drop(host);
+
+    let mut host = Host::open(path).unwrap();
+    assert_eq!(
+        host.submit(running).unwrap().delivery,
+        Delivery::Interrupted
+    );
+    assert_eq!(host.submit(steer).unwrap().delivery, Delivery::Interrupted);
+    assert_eq!(
+        host.claim(Intent::FollowUp, 2).unwrap(),
+        std::slice::from_ref(&waiting)
+    );
+    let (later, _) = host.begin_turn(Some(waiting.id), false, "").unwrap();
+    assert!(later > turn);
+    assert!(
+        host.submit(input("too late", Intent::Steer { turn }))
+            .is_err()
+    );
+    assert_eq!(
+        host.submit(waiting).unwrap().delivery,
+        Delivery::Applied { turn: later }
+    );
+    assert!(matches!(
+        host.events.page(before, Access::Owner),
+        Events::SnapshotRequired { .. }
+    ));
+}
+
+#[test]
+fn private_turn_is_absent_from_the_event_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::open(dir.path().join("submissions.json")).unwrap();
+    let cursor = host.cursor();
+    let (turn, _) = host.begin_turn(None, true, "private prompt").unwrap();
+    assert!(matches!(
+        host.request(Access::Owner, Request::Status),
+        Response::Status {
+            active_turn: None,
+            question: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        host.request(Access::Owner, Request::WaitTurn { turn }),
+        Response::Rejected { .. }
+    ));
+    host.emit(HostEvent::output(b"secret")).unwrap();
+    assert_eq!(host.cursor(), cursor);
+    host.end_turn(turn).unwrap();
+    assert_eq!(host.cursor(), cursor);
+    assert_ne!(
+        host.emit(HostEvent::User {
+            user: "public".into()
+        })
+        .unwrap(),
+        cursor
+    );
+}
+
+#[test]
+fn detached_queue_cannot_cross_into_an_interactive_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("submissions.json");
+    let mut host = Host::open(path.clone()).unwrap();
+    host.background = true;
+    let queued = input("remote", Intent::FollowUp);
+    host.submit(queued.clone()).unwrap();
+    drop(host);
+    let mut host = Host::open(path).unwrap();
+    assert!(host.claim(Intent::FollowUp, 1).unwrap().is_empty());
+    assert_eq!(host.submit(queued).unwrap().delivery, Delivery::Interrupted);
+}
+
+#[test]
+fn read_only_guest_cannot_submit_and_frames_are_bounded() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut host = Host::open(directory.path().join("submissions.json")).unwrap();
+    let prompt = input("guest message", Intent::FollowUp);
+    let request = Request::Submit { input: prompt };
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &request).unwrap();
+    assert!(matches!(
+        host.request(Access::View, read_frame(&bytes[..]).unwrap()),
+        Response::Rejected { .. }
+    ));
+    assert!(host.claim(Intent::FollowUp, 1).unwrap().is_empty());
+    assert!(read_frame::<Request>(&u32::MAX.to_be_bytes()[..]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn two_unix_clients_submit_in_host_order_and_read_the_same_event() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("share");
+    let server = local::LocalHost::bind(&path).unwrap();
+    assert!(local::LocalHost::bind(&path).is_err());
+    let cursor = server.state().unwrap().cursor();
+    let turn = server.state().unwrap().start_turn().unwrap();
+    let a = input("from A", Intent::Steer { turn });
+    let b = input("from B", Intent::Steer { turn });
+    let submit = |prompt: Input| {
+        let client = local::LocalClient::discover(&path).unwrap();
+        let request = || Request::Submit {
+            input: prompt.clone(),
+        };
+        let response = client.request(request()).unwrap();
+        assert_eq!(client.request(request()).unwrap(), response);
+        let Response::Receipt { receipt } = response else {
+            panic!("{response:?}")
+        };
+        receipt.sequence
+    };
+    let (a_seq, b_seq) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| submit(a.clone()));
+        let second = scope.spawn(|| submit(b.clone()));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_ne!(a_seq, b_seq);
+    let expected = if a_seq < b_seq { [a, b] } else { [b, a] };
+    let mut host = server.state().unwrap();
+    assert_eq!(host.claim(Intent::Steer { turn }, 8).unwrap(), expected);
+    host.emit(HostEvent::Tool {
+        tool: json!({"type":"tool_result","text":"shared result"}),
+    })
+    .unwrap();
+    drop(host);
+    let events = || {
+        local::LocalClient::discover(&path)
+            .unwrap()
+            .request(Request::Events { cursor })
+            .unwrap()
+    };
+    let first = events();
+    assert_eq!(first, events());
+    assert!(
+        matches!(first, Response::Events {page: Events::Page { events, .. }} if events.len()==2
+                && matches!(&*events[0].payload,HostEvent::Started{start,..} if *start==turn)
+                && matches!(&*events[1].payload,HostEvent::Tool{tool} if tool["text"]=="shared result"))
+    );
+    drop(server);
+    assert!(local::LocalClient::discover(&path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_grant_limits_queue_and_preserves_local_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::open(dir.path().join("journal")).unwrap();
+    let submit = || Request::Submit {
+        input: input("remote", Intent::FollowUp),
+    };
+    assert!(matches!(
+        host.request(Access::Submit, submit()),
+        Response::Rejected { .. }
+    ));
+    host.foreground_share(Some(Access::Submit));
+    assert!(matches!(
+        host.request(Access::Submit, submit()),
+        Response::Receipt { .. }
+    ));
+    assert!(matches!(
+        host.request(Access::Control, Request::Control),
+        Response::Rejected { .. }
+    ));
+    assert!(matches!(
+        host.request(Access::Submit, Request::Control),
+        Response::Control { gate: None, .. }
+    ));
+    host.start_turn().unwrap();
+    host.ask(&json!({"question":"where?"})).unwrap();
+    assert_eq!(
+        host.local_reply(json!({"text":"home"})),
+        json!({"text":"home"})
+    );
+    assert!(host.question.is_none());
+    host.foreground_share(Some(Access::Control));
+    assert_eq!(host.approval(Some("offline".into())), None);
+    assert!(matches!(
+        host.request(Access::Control, Request::Control),
+        Response::Control { .. }
+    ));
+    assert_eq!(host.approval(Some("operation".into())), None);
+    let id = host.gate.as_ref().unwrap().0;
+    assert!(!host.local_approval(false));
+    assert!(matches!(
+        host.request(Access::Control, Request::Decide { id, allow: true }),
+        Response::Rejected { .. }
+    ));
+    host.foreground_share(None);
+    assert!(matches!(
+        host.request(Access::Control, submit()),
+        Response::Rejected { .. }
+    ));
+}

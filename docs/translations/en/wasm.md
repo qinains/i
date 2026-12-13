@@ -14,15 +14,15 @@ server.
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-pack --locked
-npm ci --prefix web
+npm ci --prefix clients/web/app
 ./scripts/build_web.sh
-python3 -m http.server 8080 --bind 127.0.0.1 --directory web
+python3 -m http.server 8080 --bind 127.0.0.1 --directory clients/web/app
 ```
 
 Open `http://127.0.0.1:8080`. Use localhost or HTTPS, not `file://`.
 The main module and package validator use the `min-size` profile; see
 [WASM size and measurement](../../wasm-size.md). The build generates
-`web/pkg/`, `web/assets.json`, the service worker, and PNG icons. It skips
+`clients/web/app/pkg/`, `clients/web/app/assets.json`, the service worker, and PNG icons. It skips
 the additional wasm-opt download while retaining Rust optimizations. Publish
 only the asset allowlist plus `assets.json`, not test files, node_modules, or
 the repository. Root or subpath deployments are supported; publish the
@@ -184,7 +184,7 @@ submitted without a self-suggestion. `/mode ` completes arguments,
 Slashes in the middle of a task do not trigger completion.
 
 The browser and native consoles share the platform-filtered
-`web/commands.json`, which is cached as static data. It contains no user
+`clients/web/app/commands.json`, which is cached as static data. It contains no user
 files or sessions. The browser does not offer unimplemented `/compact`
 or native approval commands.
 
@@ -355,7 +355,7 @@ Modules support inline or `src` entry points, relative and root paths, cycles,
 top-level await, and literal dynamic imports. One inline JSON import map can
 define exact and prefix aliases in `imports` and `scopes`. Local
 `import.meta.url` is a virtual URL usable for loading local data; there is no
-`import.meta.resolve`. See `web/module-lexer.*` for lexer provenance and license.
+`import.meta.resolve`. See `clients/web/app/module-lexer.*` for lexer provenance and license.
 
 For version-pinned `.js` or `.mjs` URLs without queries on jsDelivr and UNPKG, choose
 **Download dependencies and preview**. The app fetches modules and their
@@ -390,11 +390,11 @@ is atomically renamed rather than writing through a hard link.
 ## Verify the build
 
 ```sh
-npm ci --prefix web
+npm ci --prefix clients/web/app
 ./scripts/build_web.sh
-(cd web && npx playwright install chromium webkit)
-npm --prefix web test
-npm --prefix web run test:browser
+(cd clients/web/app && npx playwright install chromium webkit)
+npm --prefix clients/web/app test
+npm --prefix clients/web/app run test:browser
 npm --prefix server test
 ```
 

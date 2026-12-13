@@ -30,7 +30,7 @@ Test unit behavior and the actual two-plugin browser installation flow:
 
 ```sh
 cargo test --manifest-path examples/wasm-json-format/Cargo.toml
-cd web
+cd clients/web/app
 npm run test:browser -- tests/two-plugins.spec.mjs
 ```
 

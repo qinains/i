@@ -20,8 +20,12 @@ pub fn inspect_module(bytes: &[u8]) -> Result<()> {
     let mut tables = 0;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload? {
-            Payload::Version { encoding, .. } => ensure!(encoding == Encoding::Module, "components are not supported"),
-            Payload::ImportSection(reader) => ensure!(reader.count() == 0, "plugin imports are disabled"),
+            Payload::Version { encoding, .. } => {
+                ensure!(encoding == Encoding::Module, "components are not supported")
+            }
+            Payload::ImportSection(reader) => {
+                ensure!(reader.count() == 0, "plugin imports are disabled")
+            }
             Payload::StartSection { .. } => bail!("plugin start section is disabled"),
             Payload::TypeSection(reader) => {
                 for ty in reader.into_iter_err_on_gc_types() {
@@ -73,19 +77,36 @@ pub fn inspect_module(bytes: &[u8]) -> Result<()> {
             _ => {}
         }
     }
-    ensure!(memories == 1 && exports.get("memory") == Some(&(ExternalKind::Memory, 0)), "plugin memory export missing");
+    ensure!(
+        memories == 1 && exports.get("memory") == Some(&(ExternalKind::Memory, 0)),
+        "plugin memory export missing"
+    );
     for (name, params, results) in [
         ("harness_abi_version", vec![], vec![ValType::I32]),
         ("harness_alloc", vec![ValType::I32], vec![ValType::I32]),
         ("harness_free", vec![ValType::I32, ValType::I32], vec![]),
-        ("harness_step", vec![ValType::I32, ValType::I32], vec![ValType::I64]),
+        (
+            "harness_step",
+            vec![ValType::I32, ValType::I32],
+            vec![ValType::I64],
+        ),
     ] {
         let (kind, index) = exports.get(name).context("plugin ABI export missing")?;
-        ensure!(*kind == ExternalKind::Func, "plugin ABI export is not a function");
+        ensure!(
+            *kind == ExternalKind::Func,
+            "plugin ABI export is not a function"
+        );
         let ty = types
-            .get(*functions.get(*index as usize).context("invalid function index")? as usize)
+            .get(
+                *functions
+                    .get(*index as usize)
+                    .context("invalid function index")? as usize,
+            )
             .context("invalid function type")?;
-        ensure!(ty.params() == params && ty.results() == results, "plugin ABI signature mismatch: {name}");
+        ensure!(
+            ty.params() == params && ty.results() == results,
+            "plugin ABI signature mismatch: {name}"
+        );
     }
     Ok(())
 }

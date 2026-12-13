@@ -16,7 +16,11 @@ struct MountedFs {
 }
 impl MountedFs {
     fn mount<'a>(&'a self, p: &'a Path) -> (&'a NativeFs, &'a Path) {
-        if let Ok(relative) = p.strip_prefix("/tmp") { (&self.scratch, relative) } else { (&self.workspace, p) }
+        if let Ok(relative) = p.strip_prefix("/tmp") {
+            (&self.scratch, relative)
+        } else {
+            (&self.workspace, p)
+        }
     }
 }
 impl FileSystem for MountedFs {
@@ -44,7 +48,13 @@ impl FileSystem for MountedFs {
         let paths = fs.read_dir(relative).await?;
         Ok(paths
             .into_iter()
-            .map(|child| if p.starts_with("/tmp") { Path::new("/tmp").join(child) } else { child })
+            .map(|child| {
+                if p.starts_with("/tmp") {
+                    Path::new("/tmp").join(child)
+                } else {
+                    child
+                }
+            })
             .collect())
     }
     async fn metadata(&self, p: &Path) -> anyhow::Result<Option<i::platform::FileMetadata>> {
@@ -54,7 +64,11 @@ impl FileSystem for MountedFs {
     async fn canonicalize(&self, p: &Path) -> anyhow::Result<std::path::PathBuf> {
         let (fs, relative) = self.mount(p);
         let canonical = fs.canonicalize(relative).await?;
-        Ok(if p.starts_with("/tmp") { Path::new("/tmp").join(canonical) } else { canonical })
+        Ok(if p.starts_with("/tmp") {
+            Path::new("/tmp").join(canonical)
+        } else {
+            canonical
+        })
     }
 }
 
@@ -69,28 +83,61 @@ async fn mounted_archive_excludes_scratch_unless_selected_and_rejects_zip_collis
         },
         Limits::browser(),
     );
-    ws.fs.write_file(Path::new("tmp/a"), b"persistent").await.unwrap();
-    ws.fs.write_file(Path::new("/tmp/a"), b"scratch").await.unwrap();
+    ws.fs
+        .write_file(Path::new("tmp/a"), b"persistent")
+        .await
+        .unwrap();
+    ws.fs
+        .write_file(Path::new("/tmp/a"), b"scratch")
+        .await
+        .unwrap();
     let archive = ws.archive(&DownloadRequest::default()).await.unwrap();
     let mut reader = zip::ZipArchive::new(Cursor::new(archive.bytes)).unwrap();
     let mut text = String::new();
-    reader.by_name("tmp/a").unwrap().read_to_string(&mut text).unwrap();
+    reader
+        .by_name("tmp/a")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
     assert_eq!(text, "persistent");
-    let archive = ws.archive(&DownloadRequest { paths: Some(vec!["/tmp".into()]), filename: None }).await.unwrap();
+    let archive = ws
+        .archive(&DownloadRequest {
+            paths: Some(vec!["/tmp".into()]),
+            filename: None,
+        })
+        .await
+        .unwrap();
     let mut reader = zip::ZipArchive::new(Cursor::new(archive.bytes)).unwrap();
     assert!(reader.by_name("tmp/").unwrap().is_dir());
     text.clear();
-    reader.by_name("tmp/a").unwrap().read_to_string(&mut text).unwrap();
+    reader
+        .by_name("tmp/a")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
     assert_eq!(text, "scratch");
     let error = ws
-        .archive(&DownloadRequest { paths: Some(vec!["tmp/a".into(), "/tmp/a".into()]), filename: None })
+        .archive(&DownloadRequest {
+            paths: Some(vec!["tmp/a".into(), "/tmp/a".into()]),
+            filename: None,
+        })
         .await
         .err()
         .unwrap();
     assert!(error.to_string().contains("collide"));
-    assert!(ws.archive(&DownloadRequest { paths: Some(vec!["/tmp/../a".into()]), filename: None }).await.is_err());
+    assert!(
+        ws.archive(&DownloadRequest {
+            paths: Some(vec!["/tmp/../a".into()]),
+            filename: None
+        })
+        .await
+        .is_err()
+    );
     let archive = ws
-        .archive(&DownloadRequest { paths: Some(vec!["/workspace/tmp/a".into(), "tmp/a".into()]), filename: None })
+        .archive(&DownloadRequest {
+            paths: Some(vec!["/workspace/tmp/a".into(), "tmp/a".into()]),
+            filename: None,
+        })
         .await
         .unwrap();
     assert_eq!(archive.entries, 1);
@@ -101,15 +148,24 @@ async fn mounted_archive_excludes_scratch_unless_selected_and_rejects_zip_collis
 async fn literal_backslash_filename_is_not_reinterpreted_as_an_archive_directory() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("a\\b"), b"literal filename").unwrap();
-    let ws = Workspace::new(NativeFs::new(root.path().into()).unwrap(), Limits::browser());
+    let ws = Workspace::new(
+        NativeFs::new(root.path().into()).unwrap(),
+        Limits::browser(),
+    );
     assert!(ws.archive(&DownloadRequest::default()).await.is_err());
 }
 
 #[tokio::test]
 async fn zip_roundtrip() {
     let root = tempfile::tempdir().unwrap();
-    let ws = Workspace::new(NativeFs::new(root.path().into()).unwrap(), Limits::browser());
-    ws.fs.write_file(Path::new("dir/中文.bin"), &[0, 255, 10]).await.unwrap();
+    let ws = Workspace::new(
+        NativeFs::new(root.path().into()).unwrap(),
+        Limits::browser(),
+    );
+    ws.fs
+        .write_file(Path::new("dir/中文.bin"), &[0, 255, 10])
+        .await
+        .unwrap();
     ws.fs.create_dir_all(Path::new("empty")).await.unwrap();
     let req = DownloadRequest::default();
     let zip = ws.archive(&req).await.unwrap();
@@ -118,36 +174,100 @@ async fn zip_roundtrip() {
     assert_eq!(reader.len(), 3);
     assert!(reader.by_name("empty/").unwrap().is_dir());
     let mut actual = vec![];
-    reader.by_name("dir/中文.bin").unwrap().read_to_end(&mut actual).unwrap();
+    reader
+        .by_name("dir/中文.bin")
+        .unwrap()
+        .read_to_end(&mut actual)
+        .unwrap();
     assert_eq!(actual, [0, 255, 10]);
-    let req = DownloadRequest { paths: Some(vec!["dir".into(), "dir/中文.bin".into()]), filename: None };
+    let req = DownloadRequest {
+        paths: Some(vec!["dir".into(), "dir/中文.bin".into()]),
+        filename: None,
+    };
     assert_eq!(ws.archive(&req).await.unwrap().entries, 2);
 }
 #[tokio::test]
 async fn archive_limits_and_paths() {
     let root = tempfile::tempdir().unwrap();
-    let ws = Workspace::new(NativeFs::new(root.path().into()).unwrap(), Limits::browser());
+    let ws = Workspace::new(
+        NativeFs::new(root.path().into()).unwrap(),
+        Limits::browser(),
+    );
     ws.fs.write_file(Path::new("a"), b"abc").await.unwrap();
     assert!(
-        ws.archive_with_limits(&DownloadRequest::default(), ArchiveLimits { bytes: 2, entries: 10 }).await.is_err()
+        ws.archive_with_limits(
+            &DownloadRequest::default(),
+            ArchiveLimits {
+                bytes: 2,
+                entries: 10
+            }
+        )
+        .await
+        .is_err()
     );
-    assert!(ws.archive_with_limits(&DownloadRequest::default(), ArchiveLimits { bytes: 3, entries: 0 }).await.is_err());
-    assert!(ws.archive_with_limits(&DownloadRequest::default(), ArchiveLimits { bytes: 3, entries: 1 }).await.is_ok());
+    assert!(
+        ws.archive_with_limits(
+            &DownloadRequest::default(),
+            ArchiveLimits {
+                bytes: 3,
+                entries: 0
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        ws.archive_with_limits(
+            &DownloadRequest::default(),
+            ArchiveLimits {
+                bytes: 3,
+                entries: 1
+            }
+        )
+        .await
+        .is_ok()
+    );
     for filename in ["../x.zip", "a/b.zip", "test.txt", "", "C:x.zip"] {
-        assert!(ws.archive(&DownloadRequest { paths: None, filename: Some(filename.into()) }).await.is_err());
+        assert!(
+            ws.archive(&DownloadRequest {
+                paths: None,
+                filename: Some(filename.into())
+            })
+            .await
+            .is_err()
+        );
     }
     for paths in [vec![], vec!["missing".into()], vec!["../bad".into()]] {
-        assert!(ws.archive(&DownloadRequest { paths: Some(paths), filename: None }).await.is_err());
+        assert!(
+            ws.archive(&DownloadRequest {
+                paths: Some(paths),
+                filename: None
+            })
+            .await
+            .is_err()
+        );
     }
 }
 #[tokio::test]
 async fn native_default_excludes_generated_archives() {
     let root = tempfile::tempdir().unwrap();
-    let mut ws = Workspace::new(NativeFs::new(root.path().into()).unwrap(), Limits::browser());
+    let mut ws = Workspace::new(
+        NativeFs::new(root.path().into()).unwrap(),
+        Limits::browser(),
+    );
     ws.exclude_downloads = true;
-    ws.fs.write_file(Path::new(".i/downloads/old.zip"), b"old").await.unwrap();
-    ws.fs.write_file(Path::new(".i/attachments/pasted.png"), b"private input").await.unwrap();
-    ws.fs.write_file(Path::new("result.txt"), b"yes").await.unwrap();
+    ws.fs
+        .write_file(Path::new(".i/downloads/old.zip"), b"old")
+        .await
+        .unwrap();
+    ws.fs
+        .write_file(Path::new(".i/attachments/pasted.png"), b"private input")
+        .await
+        .unwrap();
+    ws.fs
+        .write_file(Path::new("result.txt"), b"yes")
+        .await
+        .unwrap();
     let zip = ws.archive(&DownloadRequest::default()).await.unwrap();
     let mut reader = zip::ZipArchive::new(Cursor::new(zip.bytes)).unwrap();
     assert!(reader.by_name("result.txt").is_ok());
@@ -186,9 +306,23 @@ async fn growth_after_metadata_cannot_bypass_archive_limit() {
     }
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("x"), b"a").unwrap();
-    let ws = Workspace::new(GrowingFs(NativeFs::new(root.path().into()).unwrap()), Limits::browser());
-    assert!(
-        ws.archive_with_limits(&DownloadRequest::default(), ArchiveLimits { bytes: 2, entries: 10 }).await.is_err()
+    let ws = Workspace::new(
+        GrowingFs(NativeFs::new(root.path().into()).unwrap()),
+        Limits::browser(),
     );
-    assert_eq!(std::fs::read(root.path().join("x")).unwrap(), b"grown after metadata");
+    assert!(
+        ws.archive_with_limits(
+            &DownloadRequest::default(),
+            ArchiveLimits {
+                bytes: 2,
+                entries: 10
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("x")).unwrap(),
+        b"grown after metadata"
+    );
 }

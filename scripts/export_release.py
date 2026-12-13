@@ -8,16 +8,16 @@ import shutil
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-DIRECTORIES = {".github", "assets", "benches", "completions", "docs", "examples", "extensions", "locales", "plugins", "scripts", "server", "site", "src", "tests", "tools", "vendor", "web"}
-FILES = {".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "rustfmt.toml", "LICENSE", "README.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md"}
+DIRECTORIES = {".github", "adapters", "assets", "benches", "completions", "crates", "docs", "examples", "extensions", "locales", "plugins", "scripts", "server", "site", "apps", "tests", "third_party", "tools", "clients"}
+FILES = {".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_LICENSES.txt", "README.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md"}
 SKIP_PARTS = {".git", ".i", ".1k", ".gstack", ".superpowers", "superpowers", "target", "dist", "node_modules", "__pycache__", "test-results", "playwright-report", "xcuserdata"}
-SKIP_PATHS = {"examples/plugins.json", "docs/tools-composer-verification.md", "docs/dependency-size-history.md", "web/pkg", "web/plugin-pkg", "web/assets.json", "web/service-worker.js", "web/downloads", "web/icons/icon-192.png", "web/icons/icon-512.png"}
+SKIP_PATHS = {"examples/plugins.json", "docs/tools-composer-verification.md", "docs/dependency-size-history.md", "clients/web/app/pkg", "clients/web/app/plugin-pkg", "clients/web/app/assets.json", "clients/web/app/service-worker.js", "clients/web/app/downloads", "clients/web/app/icons/icon-192.png", "clients/web/app/icons/icon-512.png"}
 
 
 SKIP_PATHS |= {"docs/dependency-audit.md", "docs/dependency-size.md", "docs/size-report.md"}
-SKIP_PATHS.add("web/plugins/vendor")
+SKIP_PATHS.add("clients/web/app/plugins/vendor")
 SKIP_PATHS.add("plugins/wasm-protocol/pkg")
-SKIP_PATHS |= {"web/locale-catalog.js", "web/locale-index.js", "web/locale-packs"}
+SKIP_PATHS |= {"clients/web/app/locale-catalog.js", "clients/web/app/locale-index.js", "clients/web/app/locale-packs"}
 
 
 def included(relative):

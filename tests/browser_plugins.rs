@@ -15,13 +15,28 @@ fn plugin_schemas_are_public_and_shared_by_both_provider_protocols() {
             json!({"base_url":"https://api.example","model":"fixture","protocol":protocol,"api_key":"SECRET"}),
         )
         .unwrap();
-        let body = config.body_with_tools(&[json!({"role":"user","content":"count"})], &registry.schemas()).unwrap();
-        assert!(body["tools"].as_array().unwrap().iter().any(|t| t["name"] == name || t["function"]["name"] == name));
+        let body = config
+            .body_with_tools(
+                &[json!({"role":"user","content":"count"})],
+                &registry.schemas(),
+            )
+            .unwrap();
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name || t["function"]["name"] == name)
+        );
         assert!(!body.to_string().contains("SECRET"));
         assert!(!body.to_string().contains("digest"));
         assert!(!body.to_string().contains("permissions"));
     }
-    assert!(registry.validate_call(&name, &json!({"path":"notes.txt"})).is_ok());
+    assert!(
+        registry
+            .validate_call(&name, &json!({"path":"notes.txt"}))
+            .is_ok()
+    );
     assert!(registry.validate_call(&name, &json!({})).is_err());
     assert!(registry.validate_call("shell", &json!({})).is_err());
 }

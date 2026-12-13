@@ -1,4 +1,6 @@
 {
+  "Reply or add details": "直接回答，或先補充說明再選一項",
+  "Use plain text up to 2048 bytes.": "請輸入不超過 2048 位元組的純文字。",
   "Task handoffs": "任務交接",
   "Recipient": "接收對話",
   "Task message": "任務內容",

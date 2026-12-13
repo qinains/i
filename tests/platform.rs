@@ -5,8 +5,15 @@ fn native_file_roundtrip() {
     let fs = NativeFs::new(root.path().to_path_buf()).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        fs.write_file(std::path::Path::new("nested/file.bin"), &[0, 255, 10]).await.unwrap();
-        assert_eq!(fs.read_file(std::path::Path::new("nested/file.bin")).await.unwrap(), [0, 255, 10]);
+        fs.write_file(std::path::Path::new("nested/file.bin"), &[0, 255, 10])
+            .await
+            .unwrap();
+        assert_eq!(
+            fs.read_file(std::path::Path::new("nested/file.bin"))
+                .await
+                .unwrap(),
+            [0, 255, 10]
+        );
     });
 }
 
@@ -20,11 +27,21 @@ fn archive_output_alias_cannot_overwrite_source() {
     std::fs::write(dir.path().join("source.txt"), b"original").unwrap();
     let output = dir.path().join(".i/downloads/out.zip");
     std::os::unix::fs::symlink(dir.path().join("source.txt"), &output).unwrap();
-    assert!(fs.write_archive(std::path::Path::new(".i/downloads/out.zip"), b"ZIP").is_err());
-    assert_eq!(std::fs::read(dir.path().join("source.txt")).unwrap(), b"original");
+    assert!(
+        fs.write_archive(std::path::Path::new(".i/downloads/out.zip"), b"ZIP")
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("source.txt")).unwrap(),
+        b"original"
+    );
     std::fs::remove_file(&output).unwrap();
     std::fs::hard_link(dir.path().join("source.txt"), &output).unwrap();
-    fs.write_archive(std::path::Path::new(".i/downloads/out.zip"), b"ZIP").unwrap();
-    assert_eq!(std::fs::read(dir.path().join("source.txt")).unwrap(), b"original");
+    fs.write_archive(std::path::Path::new(".i/downloads/out.zip"), b"ZIP")
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("source.txt")).unwrap(),
+        b"original"
+    );
     assert_eq!(std::fs::read(output).unwrap(), b"ZIP");
 }

@@ -1,4 +1,6 @@
 {
+  "Reply or add details": "回答または補足を入力",
+  "Use plain text up to 2048 bytes.": "2048 バイト以内のプレーンテキストを入力してください。",
   "Task handoffs": "タスクの引き継ぎ",
   "Recipient": "引き継ぎ先",
   "Task message": "タスクの内容",

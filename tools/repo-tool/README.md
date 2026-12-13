@@ -31,7 +31,7 @@ plugin's own license and requires an explicit manifest.
 `licenses --fetch-missing` is the only network operation: it fetches root notices
 from explicitly reviewed public GitHub repositories at the crate's packaged
 `.cargo_vcs_info.json` revision. Every downloaded Git blob is verified by its
-SHA-1 object ID, then stored by SHA-256 under `vendor/licenses`. Normal collection
+SHA-1 object ID, then stored by SHA-256 under `third_party/licenses`. Normal collection
 and `--check` only read cached Cargo sources and checksum-verified supplements.
 For `asn1-rs-impl 0.2.0`, the reviewed upstream is `rusticata/asn1-rs`, revision
 `a20e5f7319c896737ad0f2557037817b91ad854f`; the subcrate inherits the repository's

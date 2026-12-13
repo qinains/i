@@ -1,10 +1,9 @@
 import {readFile,writeFile,readdir,mkdir,copyFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-import {deflateSync} from 'node:zlib';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 execFileSync('python3',[fileURLToPath(new URL('./build_cors_extension.py',import.meta.url))]);
-const root = new URL('../web/',import.meta.url);
+const root = new URL('../clients/web/app/',import.meta.url);
 const localeRoot=new URL('../locales/',import.meta.url);
 const languages=JSON.parse(await readFile(new URL('languages.json',localeRoot),'utf8'));
 const catalogs=Object.fromEntries(await Promise.all(languages.map(async ({code})=>[code,JSON.parse(await readFile(new URL(`web/${code}.json`,localeRoot),'utf8'))])));
@@ -37,32 +36,8 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const promptPackage='plugin-pkg/builtin.prompts-1.0.0.hplugin.zip';
 const promptBytes=await readFile(new URL(promptPackage,root));
 await writeFile(new URL('plugin-pkg/builtin-prompts.js',root),`export const builtinPromptDigest=${JSON.stringify(hash(promptBytes))};\n`);
-function crc(bytes) {
-    let c = 0xffffffff;
-    for (const byte of bytes) {c ^= byte; for (let bit=0; bit<8; bit++) c = (c >>> 1) ^ ((c & 1) ? 0xedb88320 : 0);}
-    return (c ^ 0xffffffff) >>> 0;
-}
-function chunk(type,bytes) {
-    const tag = Buffer.from(type), length = Buffer.alloc(4), checksum = Buffer.alloc(4);
-    length.writeUInt32BE(bytes.length); checksum.writeUInt32BE(crc(Buffer.concat([tag,bytes])));
-    return Buffer.concat([length,tag,bytes,checksum]);
-}
-// Rasterize the repo-native geometric SVG without platform-specific image tooling.
-function icon(size) {
-    const rows = Buffer.alloc((size*3+1)*size);
-    for (let y=0; y<size; y++) for (let x=0; x<size; x++) {
-        const sx=(x+0.5)*64/size,sy=(y+0.5)*64/size;
-        const row=Math.floor((sy-21)/7),top=21+row*7;
-        const rect=row>=0&&row<5&&Math.hypot(sx-Math.min(34.125,Math.max(29.875,sx)),sy-Math.min(top+5.125,Math.max(top+0.875,sy)))<=0.875;
-        const lit=rect||Math.hypot(sx-32,sy-11)<=3.5;
-        const offset = y*(size*3+1)+1+x*3;
-        rows.set(lit ? [34,211,238] : [15,23,42],offset);
-    }
-    const header = Buffer.alloc(13); header.writeUInt32BE(size); header.writeUInt32BE(size,4); header[8]=8; header[9]=2;
-    return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),chunk('IDAT',deflateSync(rows)),chunk('IEND',Buffer.alloc(0))]);
-}
 await mkdir(new URL('icons/',root),{recursive:true});
-for (const size of [192,512]) await writeFile(new URL(`icons/icon-${size}.png`,root),icon(size));
+for (const size of [192,512]) await copyFile(new URL(`../assets/lninl-${size}.png`,import.meta.url),new URL(`icons/icon-${size}.png`,root));
 async function walk(dir) {
     const found = [];
     for (const item of await readdir(new URL(dir,root),{withFileTypes:true})) {
@@ -72,15 +47,20 @@ async function walk(dir) {
     }
     return found;
 }
-const pkg = await walk('pkg/');
-for (const bridge of pkg.filter(p => p.endsWith('/web/platform.js'))) for(const dependency of ['sse.js','anthropic-sse.js','responses-sse.js','model-deadline.js','connection-plugin.js','transport.js','workspaces.js','memory-fs.js','opfs-locks.js']) await copyFile(new URL(dependency,root),new URL(bridge.replace(/platform.js$/u,dependency),root));
+// wasm-pack leaves obsolete snippet directories behind after a path or hash change.
+const bindings = await readFile(new URL('pkg/i.js',root),'utf8');
+const activeSnippets = new Set([...bindings.matchAll(/\.\/(snippets\/[^'"]+\/)[^/'"]+\.js/g)].map(match=>'pkg/'+match[1]));
+const packageFiles = async () => (await walk('pkg/')).filter(path=>
+    !path.startsWith('pkg/snippets/') || activeSnippets.has(path.slice(0,path.lastIndexOf('/')+1)));
+const pkg = await packageFiles();
+for (const bridge of pkg.filter(p => p.endsWith('/app/platform.js'))) for(const dependency of ['sse.js','anthropic-sse.js','responses-sse.js','model-deadline.js','connection-plugin.js','transport.js','workspaces.js','memory-fs.js','opfs-locks.js']) await copyFile(new URL(dependency,root),new URL(bridge.replace(/platform.js$/u,dependency),root));
 const modules=(await readdir(root)).filter(name=>name.endsWith('.js')&&!['sw.js','service-worker.js','locale-catalog.js'].includes(name));
 const downloads=['downloads/cors-helper.json',...Object.values(corsDownloads)];
 const pluginAssets=[...await walk('plugin-pkg/'), 'plugins/worker.js', promptPackage];
 const lazyPaths=new Set([...localePacks,...localizedManifests,...downloads,...pluginAssets.filter(path=>path!=='plugin-pkg/builtin-prompts.js'),
     'LICENSE.txt','THIRD_PARTY_LICENSES.txt','module-lexer.LICENSE','module-lexer.NOTICE','plugins/vendor/NOTICE']);
 const corePaths=['index.html','commands.json',...modules,...await walk('state/'),...await walk('plugins/'),
-    'plugin-pkg/builtin-prompts.js','style.css','manifest.webmanifest','icons/icon.svg','icons/wordmark.svg','icons/icon-192.png','icons/icon-512.png',...await walk('pkg/')];
+    'plugin-pkg/builtin-prompts.js','style.css','manifest.webmanifest','icons/icon.svg','icons/wordmark.svg','icons/icon-192.png','icons/icon-512.png',...await packageFiles()];
 const assets=[...new Set([...corePaths,...lazyPaths])].sort();
 const inventory=await Promise.all(assets.map(async url=>({url,sha256:hash(await readFile(new URL(url,root)))})));
 const precache=inventory.filter(asset=>!lazyPaths.has(asset.url)), lazy=inventory.filter(asset=>lazyPaths.has(asset.url));

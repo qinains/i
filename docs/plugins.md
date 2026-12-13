@@ -4,7 +4,7 @@
 先阅读 [插件开发教程](plugin-development.md) 和 [WASM 插件参考](wasm-plugin-reference.md)。
 浏览器 CORS 扩展也不是 worker 或 `.hplugin.zip` 插件。
 
-原生插件使用单一新版协议，没有旧进程协议、旧目录发现或迁移兼容层。可选 Rust 包位于 `plugins/runtime/`。默认独立核心不链接该包；`bundled` feature 将它链接进同一个发布程序，通过 `i --runtime` 启动前端/独立 worker 进程，共享二进制依赖但不改变 worker 协议。核心传输/重试位于 `src/worker.rs`、`src/net.rs`。关闭 feature 后可配置外部 provider worker，或旁置 i-plugins；调用模型不依赖核心内置的某家协议。provider 架构见 [providers.md](providers.md)。浏览器 WASM 插件采用另一套隔离协议，参见 [WASM 插件参考](wasm-plugin-reference.md)。
+原生插件使用单一新版协议，没有旧进程协议、旧目录发现或迁移兼容层。原生命令入口位于 `plugins/runtime/`，默认 native 构建包含该入口。独立 `i-plugins` 和 `i --runtime` 复用同一套 worker 协议。外部插件使用清单注册，不需要修改 Agent Core；内置适配器在 `plugins/catalog.rs` 的 `BUILTINS` 表登记名称和处理函数，只有需要工作区存储的适配器才调用 `.persisted()`。命令帮助、清单校验和分发共用注册表，执行前仍须通过宿主策略。核心传输/重试位于 `apps/i/src/worker.rs`、`apps/i/src/net.rs`。provider 架构见 [providers.md](providers.md)。浏览器 WASM 插件采用另一套隔离协议，参见 [WASM 插件参考](wasm-plugin-reference.md)。
 
 ## 1. 桌面清单
 
@@ -35,12 +35,393 @@
 bundled 的 `i --runtime init` 创建 `config/plugins.json`（可移植选择）、`config/bindings.json`（本机 worker 替换）及 `config/builtin.json`（动态内置描述符）。独立 `i-plugins init` 保留供 core-only 使用的 `desktop.json` 静态清单。可移植选择格式：
 
 ```json
-{"profile":"standard","disabled":["web"]}
+{"profile":"lean","disabled":[]}
 ```
 
-`standard` 来自 `full` 但去掉 Responses 转换；还支持 `approval`、`budget`、`compact`、`cache`、`responses`、`responses-budget`、`responses-compact`、`memory`、`search`、`skills`、`web`。`budget` / `responses-budget` 只计量预算，`compact` / `responses-compact` 另外启用压缩。
+`lean` 是默认清单，也是唯一的执行逻辑；选择其他清单只会更改挂载的插件。`lean-no-paging` 是评测脚本临时生成的对照组，不是可选的内置清单。独立可选清单有 `full`、`approval`、`budget`、`compact`、`cache`、`responses`、`responses-budget`、`responses-compact`、`memory`、`search`、`skills`、`web`。`budget` / `responses-budget` 只计量预算，`compact` / `responses-compact` 另外启用压缩。
 
-`glob/search` 已改为跨平台内置工具；`full/standard` 不再重复注册外部 `search/find_files`，`search` profile 不额外注册工具。旧静态清单需重新生成，自定义同名条目需移除；新的 `search` 用 `pattern`，批量读写接口见[文件工具](file-tools.md)。
+### 默认 lean Harness
+
+动态内置安装默认使用 `lean`。旧安装若显式选择了已移除的清单，需要把 `config/plugins.json`
+的 `profile` 改为 `lean`；若 `config.json` 仍指向静态 `desktop.json`，先备份并切到
+动态 `builtin.json`，保留原模型、连接和会话。也可以用 `i --runtime manifest lean` 生成独立清单。
+
+- 不主动注入 Memory / Skills，不启用自动摘要或额外反思。原生端已配置上下文预算时，接近上限先折叠
+  旧工具批次，再折叠较早的长助手独立回复；用户原话、最近两个回复和工具失败结果不会自动丢弃。
+  仍超限就保留检查点并停止，不隐式发起摘要请求。状态栏 `Ctx ~%` 表示估算输入占
+  可用输入预算的比例（已扣除输出预留和安全余量）。`budget.fold_old_outputs: false` 可禁用
+  旧工具输出自动折叠，`budget.fold_old_replies: false` 单独关闭旧回复折叠；显式挂载的摘要插件
+  继续走自身策略。未配置时不猜测窗口大小。
+  折叠触发线只决定何时尝试折叠；工具输出按硬预算的剩余空间分配，不会在触发线上归零。
+- 终端首轮提供 `read/list/glob`，默认延迟加载 `write/search/download`。模型调用
+  `runtime_status({"file_tools":true})` 后，后续请求在原内置工具列表末尾追加这三项定义，不改变授权。
+  普通插件清单可设置 `defer_file_tools: false` 保持全量；非交互单次任务默认全量，Web 保留文件工具。
+- `read_tool_output` 可传 `ranges` 一次读取最多 8 段，`tail:true` 从末尾读取。
+  `view_image` 支持 `crop:[x,y,width,height]` 和 `max_side`，不改动原图。
+- `context_history` 的 `sizes` 按估算大小列出消息，`batch` 支持 `preview:true` 预览而不提交。
+  `batch` 接受 1–16 个折叠/恢复动作，例如
+  `{"action":"batch","operations":[{"action":"fold_image","id":"1:0"},{"action":"unfold_reply","index":3}]}`。
+  按顺序在临时视图中处理；单项被拒绝、参数无效或最终视图超过已配置的硬预算都不会提交更改。
+  返回的估算不包含本次工具结果本身，下一次模型请求仍需通过预算检查。
+- `runtime_status` 提供本地执行环境、最近一次上下文估算和本任务用量。未报告的数字为
+  `null`。短工具输出直接进入会话；长输出或受预算裁剪的文本只给预览，并在有持久会话时按工具批次
+  归档。归档不是模型历史，不会自动重新发送。`read_tool_output` 默认每页 3 KiB，可指定字节偏移和页长（4–8192 字节）。
+  空间不足时，原生端保留完整的归档引用并缩短预览；读取分页也按实际 JSON 大小缩短，
+  仍返回可继续读取的字节偏移。若连引用都无法放入上下文，发请求前的硬上限检查仍会阻止提交。
+  持久归档 ID 在恢复该会话后仍有效；未保存会话和临时网页工作区仍使用任务内分页。
+- `context_history` 可搜索当前会话的用户文本、按消息索引分段读取原始入档文本，也可列出、折叠和展开
+  已完成工具批次。折叠只改变请求视图，不删除用户消息、不改写入档文本，也不重放工具；折叠决定随
+  会话保存，恢复会话时沿用。`context_history outputs` 查找当前会话的归档 ID。
+  用户可用 `/history [--assistant|--tool] [QUERY]` 搜索入档文本，用 `/outputs [ID [OFFSET]]` 查看归档。
+  已有工具的采集上限不变；未被工具采集的字节和未完成的流不归档。文件副本和图片不进入文本归档。
+  归档每批最多 8 MiB / 64 项，归档和主会话检查点各有 64 MiB 上限，接近上限会提示。
+  写入失败不删除旧记录，也不替换上一个有效检查点。检查点区分等待批准、执行中和已完成；
+  等待批准时强退的调用明确标记为未执行，任何情况下都不重用旧批准或自动重放。
+  强制退出可能丢失尚未提交批次的全文。
+  桌面归档是会话文件旁的私有 `.outputs` 目录，移动会话时要一起移动；Web 使用独立的本地 IndexedDB 存储。
+  Web 的分页索引只读归档元数据；查看一条输出时才加载其正文。旧版归档通过数据库升级保留原内容。
+  原生会话使用 JSON 快照和同目录的 `.journal-<generation>` 增量日志；搬移或备份会话时须保留
+  快照、它引用的日志和 `.outputs` 目录。`i --sessions show --session PATH` 返回合并后的
+  消息历史；直接看 JSON 文件只会看到最近一次快照。旧版无日志的会话会在下次保存时迁移。
+  工具状态和新增消息追加写入；日志达到约 4 MiB 或 128 条时，在安全边界原子发布新快照。
+  从完整写入的记录恢复；仅忽略最后一条未写完的记录，发现完整记录损坏则报错。
+  原生检查点可用 `cargo test --locked --profile min-size --bin i measure_session_checkpoints_and_recovery -- --ignored --nocapture`
+  测量追加与整份写入的字节数和提交、恢复延迟，不发模型请求。
+
+- Shell 仍未隔离。lean 在 `auto` / `--yolo` 下默认也要求逐次确认原生 Shell；
+  显式启动参数 `--allow-unsandboxed-shell` 仅取消本次启动的默认确认，不覆盖显式审批策略。确认允许的是
+  本次完整命令，不是路径或系统级权限限制。不要把此清单当沙箱。
+- lean 的原生 HTTP 推理只为明确的连接建立失败做退避；收到 HTTP 响应或提交状态未知时
+  不重发。等待期间可按 Esc 取消。
+- 纯 Web/WASM 默认使用精简提示、独立环境说明和上述上下文工具，不提供本地 Shell。
+  可在 Web 设置的 Harness controls 配置 `context_budget`（如
+  `{"context_window":500000,"image_tokens":8192}`）；保存时将窗口绑定到当前连接和模型，切换后
+  不沿用旧值。也可直接写 `{"connections":{"direct:openai:https://example.com/v1":{"my-model":500000}}}`。
+  计量为保守字节估算，不是服务商精确 tokenizer。未配置时窗口余量未知。Web 不直接扫描原生 Skills 目录。
+  原生与 Web 共用折叠触发线、硬预算及工具输出分配规则；Web 同样支持
+  `fold_old_outputs`、`fold_old_replies`、`compact_ratio`、`safety_ratio` 和 `tool_output_ratio`。
+  原生可用 `/model status` 看当前连接及配置窗口，运行时区分正常、触发折叠、硬上限和未知。
+
+### 原生会话维护
+
+```sh
+i --sessions backup --session-name work --session-bundle /path/to/work-backup
+i --sessions restore --session-name work-restored --session-bundle /path/to/work-backup
+i --clean-disk
+i --clean-disk --cleanup-age-hours 72 --cleanup-keep-mib 256
+i --clean-disk --apply-cleanup
+```
+
+备份目录必须不存在。备份在会话锁下合并快照和日志，携带折叠状态、归档正文和 SHA-256 清单。
+恢复会先验证再导入一个新会话，不覆盖已有会话，不复用待审批状态。命令用的是校验和，不是签名；
+备份未加密，只应放在受保护的位置。不包含工作区文件或独立的连接凭据。
+用 `--session PATH` 可以备份或恢复任意显式指定的会话文件。
+
+清理只检查当前工作区管理的会话目录，默认预览。按快照与日志、图片、工具输出分别显示保留字节；附件占比过半时提示先检查和备份。候选仅包括超过 24 小时、且仍能核实存在
+有效当前快照和日志的非活动日志代。应用前再次确认，并逐个获取会话锁、复核文件。
+`--cleanup-age-hours` 可提高最低年龄（至少 24 小时）。`--cleanup-keep-mib` 仅针对符合条件的旧日志，
+优先清理最旧的文件，直到剩余候选不超过指定容量。确认时请保留预览所用的选项，并追加 `--apply-cleanup`。
+不删除会话、工具归档、孤立日志、工作区文件或系统缓存。在没有可安全回收的日志时，释放空间为零。
+
+### 任务卡和按需验收（原生端）
+
+任务卡是用户维护的短记录，不是自动摘要。可在新会话开始前设置，也可在已有会话中替换：
+
+```json
+{
+  "goal": "修复导入时的重复记录",
+  "constraints": ["保持现有 API 格式"],
+  "done_when": ["新增回归用例通过"],
+  "next": ["验证重复导入同一个文件"],
+  "evidence": ["tests/import.rs"]
+}
+```
+
+```sh
+i --task-card set --session-name work --task-card-file ./task-card.json
+i --task-card show --session-name work
+i --task-card clear --session-name work
+```
+
+只要求 `goal`，其余字段可省略，整张卡不超过 8 KiB。任务卡随会话备份恢复，启动时作为上下文提供给模型，
+不自动读取证据文件、不授予工具权限，也不会覆盖用户更新的明确指令。模型可提出修改建议，不会自动改写任务卡。
+
+原生控制台可用 `/task` 查看、`/task set FILE` 载入上述 JSON（相对当前工作区）、`/task clear` 清除。
+`/resume` 同时显示任务卡和已有的恢复提示，不会自动发起续轮。任务卡的下一步由用户维护，
+工具结果和中断状态来自检查点；上一轮验收不等于任务卡整体完成。
+
+用 `/meter` 区分上一条已收到的服务商用量和最近一次上下文估算。启用上下文预算后，
+底栏标明字节估算或真实用量加增量估算。图片列的是仍参与请求的图片块数和未校准部分的每张预算，
+不是计费值。托管 ChatGPT 仅在同一任务内、模型、请求设置、代理和历史前缀都匹配时才使用实测锚点；
+新任务、前缀变化或用量缺失时回退本地估算。不会为计量额外发模型请求。
+
+验收是独立开关，只在显式传入 `--verify ./verify.json` 时执行：
+
+```json
+{
+  "repair_attempts": 1,
+  "checks": [
+    {"kind": "file_exists", "path": "report.json"},
+    {"kind": "file_contains", "path": "report.json", "text": "total"},
+    {"kind": "command", "argv": ["cargo", "test"], "timeout_seconds": 120}
+  ]
+}
+```
+
+```sh
+i --session-name work --verify ./verify.json "继续当前任务"
+```
+
+只检查模型提出完成后的产物，不指定中间步骤。命令用 argv 运行，不经 Shell 解释；仍遵循 Shell 的宿主策略和逐次审批。
+默认不把命令输出发给模型，需要时可对该检查设置 `"share_output":true`，只取有限诊断。
+修复次数默认 0、最多 2，且计入原有请求和步数预算；拒绝或超时不自动重试。
+验收失败以非零状态结束；中断留下待验收状态，恢复时不会自动执行遗留检查。
+
+Web 可显式对单个任务启用验收：在输入框第一行填写 `/verify JSON_PLAN`，下一行开始写任务。
+例如：
+
+```text
+/verify {"repair_attempts":1,"checks":[{"kind":"file_exists","path":"result.json"},{"kind":"json_schema","path":"result.json","schema":{"type":"object","properties":{"total":{"type":"integer"}},"required":["total"],"additionalProperties":false}}]}
+把合计写入 result.json。
+```
+
+Web 只读当前浏览器工作区内的文件，不访问 `/tmp`，也不启动任何原生进程。JSON 检查只支持
+顶层对象、属性的基本类型、`required` 和 `additionalProperties`；不接受嵌套 schema、远程引用或脚本。
+最终答复先做检查，不通过只反馈差异，不回传产物原文。最多 2 次显式配置的修复，
+仍受同一任务的请求和步数限额约束。检查本身不发模型请求，也不会授予写文件权限。
+嵌入端可直接调用 `BrowserAgent.run_verified(task, imagesJson, planJson)`。
+
+### 工作区约定与交接（原生端）
+
+启动任务时仅加载 `-C` 所选根目录的普通文件 `AGENTS.md`，最多读取前 8 KiB，不向上搜索或自动遍历子目录。
+这些是工作区约定而不是操作授权；可用 `--no-project-instructions` 跳过。符号链接和无效文本不加载。
+
+```sh
+i --handoff-dir ./review-handoff --handoff-file AGENTS.md --handoff-file docs/project.md
+i --handoff-dir ./task-handoff --session-name work --handoff-card --handoff-file docs/results.md
+i --handoff-check ./task-handoff
+```
+
+交接目录含说明、文件清单及 SHA-256 校验和，可交给其它工具按需读取。默认不带任务卡、完整会话、
+工具归档或登录信息；只有指定 `--handoff-card` 才带任务卡。最多选 16 个工作区内的普通文件，
+每个 4 MiB、总量 16 MiB，不跟随符号链接，不自动执行或导入。选定文件仍可能含敏感内容，分享前要检查。
+`--handoff-check` 只读校验格式、目录清单、SHA-256 和可选任务卡。缺失、多余、篡改或符号链接成员均拒绝。
+校验和只能检查包内一致性，不能证明来源、内容可信或无敏感信息。
+
+#### 记忆的共享边界
+
+[Interoperable Context 联名信](https://interoperable-context.org/letter) 鼓励用户选择要复用的资料，
+并不要求把对话、记忆或个性化默认同步到不同代理。
+
+- **原始会话和工具输出**是私有恢复数据：按会话保存、折叠、查阅；用户显式操作时才备份。它们不是交接包内容。
+- **当前目标和验收条件**写进用户维护的任务卡。只在明确选择 `--handoff-card` 时放进交接包。
+- **项目共用知识**写进项目文档、`AGENTS.md` 和经过审阅的 Skills，由用户选定要交接的文件；共享不代表授予权限。
+- **个人偏好和长期记忆**与项目知识分开。Lean 默认不加载可选的工作区 Memory 插件，也不跨应用自动同步。
+  原生端提供按工作区隔离的私有备忘，须由用户明确保存；不会自动从对话学习。见下方命令。
+
+本地存储不是“永不出机”：当用户选用远程模型时，任务所需的上下文仍会随请求发送给该模型。
+交接包和会话备份也未加密，使用前应检查内容和存放位置。
+
+```sh
+i --memory add --memory-title "提交习惯" --memory-file ./preference.txt
+i --memory list
+i --memory show --memory-id ID
+i --use-memory ID "检查这次修改"
+i --memory delete --memory-id ID
+```
+
+新增会显示预览；新增和删除均单独确认，不受 `--yolo` 影响。列表只显示标题、ID、大小和时间，
+单条最多 4 KiB。用 `--use-memory` 逐条选择，最多四条且总上下文不超过 8 KiB。备忘正文只作为
+当次任务的用户级请求上下文（包括同一任务中的工具后续请求），不自动写进会话、备份、交接包或任务报告。
+终端用 `/memory` 选标题，或 `/memory use ID [ID ...]`；`/memory clear` 或 Esc 可移除。Web 的
+`/memory` 可在已保存的工作区创建、删除和勾选备忘，输入区显示标题与发送目标；网页备忘仅存在当前浏览器，
+不和原生备忘同步。选用只对下一次普通任务生效，不进入排队或草稿存档；切换会话或模型连接后须重新选择。
+
+删除只能移除本地备忘，不能撤回已发出的请求。模型复述的文字仍是正常会话输出，可能留在历史或本地备份中。
+原生交接从不自动导出对话；如果会话曾选用私有备忘，从该会话导出任务卡需要先审阅，再显式加
+`--handoff-allow-private-card`。Web 交接只发送手工填写的文字，从用过私有备忘的会话提交时会再确认。
+手工选入交接的文件、手动复制的回答不属于自动脱敏范围。
+
+如不希望模型复述的内容进入本地会话，可用原生单任务命令：
+
+```sh
+i --session-name work --private-turn --use-memory ID
+```
+
+在出现的提示符输入任务，可避免把正文放进 Shell 命令历史。该轮读取已有会话和任务卡作为上下文，
+但不更新本地会话、输入历史或工具输出归档；普通的下一轮不会继承本轮消息。仍会发送请求给所选模型，
+也仍可能显示在终端滚屏、被系统录屏或由受信任的供应商/工具记录。授权的文件修改和外部操作照常生效，
+不要把此选项当作沙箱。该开关是原生单任务选项，不适用于 Web 或整个交互控制台。
+
+可用 `scripts/eval_private_memory.mjs` 验证这些边界。脚本用随机生成的假备忘，不读取已有备忘：
+
+```sh
+node scripts/eval_private_memory.mjs --plan i
+node scripts/eval_private_memory.mjs --local "$(command -v i)"
+node scripts/eval_private_memory.mjs --run "$(command -v i)" 3
+```
+
+前两种不连接模型。真实模式使用当前 ChatGPT 连接和随机临时工作区，最多三次请求、不开推理重试。
+测试分别检查：不选择备忘、明确选择但只输出公开标签、在同一会话下一轮不选择。
+已有默认不选用的测试证据时，可将末尾的 `3` 改为 `2`，只跑同会话的两步验证。
+私有证明码和存档分开断言，测试结束会删除合成备忘，不改已有备忘。
+真实请求的连接错误记为不可判定，不算断言失败，不追加请求。测试报告按已知用量汇总加权缓存命中率和参考成本。
+原生集成测试和 Web 浏览器测试直接检查本地模拟模型收到的请求体，无需调用远程模型。
+
+### 请求和费用参考
+
+原生端可加 `--task-report ./task-report.json` 写一份本地报告。报告记录供应商实际回报的用量及费用覆盖，
+以及投影后、供应商转换前的输入构成：系统文本、当前输入、历史和工具输出。
+构成记录全任务合计和前 32 次请求的字节数，并提供按每 4 字节一个 token 粗估的合计
+（不含图片、工具定义和协议开销），不保存原文；
+精确用量仍以供应商回报为准。
+报告的 `http_body_samples` 另外采集前 32 个实际构造的 HTTP JSON 请求体；包含总字节数、工具
+schema、系统指令、当前输入、历史及工具结果的 JSON 字节数，以及与上一样本相同的前导输入项数。
+浏览器嵌入端可用 `set_request_audit(true)` 订阅 `request_audit` 本地事件。
+它们只记录数字和相同/变化状态，不导出正文、指纹或凭据。首样本没有参照；
+按输入项逐项比较，旧样本缺失的部分视为未知。这不等于服务商的 token 或缓存命中。浏览器记录客户端 HTTP 请求，
+不假定中继未转换；旧版或不支持该能力的原生 worker、未完成的 ChatGPT 请求可能没有请求体样本。
+配置了真正的步数、请求或参考费用上限时，模型会看到稳定的一行限额说明；未配置则不人为加上步数限制。
+模型可按需调用 `runtime_status({"meter":true})`。只有上下文达到可用容量的 70%、
+请求剩余不超过 2 次或参考费用达到限额的 80% 时，下一次工具后请求才附加临时 Meter。
+它不写进工具结果、历史或系统提示。连续三次相同的只读参数和输出会触发一次提示；
+原生插件清单或 BrowserConfig 设置 `"read_hints": false` 可关闭。
+宿主可以通过 `Run::set_advisor` 替换提示器，提示器不参与审批、执行或结果改写。
+原生终端使用 `/approval` 设置审批策略，不再解析 `/mode` 别名。
+未知指标省略，部分缓存数据标注 partial，费用仅在全部请求都有定价时显示。
+报告另按模型流程、工具、审批等待、退避、落盘、验收和其他阶段拆分本地耗时。嵌套阶段不重复计时。
+费率已配置时，参考费用拆成未缓存输入、缓存读取、输出和缓存写入；未知用量不计为零。
+缓存命中率按有可比较用量的响应合计 `缓存读取 token / 总输入 token`，部分覆盖时标注样本数。
+工具部分统计输出原文及进入会话的字节数、最大一项、重复的只读参数模式以及折叠次数。
+字节数不是 token 数，重复也不一定是浪费；报告不记录工具参数、正文、凭据或对话，也不触发额外请求。
+
+### 阻塞报告与单次 Shell 超时
+
+原生 `--task-report` 的 `blockers` 分为宿主观测（`host`）、模型自报（`model`）和终止原因
+（`terminal`）。工具被拒绝但后来完成任务时，拒绝仍在 `host` 中，`terminal` 则为空。
+提交前失败和提交状态未知是不同类别；分类不改变重试策略，也不授权重放。离线审计按类别汇总，
+旧报告没有此字段不算作「没有发生阻塞」。
+
+```sh
+i --task-report ./run-report.json --report-blockers "完成任务；有阻塞时记录类别"
+```
+
+只有显式启用 `--report-blockers` 才向原生模型提供 `report_blocker`。Web 可在高级 Harness JSON 中加入
+`"report_blockers": true`，结果显示在本地会话记录。工具只接受有限类别，不接收原文、密码或路径，
+每任务最多记录 16 次；调用本身不执行操作、不给权限，也不停止或自行重启任务。
+
+原生模型可在 `shell` 调用中提供 `timeout_seconds`（1–86400 的整数）。不传则仍按宿主的
+`--timeout`，没有设置时不限时；传了也只能缩短已配置的宿主上限。默认审批、Esc 取消和
+进程组清理保持原样，浏览器端仍不提供 Shell。
+
+原生 API 配置的 `resources`，或网页设置中的同名 JSON，可以限制每任务的逻辑模型请求数：
+
+```json
+{
+  "resources": {
+    "max_requests": 32,
+    "max_estimated_usd": 0.25,
+    "rates": {
+      "fixture-model": {"input": 2, "cached": 0.1, "output": 10}
+    }
+  }
+}
+```
+
+`Req` 统计逻辑请求，不把连接建立失败的退避重算为推理。费率按模型精确匹配，单位为每百万 token 的美元；
+`Est.` 用服务商回报的输入、缓存输入和输出估算，不是订阅账单。`Priced n/m` 表示
+已计价的逻辑请求数，`Soft cap` 表示美元软预算。Anthropic 返回缓存创建用量时还需
+`cache_write` 费率。估算费用阈值只在**下一次**请求前检查，不保证单次请求不会超出；缺少用量或费率时
+不会猜成本，开启估算费用阈值的任务若已产生无法计价的请求，会挡住后续请求。未配置请求上限时沿用原有步数策略。
+
+### Skills 休眠
+
+原生端 `/skills [--all] [QUERY]` 可搜索技能目录。默认五次已完成任务未使用的已发现技能从活跃列表
+隐藏；`skill_list` 的 `include_dormant:true` 或 `/skills --all` 仍能找到。显式读取或技能内容更新会让它
+恢复活跃。只记录使用状态，不删除 `SKILL.md`、不自动执行技能，不从历史提示提拔长期规则。
+`skills.json` 的 `dormant_after_tasks` 可调整次数，设为 0 关闭。
+
+原生 Lean 默认使用三个专用工具。如只想试用「发现＋通用读取」，在原生配置目录的
+`plugins.json` 中加入 `"skills_access": "discovery"`（保留已有字段），然后重启 `i` 控制台。
+该模式只向模型暴露 `skill_list`，返回工作区内的相对 `workspace_path`，正文和附件由通用 `read`
+读取，仍受原有文件路径和审批约束。工作区外的 Skill 不参与这种发现；如需外部 Skill
+或自定义 Skills worker，请保留默认 `dedicated`。发现模式不会把通用读取记成 Skills 使用，
+因此不应用或更新休眠账本。删去此字段或改回 `"skills_access": "dedicated"` 即可恢复。
+这个选项只影响生成的原生 Lean 清单，不改变 Web 或显式提供的自定义清单。
+
+### A/B 评测
+
+`smoke` 是两个短检索任务；`hard` 有长日志归因（`incident`）、跨文件对账（`ledger`）、会话
+恢复推演（`recovery`）、跨平台配置合并（`config-merge`）、构建调度（`build-schedule`）、
+缓存用量对账（`usage-audit`）。难题由固定 JSON 答案判分，不按 token 数猜测成功。
+
+```sh
+cargo build --bin i --features bundled
+node scripts/eval_lean.mjs --plan target/debug/i gpt-5.6-luna --suite hard --only incident
+node scripts/eval_lean.mjs --run target/debug/i gpt-5.6-luna --suite hard --only incident --max-requests 24
+```
+
+`--plan` 不启动 `i`、不联网。运行时使用当前 ChatGPT 的模型作为第一模型，与指定模型分别跑
+`lean-no-paging` / `lean`；轮换哪个清单先跑。单个难题默认每格最多 6 步，最多 24 请求；
+六个难题、两模型合计上限 144，需要显式 `--max-requests 144`。可用 `--steps`、`--repeats` 调整，
+超出预算在启动前拒绝。使用独立合成工作区、禁用宿主重试、禁止 Shell 和文件修改；连接错误
+与答错分开记录。脚本输出本地报告路径。这是只读对照，会占用模型额度，但不承诺固定费用。
+只比较指定模型的两套清单时加 `--single-model`；例如单个难题每组 10 步，预算上限为 20 次。
+多个指定任务可用 `--only incident,ledger`。加 `--rates scripts/eval_lean_rates.json` 会把已报告的
+未缓存输入、缓存输入和输出按指定费率分别估算；费率文件是评测用参考快照，不是 ChatGPT 实扣。
+评测读取每次运行的结构化 `--task-report`，不从终端日志推断 token 或费用。汇总列出 token 字段、
+已计价响应和请求的覆盖情况。已计量总成本包含失败和未完成的任务，但不把缺失用量算成零；
+配对成本只纳入两边都答对、且两边每次请求都能计价的用例。任务成功但计量文件缺失或无效时，
+停止继续请求，并保留已完成的部分报告。
+
+`lean-no-paging` 保留 `lean` 的精简提示、状态查询和历史折叠，但不分页，也不暴露
+`read_tool_output`。同一题的两组用相同文件和工作目录，但各自从新会话开始。
+比较时先看正确率，再看相同题目都答对时的总成本；耗时只作参考，不用更快的失败抵消正确率。
+
+`--suite artifact` 对比文件存在验收开关，两边都以实际产物内容评分，只允许写各自合成工作区里的
+`artifact.json`。 `--suite toolset-smoke` 对比可选 Skills schema 的暴露开销；它没有技能任务，
+不能据此删除生产能力。这些对照清单只在评测中生成，不增加生产 Harness。
+浏览器可用 `node scripts/eval_web_harness.mjs target/debug/i 16 MODEL1 MODEL2`
+按显式请求上限测试已配置的 ChatGPT 本地连接、拒绝错误产物、修复和 Meter。
+
+另有两组可单独复测的对照：
+
+- `attempt-recovery`：两边从相同的合成历史启动新进程。只给实验组的检查点加入整段尝试折叠，
+  禁用自动折叠；实验组必须从对应索引读取原文并答对，不能只凭折叠笔记或猜中答案。
+- `skill-required`：只加载合成工作区内的 Skills。包括基础导入、同名新旧流程的选择，以及多份附件约束的对账。
+  两边都需先发现正确的 Skill；对照组用专用加载工具，实验组只暴露目录查询并通过工作区读取正文和附件。
+  答案正确但读取了错误版本或漏读必需附件，不计通过。
+
+```sh
+node scripts/eval_lean.mjs --plan target/debug/i MODEL --single-model --suite attempt-recovery --max-requests 12
+node scripts/eval_lean.mjs --plan target/debug/i MODEL --single-model --suite skill-required --only effective-inventory,settlement-references --max-requests 24
+node scripts/audit_lean.mjs /path/to/report.json
+```
+
+将 `--plan` 换成 `--run` 才会发送请求，两组都要求显式指定请求上限。新 A/B 报告内含 `audit`；
+也可对旧 A/B 报告及其同目录计量文件、或单独的 `--task-report` 离线分析。报告分开统计首轮和续轮、
+工具 schema、输入前缀、重复读取和费用覆盖率，不输出请求正文，不把缺测算成零。
+
+`long-session` 从同一合成会话快照启动两组，固定工具输出分页并关闭工具批次自动折叠，
+只切换旧回复折叠。必须正确使用早期用户约束、找回旧回复中的验证码，并结合新文件算出结果。
+报告记录实际触发的折叠次数；它使用合成窗口阈值，不把阈值当作服务商的真实模型规格。
+另有 `long-session-stress`：从带多工具批次、已完成的长工具结果及待审批项的会话快照恢复。
+报告保存可执行文件、评测控制项、清单和用例的 SHA-256。缓存命中率只用同时报告输入和缓存 token
+的响应加权计算。部分响应报告了零、其余未知时，整次运行不标为零命中；
+评测不能清空或强制预热外部服务的缓存，因此不把“报告为零”等同于已控制的冷缓存实验。
+
+```sh
+node scripts/eval_lean.mjs --plan target/debug/i gpt-5.6-luna --suite long-session \
+  --steps 6 --max-requests 48 --rates scripts/eval_lean_rates.json
+```
+
+```sh
+node scripts/eval_lean.mjs --plan target/debug/i gpt-5.6-luna --single-model \
+  --suite hard --only incident,build-schedule \
+  --steps 10 --max-requests 40 --rates scripts/eval_lean_rates.json
+```
+
+`glob/search` 是跨平台内置工具；原生内置清单不再重复注册外部 `search/find_files`，`search` 清单也不额外注册工具。旧静态清单需重新生成，自定义同名条目需移除；新的 `search` 用 `pattern`，批量读写接口见[文件工具](file-tools.md)。
 
 `i --runtime manifest PROFILE` 使用当前程序绝对路径生成清单，并应用 `bindings.json` 中的模块替换，例如 `{"compact":{"exec":["/absolute/custom-worker"],"cwd":"/absolute/config"}}`。替换会覆盖该模块全部已选 hook/工具入口，不改变工具公开 schema；失败不会回退内置实现。生成项的 `module` 仅用于标识，不发送给模型。该机制不替换核心原生工具或安全校验。
 
@@ -153,6 +534,8 @@ bundled 的 `i --runtime init` 创建 `config/plugins.json`（可移植选择）
 
 ## 6. 生命周期
 
+原生清单在启动 worker 前校验：工具描述、执行程序不得为空；每个 hook 的 `events` 是非空、无重复的事件名列表，或单独一个 `*`。名称限 1–64 个 ASCII 字母、数字、`_` 或 `-`。按声明顺序调用，拒绝审批立即停止后续审批链。声明与按需公开工具都不授予执行权限。
+
 | 事件 | 主要 data / 作用 |
 |---|---|
 | `session_load` | `messages`；准备本地会话元数据 |
@@ -175,7 +558,7 @@ bundled 的 `i --runtime init` 创建 `config/plugins.json`（可移植选择）
 
 核心拒绝 hook 改变模型请求的 origin，不跟随模型 HTTP 重定向；但 hook 是可信代码，可以改变同 origin 请求内容。`request_meta` 不发送给模型。HTTP 成功/错误体最多48 MiB。
 
-缓存观测响应应早于可能拒绝不完整响应的协议适配器；缓存请求准备应在 wire 内容变换后。仓库 `full.json` 已按此排序，包含 Responses；默认桌面 standard 去掉该转换。不得在缓存准备后悄悄改写影响前缀的内容而仍相信其预测分类。
+缓存观测响应应早于可能拒绝不完整响应的协议适配器；缓存请求准备应在 wire 内容变换后。仓库 `full.json` 已按此排序，包含 Responses。不得在缓存准备后悄悄改写影响前缀的内容而仍相信其预测分类。
 
 ## 7. 预算与压缩
 
@@ -227,7 +610,7 @@ i --runtime cache-report -C PROJECT [--config FILE]
 
 ## 10. 纯 UI 品牌与实测策略
 
-`brand.rs` 根据共用字形生成终端/SVG Logo。`i --runtime logo --plain --ascii` 无 ANSI；`--svg` 输出向量文件；`NO_COLOR` 关闭颜色；控制台 `--no-logo` 完全关闭。默认清单不注册品牌模型工具，控制台显示不进入 prompt/schema/history。
+`assets/lninl.svg` 是矢量 Logo，`assets/brand.rs` 是对应的终端字形。`i --runtime logo --plain --ascii` 无 ANSI；`--svg` 输出原始向量文件；`NO_COLOR` 关闭颜色；控制台 `--no-logo` 完全关闭。默认清单不注册品牌模型工具，控制台显示不进入 prompt/schema/history。
 
 `plugins/smoke.json` 是显式低成本连通性策略：移除工具、输出上限32 tokens、拒绝返回的工具调用，缓存只观察并写独立 `metrics/smoke-cache.json`。`examples/deepseek.smoke.json` 指向 DeepSeek 并只引用 `DEEPSEEK_TEST_API_KEY`，不存 key。真实请求仍计费，单次不能证明99%。smoke worker 支持显式 `--output-cap 1..1024`（默认32）；`plugins/smoke-thinking.json` 与 `examples/deepseek.thinking-vision.json` 提供1024上限的 thinking/看图测试配置，仍禁止工具。
 

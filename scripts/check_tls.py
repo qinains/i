@@ -62,7 +62,7 @@ def check(binary, root, tls, environment, web=False):
         worker.join(timeout=12)
     assert not worker.is_alive(), 'TLS fixture did not finish'
     assert 'panicked' not in result.stderr and 'feature is not enabled' not in result.stderr, result.stderr
-    assert 'network retry' not in result.stderr, result.stderr
+    assert 'connection setup retry' not in result.stderr, result.stderr
     if web:
         assert result.returncode == 0, result.stderr
         reply = json.loads(result.stdout)

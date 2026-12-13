@@ -14,7 +14,12 @@ fn first_run_install_choice_is_remembered_but_errors_are_retryable() {
         )
         .unwrap();
         assert_eq!(installs, usize::from(accepted));
-        first_run_once(root.path(), || panic!("asked twice"), || panic!("installed twice")).unwrap();
+        first_run_once(
+            root.path(),
+            || panic!("asked twice"),
+            || panic!("installed twice"),
+        )
+        .unwrap();
     }
     let root = tempfile::tempdir().unwrap();
     assert!(first_run_once(root.path(), || bail!("EOF"), || Ok(())).is_err());
@@ -66,7 +71,10 @@ fn install_is_verified_atomic_and_preserves_previous_executable() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         std::fs::remove_file(&target).unwrap();
         symlink(&source, &target).unwrap();
         assert!(install::copy(&source, &bin, true, None).is_err());
@@ -75,15 +83,22 @@ fn install_is_verified_atomic_and_preserves_previous_executable() {
 #[test]
 fn deployment_options_and_secret_references_fail_closed() {
     assert!(
-        options(&["--key".into(), "never-print-this".into()], &["--model"], &[])
-            .unwrap_err()
-            .to_string()
-            .find("never-print-this")
-            .is_none()
+        options(
+            &["--key".into(), "never-print-this".into()],
+            &["--model"],
+            &[]
+        )
+        .unwrap_err()
+        .to_string()
+        .find("never-print-this")
+        .is_none()
     );
     assert!(options(&["--model".into()], &["--model"], &[]).is_err());
     assert!(options(&["--replace=true".into()], &[], &["--replace"]).is_err());
-    assert!(super::super::deployment_key("I_CREDENTIAL_invalid", String::new()).is_err());
-    assert_eq!(super::super::deployment_key("I_CREDENTIAL_invalid", "env-priority".into()).unwrap(), "env-priority");
+    assert!(i_services::deployment_key("I_CREDENTIAL_invalid", String::new()).is_err());
+    assert_eq!(
+        i_services::deployment_key("I_CREDENTIAL_invalid", "env-priority".into()).unwrap(),
+        "env-priority"
+    );
     assert!(super::super::credentials::store("invalid\nkey").is_err());
 }

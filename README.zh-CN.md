@@ -16,6 +16,8 @@ Web/console 支持待发送图片与长文本折叠标记，图片可补充说�
 
 ## 当前能力
 
+- [会话分享](docs/local-session-share.md)：macOS/Linux 用 `i host demo` 启动独立后台执行端。同机可直接接入；跨设备用可选 Node 插件和自建 HTTPS 中继，支持浏览器和 `i join`，优先 WebRTC，默认只读。
+
 - [浏览器 WASM PWA](docs/wasm.md)：工作区、会话恢复、文件预览、流式 Chat Completions/Responses/Messages 和离线启动。默认直连，可选[自建同源 Relay](server/README.md)。浏览器安装 `.hplugin.zip`，不执行 Shell 或原生 worker。
 - [任务交接](docs/handoff.md)：原生和网页会话的持久收件箱、接收与结果回执；外部适配器仅用于原生端。
 
@@ -30,6 +32,9 @@ Web/console 支持待发送图片与长文本折叠标记，图片可补充说�
 核心没有服务商/模型容量表。正式运行时、插件和控制台全部是 Rust；Python 仅用于开发测试与可选示例。
 
 ## 安装与启动
+
+终端启动横幅显示版本号和构建指纹。`i --version` 只显示版本号，
+`i --build-version` 也显示当前可执行文件 SHA-256 的前 12 位，可区分版本号相同的本地构建。
 
 从已解压的 bundled 发布包安装，不需要 Cargo：
 
@@ -78,7 +83,7 @@ Windows 默认 `%LOCALAPPDATA%\\Programs\\i\\bin`。已有不同版本要求确�
 i --runtime console -C /path/to/project --session-name main
 ```
 
-默认 `standard` 启用通用能力但不启用 Responses 转换；`full` 另包含 Responses。应根据实际服务商选择协议。`use_max_tokens: true` 为 Chat 接口选择 `max_tokens` 字段；否则原生 Chat 使用 `max_completion_tokens`。这属于服务商协议配置，不是旧版本迁移逻辑。
+默认 `lean` 使用按需 Skills、输出分页和可替换的审批与上下文预算。协议根据实际服务商选择。`use_max_tokens: true` 为 Chat 接口选择 `max_tokens` 字段；否则原生 Chat 使用 `max_completion_tokens`。
 
 可不启动控制台而直接使用 CLI；调用模型仍需要 provider worker（bundled 已包含）：
 
@@ -92,7 +97,7 @@ i --config /path/to/model.json -C /path/to/project \
 仓库 `plugins/` 是指向 `target/debug/i-plugins` 的开发示例，新 bundled 安装不依赖它们。旧 `desktop.json` 可明确运行 `i setup --migrate-builtins --confirm` 迁移；发现自定义修改会拒绝，原文件保留。高级用户仍可生成静态绑定：
 
 ```sh
-i --runtime manifest standard > /tmp/desktop.json
+i --runtime manifest lean > /tmp/desktop.json
 # 检查后替换 ~/.i/config/desktop.json
 ```
 
@@ -133,7 +138,7 @@ i --runtime paths -C /path/to/project
 - `--yolo`（别名 `--dangerously-skip-permissions`）选择自动审批，旧 `--yes` 已移除。仅用于可信环境；显式 ask/deny 仍生效，不隐式授予 Files 清理权限。
 - 路径限制在工作区内；读取拒绝非普通文件；图片校验签名、大小与路径。
 - 支持 PNG/JPEG/GIF/WebP；每个任务/工具批次最多8张，每张8 MiB；总传输限制可能更早触发。
-- Shell 默认60秒，可设 `--timeout`；使用进程组，Windows 使用 `cmd.exe /D /C` 与 Job Objects。
+- Shell 默认不限时；可用 `i start --timeout 秒数` 为每条命令显式设限。终端执行中按 Esc 可停止当前任务。Windows 使用 `cmd.exe /D /C` 与 Job Objects。
 - worker 每次调用15秒，包含阻塞写入；请求/响应帧上限48 MiB。出错即逐出并清理，**不透明重试可能已有副作用的操作**。
 - worker 只在当前核心进程内复用，不是跨任务进程的全局 daemon。预算不再依赖内嵌 tokenizer/词表。
 
@@ -148,7 +153,8 @@ i --runtime console --bin /path/to/i -C /path/to/project --session-name main
 - `/steer 文本`：在安全边界应用。
 - `/queue 文本`：当前任务结束后提交。
 - `/approve` / `/deny`：处理待审批操作。
-- `/mode ask|auto`：切换审批模式；`/mode` 查看状态。可替换策略仍能拒绝或询问，详见[审批插件](docs/approval.md)。
+- `/approval ask|auto`：切换审批模式；`/approval` 查看状态。控制台默认 auto，`i start --ask` 以询问模式启动。可替换策略仍能拒绝或询问，详见[审批插件](docs/approval.md)。
+- `/new` 新建会话；`/resume` 用上下键或编号选择当前工作区的会话；`/rename 标题` 修改当前会话的显示标题。这些命令不发起模型请求。
 - `/exit`：等待当前任务结束后退出；Ctrl-C 中止活动任务并清理控制台子进程。
 
 steering 只有成功保存后才确认；已应用消息持久化，待处理队列不承诺崩溃恢复。stderr 审批帧带每个子进程独立的认证 token。
@@ -205,7 +211,7 @@ thinking + 图片测试可使用 `examples/deepseek.thinking-vision.json`，配�
 
 ## 断网重连、代理与会话恢复
 
-网络故障可重试模型请求，但不重放本地工具。恢复时使用同一工作区与控制台会话名，或指定 `--session FILE`。见[代理设置、重试上限与恢复语义](docs/network.md)。
+网络故障可重试模型请求，但不重放本地工具。在同一工作区使用 `/resume` 选择会话后，输入下一条任务继续。见[代理设置、重试与恢复语义](docs/network.md)。
 
 ## 原生发布包
 

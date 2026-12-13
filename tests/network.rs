@@ -16,20 +16,32 @@ fn https_dispatch_sends_client_hello_instead_of_panicking() {
     let endpoint = format!("https://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut header = [0; 5];
         stream.read_exact(&mut header).ok().map(|()| header)
     });
-    let result = run(root.path(), &endpoint, json!({"proxy":"","network_retries":0}));
+    let result = run(
+        root.path(),
+        &endpoint,
+        json!({"proxy":"","network_retries":0}),
+    );
     let observed = server.join().unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stderr}");
-    assert!(!stderr.contains("panicked") && !stderr.contains("feature is not enabled"), "{stderr}");
-    let header = observed.expect("HTTPS must start a TLS handshake, not close TCP before ClientHello");
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("feature is not enabled"),
+        "{stderr}"
+    );
+    let header =
+        observed.expect("HTTPS must start a TLS handshake, not close TCP before ClientHello");
     assert_eq!(&header[..2], &[0x16, 0x03]);
 }
 fn request(stream: &mut TcpStream) -> Value {
-    stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
     let mut reader = BufReader::new(stream);
     let mut length = 0;
     loop {
@@ -75,7 +87,12 @@ fn accept(listener: &TcpListener) -> TcpStream {
 fn run(root: &Path, base: &str, mut config: Value) -> Output {
     run_observed(root, base, config.take(), None)
 }
-fn run_observed(root: &Path, base: &str, mut config: Value, retry: Option<std::sync::mpsc::Sender<()>>) -> Output {
+fn run_observed(
+    root: &Path,
+    base: &str,
+    mut config: Value,
+    retry: Option<std::sync::mpsc::Sender<()>>,
+) -> Output {
     let proxy_env = config.as_object_mut().unwrap().remove("_test_proxy_env");
     config["base_url"] = json!(base);
     config["model"] = json!("fixture");
@@ -116,7 +133,7 @@ fn run_observed(root: &Path, base: &str, mut config: Value, retry: Option<std::s
             if reader.read_until(b'\n', &mut line).unwrap() == 0 {
                 break;
             }
-            if String::from_utf8_lossy(&line).contains("network retry")
+            if String::from_utf8_lossy(&line).contains("connection setup retry")
                 && let Some(sender) = &retry
             {
                 let _ = sender.send(());
@@ -136,10 +153,14 @@ fn run_observed(root: &Path, base: &str, mut config: Value, retry: Option<std::s
         }
         thread::sleep(Duration::from_millis(10));
     };
-    Output { status, stdout: out.join().unwrap(), stderr: err.join().unwrap() }
+    Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
 }
 #[test]
-fn disconnect_after_tool_retries_identical_request_without_replaying_tool_or_hiding_usage() {
+fn disconnect_after_tool_preserves_checkpoint_without_replaying_request_or_tool() {
     let root = tempfile::tempdir().unwrap();
     let worker = support::python(
         "import json,sys\nfrom pathlib import Path\ne=json.load(sys.stdin); p=Path(e['workspace'])/'calls.txt'\nwith p.open('a') as f: f.write('once\\n')\njson.dump({'output':'done'},sys.stdout)",
@@ -150,8 +171,7 @@ fn disconnect_after_tool_retries_identical_request_without_replaying_tool_or_hid
         {"events":["session_load","after_response","request_retry"],"exec":exec},
         {"events":["before_request"],"exec":exec}
     ]});
-    manifest["tools"] =
-        json!([{"name":"once","description":"test","parameters":{"type":"object"},"exec":["python3","worker.py"]}]);
+    manifest["tools"] = json!([{"name":"once","description":"test","parameters":{"type":"object"},"exec":["python3","worker.py"]}]);
     let path = root.path().join("plugins.json");
     fs::write(&path, manifest.to_string()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -169,56 +189,62 @@ fn disconnect_after_tool_retries_identical_request_without_replaying_tool_or_hid
         );
         drop(stream);
         let mut stream = accept(&listener);
-        let first = request(&mut stream);
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{{\"choices\":").unwrap();
+        request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{{\"choices\":"
+        )
+        .unwrap();
         drop(stream);
-        let mut stream = accept(&listener);
-        let second = request(&mut stream);
-        assert_eq!(first, second);
-        reply(&mut stream, 200, &answer(), "");
+        thread::sleep(Duration::from_millis(1200));
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
     });
-    let output = run(root.path(), &base, json!({"network_retries":1,"plugins":path}));
+    let output = run(
+        root.path(),
+        &base,
+        json!({"network_retries":1,"plugins":path}),
+    );
     server.join().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success());
     let expected = if cfg!(windows) { "once\r\n" } else { "once\n" };
-    assert_eq!(fs::read_to_string(root.path().join("calls.txt")).unwrap(), expected);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("network retry 1/1"));
-    let saved: Value = serde_json::from_slice(&fs::read(root.path().join(".i/sessions/net.json")).unwrap()).unwrap();
-    assert_eq!(saved["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count(), 1);
-    let metrics: Value =
-        serde_json::from_slice(&fs::read(support::store(root.path()).join("metrics/cache-stats.json")).unwrap())
-            .unwrap();
-    assert_eq!(metrics["totals"]["prepared_requests"], 3);
-    assert_eq!(metrics["totals"]["observed_responses"], 2);
+    assert_eq!(
+        fs::read_to_string(root.path().join("calls.txt")).unwrap(),
+        expected
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the model request was not repeated"),
+        "{stderr}"
+    );
+    let saved = i_session::session_log::read(&root.path().join(".i/sessions/net.json")).unwrap();
+    assert_eq!(
+        saved["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .count(),
+        1
+    );
+    let metrics: Value = serde_json::from_slice(
+        &fs::read(support::store(root.path()).join("metrics/cache-stats.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(metrics["totals"]["prepared_requests"], 2);
+    assert_eq!(metrics["totals"]["observed_responses"], 1);
 }
 #[test]
-fn retry_after_and_exhaustion_are_bounded_and_checkpoint_is_preserved() {
-    for recover in [true, false] {
-        let root = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            for index in 0..2 {
-                let mut stream = accept(&listener);
-                request(&mut stream);
-                reply(&mut stream, if recover && index == 1 { 200 } else { 503 }, &answer(), "Retry-After: 2\r\n");
-            }
-            listener.set_nonblocking(true).unwrap();
-            assert!(listener.accept().is_err());
-        });
-        let start = Instant::now();
-        let output = run(root.path(), &base, json!({"network_retries":1}));
-        server.join().unwrap();
-        assert_eq!(output.status.success(), recover, "{}", String::from_utf8_lossy(&output.stderr));
-        assert!(start.elapsed() >= Duration::from_secs(2));
-        let saved: Value =
-            serde_json::from_slice(&fs::read(root.path().join(".i/sessions/net.json")).unwrap()).unwrap();
-        assert_eq!(saved["messages"].as_array().unwrap().len(), if recover { 3 } else { 2 });
-    }
-}
-#[test]
-fn permanent_http_errors_redirects_and_disabled_retries_make_only_one_request() {
-    for (status, retries) in [(400, 5), (401, 5), (403, 5), (302, 5), (503, 0), (429, 5)] {
+fn http_errors_and_redirects_make_only_one_request_and_preserve_checkpoint() {
+    for (status, retries) in [
+        (400, 5),
+        (401, 5),
+        (403, 5),
+        (302, 5),
+        (503, 0),
+        (503, 5),
+        (429, 5),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -235,18 +261,32 @@ fn permanent_http_errors_redirects_and_disabled_retries_make_only_one_request() 
         let output = run(root.path(), &base, json!({"network_retries":retries}));
         server.join().unwrap();
         assert!(!output.status.success());
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("network retry"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("API {status}")) && !stderr.contains("connection setup retry"),
+            "{stderr}"
+        );
+        let saved: Value =
+            i_session::session_log::read(&root.path().join(".i/sessions/net.json")).unwrap();
+        assert_eq!(saved["messages"].as_array().unwrap().len(), 2);
     }
 }
 #[test]
 fn socks5h_and_http_connect_proxies_route_without_local_target_dns() {
-    for (scheme, via_env) in [("socks5h", false), ("socks5", false), ("http", false), ("http", true)] {
+    for (scheme, via_env) in [
+        ("socks5h", false),
+        ("socks5", false),
+        ("http", false),
+        ("http", true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy = format!("{scheme}://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let mut stream = accept(&listener);
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             if scheme.starts_with("socks5") {
                 let mut hello = [0; 2];
                 stream.read_exact(&mut hello).unwrap();
@@ -273,7 +313,9 @@ fn socks5h_and_http_connect_proxies_route_without_local_target_dns() {
                 let mut port = [0; 2];
                 stream.read_exact(&mut port).unwrap();
                 assert_eq!(u16::from_be_bytes(port), 80);
-                stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+                stream
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                    .unwrap();
             } else {
                 let mut header = Vec::new();
                 while !header.ends_with(b"\r\n\r\n") {
@@ -298,18 +340,31 @@ fn socks5h_and_http_connect_proxies_route_without_local_target_dns() {
                     reply(&mut stream, 200, &answer(), "");
                     return;
                 }
-                assert!(header.starts_with("CONNECT model.invalid:80 HTTP/1.1"), "unexpected proxy request line");
-                stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+                assert!(
+                    header.starts_with("CONNECT model.invalid:80 HTTP/1.1"),
+                    "unexpected proxy request line"
+                );
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .unwrap();
             }
             request(&mut stream);
             reply(&mut stream, 200, &answer(), "");
         });
         let mut config = json!({"network_retries":0});
         config[if via_env { "_test_proxy_env" } else { "proxy" }] = json!(proxy);
-        let base = if scheme == "socks5" { "http://127.0.0.1" } else { "http://model.invalid" };
+        let base = if scheme == "socks5" {
+            "http://127.0.0.1"
+        } else {
+            "http://model.invalid"
+        };
         let output = run(root.path(), base, config);
         server.join().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 #[test]
@@ -336,10 +391,17 @@ fn empty_proxy_overrides_environment() {
         request(&mut stream);
         reply(&mut stream, 200, &answer(), "");
     });
-    let output =
-        run(root.path(), &base, json!({"proxy":"","_test_proxy_env":format!("http://{}",proxy.local_addr().unwrap())}));
+    let output = run(
+        root.path(),
+        &base,
+        json!({"proxy":"","_test_proxy_env":format!("http://{}",proxy.local_addr().unwrap())}),
+    );
     server.join().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     proxy.set_nonblocking(true).unwrap();
     assert!(proxy.accept().is_err());
 }
@@ -359,10 +421,19 @@ fn connection_refused_then_restored_resumes_automatically() {
         request(&mut stream);
         reply(&mut stream, 200, &answer(), "");
     });
-    let output = run_observed(root.path(), &format!("http://{address}"), json!({"network_retries":1}), Some(retry));
+    let output = run_observed(
+        root.path(),
+        &format!("http://{address}"),
+        json!({"network_retries":1}),
+        Some(retry),
+    );
     server.join().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("network retry 1/1"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("connection setup retry 1/1"));
 }
 #[test]
 fn malformed_complete_json_response_is_not_retried_or_executed() {
@@ -372,12 +443,14 @@ fn malformed_complete_json_response_is_not_retried_or_executed() {
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         request(&mut stream);
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{").unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{")
+            .unwrap();
     });
     let output = run(root.path(), &base, json!({}));
     server.join().unwrap();
     assert!(!output.status.success());
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("network retry"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("connection setup retry"));
 }
 #[cfg(feature = "bundled")]
 #[test]
@@ -385,10 +458,18 @@ fn bundled_manifest_and_worker_use_the_same_executable() {
     let root = tempfile::tempdir().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
     support::isolate(&mut command, root.path());
-    let output = command.args(["--runtime", "manifest", "memory"]).output().unwrap();
+    let output = command
+        .args(["--runtime", "manifest", "memory"])
+        .output()
+        .unwrap();
     assert!(output.status.success());
     let manifest: Value = serde_json::from_slice(&output.stdout).unwrap();
-    for entry in manifest["tools"].as_array().unwrap().iter().chain(manifest["hooks"].as_array().unwrap()) {
+    for entry in manifest["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(manifest["hooks"].as_array().unwrap())
+    {
         assert_eq!(
             dunce::canonicalize(entry["exec"][0].as_str().unwrap()).unwrap(),
             dunce::canonicalize(env!("CARGO_BIN_EXE_i")).unwrap()
@@ -398,8 +479,12 @@ fn bundled_manifest_and_worker_use_the_same_executable() {
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
     support::isolate(&mut command, root.path());
-    let mut worker =
-        command.args(["--runtime", "memory"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut worker = command
+        .args(["--runtime", "memory"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     for id in [1, 2] {
         writeln!(
             worker.stdin.as_mut().unwrap(),

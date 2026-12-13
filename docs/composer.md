@@ -4,6 +4,10 @@
 
 - Paste an image in the task input: `[Image #1]` appears with a removable
   thumbnail. It is **not sent** and does not become a workspace file.
+  Visible chips generate a preview at most 96 pixels on the longest edge;
+  edits reuse the thumbnail for the same blob. Only the original attachment
+  is persisted and sent. Share's remote composer separately resizes the
+  upload to its transport limits and draws a local preview from that canvas.
 - Add a caption or Send with only images. Requests contain actual image blocks
   in OpenAI/Anthropic's respective formats. The model must support image input.
 - Short single-line text stays editable. Multiline text or at least 1000 Unicode

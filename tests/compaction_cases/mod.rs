@@ -25,34 +25,65 @@ json.dump(d,sys.stdout)
         ),
     )
     .unwrap();
-    let python = Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+    let python = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
     assert!(python.status.success());
     let python = String::from_utf8(python.stdout).unwrap().trim().to_owned();
     let settings = dir.path().join(".app/config");
     fs::create_dir_all(&settings).unwrap();
-    fs::write(settings.join("bindings.json"), json!({"compact":{"exec":[python,script]}}).to_string()).unwrap();
+    fs::write(
+        settings.join("bindings.json"),
+        json!({"compact":{"exec":[python,script]}}).to_string(),
+    )
+    .unwrap();
     let mut command = plugin_command();
     support::isolate(&mut command, dir.path());
     let manifest = command.args(["manifest", "compact"]).output().unwrap();
-    assert!(manifest.status.success(), "{}", String::from_utf8_lossy(&manifest.stderr));
+    assert!(
+        manifest.status.success(),
+        "{}",
+        String::from_utf8_lossy(&manifest.stderr)
+    );
     fs::write(dir.path().join("hooks.json"), manifest.stdout).unwrap();
     let config = dir.path().join("api.json");
-    fs::write(&config, json!({"network_retries":0,"plugins":"hooks.json","budget":test_budget("omit")}).to_string())
-        .unwrap();
+    fs::write(
+        &config,
+        json!({"network_retries":0,"plugins":"hooks.json","budget":test_budget("omit")})
+            .to_string(),
+    )
+    .unwrap();
     let (base, worker) = server(vec![(200, final_reply())]);
     let result = run(
         dir.path(),
         &base,
-        &["--config", config.to_str().unwrap(), "--session", session.to_str().unwrap(), "continue"],
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+            "continue",
+        ],
     );
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let requests = worker.join().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].get("tools").is_some());
-    assert!(requests[0].to_string().contains("LOCAL REPLACEMENT SUMMARY [custom postprocessing]"));
+    assert!(
+        requests[0]
+            .to_string()
+            .contains("LOCAL REPLACEMENT SUMMARY [custom postprocessing]")
+    );
     assert!(!requests[0].to_string().contains("data:image"));
-    let saved: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
-    let backup: Value = serde_json::from_slice(&fs::read(session.with_extension("precompact.json")).unwrap()).unwrap();
+    let saved = i_session::session_log::read(&session).unwrap();
+    let backup: Value =
+        serde_json::from_slice(&fs::read(session.with_extension("precompact.json")).unwrap())
+            .unwrap();
     assert_eq!(saved["messages"][0], backup["messages"][0]);
     assert_eq!(requests[0]["messages"][0], backup["messages"][0]);
     assert_eq!(backup["messages"][3]["tool_call_id"], "old_call");
@@ -62,10 +93,16 @@ json.dump(d,sys.stdout)
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
     assert_eq!(
-        events.iter().map(|v| v[0].as_str().unwrap()).collect::<Vec<_>>(),
+        events
+            .iter()
+            .map(|v| v[0].as_str().unwrap())
+            .collect::<Vec<_>>(),
         ["compact_plan", "before_compact", "after_compact"]
     );
-    assert!(events.iter().all(|v| v[1] == events[0][1]), "replacement worker should be reused");
+    assert!(
+        events.iter().all(|v| v[1] == events[0][1]),
+        "replacement worker should be reused"
+    );
 }
 
 #[test]
@@ -102,11 +139,16 @@ json.dump(d,sys.stdout)
         fs::write(dir.path().join("replacement.py"), support::python(&script)).unwrap();
         let hooks = json!([{"events":["context_budget","before_request"],"exec":[plugin_binary(),"--runtime","budget"]},
             {"events":["context_budget","compact_plan","before_compact","after_compact"],"exec":["python3","replacement.py"]}]);
-        fs::write(dir.path().join("hooks.json"), json!({"tools":[],"hooks":hooks}).to_string()).unwrap();
+        fs::write(
+            dir.path().join("hooks.json"),
+            json!({"tools":[],"hooks":hooks}).to_string(),
+        )
+        .unwrap();
         let config = dir.path().join("api.json");
         fs::write(
             &config,
-            json!({"network_retries":0,"plugins":"hooks.json","budget":test_budget("omit")}).to_string(),
+            json!({"network_retries":0,"plugins":"hooks.json","budget":test_budget("omit")})
+                .to_string(),
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -114,7 +156,13 @@ json.dump(d,sys.stdout)
         let result = run(
             dir.path(),
             &format!("http://{}/v1", listener.local_addr().unwrap()),
-            &["--config", config.to_str().unwrap(), "--session", session.to_str().unwrap(), "continue"],
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--session",
+                session.to_str().unwrap(),
+                "continue",
+            ],
         );
         assert!(!result.status.success(), "{mode}");
         let error = String::from_utf8_lossy(&result.stderr);
@@ -137,34 +185,56 @@ json.dump(d,sys.stdout)
             "unexpected HTTP in {mode}"
         );
         assert!(!session.with_extension("precompact.json").exists());
-        let saved: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+        let saved = i_session::session_log::read(&session).unwrap();
         assert_eq!(saved["messages"][3]["tool_call_id"], "old_call");
         assert!(saved.to_string().contains("data:image/png"));
-        assert_eq!(saved["messages"].as_array().unwrap().last().unwrap()["content"], "continue");
+        assert_eq!(
+            saved["messages"].as_array().unwrap().last().unwrap()["content"],
+            "continue"
+        );
     }
 }
 
 #[test]
-fn budget_without_compactor_does_not_implicitly_compress() {
+fn budget_without_compactor_folds_without_rewriting_history_or_calling_a_summary() {
     let dir = tempfile::tempdir().unwrap();
     let session = seed_history(dir.path());
     let config = dir.path().join("api.json");
     fs::write(
         &config,
-        json!({"plugins":profile_manifest(dir.path(),"budget"),"budget":test_budget("omit")}).to_string(),
+        json!({"plugins":profile_manifest(dir.path(),"budget"),"budget":test_budget("omit")})
+            .to_string(),
     )
     .unwrap();
     let (base, worker) = server(vec![(200, final_reply())]);
     let result = run(
         dir.path(),
         &base,
-        &["--config", config.to_str().unwrap(), "--session", session.to_str().unwrap(), "continue"],
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+            "continue",
+        ],
     );
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let requests = worker.join().unwrap();
     assert!(requests[0].get("tools").is_some());
-    assert!(requests[0].to_string().contains("old output"));
+    assert!(requests[0].to_string().contains("[Folded tool batch 2"));
+    assert!(!requests[0].to_string().contains("old output"));
     assert!(!session.with_extension("precompact.json").exists());
-    let saved: Value = serde_json::from_slice(&fs::read(session).unwrap()).unwrap();
+    let saved = i_session::session_log::read(&session).unwrap();
     assert_eq!(saved["messages"][3]["tool_call_id"], "old_call");
+    assert!(
+        saved["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("old output")
+    );
+    assert_eq!(saved["context_folds"]["2"]["ids"], json!(["old_call"]));
 }

@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,rm,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {chromium,webkit} from '../web/node_modules/playwright/index.mjs';
+import {chromium,webkit} from '../clients/web/app/node_modules/playwright/index.mjs';
 import {checkSiteThemes,checkWorkspacePluginTheme} from './theme-check.mjs';
 
 const browsers={chromium,webkit},requested=process.argv[2];

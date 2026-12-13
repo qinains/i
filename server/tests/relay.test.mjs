@@ -87,7 +87,7 @@ test('auth, origin, endpoint, method, content type and SSRF fail before upstream
     } finally {await f.close();}
 });
 test('static publish manifest serves assets, not repository or hidden files; response limit aborts', async () => {
-    const f = await fixture({staticRoot:fileURLToPath(new URL('../../web/',import.meta.url))});
+    const f = await fixture({staticRoot:fileURLToPath(new URL('../../clients/web/app/',import.meta.url))});
     const root = f.url.replace('/api/chat/completions','');
     try {
         assert.equal((await fetch(root+'/')).status,200);

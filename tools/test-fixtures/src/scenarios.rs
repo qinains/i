@@ -1,7 +1,12 @@
 use serde_json::{Value, json};
 use std::{fs, path::Path, thread, time::Duration};
 
-pub fn handle(mode: &str, config: &Value, event: &Value, _count: u64) -> Option<Result<Value, String>> {
+pub fn handle(
+    mode: &str,
+    config: &Value,
+    event: &Value,
+    _count: u64,
+) -> Option<Result<Value, String>> {
     let mut data = event["data"].clone();
     let name = event["event"].as_str().unwrap_or_default();
     let root = Path::new(event["workspace"].as_str().unwrap_or("."));
@@ -21,15 +26,27 @@ pub fn handle(mode: &str, config: &Value, event: &Value, _count: u64) -> Option<
             super::append(&root.join("events.log"), &format!("{name}\n"));
             match name {
                 "system_prompt" => {
-                    data["prompt"] = json!(format!("{}\nCUSTOM SYSTEM", data["prompt"].as_str().unwrap()))
+                    data["prompt"] = json!(format!(
+                        "{}\nCUSTOM SYSTEM",
+                        data["prompt"].as_str().unwrap()
+                    ))
                 }
                 "user_input" => {
-                    data["content"] = json!(format!("{} [edited input]", data["content"].as_str().unwrap()))
+                    data["content"] = json!(format!(
+                        "{} [edited input]",
+                        data["content"].as_str().unwrap()
+                    ))
                 }
                 "before_tool" => {
-                    data["arguments"] = json!(json!({"path":"created.txt","content":"HOOK CONTENT"}).to_string())
+                    data["arguments"] =
+                        json!(json!({"path":"created.txt","content":"HOOK CONTENT"}).to_string())
                 }
-                "after_tool" => data["output"] = json!(format!("{} [edited result]", data["output"].as_str().unwrap())),
+                "after_tool" => {
+                    data["output"] = json!(format!(
+                        "{} [edited result]",
+                        data["output"].as_str().unwrap()
+                    ))
+                }
                 "before_request" => data["body"]["temperature"] = json!(0.25),
                 "after_response" if data["response"]["choices"][0]["finish_reason"] == "stop" => {
                     data["response"]["choices"][0]["message"]["content"] = json!("HOOK FINAL")
@@ -63,7 +80,12 @@ pub fn handle(mode: &str, config: &Value, event: &Value, _count: u64) -> Option<
         }
         "approval-policy" => {
             assert_eq!(name, "tool_approval");
-            let mut keys: Vec<&str> = data.as_object().unwrap().keys().map(String::as_str).collect();
+            let mut keys: Vec<&str> = data
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
             keys.sort_unstable();
             assert_eq!(keys, ["arguments", "decision", "external", "name"]);
             if config["reply"].is_null() {
@@ -74,14 +96,21 @@ pub fn handle(mode: &str, config: &Value, event: &Value, _count: u64) -> Option<
         "mode-approval" => {
             let args: Vec<String> = std::env::args().collect();
             let index = args.iter().position(|arg| arg == "--mode-file").unwrap();
-            let settings: Value = serde_json::from_slice(&fs::read(&args[index + 1]).unwrap()).unwrap();
-            fs::write("policy-seen.json", json!({"mode":settings["mode"],"default":data["decision"]}).to_string())
-                .unwrap();
+            let settings: Value =
+                serde_json::from_slice(&fs::read(&args[index + 1]).unwrap()).unwrap();
+            fs::write(
+                "policy-seen.json",
+                json!({"mode":settings["mode"],"default":data["decision"]}).to_string(),
+            )
+            .unwrap();
             data["decision"] = json!("deny");
             data
         }
         "replacement-compact" => {
-            super::append(&root.join("replacement.log"), &format!("{}\n", json!([name, std::process::id()])));
+            super::append(
+                &root.join("replacement.log"),
+                &format!("{}\n", json!([name, std::process::id()])),
+            );
             match name {
                 "compact_plan" => {
                     data["cut"] = json!(4);
@@ -97,7 +126,10 @@ pub fn handle(mode: &str, config: &Value, event: &Value, _count: u64) -> Option<
                 }
                 "after_compact" => {
                     assert_eq!(data["state"]["prepared"], true);
-                    data["summary"] = json!(format!("{} [custom postprocessing]", data["summary"].as_str().unwrap()));
+                    data["summary"] = json!(format!(
+                        "{} [custom postprocessing]",
+                        data["summary"].as_str().unwrap()
+                    ));
                 }
                 _ => {}
             }
@@ -108,7 +140,9 @@ pub fn handle(mode: &str, config: &Value, event: &Value, _count: u64) -> Option<
             match name {
                 "context_budget" => {
                     if fault == "missingbaseline" {
-                        data.as_object_mut().unwrap().remove("content_estimate_tokens");
+                        data.as_object_mut()
+                            .unwrap()
+                            .remove("content_estimate_tokens");
                     }
                     if fault == "unknownfits" {
                         data.as_object_mut().unwrap().remove("fits");
@@ -182,7 +216,11 @@ fn provider(config: &Value, event: &Value) -> Result<Value, String> {
         "operation" => {
             use base64::Engine;
             let fault = config["fault"].as_str().unwrap();
-            let url = if fault == "origin" { "http://other.invalid/aux".to_owned() } else { format!("{base}/aux") };
+            let url = if fault == "origin" {
+                "http://other.invalid/aux".to_owned()
+            } else {
+                format!("{base}/aux")
+            };
             let body = if fault == "oversized" {
                 base64::engine::general_purpose::STANDARD.encode(vec![b'x'; 17 * 1024 * 1024])
             } else {
@@ -193,8 +231,11 @@ fn provider(config: &Value, event: &Value) -> Result<Value, String> {
         "model" => json!({"version":1,"result":data["model"]}),
         "delete" => {
             let fault = config["mode"].as_str().unwrap();
-            let url =
-                if fault == "origin" { "http://other.invalid/danger".to_owned() } else { format!("{base}/danger") };
+            let url = if fault == "origin" {
+                "http://other.invalid/danger".to_owned()
+            } else {
+                format!("{base}/danger")
+            };
             let mut result = json!({"version":1,"state":{},"operation":{"url":url,"method":"DELETE","body_base64":"","headers":{},"auth":null}});
             match fault {
                 "cleanup" => result["operation"]["cleanup"] = json!(true),

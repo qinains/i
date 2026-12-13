@@ -1,6 +1,6 @@
 //! Focused benchmarks of the production native effect runner.
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use i::module::kernel::EffectScope;
+use i::kernel::EffectScope;
 
 fn effects(c: &mut Criterion) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -8,7 +8,10 @@ fn effects(c: &mut Criterion) {
         b.iter(|| {
             runtime.block_on(async {
                 let scope = EffectScope::new();
-                let lease = scope.acquire(|| async { Ok(|| async { Ok(()) }) }).await.unwrap();
+                let lease = scope
+                    .acquire(|| async { Ok(|| async { Ok(()) }) })
+                    .await
+                    .unwrap();
                 lease.dispose().await.unwrap();
                 black_box(scope.close().await);
             })
@@ -20,7 +23,10 @@ fn effects(c: &mut Criterion) {
                 let scope = EffectScope::new();
                 let group = scope.group().await.unwrap();
                 for _ in 0..10 {
-                    group.acquire(|| async { Ok(|| async { Ok(()) }) }).await.unwrap();
+                    group
+                        .acquire(|| async { Ok(|| async { Ok(()) }) })
+                        .await
+                        .unwrap();
                 }
                 black_box(scope.close().await);
             })

@@ -34,7 +34,12 @@ fn safe_path(path: &std::path::Path) -> Result<()> {
 
 impl ClaudeAuth {
     pub fn new() -> Result<Self> {
-        Self::at(dirs_next::config_dir().ok_or_else(|| anyhow!(FAILURE))?.join("i").join("claude"))
+        Self::at(
+            dirs_next::config_dir()
+                .ok_or_else(|| anyhow!(FAILURE))?
+                .join("i")
+                .join("claude"),
+        )
     }
     pub fn at(root: PathBuf) -> Result<Self> {
         safe_path(&root)?;
@@ -46,7 +51,8 @@ impl ClaudeAuth {
         {
             use std::os::unix::fs::PermissionsExt;
             for path in [&root, &root.join("ant"), &root.join("home")] {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| anyhow!(FAILURE))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .map_err(|_| anyhow!(FAILURE))?;
             }
         }
         Ok(Self { root })
@@ -124,9 +130,16 @@ impl ClaudeAuth {
         let mut command = self.command(args);
         let mut child = command.spawn().map_err(|_| anyhow!("Install the official ant CLI first: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart"))?;
         tokio::time::timeout(Duration::from_secs(seconds), async {
-            let mut stdout = child.stdout.take().ok_or_else(|| anyhow!(FAILURE))?.take(65_537);
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!(FAILURE))?
+                .take(65_537);
             let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).await.map_err(|_| anyhow!(FAILURE))?;
+            stdout
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| anyhow!(FAILURE))?;
             if bytes.len() > 65_536 {
                 let _ = child.kill().await;
                 bail!(FAILURE);
@@ -140,10 +153,17 @@ impl ClaudeAuth {
         .map_err(|_| anyhow!("Claude Console command timed out"))?
     }
     async fn token_locked(&self) -> Result<String> {
-        if self.root.join("signed-out").try_exists().map_err(|_| anyhow!(FAILURE))? {
+        if self
+            .root
+            .join("signed-out")
+            .try_exists()
+            .map_err(|_| anyhow!(FAILURE))?
+        {
             bail!("Sign in to Claude Console first");
         }
-        let token = self.run(&["auth", "print-credentials", "--access-token"], 60).await?;
+        let token = self
+            .run(&["auth", "print-credentials", "--access-token"], 60)
+            .await?;
         let token = token.trim();
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             bail!(FAILURE);
@@ -185,7 +205,12 @@ impl ClaudeAuth {
         })
         .await
     }
-    async fn logout_using<F, Fut>(&self, account: Option<&str>, remote_timeout: Duration, logout: F) -> Result<Value>
+    async fn logout_using<F, Fut>(
+        &self,
+        account: Option<&str>,
+        remote_timeout: Duration,
+        logout: F,
+    ) -> Result<Value>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = bool>,
@@ -194,16 +219,25 @@ impl ClaudeAuth {
         let _lock = self.lock().await?;
         let marker = self.root.join("signed-out");
         safe_path(&marker)?;
-        let marker_file = tempfile::NamedTempFile::new_in(&self.root).map_err(|_| anyhow!(FAILURE))?;
+        let marker_file =
+            tempfile::NamedTempFile::new_in(&self.root).map_err(|_| anyhow!(FAILURE))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            marker_file.as_file().set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| anyhow!(FAILURE))?;
+            marker_file
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| anyhow!(FAILURE))?;
         }
-        marker_file.as_file().sync_all().map_err(|_| anyhow!(FAILURE))?;
+        marker_file
+            .as_file()
+            .sync_all()
+            .map_err(|_| anyhow!(FAILURE))?;
         marker_file.persist(marker).map_err(|_| anyhow!(FAILURE))?;
         #[cfg(unix)]
-        File::open(&self.root).and_then(|f| f.sync_all()).map_err(|_| anyhow!(FAILURE))?;
+        File::open(&self.root)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| anyhow!(FAILURE))?;
         let credentials = self.root.join("ant").join("credentials").join("i.json");
         safe_path(&credentials)?;
         if credentials.exists() {
@@ -213,8 +247,12 @@ impl ClaudeAuth {
                 .and_then(|f| f.sync_all())
                 .map_err(|_| anyhow!(FAILURE))?;
         }
-        let confirmed = tokio::time::timeout(remote_timeout, logout()).await.unwrap_or(false);
-        Ok(json!({"signed_out":true,"remote_revocation_confirmed":false,"official_cli_logout_completed":confirmed}))
+        let confirmed = tokio::time::timeout(remote_timeout, logout())
+            .await
+            .unwrap_or(false);
+        Ok(
+            json!({"signed_out":true,"remote_revocation_confirmed":false,"official_cli_logout_completed":confirmed}),
+        )
     }
     fn client(&self) -> Result<reqwest::Client> {
         reqwest::Client::builder()
@@ -296,7 +334,11 @@ fn parts(content: &Value) -> Result<Vec<Value>> {
         return Ok(vec![]);
     }
     if let Some(text) = content.as_str() {
-        return Ok(if text.is_empty() { vec![] } else { vec![json!({"type":"text","text":text})] });
+        return Ok(if text.is_empty() {
+            vec![]
+        } else {
+            vec![json!({"type":"text","text":text})]
+        });
     }
     let mut result = Vec::new();
     for part in content.as_array().ok_or_else(|| anyhow!(FAILURE))? {
@@ -305,9 +347,15 @@ fn parts(content: &Value) -> Result<Vec<Value>> {
             "image_url" => {
                 let url = field(&part["image_url"], "url")?;
                 let source = if let Some(data) = url.strip_prefix("data:") {
-                    let (mime, data) = data.split_once(";base64,").ok_or_else(|| anyhow!("Invalid image data"))?;
-                    if !matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
-                        || base64::engine::general_purpose::STANDARD.decode(data).is_err()
+                    let (mime, data) = data
+                        .split_once(";base64,")
+                        .ok_or_else(|| anyhow!("Invalid image data"))?;
+                    if !matches!(
+                        mime,
+                        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                    ) || base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .is_err()
                     {
                         bail!("Invalid image data");
                     }
@@ -335,7 +383,10 @@ pub fn messages_body(data: Value) -> Result<Value> {
         .collect();
     let mut system = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
-    for message in data["history"].as_array().ok_or_else(|| anyhow!("Missing conversation history"))? {
+    for message in data["history"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Missing conversation history"))?
+    {
         let (role, mut content) = match field(message, "role")? {
             "system" | "developer" => {
                 system.extend(parts(&message["content"])?);
@@ -354,7 +405,10 @@ pub fn messages_body(data: Value) -> Result<Value> {
                 }
                 let canonical = calls(message)?;
                 let content = if let Some(saved) = message.get("_anthropic_content") {
-                    let historical: Vec<_> = canonical.iter().map(|c| json!({"name":c["function"]["name"]})).collect();
+                    let historical: Vec<_> = canonical
+                        .iter()
+                        .map(|c| json!({"name":c["function"]["name"]}))
+                        .collect();
                     let replay = normalize(
                         json!({"type":"message","role":"assistant","content":saved,"stop_reason":if canonical.is_empty() {"end_turn"} else {"tool_use"}}),
                         &json!({"tools":historical}),
@@ -377,7 +431,10 @@ pub fn messages_body(data: Value) -> Result<Value> {
             _ => bail!("Unsupported Claude conversation role"),
         };
         if let Some(last) = messages.last_mut().filter(|last| last["role"] == role) {
-            last["content"].as_array_mut().ok_or_else(|| anyhow!(FAILURE))?.append(&mut content);
+            last["content"]
+                .as_array_mut()
+                .ok_or_else(|| anyhow!(FAILURE))?
+                .append(&mut content);
         } else {
             messages.push(json!({"role":role,"content":content}));
         }
@@ -385,13 +442,18 @@ pub fn messages_body(data: Value) -> Result<Value> {
     let mut body = json!({"model":field(&data,"model")?,"system":system,"messages":messages,"tools":tools,"max_tokens":data.get("max_tokens").and_then(Value::as_u64).unwrap_or(8192),"stream":true});
     if let Some(extra) = data.get("extra_body").and_then(Value::as_object) {
         for (key, value) in extra {
-            if matches!(key.as_str(), "thinking" | "output_config" | "tool_choice" | "temperature" | "top_p") {
+            if matches!(
+                key.as_str(),
+                "thinking" | "output_config" | "tool_choice" | "temperature" | "top_p"
+            ) {
                 body[key] = value.clone();
             }
         }
     }
     if data["compact"] == true {
-        let object = body.as_object_mut().ok_or_else(|| anyhow!("Invalid compact request"))?;
+        let object = body
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("Invalid compact request"))?;
         object.remove("tools");
         object.remove("tool_choice");
     }
@@ -405,8 +467,13 @@ fn validate_body(body: &Value) -> Result<()> {
         || field(body, "model")?.len() > 256
         || !body["messages"].is_array()
         || body["messages"].as_array().is_some_and(|a| a.len() > 4096)
-        || body["max_tokens"].as_u64().is_none_or(|n| n == 0 || n > 1_000_000)
-        || serde_json::to_vec(body).map_err(|_| anyhow!(FAILURE))?.len() > 16 * 1024 * 1024
+        || body["max_tokens"]
+            .as_u64()
+            .is_none_or(|n| n == 0 || n > 1_000_000)
+        || serde_json::to_vec(body)
+            .map_err(|_| anyhow!(FAILURE))?
+            .len()
+            > 16 * 1024 * 1024
     {
         bail!("Invalid Claude request");
     }
@@ -438,9 +505,15 @@ fn normalize(response: Value, request: &Value) -> Result<Value> {
         Some("tool_use") => "tool_calls",
         _ => bail!("Claude response was incomplete; no tools were executed"),
     };
-    let blocks = response["content"].as_array().ok_or_else(|| anyhow!(FAILURE))?;
-    let allowed: HashSet<_> =
-        request["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).collect();
+    let blocks = response["content"]
+        .as_array()
+        .ok_or_else(|| anyhow!(FAILURE))?;
+    let allowed: HashSet<_> = request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
     let mut text = Vec::new();
     let mut result = Vec::new();
     let mut ids = HashSet::new();
@@ -450,7 +523,11 @@ fn normalize(response: Value, request: &Value) -> Result<Value> {
             "tool_use" => {
                 let id = field(block, "id")?;
                 let name = field(block, "name")?;
-                if id.is_empty() || !ids.insert(id) || !allowed.contains(name) || !block["input"].is_object() {
+                if id.is_empty()
+                    || !ids.insert(id)
+                    || !allowed.contains(name)
+                    || !block["input"].is_object()
+                {
                     bail!("Claude returned an invalid local tool call");
                 }
                 result.push(
@@ -478,7 +555,9 @@ fn normalize(response: Value, request: &Value) -> Result<Value> {
 }
 
 fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
-    let text = std::str::from_utf8(bytes).map_err(|_| anyhow!(FAILURE))?.replace("\r\n", "\n");
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow!(FAILURE))?
+        .replace("\r\n", "\n");
     if bytes.len() > LIMIT || !text.ends_with("\n\n") {
         bail!("Claude response stream was interrupted");
     }
@@ -491,7 +570,10 @@ fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
     for frame in text.split("\n\n") {
         let data = frame
             .lines()
-            .filter_map(|l| l.strip_prefix("data:").map(|s| s.strip_prefix(' ').unwrap_or(s)))
+            .filter_map(|l| {
+                l.strip_prefix("data:")
+                    .map(|s| s.strip_prefix(' ').unwrap_or(s))
+            })
             .collect::<Vec<_>>()
             .join("\n");
         if data.is_empty() {
@@ -518,7 +600,11 @@ fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
             }
             "content_block_start" => {
                 let index = event["index"].as_u64().ok_or_else(|| anyhow!(FAILURE))?;
-                if message.is_none() || blocks.contains_key(&index) || index != blocks.len() as u64 || finish {
+                if message.is_none()
+                    || blocks.contains_key(&index)
+                    || index != blocks.len() as u64
+                    || finish
+                {
                     bail!(FAILURE);
                 }
                 blocks.insert(index, event["content_block"].clone());
@@ -537,9 +623,10 @@ fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
                         text.push_str(field(delta, "text")?);
                         block["text"] = json!(text);
                     }
-                    "input_json_delta" if block["type"] == "tool_use" => {
-                        arguments.entry(index).or_default().push_str(field(delta, "partial_json")?)
-                    }
+                    "input_json_delta" if block["type"] == "tool_use" => arguments
+                        .entry(index)
+                        .or_default()
+                        .push_str(field(delta, "partial_json")?),
                     "thinking_delta" if block["type"] == "thinking" => {
                         let mut text = field(block, "thinking")?.to_owned();
                         text.push_str(field(delta, "thinking")?);
@@ -603,9 +690,16 @@ mod tests {
         let auth = ClaudeAuth::at(dir.path().join("claude")).unwrap();
         let other = ClaudeAuth::at(auth.root.clone()).unwrap();
         let held = auth.lock().await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), other.lock()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), other.lock())
+                .await
+                .is_err()
+        );
         drop(held);
-        assert!(tokio::time::timeout(Duration::from_secs(1), other.lock()).await.unwrap().is_ok());
+        assert!(tokio::time::timeout(Duration::from_secs(1), other.lock())
+            .await
+            .unwrap()
+            .is_ok());
     }
 
     #[tokio::test]
@@ -666,7 +760,10 @@ mod tests {
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
             symlink(&target, root.join(name)).unwrap();
             assert!(ClaudeAuth::at(root).is_err());
-            assert_eq!(fs::metadata(target).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(
+                fs::metadata(target).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
         }
     }
 
@@ -674,7 +771,10 @@ mod tests {
     fn messages_convert_system_tools_and_base64_images() {
         let body = messages_body(json!({"model":"claude-test","max_tokens":500,"history":[{"role":"system","content":"rules"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aA=="}}]},{"role":"assistant","content":"","tool_calls":[{"id":"c","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"result"}],"tools":[{"function":{"name":"read","parameters":{"type":"object"}}}]})).unwrap();
         assert_eq!(body["system"][0]["text"], "rules");
-        assert_eq!(body["messages"][0]["content"][0]["source"]["type"], "base64");
+        assert_eq!(
+            body["messages"][0]["content"][0]["source"]["type"],
+            "base64"
+        );
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(body["tools"][0]["name"], "read");
     }
@@ -683,7 +783,10 @@ mod tests {
     fn complete_messages_validate_terminal_tool_batch() {
         let request = json!({"tools":[{"name":"read"}]});
         let response = json!({"type":"message","role":"assistant","content":[{"type":"tool_use","id":"c","name":"read","input":{}}],"stop_reason":"tool_use"});
-        assert_eq!(normalize(response.clone(), &request).unwrap()["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            normalize(response.clone(), &request).unwrap()["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
         let mut truncated = response.clone();
         truncated["stop_reason"] = json!("max_tokens");
         assert!(normalize(truncated, &request).is_err());
@@ -694,7 +797,11 @@ mod tests {
     }
 
     fn event(value: Value) -> String {
-        format!("event: {}\ndata: {}\n\n", value["type"].as_str().unwrap(), value)
+        format!(
+            "event: {}\ndata: {}\n\n",
+            value["type"].as_str().unwrap(),
+            value
+        )
     }
 
     #[test]
@@ -710,14 +817,29 @@ mod tests {
         ];
         let fixture = events.iter().cloned().map(event).collect::<String>();
         let result = parse_sse(fixture.as_bytes(), &request).unwrap();
-        assert_eq!(result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"path\":\"x\"}");
-        assert_eq!(result["usage"]["output_tokens"], 2);
-        let truncated = events[..events.len() - 1].iter().cloned().map(event).collect::<String>();
-        assert!(parse_sse(truncated.as_bytes(), &request).is_err());
-        assert!(
-            parse_sse(format!("{}{}", fixture, event(json!({"type":"message_stop"}))).as_bytes(), &request).is_err()
+        assert_eq!(
+            result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"path\":\"x\"}"
         );
-        assert!(parse_sse(fixture.replace("\"tool_use\"}", "\"max_tokens\"}").as_bytes(), &request).is_err());
+        assert_eq!(result["usage"]["output_tokens"], 2);
+        let truncated = events[..events.len() - 1]
+            .iter()
+            .cloned()
+            .map(event)
+            .collect::<String>();
+        assert!(parse_sse(truncated.as_bytes(), &request).is_err());
+        assert!(parse_sse(
+            format!("{}{}", fixture, event(json!({"type":"message_stop"}))).as_bytes(),
+            &request
+        )
+        .is_err());
+        assert!(parse_sse(
+            fixture
+                .replace("\"tool_use\"}", "\"max_tokens\"}")
+                .as_bytes(),
+            &request
+        )
+        .is_err());
     }
 
     #[test]
@@ -728,10 +850,14 @@ mod tests {
             &json!({"tools":[]}),
         )
         .unwrap();
-        assert_eq!(result["choices"][0]["message"]["_anthropic_content"][0]["signature"], "signed");
-        let body =
-            messages_body(json!({"model":"test","history":[result["choices"][0]["message"].clone()],"tools":[]}))
-                .unwrap();
+        assert_eq!(
+            result["choices"][0]["message"]["_anthropic_content"][0]["signature"],
+            "signed"
+        );
+        let body = messages_body(
+            json!({"model":"test","history":[result["choices"][0]["message"].clone()],"tools":[]}),
+        )
+        .unwrap();
         assert_eq!(body["messages"][0]["content"], blocks);
         assert!(messages_body(
             json!({"model":"test","history":[{"role":"assistant","content":"x","_responses_output":[]}]})
@@ -747,13 +873,36 @@ mod tests {
         let env: std::collections::HashMap<_, _> = command
             .as_std()
             .get_envs()
-            .filter_map(|(k, v)| v.map(|v| (k.to_string_lossy().to_string(), v.to_string_lossy().to_string())))
+            .filter_map(|(k, v)| {
+                v.map(|v| {
+                    (
+                        k.to_string_lossy().to_string(),
+                        v.to_string_lossy().to_string(),
+                    )
+                })
+            })
             .collect();
         assert!(!env.contains_key("ANTHROPIC_API_KEY"));
         assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
-        assert_eq!(env["ANTHROPIC_CONFIG_DIR"], auth.root.join("ant").to_string_lossy());
+        assert_eq!(
+            env["ANTHROPIC_CONFIG_DIR"],
+            auth.root.join("ant").to_string_lossy()
+        );
         assert_eq!(env["HOME"], auth.root.join("home").to_string_lossy());
-        let arguments = command.as_std().get_args().map(|a| a.to_string_lossy().to_string()).collect::<Vec<_>>();
-        assert_eq!(arguments, vec!["auth", "print-credentials", "--access-token", "--profile", "i"]);
+        let arguments = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            arguments,
+            vec![
+                "auth",
+                "print-credentials",
+                "--access-token",
+                "--profile",
+                "i"
+            ]
+        );
     }
 }

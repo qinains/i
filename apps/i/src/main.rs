@@ -1,0 +1,81 @@
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use clap::Parser;
+use command_group::{CommandGroup, GroupChild};
+use i::agent::{blockers, compression, harness as lean, usage as task_usage};
+use i::application::{ApplicationHost, Services};
+use i::i18n;
+use i::workspace::text::{clip, clipped_len};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::Digest;
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{self, BufRead, Read, Write},
+    path::{Component, Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    sync::mpsc,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+mod capabilities;
+use capabilities::*;
+mod execution;
+use execution::*;
+mod inference;
+use inference::*;
+mod native_host;
+use native_host::*;
+mod projection;
+mod session_store;
+use session_store::*;
+mod analysis_native;
+mod interoperable_context;
+mod native_bundle;
+mod net;
+mod personal_memory;
+use i_plugins::readline;
+use i_session::session_lock;
+mod session_maintenance;
+mod storage_wait;
+mod task_card;
+use i_services::task_meter;
+mod turn;
+mod verification;
+mod worker;
+use turn::TurnState;
+use worker::Worker;
+
+mod commands;
+mod config;
+mod runner;
+mod runtime;
+mod support;
+use config::{ApiConfig, Args};
+use runtime::{Api, Workspace};
+use support::*;
+#[cfg(test)]
+mod tests;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let bundled_args = match native_bundle::entry(env::args().skip(1).collect())? {
+        Some(args) => args,
+        None => return Ok(()),
+    };
+
+    // Initialize i18n
+    let lang = env::var("I_LANG").unwrap_or_else(|_| i18n::detect_system_language());
+    let i18n = i18n::I18n::load(&lang, Path::new("locales"));
+    let t = |key: &str| i18n.t(key);
+
+    let args = Args::parse_from(std::iter::once(env::args().next().unwrap()).chain(bundled_args));
+    if args.build_version {
+        println!("{}", i_services::build_version(env!("CARGO_PKG_VERSION")));
+        return Ok(());
+    }
+    ensure!(args.max_steps > 0, t("error.invalid_input"));
+    commands::execute(args, i18n).await
+}

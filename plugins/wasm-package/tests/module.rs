@@ -20,12 +20,21 @@ fn accepts_only_bounded_import_free_core_abi() {
         "(memory (export \"memory\") i64 1 10)",
         "(memory (export \"memory\") 1 10) (memory 1 10)",
     ] {
-        assert!(inspect_module(&module(memory, "")).is_err(), "accepted {memory}");
+        assert!(
+            inspect_module(&module(memory, "")).is_err(),
+            "accepted {memory}"
+        );
     }
-    for extra in ["(func $start) (start $start)", "(table 1 funcref)", "(table 1 4097 funcref)"] {
+    for extra in [
+        "(func $start) (start $start)",
+        "(table 1 funcref)",
+        "(table 1 4097 funcref)",
+    ] {
         assert!(inspect_module(&module("(memory (export \"memory\") 1 1024)", extra)).is_err());
     }
-    assert!(inspect_module(&wat::parse_str("(module (import \"env\" \"f\" (func)))").unwrap()).is_err());
+    assert!(
+        inspect_module(&wat::parse_str("(module (import \"env\" \"f\" (func)))").unwrap()).is_err()
+    );
     assert!(inspect_module(&wat::parse_str("(module (memory 1 10))").unwrap()).is_err());
     assert!(inspect_module(b"not wasm").is_err());
 }
@@ -43,7 +52,9 @@ fn validates_function_bodies_and_required_export_signatures() {
 }
 #[test]
 fn emit_browser_fixtures() {
-    let Some(path) = std::env::var_os("HARNESS_PLUGIN_FIXTURES") else { return };
+    let Some(path) = std::env::var_os("HARNESS_PLUGIN_FIXTURES") else {
+        return;
+    };
     let dir = std::path::Path::new(&path);
     std::fs::create_dir_all(dir).unwrap();
     for (name, body) in [
@@ -52,7 +63,11 @@ fn emit_browser_fixtures() {
         ("bad-pointer", "i64.const 0"),
         ("trap", "unreachable"),
     ] {
-        let version = if name == "abi-loop" { "(loop br 0) i32.const 1" } else { "i32.const 1" };
+        let version = if name == "abi-loop" {
+            "(loop br 0) i32.const 1"
+        } else {
+            "i32.const 1"
+        };
         let wat = format!(
             r#"(module (memory (export "memory") 1 1024)
           (func (export "harness_abi_version") (result i32) {version})
@@ -69,10 +84,16 @@ fn emit_browser_fixtures() {
             "repeated-host",
             serde_json::json!({"type":"host_call","request":{"id":1,"op":"fs.read","args":{"path":"notes.txt"}}}),
         ),
-        ("oversized-output", serde_json::json!({"type":"done","output":"x".repeat(1024*1024+1)})),
+        (
+            "oversized-output",
+            serde_json::json!({"type":"done","output":"x".repeat(1024*1024+1)}),
+        ),
     ] {
         let text = output.to_string();
-        let data = text.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
+        let data = text
+            .bytes()
+            .map(|b| format!("\\{b:02x}"))
+            .collect::<String>();
         let packed = (128u64 << 32) | text.len() as u64;
         let wat = format!(
             r#"(module (memory (export "memory") 64 1024) (data (i32.const 128) "{data}")
@@ -87,7 +108,10 @@ fn emit_browser_fixtures() {
     }
     let write=serde_json::json!({"type":"host_call","request":{"id":1,"op":"fs.write","args":{"path":"/workspace/plugin-result.txt","text":"committed plugin write"}}}).to_string();
     let done = serde_json::json!({"type":"done","output":"written"}).to_string();
-    let payload = format!("{write}{done}").bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
+    let payload = format!("{write}{done}")
+        .bytes()
+        .map(|b| format!("\\{b:02x}"))
+        .collect::<String>();
     let first = (128u64 << 32) | write.len() as u64;
     let second = ((128 + write.len() as u64) << 32) | done.len() as u64;
     let wat = format!(

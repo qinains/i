@@ -11,8 +11,15 @@ fn generated_bindings_replace_every_selected_module_entry_and_respect_disable() 
         "compact":{"exec":[replacement,"custom-compact"],"cwd":root.path()},
         "memory":{"exec":[replacement,"custom-memory"]}});
     fs::write(config.join("bindings.json"), bindings.to_string()).unwrap();
-    let output = command(root.path()).args(["manifest", "full"]).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = command(root.path())
+        .args(["manifest", "full"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["provider"]["exec"], bindings["provider"]["exec"]);
     assert_eq!(value["provider"]["cwd"], bindings["provider"]["cwd"]);
@@ -35,15 +42,39 @@ fn generated_bindings_replace_every_selected_module_entry_and_respect_disable() 
         }
     }
     assert_eq!(count, 6); // approval + compact lifecycle + memory lifecycle and three memory tools
-    assert!(command(root.path()).arg("init").output().unwrap().status.success());
-    let preserved: Value = serde_json::from_slice(&fs::read(config.join("bindings.json")).unwrap()).unwrap();
+    assert!(
+        command(root.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let preserved: Value =
+        serde_json::from_slice(&fs::read(config.join("bindings.json")).unwrap()).unwrap();
     assert_eq!(preserved, bindings);
-    fs::write(config.join("plugins.json"), r#"{"profile":"standard","disabled":["compact"]}"#).unwrap();
+    fs::write(
+        config.join("plugins.json"),
+        r#"{"profile":"full","disabled":["compact"]}"#,
+    )
+    .unwrap();
     let output = command(root.path()).arg("manifest").output().unwrap();
     assert!(output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(!value["hooks"].as_array().unwrap().iter().any(|e| e["module"] == "compact"));
-    assert!(value["hooks"].as_array().unwrap().iter().any(|e| e["module"] == "budget"));
+    assert!(
+        !value["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["module"] == "compact")
+    );
+    assert!(
+        value["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["module"] == "budget")
+    );
 }
 #[test]
 fn invalid_replacement_binding_is_an_error_not_a_builtin_fallback() {
@@ -60,7 +91,10 @@ fn invalid_replacement_binding_is_an_error_not_a_builtin_fallback() {
         json!({"compact":{"exec":[root.path().join("worker")],"env":{"UNEXPECTED":"value"}}}),
     ] {
         fs::write(config.join("bindings.json"), binding.to_string()).unwrap();
-        let output = command(root.path()).args(["manifest", "compact"]).output().unwrap();
+        let output = command(root.path())
+            .args(["manifest", "compact"])
+            .output()
+            .unwrap();
         assert!(!output.status.success(), "accepted {binding}");
         assert!(output.stdout.is_empty());
     }

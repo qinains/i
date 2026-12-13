@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-use i::module::kernel::{Component, Context, EffectScope, ServiceKey};
+use i::kernel::{Component, Context, EffectScope, ServiceKey};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, Semaphore};
@@ -28,7 +28,11 @@ async fn dropping_manual_dispose_waiter_does_not_abandon_inverse_or_other_waiter
     waiter.abort();
     let _ = waiter.await;
     release.add_permits(1);
-    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), scope.close()).await.is_ok());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), scope.close())
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -70,7 +74,10 @@ async fn cancelled_setup_does_not_leave_cleanup_waiting_forever() {
     setup.abort();
     let _ = setup.await;
     let closed = tokio::time::timeout(std::time::Duration::from_millis(100), scope.close()).await;
-    assert!(closed.is_ok(), "cancelled setup leaked a pending acquisition");
+    assert!(
+        closed.is_ok(),
+        "cancelled setup leaked a pending acquisition"
+    );
 }
 
 #[tokio::test]
@@ -224,7 +231,8 @@ async fn service_call_effect_belongs_to_consumer_not_provider() {
     struct Counter(Arc<std::sync::atomic::AtomicUsize>);
     let root = Context::new();
     let value = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    root.provide(ServiceKey::new("counter"), Counter(value.clone())).unwrap();
+    root.provide(ServiceKey::new("counter"), Counter(value.clone()))
+        .unwrap();
     let consumer = root
         .mount(
             Arc::new(

@@ -51,16 +51,32 @@ i 是面向代码和文件任务的 Rust agent，lninl 是项目品牌。它把�
 
 ## 代码地图
 
+根目录 Cargo.toml 保留命令和 WASM 构建入口，应用源码在 `apps/i`。目录按职责划分，不要求每个目录都独立发布。
+`i-agent` 只依赖协议、策略与预算三个本地库，不直接依赖终端、浏览器、网络客户端或 Cordis 宿主。
+原生会话由持有租约的 Host 统一排队、执行和发布结果；连接到 Share 的浏览器不是第二个执行者。
+独立打开的 Web 工作台则由浏览器宿主管理自己的工作区。插件注册能力不等于获取执行权限。
+
+`cargo test --locked --test architecture` 在 CI 中检查本地依赖方向和跨目录源码引用。新增依赖前先确认它属于宿主、客户端还是共享能力，具体依赖见 [编译边界](CORDIS_ARCHITECTURE.md#compilation-boundaries)。
+
 | 路径 | 职责 |
 | --- | --- |
-| `src/agent/`、`src/workspace/` | agent 流程、内置文件工具与归档 |
-| `src/browser/`、`src/platform/wasm.rs` | 浏览器 provider / WASM 桥接 |
-| `plugins/runtime/` | 原生模块与常驻 worker |
+| `apps/i/src/` | CLI、原生服务组装和 WASM 入口 |
+| `crates/kernel/` | 原生服务绑定、作用域、事件和生命周期 |
+| `crates/protocol/`、`crates/policy/`、`crates/context/` | 协议、工具授权策略、上下文预算 |
+| `crates/session/` | 会话锁、日志、归档和 Share Host；独立的 `i-session`，通过回调读取模型目录 |
+| `clients/terminal/src/` | 终端输入、对话渲染、命令与状态栏 |
+| `plugins/providers/`、`plugins/connections/` | 模型适配器与连接进程 |
+| `plugins/context/`、`plugins/memory/`、`plugins/skills/`、`plugins/observers/` | 可选上下文能力、记忆、技能和计量 |
+| `plugins/share/` | 远程客户端、发现和传输 |
+| `crates/agent/src/`、`plugins/tools/src/` | agent 流程、内置文件工具与归档 |
+| `clients/web/src/`、`clients/web/src/wasm.rs` | 浏览器 provider / WASM 桥接 |
+| `plugins/catalog.rs`、`plugins/services/` | 内置能力注册、清单解析与审批适配器 |
+| `plugins/runtime/` | 原生命令入口与常驻 worker 协议 |
 | `plugins/wasm-protocol/`、`plugins/wasm-sdk/` | 浏览器插件协议与 Rust SDK |
 | `plugins/wasm-package/` | 包、清单与 WASM 模块校验 |
-| `web/plugins/` | 插件管理、Worker、host broker、私有存储 |
-| `web/state/`、`web/sessions.js` | 会话日志与恢复 |
-| `web/task-controller.js` | 浏览器任务准入、取消、审批、队列和执行前保存 |
+| `clients/web/app/plugins/` | 插件管理、Worker、host broker、私有存储 |
+| `clients/web/app/state/`、`clients/web/app/sessions.js` | 会话日志与恢复 |
+| `clients/web/app/task-controller.js` | 浏览器任务准入、取消、审批、队列和执行前保存 |
 | `extensions/cors-helper/` | lninl helper 浏览器扩展 |
 | `server/` | 可选同源 Relay，不是浏览器工作台的必需服务 |
 

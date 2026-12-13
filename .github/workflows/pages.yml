@@ -25,16 +25,16 @@ jobs:
           toolchain: '1.95.0'
           targets: wasm32-unknown-unknown
       - run: sh scripts/install_ci_wasm_pack.sh
-      - run: npm ci --prefix web
+      - run: npm ci --prefix clients/web/app
       - run: sh scripts/build_web.sh
       - run: git diff --exit-code -- Cargo.lock plugins/wasm-prompts/Cargo.lock
       - run: node --test scripts/test_build_cordis.mjs
-      - run: npm test --prefix web
+      - run: npm test --prefix clients/web/app
       - run: node --test extensions/cors-helper/test-i18n.mjs
       - run: python3 -m unittest discover -s site -p test_build.py
       - name: Install Chromium for Pages smoke tests
         run: npx playwright install --with-deps chromium
-        working-directory: web
+        working-directory: clients/web/app
       - name: Smoke-test the exact Pages artifact before publishing
         timeout-minutes: 5
         env:

@@ -64,7 +64,7 @@ Disable model-body/header logging at every layer; do not log Authorization, rela
 - DNS results must all be public; the chosen address is pinned into the HTTPS lookup while retaining the original hostname for TLS verification. Private, reserved, mapped IPv6 and transition ranges are rejected conservatively. This may reject some unusual otherwise-routable endpoints.
 - Each request/response: 48 MiB; total deadline: 180 seconds; at most 4 upstream requests; at most 60 accepted requests per minute, shared across this server process. Multiple replicas need an external shared rate limit if a deployment-wide cap is required.
 - A disconnect or deadline aborts upstream; SSE is forwarded incrementally with backpressure. After response headers have been sent, a failure closes the stream instead of forging a new HTTP status. The browser then rejects incomplete streams.
-- Static publishing uses generated `web/assets.json`, not a repository directory listing. Unknown paths, dotfiles and symlinks outside the publish root are not served.
+- Static publishing uses generated `clients/web/app/assets.json`, not a repository directory listing. Unknown paths, dotfiles and symlinks outside the publish root are not served.
 
 Deploy the complete build atomically. Never mix a generated worker/asset list with JS/WASM from another build. First build does not publish anything; you must supply a reachable HTTPS domain/certificate for phone access. On iPhone, localhost refers to the phone itself, not your computer.
 
@@ -72,7 +72,7 @@ Deploy the complete build atomically. Never mix a generated worker/asset list wi
 
 ```sh
 npm --prefix server test
-npm --prefix web run test:browser
+npm --prefix clients/web/app run test:browser
 ```
 
 Fixtures inject their own DNS/connect functions to use loopback test servers; production CLI has no private-network override. Tests do not read a real API key or call a paid model.

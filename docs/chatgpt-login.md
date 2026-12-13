@@ -44,11 +44,19 @@
 /model effort auto
 ```
 
+若 ChatGPT 在加载目录前拒绝续期，当前模型与连接不变。`/model MODEL_ID` 仍可离线保存模型，
+但不能恢复授权；请先重新授权再运行任务。若要重用已有注册，可从 `/plugins status chatgpt`
+获取账户 ID，再用 `/login chatgpt --account ACCOUNT_ID`。
+
 仅在任务、审批及队列全部空闲时修改。修改按连接配置保存，写入前保留私有备份；
 取消目录选择不改变配置。仅切换模型时恢复服务商默认思考等级，避免沿用另一模型的参数。
 `auto` / `default` 表示不显式指定等级；其余可填写 `none`、`minimal`、`low`、`medium`、
 `high`、`xhigh`、`max`，但并非每个模型支持全部等级，目录也不一定提供能力声明。
 设置不发送付费生成请求，实际可用性由服务商在后续请求时校验。
+
+### 查看 Codex 套餐额度
+
+终端可用 `/usage` 手动读取官方 Codex CLI 的额度。需要 PATH 中有 `codex`，且 Codex 已用与当前 i 连接邮箱一致的 ChatGPT 个人账号登录。组织或无法确认的套餐不显示。只显示 Codex 返回的窗口，底栏以 `Codex` 标识，不代表 i 的应用上限。结果仅保存在当前控制台内存，不定时查询，不调用模型；i 的应用上限仍在 [ChatGPT 用量设置](https://chatgpt.com/settings/usage) 查看。
 Responses 使用 `reasoning.effort`，Chat Completions 使用 `reasoning_effort`；
 Claude 使用 `output_config.effort` 与 adaptive thinking，`none` 请求关闭思考，
 只适用于支持相应模式的模型。不要将高等级或关闭思考视为所有模型都支持。
@@ -179,8 +187,19 @@ HTTPS 页面访问 loopback 可能需要本地网络权限，本功能不绕过�
 套餐授权固定 `store: false`、`stream: true`；当前预览忽略最大输出 token 设置，
 见[预览限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。
 
+`/login chatgpt` 和登录后的 `/model` 在选模时显示
+[ChatGPT Work/Codex 企业标准美元参考费率](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing)。
+例如 `$1/5` 表示每百万输入 token 1 美元、每百万输出 token 5 美元，缓存输入费率见费率表。
+未核对的模型不猜价；这不是 API 价格、积分换算或实际扣费，选模不会发起推理。
+套餐剩余用量以 ChatGPT 的「设置 → 用量」为准。
+
+原生 CLI 在任务结束时汇总该任务中服务端返回的 token：输入合计（包含缓存输入）、
+缓存输入和输出。未上报的字段不会当作零；只有部分回复上报时，显示已上报小计及覆盖数。
+这是任务内的观测数据，不是账单或额度预估。
+
 失败会区分授权码交换、会话刷新和网络错误，显示 HTTP 状态码，不显示令牌端点
-原始响应、凭据或授权码。失败不自动重放授权或模型请求。授权码交换被拒绝时，
+原始响应、凭据或授权码。推理请求尚未建立连接就超时或握手被提前断开时，核心自动重试该模型步骤，
+间隔从 1 秒递增到最多 5 分钟，可按 Esc 停止。不会重放授权、本地工具或发送状态不明的请求。授权码交换被拒绝时，
 重新发起登录，并检查版本、系统时钟、网络及代理；不能仅凭状态码猜测拒绝原因。
 
 ## Claude Console 边界

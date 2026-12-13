@@ -45,12 +45,16 @@ pub struct Manifest {
 pub fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.as_bytes()[0].is_ascii_lowercase()
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
 }
 pub fn valid_local_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
         && name.as_bytes()[0].is_ascii_lowercase()
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 pub fn valid_version(version: &str) -> bool {
     let parts: Vec<_> = version.split('.').collect();
@@ -63,27 +67,47 @@ pub fn valid_version(version: &str) -> bool {
         })
 }
 pub fn valid_digest(digest: &str) -> bool {
-    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 impl Manifest {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.format_version == 1 && self.runtime == "harness-wasm-v1" && self.entry == "plugin.wasm",
+            self.format_version == 1
+                && self.runtime == "harness-wasm-v1"
+                && self.entry == "plugin.wasm",
             "unsupported plugin format/runtime/entry"
         );
         ensure!(
             valid_id(&self.id) && valid_version(&self.version) && valid_digest(&self.sha256),
             "invalid plugin identity/version/digest"
         );
-        ensure!(!self.name.trim().is_empty() && self.name.len() <= 256, "invalid plugin name");
-        ensure!((1..=16).contains(&self.tools.len()), "plugin must declare 1..16 tools");
+        ensure!(
+            !self.name.trim().is_empty() && self.name.len() <= 256,
+            "invalid plugin name"
+        );
+        ensure!(
+            (1..=16).contains(&self.tools.len()),
+            "plugin must declare 1..16 tools"
+        );
         let mut names = BTreeSet::new();
         for tool in &self.tools {
-            ensure!(valid_local_name(&tool.name) && names.insert(&tool.name), "invalid or duplicate plugin tool name");
-            ensure!(!tool.description.trim().is_empty() && tool.description.len() <= 4096, "invalid tool description");
+            ensure!(
+                valid_local_name(&tool.name) && names.insert(&tool.name),
+                "invalid or duplicate plugin tool name"
+            );
+            ensure!(
+                !tool.description.trim().is_empty() && tool.description.len() <= 4096,
+                "invalid tool description"
+            );
             validate_schema(&tool.parameters)?;
         }
-        ensure!(serde_json::to_vec(self)?.len() <= 64 * 1024, "plugin manifest exceeds 64 KiB");
+        ensure!(
+            serde_json::to_vec(self)?.len() <= 64 * 1024,
+            "plugin manifest exceeds 64 KiB"
+        );
         Ok(())
     }
     pub fn descriptors(&self) -> Vec<Descriptor> {

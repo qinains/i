@@ -78,6 +78,8 @@ i setup --provider openai --model YOUR_MODEL --key-env OPENAI_API_KEY
 
 启动时读取 `plugins.json` 的 profile/disabled 与 `bindings.json` 的显式替换，动态生成当前 `i --runtime MODULE` 的 argv。默认内置插件无需保存绝对可执行路径；移动安装目录后会指向新位置。配置目录仍由 `I_*_DIR` / `~/.i` 决定，不跟着可执行文件一起搬迁。
 
+旧安装可运行 `i --runtime migrate-lean --confirm`，显式将当前清单切换为内置 Lean。命令备份改动的配置，保留原清单、禁用列表、绑定、模型、登录和会话；原清单中独有的自定义项不自动导入。不会发送模型请求。
+
 自定义绑定保持不动，仍由用户负责稳定路径。旧 `desktop.json` 不会被安装器偷偷改写。可明确执行：
 
 ```sh

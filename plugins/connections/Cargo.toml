@@ -16,6 +16,7 @@ name = "i-claude-plugin"
 path = "src/bin/claude.rs"
 
 [dependencies]
+i-context-budget = { path = "../../crates/context" }
 anyhow = "1"
 base64 = "0.23"
 dirs-next = "2"
@@ -33,6 +34,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 http-body-util = "0.1"
+httpdate = "1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 subtle = "2"

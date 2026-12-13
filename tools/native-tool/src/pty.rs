@@ -58,7 +58,12 @@ impl Screen {
         self.x += width;
     }
     fn line_at(&self, y: usize) -> String {
-        self.rows[y].iter().filter(|c| **c != '\0').collect::<String>().trim_end().to_owned()
+        self.rows[y]
+            .iter()
+            .filter(|c| **c != '\0')
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
     }
     fn line(&self) -> String {
         self.line_at(self.y)
@@ -77,13 +82,26 @@ impl Screen {
         for c in text.chars() {
             if !self.escape.is_empty() {
                 self.escape.push(c);
+                if self.escape.starts_with("\x1b]") {
+                    if c == '\x07' || self.escape.ends_with("\x1b\\") {
+                        self.escape.clear();
+                    }
+                    continue;
+                }
                 if self.escape == "\x1b[" {
                     continue;
                 }
                 if self.escape.chars().count() > 2 && ('@'..='~').contains(&c) {
                     let value = &self.escape[2..self.escape.len() - c.len_utf8()];
                     match c {
-                        'K' => self.rows[self.y].fill(' '),
+                        'K' => {
+                            let row = &mut self.rows[self.y];
+                            match value {
+                                "2" => row.fill(' '),
+                                "1" => row[..self.x.saturating_add(1).min(self.columns)].fill(' '),
+                                _ => row[self.x.min(self.columns)..].fill(' '),
+                            }
+                        }
                         'J' => {
                             if value == "2" {
                                 self.clears += 1;
@@ -111,27 +129,40 @@ impl Screen {
         Ok(())
     }
     fn resize(&mut self, columns: usize) {
-        let text = self.line();
-        let cursor = self.x;
+        let lines: Vec<_> = (0..=self.y).map(|y| self.line_at(y)).collect();
+        let (old_x, old_y) = (self.x, self.y);
+        let height = self.rows.len();
         self.columns = columns;
-        for row in &mut self.rows {
-            row.resize(columns, ' ');
-        }
-        self.rows[self.y].fill(' ');
+        self.rows = vec![vec![' '; columns]];
         self.x = 0;
-        let mut cells = 0;
+        self.y = 0;
         let mut location = None;
-        for c in text.chars() {
-            if cells == cursor {
-                location = Some((self.x, self.y));
+        for (row, line) in lines.iter().enumerate() {
+            let mut cells = 0;
+            for c in line.chars() {
+                if row == old_y && cells == old_x {
+                    location = Some((self.x, self.y));
+                }
+                if self.x + c.width().unwrap_or(0) > columns {
+                    self.rows.push(vec![' '; columns]);
+                }
+                self.put(c);
+                cells += c.width().unwrap_or(0);
             }
-            self.put(c);
-            cells += c.width().unwrap_or(0);
+            if row == old_y {
+                location.get_or_insert((self.x + old_x.saturating_sub(cells), self.y));
+            } else {
+                self.rows.push(vec![' '; columns]);
+                self.down();
+                self.x = 0;
+            }
         }
-        if let Some((x, y)) = location {
-            self.x = x;
-            self.y = y;
-        }
+        let (x, y) = location.unwrap();
+        let removed = self.rows.len().saturating_sub(height);
+        self.rows.drain(..removed);
+        self.rows.resize(height, vec![' '; columns]);
+        self.x = x;
+        self.y = y.saturating_sub(removed);
     }
 }
 struct Pty {
@@ -144,17 +175,31 @@ struct Pty {
 }
 fn attributes(file: &File) -> Result<libc::termios> {
     let mut value = std::mem::MaybeUninit::uninit();
-    ensure!(unsafe { libc::tcgetattr(file.as_raw_fd(), value.as_mut_ptr()) } == 0, "Cannot inspect PTY");
+    ensure!(
+        unsafe { libc::tcgetattr(file.as_raw_fd(), value.as_mut_ptr()) } == 0,
+        "Cannot inspect PTY"
+    );
     Ok(unsafe { value.assume_init() })
 }
 impl Pty {
     fn new(command: &mut Command) -> Result<Self> {
         let mut master = 0;
         let mut slave = 0;
-        let mut size = libc::winsize { ws_row: 10, ws_col: 32, ws_xpixel: 0, ws_ypixel: 0 };
+        let mut size = libc::winsize {
+            ws_row: 10,
+            ws_col: 32,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
         ensure!(
             unsafe {
-                libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size)
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &raw mut size,
+                )
             } == 0,
             "Cannot open PTY"
         );
@@ -175,7 +220,14 @@ impl Pty {
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave.try_clone()?));
         let child = command.spawn()?;
-        Ok(Self { master, slave, child, original, data: vec![], screen: Screen::new() })
+        Ok(Self {
+            master,
+            slave,
+            child,
+            original,
+            data: vec![],
+            screen: Screen::new(),
+        })
     }
     fn pump(&mut self, duration: Duration) -> Result<()> {
         let end = Instant::now() + duration;
@@ -187,7 +239,9 @@ impl Pty {
                     self.data.extend_from_slice(&bytes[..n]);
                     self.screen.feed(&bytes[..n])?;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EIO) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == Some(libc::EIO) => {}
                 Err(e) => return Err(e.into()),
             }
             if Instant::now() >= end {
@@ -218,7 +272,10 @@ impl Pty {
     fn finish(&mut self, code: i32) -> Result<()> {
         self.until(|pty| pty.child.try_wait().ok().flatten().is_some())?;
         self.pump(Duration::from_millis(80))?;
-        ensure!(self.child.wait()?.code() == Some(code), "Unexpected console exit");
+        ensure!(
+            self.child.wait()?.code() == Some(code),
+            "Unexpected console exit"
+        );
         let mut after = attributes(&self.slave)?;
         let mut before = self.original;
         after.c_lflag &= !libc::PENDIN;
@@ -254,12 +311,26 @@ pub fn setup(binary: &Path) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let mut cmd = command(binary, &root);
-        cmd.args(["setup", "--provider", "deepseek", "--url", "http://127.0.0.1:9", "--model", "offline-fixture"]);
+        cmd.args([
+            "setup",
+            "--provider",
+            "deepseek",
+            "--url",
+            "http://127.0.0.1:9",
+            "--model",
+            "offline-fixture",
+        ]);
         let mut pty = Pty::new(&mut cmd)?;
         pty.until(|p| p.text().contains("Key storage (env / store)"))?;
         pty.send("store\n")?;
-        pty.until(|p| p.text().contains("API key (hidden, stored in OS credential storage):"))?;
-        ensure!(attributes(&pty.slave)?.c_lflag & libc::ECHO == 0, "Key input is echoed");
+        pty.until(|p| {
+            p.text()
+                .contains("API key (hidden, stored in OS credential storage):")
+        })?;
+        ensure!(
+            attributes(&pty.slave)?.c_lflag & libc::ECHO == 0,
+            "Key input is echoed"
+        );
         pty.send("never-echo-this-fake-token")?;
         if terminate {
             unsafe {
@@ -273,7 +344,8 @@ pub fn setup(binary: &Path) -> Result<()> {
         ensure!(code != 0, "Cancelled setup succeeded");
         pty.finish(code)?;
         ensure!(
-            !pty.text().contains("never-echo-this-fake-token") && !root.join("config/config.json").exists(),
+            !pty.text().contains("never-echo-this-fake-token")
+                && !root.join("config/config.json").exists(),
             "Setup leaked or saved a key"
         );
     }
@@ -284,11 +356,26 @@ pub fn setup(binary: &Path) -> Result<()> {
         json!({"protocol":"deepseek","base_url":"https://user:YOUR_PASSWORD@localhost","model":"offline"}).to_string();
     fs::write(root.join("config/config.json"), &original)?;
     let mut cmd = command(binary, &root);
-    cmd.args(["setup", "--provider", "deepseek", "--model", "offline", "--key-env", "I_SETUP_FAKE", "--confirm"]);
+    cmd.args([
+        "setup",
+        "--provider",
+        "deepseek",
+        "--model",
+        "offline",
+        "--key-env",
+        "I_SETUP_FAKE",
+        "--confirm",
+    ]);
     let mut pty = Pty::new(&mut cmd)?;
     pty.until(|p| p.child.try_wait().ok().flatten().is_some())?;
-    ensure!(!pty.child.wait()?.success() && !pty.text().contains("YOUR_PASSWORD"), "Private URL was exposed");
-    ensure!(fs::read_to_string(root.join("config/config.json"))? == original, "Failed setup changed config");
+    ensure!(
+        !pty.child.wait()?.success() && !pty.text().contains("YOUR_PASSWORD"),
+        "Private URL was exposed"
+    );
+    ensure!(
+        fs::read_to_string(root.join("config/config.json"))? == original,
+        "Failed setup changed config"
+    );
     println!("PASS: setup hidden input, cancellation, signal restoration and private URL");
     Ok(())
 }
@@ -325,25 +412,44 @@ pub fn first_run(binary: &Path) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let text = first_launch(binary, &root, Some(if accept { "y\n" } else { "n\n" }))?;
-        ensure!(text.contains("Install for this user?"), "First launch did not offer installation");
+        ensure!(
+            text.contains("Install for this user?"),
+            "First launch did not offer installation"
+        );
         let profile = root.join(".zprofile");
         let before = if accept {
             ensure!(
-                text.contains("Installed:") && fs::read(root.join(".local/bin/i"))? == fs::read(binary)?,
+                text.contains("Installed:")
+                    && fs::read(root.join(".local/bin/i"))? == fs::read(binary)?,
                 "Installation failed"
             );
             let profile = fs::read_to_string(&profile)?;
-            ensure!(profile.contains(root.join(".local/bin").to_str().unwrap()), "Missing PATH update");
+            ensure!(
+                profile.contains(root.join(".local/bin").to_str().unwrap()),
+                "Missing PATH update"
+            );
             Some(profile)
         } else {
-            ensure!(!profile.exists() && !root.join(".local/bin/i").exists(), "Declined installation changed files");
+            ensure!(
+                !profile.exists() && !root.join(".local/bin/i").exists(),
+                "Declined installation changed files"
+            );
             None
         };
-        ensure!(!first_launch(binary, &root, None)?.contains("Install for this user?"), "Repeated installation prompt");
+        ensure!(
+            !first_launch(binary, &root, None)?.contains("Install for this user?"),
+            "Repeated installation prompt"
+        );
         if let Some(before) = before {
-            ensure!(fs::read_to_string(profile)? == before, "Repeated PATH changes");
+            ensure!(
+                fs::read_to_string(profile)? == before,
+                "Repeated PATH changes"
+            );
         }
-        ensure!(!root.join("config/config.json").exists(), "Unfinished setup persisted config");
+        ensure!(
+            !root.join("config/config.json").exists(),
+            "Unfinished setup persisted config"
+        );
     }
     println!("PASS: first launch, decline once and install without restart");
     Ok(())
@@ -359,15 +465,32 @@ fn completed(pty: &Pty) -> usize {
     pty.text().matches("[task finished]").count()
 }
 fn console_start(binary: &Path, root: &Path, backend: &Path) -> Result<Pty> {
+    console_start_with_footer(binary, root, backend, false)
+}
+
+fn console_start_with_footer(
+    binary: &Path,
+    root: &Path,
+    backend: &Path,
+    footer: bool,
+) -> Result<Pty> {
     let mut cmd = command(binary, root);
     cmd.env("I_NATIVE_CONSOLE_FIXTURE", root)
-        .args(["--runtime", "console", "--no-logo"])
+        .env_remove("TERM_PROGRAM")
+        .env_remove("WSL_DISTRO_NAME")
+        .args(["--runtime", "console", "--no-logo", "--ask"])
         .arg(format!("--bin={}", backend.display()))
         .arg(format!("--dir={}", root.display()))
         .arg("--session-name=pty");
+    if !footer {
+        cmd.arg("--no-statusline");
+    }
     let mut pty = Pty::new(&mut cmd)?;
-    pty.until(|p| p.text().contains("\x1b[?2004h") && p.screen.line().contains("lninl>"))?;
-    ensure!(attributes(&pty.slave)?.c_lflag & (libc::ECHO | libc::ICANON) == 0, "Console is not raw");
+    pty.until(|p| p.text().contains("\x1b[?2004h") && p.screen.line() == ">")?;
+    ensure!(
+        attributes(&pty.slave)?.c_lflag & (libc::ECHO | libc::ICANON) == 0,
+        "Console is not raw"
+    );
     Ok(pty)
 }
 pub fn console(binary: &Path) -> Result<()> {
@@ -376,14 +499,53 @@ pub fn console(binary: &Path) -> Result<()> {
     let backend_path = root.join("backend");
     fs::copy(std::env::current_exe()?, &backend_path)?;
     fs::set_permissions(&backend_path, fs::Permissions::from_mode(0o755))?;
+    {
+        fs::create_dir_all(root.join("config"))?;
+        fs::write(
+            root.join("config/config.json"),
+            br#"{"model":"fixture","provider":{"completion":"plugin"}}"#,
+        )?;
+        let mut p = console_start_with_footer(binary, &root, &backend_path, true)?;
+        p.until(|p| p.text().contains("Stats --"))?;
+        p.send("缓存统计\r")?;
+        p.until(|p| p.text().contains("Cache 25.0% (1/2)"))?;
+        ensure!(
+            completed(&p) == 0,
+            "Cache did not appear until task completion"
+        );
+        fs::write(root.join("cache-ui-observed"), "")?;
+        p.until(|p| completed(p) == 1)?;
+        p.send("/new\r")?;
+        p.until(|p| {
+            p.text().contains("[new session:")
+                && !p
+                    .screen
+                    .rows
+                    .iter()
+                    .any(|row| row.iter().collect::<String>().contains("Cache 25.0%"))
+        })?;
+        p.send("/exit\r")?;
+        p.finish(0)?;
+        fs::remove_file(root.join("calls.jsonl"))?;
+        fs::remove_file(root.join("config/config.json"))?;
+    }
     let mut p = console_start(binary, &root, &backend_path)?;
     for _ in 0..2 {
         p.send("你好")?;
-        ensure!(p.screen.line() == "lninl> 你好" && p.screen.x == 11, "Unicode cursor wrong");
+        ensure!(
+            p.screen.line() == "> 你好" && p.screen.x == 6,
+            "Unicode cursor wrong"
+        );
         p.send(b"\x7f")?;
-        ensure!(p.screen.line() == "lninl> 你" && p.screen.x == 9, "Wide backspace wrong");
+        ensure!(
+            p.screen.line() == "> 你" && p.screen.x == 4,
+            "Wide backspace wrong"
+        );
         p.send(b"\x7f")?;
-        ensure!(p.screen.line() == "lninl>" && p.screen.x == 7, "Prompt cursor wrong");
+        ensure!(
+            p.screen.line() == ">" && p.screen.x == 2,
+            "Prompt cursor wrong"
+        );
     }
     p.send("甲丙")?;
     p.send(b"\x1b[D")?;
@@ -401,7 +563,10 @@ pub fn console(binary: &Path) -> Result<()> {
     );
     p.send("\r")?;
     p.until(|_| records(&root).len() == 2)?;
-    ensure!(records(&root)[1] == "中文\n/exit\n代码", "Paste was changed");
+    ensure!(
+        records(&root)[1] == "中文\n/exit\n代码",
+        "Paste was changed"
+    );
     p.until(|p| completed(p) == 2)?;
     p.send("慢任务\r")?;
     p.until(|_| records(&root).len() == 3)?;
@@ -409,7 +574,7 @@ pub fn console(binary: &Path) -> Result<()> {
     p.until(|p| p.text().contains("后台完成"))?;
     p.until(|p| completed(p) == 3)?;
     ensure!(
-        p.screen.line() == "lninl> 草稿中文" && !p.text().contains('\u{fffd}') && p.screen.clears == 0,
+        p.screen.line() == "> 草稿中文" && !p.text().contains('\u{fffd}') && p.screen.clears == 0,
         "Concurrent output damaged draft or reached terminal escape"
     );
     p.send("\r")?;
@@ -418,13 +583,27 @@ pub fn console(binary: &Path) -> Result<()> {
     p.until(|p| completed(p) == 4)?;
     p.send("审批\r")?;
     p.until(|p| p.text().contains("[y/N]"))?;
+    p.until(|p| p.text().contains("[Waiting for approval"))?;
+    p.until(|p| {
+        p.text()
+            .contains("\x1b]7501;state=blocked:kind=permission:app=i\x1b\\")
+    })?;
     p.send("/mode auto\r")?;
-    ensure!(!root.join("approval.txt").exists(), "Mode bypassed approval");
+    ensure!(
+        !root.join("approval.txt").exists(),
+        "Mode bypassed approval"
+    );
     p.send("/mode ask\r")?;
-    ensure!(!root.join("approval.txt").exists(), "Mode bypassed approval");
+    ensure!(
+        !root.join("approval.txt").exists(),
+        "Mode bypassed approval"
+    );
     p.send("y\r")?;
     p.until(|_| root.join("approval.txt").exists())?;
-    ensure!(fs::read_to_string(root.join("approval.txt"))? == "y\n", "Approval input wrong");
+    ensure!(
+        fs::read_to_string(root.join("approval.txt"))? == "y\n",
+        "Approval input wrong"
+    );
     p.until(|p| completed(p) == 5)?;
     p.send("未提交")?;
     p.send(b"\x1b[A")?;
@@ -432,22 +611,51 @@ pub fn console(binary: &Path) -> Result<()> {
     p.send(b"\x1b[B")?;
     ensure!(p.screen.line().contains("未提交"), "History lost draft");
     p.send(b"\x15")?;
-    let previous = p.screen.line_at(p.screen.y - 1);
-    p.send("很长中文".repeat(40))?;
-    ensure!(p.screen.x < 32, "Long line overflow");
+    p.send(format!("开头{}结尾", "很长中文".repeat(6)))?;
+    ensure!(
+        p.screen.line().ends_with("结尾"),
+        "Wrapped draft hid its end"
+    );
+    ensure!(
+        p.screen.line_at(p.screen.y - 1).starts_with("> 开头"),
+        "Wrapped draft hid its start"
+    );
+    p.send(b"\x1b[H")?;
+    ensure!(
+        p.screen.line().starts_with("> 开头") && p.screen.x == 2,
+        "Wrapped draft Home moved to the wrong row"
+    );
+    p.send(b"\x15")?;
+    ensure!(
+        (0..p.screen.y).any(|row| p.screen.line_at(row) == "[task finished]"),
+        "Missing previous task output"
+    );
+    p.send("很长中文".repeat(3))?;
     p.screen.resize(20);
-    let size = libc::winsize { ws_row: 10, ws_col: 20, ws_xpixel: 0, ws_ypixel: 0 };
+    let size = libc::winsize {
+        ws_row: 10,
+        ws_col: 20,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
     unsafe {
         libc::ioctl(p.slave.as_raw_fd(), libc::TIOCSWINSZ, &size);
     }
     p.pump(Duration::from_millis(300))?;
     ensure!(p.screen.x < 20, "Resize overflow");
     p.send(b"\x15")?;
-    ensure!(p.screen.line() == "lninl>" && p.screen.line_at(p.screen.y - 1) == previous, "Resize damaged prior output");
+    ensure!(
+        p.screen.line() == ">"
+            && (0..p.screen.y).any(|row| p.screen.line_at(row) == "[task finished]"),
+        "Resize damaged prior output"
+    );
     p.send("/mode auto\r")?;
     p.send("模式\r")?;
-    for (n, mode, decision) in [(1, None, "allow"), (2, Some("/mode ask\r"), "ask"), (3, Some("/mode auto\r"), "allow")]
-    {
+    for (n, mode, decision) in [
+        (1, None, "allow"),
+        (2, Some("/mode ask\r"), "ask"),
+        (3, Some("/mode auto\r"), "allow"),
+    ] {
         if let Some(mode) = mode {
             p.send(mode)?;
         }
@@ -459,14 +667,166 @@ pub fn console(binary: &Path) -> Result<()> {
     p.until(|p| completed(p) == 6)?;
     p.send("/mode\r")?;
     p.send("/mode status\r")?;
-    ensure!(records(&root).last().is_some_and(|s| s == "模式"), "Mode commands became model tasks");
+    ensure!(
+        records(&root).last().is_some_and(|s| s == "模式"),
+        "Mode commands became model tasks"
+    );
     p.send("/exit\r")?;
     p.finish(0)?;
-    ensure!(p.text().contains("\x1b[?2004l"), "Bracketed paste not disabled");
+    ensure!(
+        p.text().contains("\x1b[?2004l"),
+        "Bracketed paste not disabled"
+    );
     drop(p);
+    {
+        let mut p = console_start(binary, &root, &backend_path)?;
+        p.send(b"\x1b[O")?;
+        p.send("长命令\r")?;
+        p.until(|p| p.text().contains("[Shell running | 9s]") && p.text().contains("Turn 0s"))?;
+        ensure!(
+            p.text().contains("\x1b]9;4;3\x07"),
+            "Missing terminal busy indicator"
+        );
+        p.until(|p| {
+            let text = p.text();
+            text.contains("\x1b]0;\u{280b} i\x07") && text.contains("\x1b]0;\u{2819} i\x07")
+        })?;
+        let keepalive_start = p.data.len();
+        p.send("未提交")?;
+        p.until(|p| {
+            p.screen.y >= 2
+                && p.screen.line_at(p.screen.y - 1) == "[Shell running | 9s]"
+                && p.screen.line_at(p.screen.y - 2).contains("Turn 0s")
+                && p.screen.line_at(p.screen.y - 2).contains("Tool 1s")
+        })?;
+        ensure!(
+            p.screen.line() == "> 未提交",
+            "Progress redraw lost the draft"
+        );
+        ensure!(
+            p.data[keepalive_start..]
+                .windows(b"\x1b]9;4;3\x07".len())
+                .any(|w| w == b"\x1b]9;4;3\x07"),
+            "Missing terminal busy keepalive"
+        );
+        p.until(|p| completed(p) == 1)?;
+        p.until(|p| p.screen.y > 0 && p.screen.line_at(p.screen.y - 1).contains("Turn 1s"))?;
+        ensure!(
+            p.text().rfind("\x1b]9;4;0;\x07") > p.text().rfind("\x1b]9;4;3\x07"),
+            "Busy indicator survived completion"
+        );
+        ensure!(
+            p.text().contains("\x1b]7501;state=done:app=i\x1b\\"),
+            "Missing completion badge"
+        );
+        ensure!(
+            p.text().rfind("\x1b]0;i\x07") > p.text().rfind("\x1b]0;\u{2819} i\x07"),
+            "Busy title survived completion"
+        );
+        p.send(b"\x1b[I")?;
+        p.until(|p| {
+            p.text().rfind("\x1b]7501;state=idle:app=i\x1b\\")
+                > p.text().rfind("\x1b]7501;state=done:app=i\x1b\\")
+        })?;
+        ensure!(
+            p.screen.y == 0 || !p.screen.line_at(p.screen.y - 1).contains("running"),
+            "Shell status survived completion"
+        );
+        p.send(b"\x15")?;
+        p.send("/plugins list\r")?;
+        p.until(|p| {
+            p.text()
+                .contains("\x1b]7501;state=blocked:kind=question:app=i\x1b\\")
+        })?;
+        p.until(|p| p.text().contains("\x1b]0;! i\x07"))?;
+        p.until(|p| p.text().contains("\x1b]0;. i\x07"))?;
+        p.until(|p| {
+            p.text().contains("[! Action Required]") && p.text().contains("[. Action Required]")
+        })?;
+        ensure!(
+            p.text()
+                .matches("\x1b]7501;state=blocked:kind=question:app=i\x1b\\")
+                .count()
+                == 1,
+            "Title animation changed the underlying question status"
+        );
+        p.send("/cancel\r")?;
+        p.until(|p| {
+            p.text().rfind("\x1b]7501;state=idle:app=i\x1b\\")
+                > p.text()
+                    .rfind("\x1b]7501;state=blocked:kind=question:app=i\x1b\\")
+        })?;
+        p.send("/exit\r")?;
+        p.finish(0)?;
+        ensure!(
+            p.text().contains("\x1b[22;2t") && p.text().contains("\x1b[23;2t"),
+            "Window title was not saved and restored"
+        );
+        ensure!(
+            p.text().contains("\x1b]7501;state=clear\x1b\\") && p.text().contains("\x1b[?1004l"),
+            "Program status or focus tracking survived console exit"
+        );
+    }
+    {
+        let mut p = console_start(binary, &root, &backend_path)?;
+        p.send("不限时\r")?;
+        p.until(|p| p.text().contains("[Shell running | no limit]"))?;
+        p.send(b"\x03")?;
+        p.finish(130)?;
+        ensure!(
+            root.join("shell-cancelled").exists(),
+            "Ctrl-C did not notify the running child before teardown"
+        );
+        ensure!(
+            p.text().rfind("\x1b]9;4;0;\x07") > p.text().rfind("\x1b]9;4;3\x07"),
+            "Busy indicator survived Ctrl-C"
+        );
+    }
+    {
+        let mut p = console_start(binary, &root, &backend_path)?;
+        p.send("不限时Esc\r")?;
+        p.until(|p| p.text().contains("[Shell running | no limit]"))?;
+        p.send("/queue 后续内容\r")?;
+        p.until(|p| p.text().contains("[follow-up queued]"))?;
+        p.send("转向内容\r")?;
+        p.until(|p| p.text().contains("[steering queued;"))?;
+        p.send("保留草稿")?;
+        let count = records(&root).len();
+        p.send(b"\x1b")?;
+        p.until(|p| p.text().contains("2 queued item(s) restored to draft"))?;
+        ensure!(
+            p.text().rfind("\x1b]9;4;0;\x07") > p.text().rfind("\x1b]9;4;3\x07"),
+            "Busy indicator survived Esc"
+        );
+        ensure!(
+            root.join("shell-cancelled-esc").exists(),
+            "Esc did not notify the running child"
+        );
+        ensure!(
+            records(&root).len() == count,
+            "Esc dispatched queued work without Enter"
+        );
+        p.send(b"\r")?;
+        p.until(|_| records(&root).len() == count + 1)?;
+        ensure!(
+            records(&root)[count] == "保留草稿\n\n转向内容\n\n后续内容",
+            "Esc lost draft or queued text"
+        );
+        p.until(|p| completed(p) == 1)?;
+        p.send("/exit\r")?;
+        p.finish(0)?;
+    }
     for action in ["ctrl-c", "sigterm", "error"] {
         let missing = root.join("missing-backend");
-        let mut p = console_start(binary, &root, if action == "error" { &missing } else { &backend_path })?;
+        let mut p = console_start(
+            binary,
+            &root,
+            if action == "error" {
+                &missing
+            } else {
+                &backend_path
+            },
+        )?;
         if action == "error" {
             p.send("测试失败\r")?;
             p.finish(1)?;
@@ -484,16 +844,59 @@ pub fn console(binary: &Path) -> Result<()> {
         }
         ensure!(p.text().contains("\x1b[?2004l"), "Paste mode survived exit");
     }
-    println!("PASS: PTY Unicode, editing, paste, history, resize, output, approvals, modes and restoration");
+    println!(
+        "PASS: PTY Unicode, editing, paste, history, resize, output, approvals, modes and restoration"
+    );
     Ok(())
 }
 pub fn backend(args: &[String]) -> Result<()> {
     use std::io::BufRead;
     let root = PathBuf::from(std::env::var_os("I_NATIVE_CONSOLE_FIXTURE").unwrap());
     let task = args.last().map(String::as_str).unwrap_or("");
-    let mut calls = fs::OpenOptions::new().create(true).append(true).open(root.join("calls.jsonl"))?;
+    let mut calls = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("calls.jsonl"))?;
     writeln!(calls, "{}", json!(task))?;
     match task {
+        "缓存统计" => {
+            let token = std::env::var("I_APPROVAL_TOKEN")?;
+            eprint!(
+                "\x1e{token}:slots:[{{\"label\":\"Cache\",\"bps\":2500,\"paired\":1,\"responses\":2}}]\x1e"
+            );
+            std::io::stderr().flush()?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !root.join("cache-ui-observed").exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        "不限时" | "不限时Esc" => {
+            let token = std::env::var("I_APPROVAL_TOKEN")?;
+            let cancel = PathBuf::from(std::env::var_os("I_CONSOLE_CANCEL_FILE").unwrap());
+            eprint!("\x1e{token}:shell:0\x1e");
+            std::io::stderr().flush()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cancel.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if cancel.exists() {
+                let marker = if task.ends_with("Esc") {
+                    "shell-cancelled-esc"
+                } else {
+                    "shell-cancelled"
+                };
+                fs::write(root.join(marker), "")?;
+            }
+        }
+        "长命令" => {
+            let token = std::env::var("I_APPROVAL_TOKEN")?;
+            eprint!("\x1e{token}:tool\x1e");
+            eprint!("\x1e{token}:shell:9\x1e");
+            std::io::stderr().flush()?;
+            thread::sleep(Duration::from_millis(1700));
+            eprint!("\x1e{token}:shell-done\x1e");
+            eprint!("\x1e{token}:tool-done:1700\x1e");
+        }
         "慢任务" => {
             thread::sleep(Duration::from_millis(300));
             let bytes = "后台你好".as_bytes();
@@ -507,7 +910,10 @@ pub fn backend(args: &[String]) -> Result<()> {
             println!("后台完成");
         }
         "审批" => {
-            eprint!("\x1e{}\x1eAllow? [y/N] ", std::env::var("I_APPROVAL_TOKEN")?);
+            eprint!(
+                "\x1e{}\x1eAllow? [y/N] ",
+                std::env::var("I_APPROVAL_TOKEN")?
+            );
             std::io::stderr().flush()?;
             let mut line = String::new();
             std::io::stdin().read_line(&mut line)?;
@@ -517,8 +923,18 @@ pub fn backend(args: &[String]) -> Result<()> {
         "模式" => {
             let path = &args[args.iter().position(|a| a == "--plugins").unwrap() + 1];
             let manifest: Value = serde_json::from_slice(&fs::read(path)?)?;
-            let hook = manifest["hooks"].as_array().unwrap().iter().find(|h| h["module"] == "approval").unwrap();
-            let argv: Vec<_> = hook["exec"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let hook = manifest["hooks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["module"] == "approval")
+                .unwrap();
+            let argv: Vec<_> = hook["exec"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
             let mode = argv[argv.iter().position(|a| *a == "--mode-file").unwrap() + 1];
             let mut worker = Command::new(argv[0])
                 .args(&argv[1..])
@@ -546,8 +962,14 @@ pub fn backend(args: &[String]) -> Result<()> {
                 let mut line = String::new();
                 output.read_line(&mut line)?;
                 let value: Value = serde_json::from_str(&line)?;
-                ensure!(value["id"] == i + 1 && value.get("error").is_none(), "Invalid approval frame");
-                fs::write(root.join(format!("mode-{}.json", i + 1)), value["data"].to_string())?;
+                ensure!(
+                    value["id"] == i + 1 && value.get("error").is_none(),
+                    "Invalid approval frame"
+                );
+                fs::write(
+                    root.join(format!("mode-{}.json", i + 1)),
+                    value["data"].to_string(),
+                )?;
             }
             drop(worker.stdin.take());
             worker.wait()?;

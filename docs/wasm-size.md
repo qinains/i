@@ -27,7 +27,7 @@ The subsequent cancellable listing/ZIP and version-checked upload follow-up is
 
 Compression figures use gzip level 9 and Brotli quality 11. These are measured
 compressed payload sizes, **not** the current development server's transfer
-sizes: `web/serve.mjs` sends raw WASM with `application/wasm`. A deployment server
+sizes: `clients/web/app/serve.mjs` sends raw WASM with `application/wasm`. A deployment server
 must separately enable gzip/Brotli and preserve the MIME type. PWA caches retain
 the browser-decoded modules; no persistent workspace data is changed.
 

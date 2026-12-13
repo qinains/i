@@ -18,14 +18,27 @@ fn config_requires_exact_origin_strong_token_https_targets_and_safe_prefix() {
         (TOKEN, "http://harness.example", TARGET, "/"),
         (TOKEN, ORIGIN, "http://api.example/v1/chat/completions", "/"),
         (TOKEN, ORIGIN, "https://api.example:8443/v1/responses", "/"),
-        (TOKEN, ORIGIN, "https://user:secret@api.example/v1/messages", "/"),
+        (
+            TOKEN,
+            ORIGIN,
+            "https://user:secret@api.example/v1/messages",
+            "/",
+        ),
         (TOKEN, ORIGIN, "https://api.example/v1/responses?q=1", "/"),
         (TOKEN, ORIGIN, TARGET, "/../"),
     ] {
         assert!(Config::new(token, origin, &[target.to_owned()], prefix).is_err());
     }
     assert!(Config::new(TOKEN, ORIGIN, &[], "/").is_err());
-    assert!(Config::new(TOKEN, "http://127.0.0.1:8080", &[TARGET.to_owned()], "/app/").is_ok());
+    assert!(
+        Config::new(
+            TOKEN,
+            "http://127.0.0.1:8080",
+            &[TARGET.to_owned()],
+            "/app/"
+        )
+        .is_ok()
+    );
     assert!(config().authorized(TOKEN.as_bytes()));
     assert!(!config().authorized(b"not the relay token"));
 }
@@ -55,7 +68,10 @@ fn address_policy_rejects_special_mapped_and_transition_ranges() {
         "2001::1",
         "3fff::1",
     ] {
-        assert!(!config::is_public(address.parse::<IpAddr>().unwrap()), "{address}");
+        assert!(
+            !config::is_public(address.parse::<IpAddr>().unwrap()),
+            "{address}"
+        );
     }
     for address in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
         assert!(config::is_public(address.parse().unwrap()), "{address}");
@@ -94,11 +110,16 @@ impl Drop for Fixture {
 
 async fn fixture(relay: Relay) -> Fixture {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/api/chat/completions", listener.local_addr().unwrap());
+    let url = format!(
+        "http://{}/api/chat/completions",
+        listener.local_addr().unwrap()
+    );
     let relay = Arc::new(relay);
     let state = relay.clone();
     let task = tokio::spawn(async move {
-        serve(listener, state, std::future::pending()).await.unwrap();
+        serve(listener, state, std::future::pending())
+            .await
+            .unwrap();
     });
     Fixture { url, relay, task }
 }
@@ -115,13 +136,19 @@ fn request(f: &Fixture) -> reqwest::RequestBuilder {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap()
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
 }
 
 fn overwrite(request: reqwest::RequestBuilder, name: &str, value: &str) -> reqwest::RequestBuilder {
     let mut headers = HeaderMap::new();
-    headers
-        .insert(hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_str(value).unwrap());
+    headers.insert(
+        hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+        HeaderValue::from_str(value).unwrap(),
+    );
     request.headers(headers)
 }
 
@@ -150,18 +177,54 @@ async fn authorization_route_media_type_and_body_fail_before_upstream() {
     for (header, value, status) in [
         ("origin", "https://evil.example", 403),
         ("x-harness-relay-token", "wrong", 401),
-        ("x-harness-upstream", "https://api.example/v1/responses", 403),
+        (
+            "x-harness-upstream",
+            "https://api.example/v1/responses",
+            403,
+        ),
         ("content-type", "text/plain", 415),
     ] {
         let result = overwrite(request(&f), header, value).send().await.unwrap();
         assert_eq!(result.status().as_u16(), status);
         assert!(!result.text().await.unwrap().contains("FAKE_MODEL_KEY"));
     }
-    assert_eq!(request(&f).body("invalid-json").send().await.unwrap().status(), 400);
+    assert_eq!(
+        request(&f)
+            .body("invalid-json")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     assert_eq!(client().get(&f.url).send().await.unwrap().status(), 405);
-    assert_eq!(client().get(f.url.replace("/api/chat/completions", "/.env")).send().await.unwrap().status(), 404);
-    assert_eq!(request(&f).header("origin", ORIGIN).send().await.unwrap().status(), 400);
-    assert_eq!(request(&f).query(&[("target", "evil")]).send().await.unwrap().status(), 404);
+    assert_eq!(
+        client()
+            .get(f.url.replace("/api/chat/completions", "/.env"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        request(&f)
+            .header("origin", ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        request(&f)
+            .query(&[("target", "evil")])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     assert_eq!(called.load(Ordering::SeqCst), 0);
 }
 
@@ -202,9 +265,13 @@ async fn protocol_credentials_body_pinned_address_and_real_status_are_preserved(
         assert_eq!(sent.url.host_str(), Some("api.example"));
         assert_eq!(sent.body, input);
         assert_eq!(sent.headers["accept-encoding"], "identity");
-        for header in
-            ["cookie", "origin", "x-harness-relay-token", "x-custom", "anthropic-dangerous-direct-browser-access"]
-        {
+        for header in [
+            "cookie",
+            "origin",
+            "x-harness-relay-token",
+            "x-custom",
+            "anthropic-dangerous-direct-browser-access",
+        ] {
             assert!(!sent.headers.contains_key(header));
         }
         if endpoint.ends_with("/messages") {
@@ -223,8 +290,14 @@ async fn protocol_credentials_body_pinned_address_and_real_status_are_preserved(
 async fn mixed_private_dns_redirects_and_declared_oversize_fail_closed() {
     let called = Arc::new(AtomicBool::new(false));
     let mut state = relay(config());
-    state.resolve =
-        Arc::new(|_| Box::pin(async { Ok(vec!["8.8.8.8".parse().unwrap(), "127.0.0.1".parse().unwrap()]) }));
+    state.resolve = Arc::new(|_| {
+        Box::pin(async {
+            Ok(vec![
+                "8.8.8.8".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            ])
+        })
+    });
     state.connect = {
         let called = called.clone();
         Arc::new(move |_| {
@@ -257,7 +330,10 @@ async fn request_byte_rate_and_concurrency_limits_apply() {
     settings.limits.bytes = 4;
     settings.limits.rate = 1;
     let f = fixture(relay(settings)).await;
-    assert_eq!(request(&f).body("12345").send().await.unwrap().status(), 413);
+    assert_eq!(
+        request(&f).body("12345").send().await.unwrap().status(),
+        413
+    );
     assert_eq!(request(&f).send().await.unwrap().status(), 429);
     let mut settings = config();
     settings.limits.concurrency = 1;
@@ -345,13 +421,14 @@ async fn response_limit_and_stall_close_stream_without_fake_success() {
         let mut state = relay(settings);
         state.connect = Arc::new(move |_| {
             Box::pin(async move {
-                let chunks =
-                    stream::once(async { Ok(Bytes::from_static(b"partial")) }).chain(stream::once(async move {
+                let chunks = stream::once(async { Ok(Bytes::from_static(b"partial")) }).chain(
+                    stream::once(async move {
                         if stall {
                             std::future::pending::<()>().await;
                         }
                         Ok(Bytes::from_static(b"too many bytes"))
-                    }));
+                    }),
+                );
                 Ok(Upstream {
                     status: StatusCode::OK,
                     content_type: HeaderValue::from_static("text/event-stream"),
@@ -375,10 +452,15 @@ async fn slow_request_body_has_a_separate_receive_deadline() {
     settings.limits.body_timeout = Duration::from_millis(100);
     let f = fixture(relay(settings)).await;
     let address = url::Url::parse(&f.url).unwrap();
-    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", address.port().unwrap())).await.unwrap();
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", address.port().unwrap()))
+        .await
+        .unwrap();
     socket.write_all(format!("POST /api/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: {ORIGIN}\r\nX-Harness-Relay-Token: {TOKEN}\r\nX-Harness-Upstream: {TARGET}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{").as_bytes()).await.unwrap();
     let mut buffer = [0; 1024];
-    let received = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut buffer)).await.unwrap().unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(String::from_utf8_lossy(&buffer[..received]).starts_with("HTTP/1.1 408"));
     wait_for(|| f.relay.slots.available_permits() == 4).await;
 }
@@ -444,7 +526,13 @@ async fn publishing_prefix_is_exact_and_static_files_are_never_served() {
     assert_eq!(request(&f).send().await.unwrap().status(), 404);
     f.url = f.url.replace("/api/", "/app/api/");
     assert_eq!(request(&f).send().await.unwrap().status(), 200);
-    for path in ["/", "/app/", "/app/assets.json", "/app/../.env", "/app/api/chat/completions?target=bad"] {
+    for path in [
+        "/",
+        "/app/",
+        "/app/assets.json",
+        "/app/../.env",
+        "/app/api/chat/completions?target=bad",
+    ] {
         let mut url = url::Url::parse(&f.url).unwrap();
         url.set_path(path);
         url.set_query(None);
@@ -467,7 +555,8 @@ async fn browser_fixture() {
         "https://api.example/v1/responses",
     ]
     .map(str::to_owned);
-    let mut state = relay(Config::new(&"fixture-relay-token-".repeat(3), &origin, &endpoints, "/").unwrap());
+    let mut state =
+        relay(Config::new(&"fixture-relay-token-".repeat(3), &origin, &endpoints, "/").unwrap());
     state.connect = Arc::new(|input| {
         Box::pin(async move {
             let result = reqwest::Client::builder()
@@ -483,16 +572,35 @@ async fn browser_fixture() {
                 .await
                 .map_err(|_| ())?;
             let status = result.status();
-            let content_type =
-                result.headers().get("content-type").cloned().unwrap_or(HeaderValue::from_static("application/json"));
+            let content_type = result
+                .headers()
+                .get("content-type")
+                .cloned()
+                .unwrap_or(HeaderValue::from_static("application/json"));
             let length = result.content_length();
             let chunks = stream::try_unfold(result, |mut result| async move {
-                Ok::<_, ()>(result.chunk().await.map_err(|_| ())?.map(|chunk| (chunk, result)))
+                Ok::<_, ()>(
+                    result
+                        .chunk()
+                        .await
+                        .map_err(|_| ())?
+                        .map(|chunk| (chunk, result)),
+                )
             });
-            Ok(Upstream { status, content_type, length, chunks: Box::pin(chunks) })
+            Ok(Upstream {
+                status,
+                content_type,
+                length,
+                chunks: Box::pin(chunks),
+            })
         })
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    println!("HARNESS_RELAY_FIXTURE {{\"port\":{}}}", listener.local_addr().unwrap().port());
-    serve(listener, Arc::new(state), std::future::pending()).await.unwrap();
+    println!(
+        "HARNESS_RELAY_FIXTURE {{\"port\":{}}}",
+        listener.local_addr().unwrap().port()
+    );
+    serve(listener, Arc::new(state), std::future::pending())
+        .await
+        .unwrap();
 }

@@ -10,17 +10,18 @@ mod tests;
 pub(crate) fn run(command: &str, args: &[String]) -> Result<i32> {
     if args.iter().any(|a| a == "--help") {
         println!(
-            "i install [--bin-dir DIR] [--replace] [--add-to-path] [--sha256 HASH]\ni setup [--provider deepseek|openai|openai-chat|anthropic] [--url URL] [--model MODEL] [--key-env NAME | --key-stdin] [--context-window N] [--confirm] [--migrate-builtins]\ni start [console / core options]\nSetup preserves advanced settings, backs up changes, and never probes a paid API. --key-stdin requires a pipe and stores the key in OS credential storage, not argv/config JSON."
+            "i install [--bin-dir DIR] [--replace] [--add-to-path] [--sha256 HASH]\ni setup [--provider deepseek|openai|openai-chat|anthropic] [--url URL] [--model MODEL] [--key-env NAME | --key-stdin] [--context-window N] [--confirm] [--migrate-builtins]\ni --runtime migrate-lean --confirm\ni start [--ask] [--allow-unsandboxed-shell | --allow-all] [console / core options]\n--allow-unsandboxed-shell skips default Shell confirmation in auto mode for this launch; explicit policy still applies.\nSetup preserves advanced settings, backs up changes, and never probes a paid API. --key-stdin requires a pipe and stores the key in OS credential storage, not argv/config JSON."
         );
         return Ok(0);
     }
     match command {
         "install" => install::run(args),
         "setup" => setup::run(args),
+        "migrate-lean" => migrate_lean(args),
         "start" => {
             let paths = paths::AppPaths::desktop()?;
             use std::io::IsTerminal;
-            if crate::HOSTED.load(std::sync::atomic::Ordering::Relaxed)
+            if crate::HOST_VERSION.get().is_some()
                 && io::stdin().is_terminal()
                 && io::stdout().is_terminal()
                 && option(args, "--config").is_none()
@@ -30,8 +31,9 @@ pub(crate) fn run(command: &str, args: &[String]) -> Result<i32> {
                     "Optional installation did not complete: {error:#}\nContinuing without installation. You can run i install --add-to-path later."
                 );
             }
-            let config =
-                option(args, "--config").map(PathBuf::from).unwrap_or_else(|| paths.config_dir.join("config.json"));
+            let config = option(args, "--config")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.config_dir.join("config.json"));
             let value = if config.try_exists()? {
                 serde_json::from_slice::<Value>(&state::read_bounded(&config, 1_000_000)?)?
             } else {
@@ -49,16 +51,75 @@ pub(crate) fn run(command: &str, args: &[String]) -> Result<i32> {
                     option(args, "--config").is_none(),
                     "explicit API config is incomplete; configure it rather than replacing it"
                 );
-                ensure!(io::stdin().is_terminal(), "run i setup first (model and endpoint are required)");
+                ensure!(
+                    io::stdin().is_terminal(),
+                    "run i setup first (model and endpoint are required)"
+                );
                 let mut exec = super::executable()?;
                 exec.push("setup".into());
-                let status = std::process::Command::new(&exec[0]).args(&exec[1..]).status()?;
+                let status = std::process::Command::new(&exec[0])
+                    .args(&exec[1..])
+                    .status()?;
                 ensure!(status.success(), "setup did not complete");
             }
             console::run(args)
         }
         _ => bail!("unknown deployment command"),
     }
+}
+fn migrate_lean(args: &[String]) -> Result<i32> {
+    ensure!(
+        crate::HOST_VERSION.get().is_some(),
+        "migration requires the bundled i executable"
+    );
+    ensure!(
+        args == ["--confirm"],
+        "migration replaces the active plugin selection; rerun with --confirm"
+    );
+    let paths = paths::AppPaths::desktop()?;
+    let config = paths.config_dir.join("config.json");
+    let selection = paths.config_dir.join("plugins.json");
+    let builtin = paths.config_dir.join("builtin.json");
+    let _setup = state::Lock::acquire(&paths.config_dir.join("setup.lock"))?;
+    let _config = state::Lock::acquire(&config.with_extension("lock"))?;
+    for path in [&config, &selection, &builtin] {
+        regular(path)?;
+    }
+    let marker = json!({"builtin_profile":"configured","tools":[]});
+    if builtin.try_exists()? {
+        ensure!(
+            serde_json::from_slice::<Value>(&state::read_bounded(&builtin, 256_000)?)? == marker,
+            "custom builtin.json preserved; review it before migrating"
+        );
+    }
+    let mut existing: Value = serde_json::from_slice(&state::read_bounded(&config, 1_000_000)?)?;
+    let mut plugins: Value = if selection.try_exists()? {
+        serde_json::from_slice(&state::read_bounded(&selection, 256_000)?)?
+    } else {
+        json!({"disabled":[]})
+    };
+    ensure!(
+        existing.is_object() && plugins.is_object(),
+        "config and plugin selection must be objects"
+    );
+    desktop::manifest(&paths, Some("lean"))?;
+    if plugins["profile"] != "lean" {
+        if selection.try_exists()? {
+            eprintln!("Selection backup: {}", backup(&selection)?.display());
+        }
+        plugins["profile"] = json!("lean");
+        state::atomic(&selection, &plugins)?;
+    }
+    desktop::create(&builtin, &marker)?;
+    if existing["plugins"] != "builtin.json" {
+        eprintln!("Config backup: {}", backup(&config)?.display());
+        existing["plugins"] = json!("builtin.json");
+        state::atomic(&config, &existing)?;
+    }
+    println!(
+        "Lean enabled. Existing model, credentials and sessions preserved. No model request sent."
+    );
+    Ok(0)
 }
 fn first_run_once(
     config_dir: &Path,
@@ -82,7 +143,9 @@ fn offer_install(config_dir: &Path) -> Result<()> {
     let source = dunce::canonicalize(env::current_exe()?)?;
     let target = install::default_dir()?.join(format!("i{}", env::consts::EXE_SUFFIX));
     let resolved = env::var_os("PATH").and_then(|path| {
-        env::split_paths(&path).map(|dir| dir.join(format!("i{}", env::consts::EXE_SUFFIX))).find(|p| p.is_file())
+        env::split_paths(&path)
+            .map(|dir| dir.join(format!("i{}", env::consts::EXE_SUFFIX)))
+            .find(|p| p.is_file())
     });
     if dunce::canonicalize(&target).ok().as_ref() == Some(&source)
         || resolved.and_then(|p| dunce::canonicalize(p).ok()).as_ref() == Some(&source)
@@ -99,29 +162,49 @@ fn offer_install(config_dir: &Path) -> Result<()> {
             eprint!("Install for this user? [y/N] ");
             io::stderr().flush()?;
             let mut line = String::new();
-            ensure!(io::stdin().lock().take(1024).read_line(&mut line)? > 0, "installation prompt closed");
+            ensure!(
+                io::stdin().lock().take(1024).read_line(&mut line)? > 0,
+                "installation prompt closed"
+            );
             Ok(line.trim().eq_ignore_ascii_case("y"))
         },
         || {
-            ensure!(install::run(&["--add-to-path".into()])? == 0, "installation failed");
+            ensure!(
+                install::run(&["--add-to-path".into()])? == 0,
+                "installation failed"
+            );
             Ok(())
         },
     )
 }
-fn options(args: &[String], values: &[&str], switches: &[&str]) -> Result<std::collections::BTreeMap<String, String>> {
+fn options(
+    args: &[String],
+    values: &[&str],
+    switches: &[&str],
+) -> Result<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        let (name, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
-        ensure!(values.contains(&name) || switches.contains(&name), "unknown deployment option (see --help)");
+        let (name, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        ensure!(
+            values.contains(&name) || switches.contains(&name),
+            "unknown deployment option (see --help)"
+        );
         ensure!(!out.contains_key(name), "duplicate option: {name}");
         let value = if values.contains(&name) {
-            inline.or_else(|| iter.next().map(String::as_str)).context("missing option value")?
+            inline
+                .or_else(|| iter.next().map(String::as_str))
+                .context("missing option value")?
         } else {
             ensure!(inline.is_none(), "switch does not take a value");
             "true"
         };
-        ensure!(!value.is_empty() && !value.starts_with("--"), "missing option value: {name}");
+        ensure!(
+            !value.is_empty() && !value.starts_with("--"),
+            "missing option value: {name}"
+        );
         out.insert(name.to_owned(), value.to_owned());
     }
     Ok(out)
@@ -129,10 +212,15 @@ fn options(args: &[String], values: &[&str], switches: &[&str]) -> Result<std::c
 fn backup(path: &Path) -> Result<PathBuf> {
     let dest = path.with_file_name(format!(
         "{}.backup-{}",
-        path.file_name().context("missing filename")?.to_string_lossy(),
+        path.file_name()
+            .context("missing filename")?
+            .to_string_lossy(),
         uuid::Uuid::new_v4().simple()
     ));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -18,9 +18,9 @@ explicitly authorizes a paid integration test.
 
 ```sh
 cargo build --workspace
-npm ci --prefix web
+npm ci --prefix clients/web/app
 sh scripts/build_web.sh
-cd web
+cd clients/web/app
 npx playwright install chromium webkit
 npm test
 npm run test:browser -- tests/settings.spec.mjs tests/pending.spec.mjs
@@ -31,7 +31,7 @@ Run relevant Rust tests as well. For a plugin change:
 ```sh
 cargo test -p i-wasm-sdk -p i-wasm-protocol -p i-wasm-package
 sh scripts/build_plugin_fixtures.sh
-cd web
+cd clients/web/app
 npm run test:browser -- tests/plugin-agent.spec.mjs tests/plugin-broker.spec.mjs
 ```
 

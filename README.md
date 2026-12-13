@@ -10,6 +10,10 @@ A Rust coding agent for native terminals and browser WASM. Built-in and plugin t
 
 ## What is implemented
 
+For code ownership, request projection and recovery boundaries, see the
+[runtime map](docs/CORDIS_ARCHITECTURE.md#runtime-map) and
+[single-executor Share protocol](docs/local-session-share.md).
+
 - [Browser WASM PWA](docs/wasm.md): workspaces, session recovery, file previews, streaming Chat Completions/Responses/Messages and offline startup. Direct mode is default; a [same-origin relay](server/README.md) is optional. Browser plugins use `.hplugin.zip`; shell and native workers do not run in the browser.
 
 - Replaceable provider workers for OpenAI Chat/Responses, DeepSeek and Anthropic Messages; no vendor wire-format branches in the core. See [provider contracts and limits](docs/providers.md).
@@ -24,6 +28,10 @@ A Rust coding agent for native terminals and browser WASM. Built-in and plugin t
 There is no core provider/model capacity table. Official runtime plugins and the console are Rust; Python is only used by development fixtures and optional examples.
 
 ## Install
+
+The terminal banner shows the version and build fingerprint. Use `i --version`
+for the version alone, or `i --build-version` to also see the first 12 hex digits
+of the executable's SHA-256, which distinguish local builds with the same version.
 
 ### From source (recommended)
 
@@ -103,7 +111,7 @@ For this example, set the named environment variable privately. The wizard also 
 i --runtime console -C /path/to/project --session-name main
 ```
 
-The desktop console supplies an explicit session path to the core and stores named console sessions outside the project. The default `standard` profile includes the optional capabilities except the Responses adapter; `full` also enables Responses. Use the appropriate wire protocol for your endpoint.
+The desktop console supplies an explicit session path to the core and stores named console sessions outside the project. The default `lean` profile offers on-demand Skills, output paging, and replaceable approval and context budgeting. Set the wire protocol to match your endpoint.
 
 `config.json` is discovered automatically; explicit `--config` wins. CLI model, endpoint, protocol, output budget, plugin manifest and credential-variable flags override configuration. Model and endpoint can also come from `API_MODEL` and `API_BASE_URL`.
 
@@ -117,7 +125,7 @@ i --config /path/to/model.json -C /path/to/project \
 Repository manifests under `plugins/` are development examples targeting `target/debug/i-plugins`. New bundled installs do not use them. Existing legacy `desktop.json` can be explicitly migrated with `i setup --migrate-builtins --confirm`; detected custom changes are refused and originals kept. Advanced legacy/static manifests can still be generated:
 
 ```sh
-i --runtime manifest standard > /tmp/desktop.json
+i --runtime manifest lean > /tmp/desktop.json
 # After checking it, replace ~/.i/config/desktop.json with this generated file.
 ```
 
@@ -162,7 +170,7 @@ Native and external tools use the same validation → approval → execution →
 - `--yolo` (alias `--dangerously-skip-permissions`) selects auto approval; `--yes` was removed. Use only in trusted environments. Explicit ask/deny policies still apply; these flags do not grant Files cleanup permissions.
 - File paths reject workspace escape. Reads reject non-regular files; images check type signatures, size, and paths.
 - `--image FILE` and tool results support PNG/JPEG/GIF/WebP; at most 8 images per task/batch and 8 MiB per image. Aggregate transport limits can be reached earlier.
-- Shell uses process-group timeouts (`--timeout`, default 60 seconds); Windows uses `cmd.exe /D /C` and Job Objects through `command-group`.
+- Shell has no timeout by default. Use `i start --timeout SECONDS` to opt into a per-command deadline. In the console, Esc stops the current task. Windows uses `cmd.exe /D /C` and Job Objects through `command-group`.
 - Workers have a 15-second call deadline, including blocked writes, and 48 MiB request/response frame caps. Failure evicts and kills the worker; a **later call** can start a fresh one. No transparent retry of side effects.
 - Workers are scoped to the running core process, not a daemon shared across separate CLI invocations.
 
@@ -179,10 +187,18 @@ While a request or tool is running:
 - `/steer TEXT`: apply at the next safe boundary.
 - `/queue TEXT`: submit after the current task ends.
 - `/approve`, `/deny`: answer a pending approval.
-- `/mode ask|auto`: switch approval policy mode; `/mode` shows status. Replaceable policies can still ask or deny; see [approval plugins](docs/approval.md).
+- When the model asks a question, the console flashes `!`. Enter a choice number or `/answer TEXT`; neither grants tool permission. In Web, answer in the separate question panel. Esc in the console, or **Stop task** in Web, cancels the task.
+- `/jobs` shows local task state, elapsed time and queued work. It does not poll the model or reconnect a process after a restart.
+- The native composer stays at the bottom in terminals that report cursor position. Expand the current turn's tool calls directly with the mouse; on success they appear above `[task finished]`. Ctrl+T toggles between native text selection and mouse interaction (including caret placement); scrolling outside the tool group returns wheel control to the terminal. Open a call to see its step, line-numbered changes, arguments, and result. `/tools NUMBER` works without mouse capture. Set `I_NO_MOUSE=1` to disable mouse reporting entirely. Shell output is not treated as a file diff.
+- `/approval ask|auto`: switch approval policy mode; `/approval` shows status. The console starts in auto unless launched with `i start --ask`. Replaceable policies can still ask or deny; see [approval plugins](docs/approval.md).
+- `/new` starts a fresh session; `/resume [NAME]` lists or selects saved workspace sessions. Neither sends a model request.
 - `/exit`: finish the current task, then exit; Ctrl-C aborts the active task and cleans up the console child.
 
 Applied steering is persisted and acknowledged only after a successful save. Pending inbox entries and queued follow-ups are temporary and are not crash-durable. Approval frames on stderr use a per-child token.
+
+`/fork --worktree NAME` is native-only and runs from the Git repository root. It creates a detached sibling worktree from committed `HEAD` and a separate saved conversation. Uncommitted files are not copied; the original worktree is not switched. Open the printed directory and run `/resume NAME`.
+
+`/export preview [OUTPUT_ID ...]` previews a Markdown share copy. Native `/export save PATH [OUTPUT_ID ...]` creates a new file without overwriting; in Web use **Save Markdown** in the preview. Export includes dialogue text, and optionally the first 8 KiB of up to four explicitly selected tool outputs. It omits images, tool logs by default, system instructions, raw requests and file-rewind records. A conversation marked as having used private memory exports no dialogue or evidence. Review the preview before sharing: other sensitive content typed into the conversation or selected as evidence may still be present.
 
 The logo is optional presentation code:
 
@@ -193,7 +209,7 @@ i --runtime logo --svg > lninl.svg
 i --runtime console --no-logo -C /path/to/project
 ```
 
-`NO_COLOR` disables ANSI color. The console prints the logo to its UI, never into prompts, tool schemas, or history. The SVG and terminal renderers share the same glyph data.
+`NO_COLOR` disables ANSI color. The console uses a text rendering of the bundled SVG; neither goes into prompts, tool schemas, or history.
 
 ## Budgets, compaction and references
 

@@ -1,0 +1,381 @@
+//! Session-local immutable image payloads. Checkpoints and journals keep references.
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+const ITEM_MAX: usize = 12 * 1024 * 1024;
+const POOL_MAX: u64 = 64 * 1024 * 1024;
+
+fn directory(session: &Path) -> Result<PathBuf> {
+    let mut name = session
+        .file_name()
+        .context("missing session filename")?
+        .to_os_string();
+    name.push(".blobs");
+    Ok(session.with_file_name(name))
+}
+
+fn dir(session: &Path, create: bool) -> Result<Option<PathBuf>> {
+    let path = directory(session)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => ensure!(meta.is_dir(), "expected a regular session blob directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            super::session_log::create_private_dir(&path)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(path))
+}
+
+fn valid_digest(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+
+fn pool(session: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    let Some(path) = dir(session, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".img"))
+            .is_some_and(valid_digest)
+        {
+            ensure!(entry.file_type()?.is_file(), "invalid session image blob");
+            found.push((entry.path(), entry.metadata()?.len()));
+            ensure!(found.len() <= 1024, "too many session image blobs");
+        }
+    }
+    Ok(found)
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn store(session: &Path, url: &str) -> Result<String> {
+    ensure!(url.len() <= ITEM_MAX, "image payload too large");
+    let hash = digest(url.as_bytes());
+    let path = dir(session, true)?.context("session blob directory missing")?;
+    let file = path.join(format!("{hash}.img"));
+    match fs::symlink_metadata(&file) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && meta.len() == url.len() as u64,
+                "damaged session image blob"
+            );
+            return Ok(hash);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let files = pool(session)?;
+    ensure!(
+        files.len() < 1024
+            && files.iter().map(|(_, size)| size).sum::<u64>() + url.len() as u64 <= POOL_MAX,
+        "session image blob quota exceeded; start a new session"
+    );
+    let mut temp = tempfile::NamedTempFile::new_in(path)?;
+    temp.write_all(url.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(&file)?;
+    super::session_log::sync_parent(&file)?;
+    Ok(hash)
+}
+
+fn blob_path(session: &Path, hash: &str) -> Result<PathBuf> {
+    ensure!(valid_digest(hash), "invalid session image reference");
+    let directory = dir(session, false)?.context("session image blob directory is missing")?;
+    Ok(directory.join(format!("{hash}.img")))
+}
+
+pub(crate) const PART: usize = 192 * 1024;
+
+#[derive(Default)]
+pub(crate) struct VerifiedImage {
+    start: usize,
+    len: usize,
+    parts: Vec<[u8; 32]>,
+}
+
+impl VerifiedImage {
+    pub fn read(
+        &mut self,
+        session: &Path,
+        hash: &str,
+        offset: usize,
+        original: bool,
+    ) -> Result<(String, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        ensure!(
+            offset.is_multiple_of(PART) && (original || offset == 0),
+            "invalid image offset"
+        );
+        if self.parts.is_empty() || !original {
+            let url = resolve(session, hash)?;
+            let (_, payload) = url
+                .split_once(";base64,")
+                .context("unknown image encoding")?;
+            ensure!(
+                payload.is_ascii() && offset < payload.len(),
+                "invalid image data"
+            );
+            self.start = url.len() - payload.len();
+            self.len = payload.len();
+            self.parts = payload
+                .as_bytes()
+                .chunks(PART)
+                .map(|p| Sha256::digest(p).into())
+                .collect();
+            let end = if original {
+                (offset + PART).min(self.len)
+            } else {
+                self.len
+            };
+            return Ok((payload[offset..end].to_owned(), end < self.len));
+        }
+        let expected = self
+            .parts
+            .get(offset / PART)
+            .context("invalid image offset")?;
+        let path = blob_path(session, hash)?;
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file(),
+            "expected regular image file"
+        );
+        let mut file = fs::File::open(path)?;
+        ensure!(
+            file.metadata()?.len() == (self.start + self.len) as u64,
+            "image length changed"
+        );
+        file.seek(SeekFrom::Start((self.start + offset) as u64))?;
+        let mut bytes = vec![0; PART.min(self.len - offset)];
+        file.read_exact(&mut bytes)?;
+        ensure!(
+            <[u8; 32]>::from(Sha256::digest(&bytes)) == *expected,
+            "image chunk changed"
+        );
+        Ok((String::from_utf8(bytes)?, offset + PART < self.len))
+    }
+}
+
+fn resolve(session: &Path, hash: &str) -> Result<String> {
+    let data = super::session_log::bytes(&blob_path(session, hash)?, ITEM_MAX)?;
+    ensure!(digest(&data) == hash, "damaged session image blob");
+    Ok(String::from_utf8(data)?)
+}
+
+pub(super) fn convert(session: &Path, value: &mut Value, write: bool) -> Result<()> {
+    fn visit(value: &mut Value, action: &mut impl FnMut(&mut Value) -> Result<()>) -> Result<()> {
+        if value["type"] == "image_url"
+            && let Some(url) = value.pointer_mut("/image_url/url")
+        {
+            return action(url);
+        }
+        match value {
+            Value::Array(parts) => {
+                for item in parts {
+                    visit(item, action)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    if matches!(
+                        key.as_str(),
+                        "messages"
+                            | "content"
+                            | "journal"
+                            | "calls"
+                            | "result"
+                            | "images"
+                            | "tail"
+                            | "change"
+                            | "outputs"
+                            | "value"
+                    ) {
+                        visit(item, action)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut resolved = std::collections::BTreeMap::<String, String>::new();
+    visit(value, &mut |url| {
+        if write {
+            if let Some(text) = url.as_str().filter(|text| text.starts_with("data:image/")) {
+                *url = json!({"_i_image_blob": store(session,text)?});
+            } else {
+                ensure!(
+                    url.get("_i_image_blob").is_none(),
+                    "unexpected session image reference"
+                );
+            }
+        } else if let Some(reference) = url.get("_i_image_blob") {
+            let hash = reference
+                .as_str()
+                .context("invalid session image reference")?;
+            if !resolved.contains_key(hash) {
+                resolved.insert(hash.to_owned(), resolve(session, hash)?);
+            }
+            *url = json!(resolved[hash]);
+        }
+        Ok(())
+    })
+}
+
+/// Only complete, recognizable objects from a healthy, idle session qualify.
+/// The caller must scan again under the session lock before unlinking.
+pub fn unreferenced(
+    session: &Path,
+    workspace: &Path,
+    age: std::time::Duration,
+) -> Result<Vec<(PathBuf, u64)>> {
+    ensure!(
+        fs::symlink_metadata(session)?.is_file(),
+        "not a regular snapshot"
+    );
+    let state = super::session_log::inspect(session)?;
+    ensure!(
+        super::session_log::belongs_to(&state, workspace)
+            && state["log_generation"].is_string()
+            && state["journal"].is_null(),
+        "session cannot be collected"
+    );
+    let mut referenced = std::collections::BTreeSet::new();
+    let mut stack = vec![&state];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(map) => {
+                if let Some(reference) = map.get("_i_image_blob") {
+                    let hash = reference
+                        .as_str()
+                        .filter(|h| valid_digest(h))
+                        .context("invalid image reference")?;
+                    referenced.insert(hash);
+                }
+                stack.extend(map.values());
+            }
+            Value::Array(values) => stack.extend(values),
+            _ => {}
+        }
+    }
+    let files = pool(session)?;
+    ensure!(
+        files
+            .iter()
+            .try_fold(0u64, |sum, (_, n)| sum.checked_add(*n))
+            .is_some_and(|sum| sum <= POOL_MAX),
+        "invalid session image pool size"
+    );
+    let mut candidates = Vec::new();
+    for (path, size) in files {
+        let hash = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .context("invalid image path")?;
+        if referenced.contains(hash) || size > ITEM_MAX as u64 {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() || meta.modified()?.elapsed().unwrap_or_default() < age {
+            continue;
+        }
+        let data = super::session_log::bytes(&path, ITEM_MAX)?;
+        if data.starts_with(b"data:image/") && digest(&data) == hash {
+            candidates.push((path, size));
+        }
+    }
+    // Validate each live digest once without hydrating the entire transcript.
+    for hash in referenced {
+        resolve(session, hash)?;
+    }
+    Ok(candidates)
+}
+
+pub fn remove(session: &Path) -> Result<()> {
+    let Some(directory) = dir(session, false)? else {
+        return Ok(());
+    };
+    for (path, _) in pool(session)? {
+        fs::remove_file(path)?;
+    }
+    match fs::remove_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
+#[test]
+fn original_chunks_verify_only_the_requested_range_after_first_read() {
+    use std::io::{Seek, SeekFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let header = "data:image/png;base64,";
+    let url = format!("{header}{}end!", "A".repeat(PART));
+    let hash = store(&path, &url).unwrap();
+    let mut image = VerifiedImage::default();
+    let (first, more) = image.read(&path, &hash, 0, true).unwrap();
+    assert!(more);
+    assert_eq!(first.len(), PART);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(blob_path(&path, &hash).unwrap())
+        .unwrap();
+    file.seek(SeekFrom::Start(header.len() as u64)).unwrap();
+    file.write_all(b"B").unwrap();
+    assert_eq!(
+        image.read(&path, &hash, PART, true).unwrap(),
+        ("end!".to_owned(), false)
+    );
+    assert!(image.read(&path, &hash, 0, true).is_err());
+}
+
+#[test]
+fn orphan_collection_preserves_references_and_rechecks_after_commit() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let row =
+        |url: &str| json!({"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]});
+    let mut writer = super::session_log::Writer::open(&path, dir.path()).unwrap();
+    let mut rows = vec![row("data:image/png;base64,referenced")];
+    writer.commit(&rows, &Value::Null).unwrap();
+    let extra = "data:image/png;base64,unreferenced";
+    let hash = store(&path, extra).unwrap();
+    let preview = unreferenced(&path, dir.path(), Duration::ZERO).unwrap();
+    assert_eq!(
+        preview,
+        vec![(blob_path(&path, &hash).unwrap(), extra.len() as u64)]
+    );
+    assert!(
+        unreferenced(&path, dir.path(), Duration::from_secs(86400))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(unreferenced(&path, &dir.path().join("other"), Duration::ZERO).is_err());
+    let original = "data:image/png;base64,referenced";
+    let live = blob_path(&path, &digest(original.as_bytes())).unwrap();
+    std::fs::write(&live, original.replace("referenced", "XXXXXXXXXX")).unwrap();
+    assert!(unreferenced(&path, dir.path(), Duration::ZERO).is_err());
+    std::fs::write(&live, original).unwrap();
+    rows.push(row(extra));
+    writer.commit(&rows, &Value::Null).unwrap();
+    assert!(
+        unreferenced(&path, dir.path(), Duration::ZERO)
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -25,7 +25,7 @@ manifest=$(mktemp "${TMPDIR:-/tmp}/i-plugins.XXXXXX")
 trap 'rm -f "$manifest"' 0
 trap 'exit 130' 2
 trap 'exit 143' 15
-"$repo/target/debug/i" --runtime manifest standard > "$manifest"
+"$repo/target/debug/i" --runtime manifest lean > "$manifest"
 "$repo/target/debug/i" --runtime console \
     --config="${I_API_CONFIG:-$repo/examples/api.openai.json}" \
     --plugins="$manifest" \

@@ -200,7 +200,7 @@ def markdown(text, source, copy):
 
 
 def copy_downloads(destination):
-    directory = ROOT / "web/downloads"
+    directory = ROOT / "clients/web/app/downloads"
     metadata = directory / "cors-helper.json"
     if metadata.is_symlink():
         raise SystemExit("Download metadata must not be a symbolic link")
@@ -394,11 +394,11 @@ def main():
     (staging / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join("<url><loc>" + html.escape(origin + url) + "</loc></url>" for url in urls) + "</urlset>")
     (staging / "robots.txt").write_text("User-agent: *\nAllow: /\nSitemap: " + origin + "/sitemap.xml\n")
     (staging / "CNAME").write_text(urlsplit(origin).hostname + "\n"); (staging / ".nojekyll").write_text("")
-    manifest = json.loads((ROOT / "web/assets.json").read_text())
+    manifest = json.loads((ROOT / "clients/web/app/assets.json").read_text())
     expected = {item["url"]: item["sha256"] for item in manifest["precache"] + manifest["lazy"]}
     for name in manifest["assets"] + ["assets.json"]:
-        source = (ROOT / "web" / name).resolve()
-        if not source.is_relative_to(ROOT / "web") or not source.is_file():
+        source = (ROOT / "clients/web/app" / name).resolve()
+        if not source.is_relative_to(ROOT / "clients/web/app") or not source.is_file():
             raise SystemExit("Invalid public asset: " + name)
         if name in expected and hashlib.sha256(source.read_bytes()).hexdigest() != expected[name]:
             raise SystemExit("Stale application build; rebuild before publishing: " + name)

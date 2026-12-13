@@ -10,7 +10,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "extensions/cors-helper"
-OUTPUT = ROOT / "web/downloads"
+OUTPUT = ROOT / "clients/web/app/downloads"
 STAGE = ROOT / "dist/cors-helper"
 FILES = ["rules.js", "actions.js", "background.js", "popup.html", "popup.css", "popup.js", "popup-i18n.js", "README.md"]
 

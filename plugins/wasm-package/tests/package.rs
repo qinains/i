@@ -19,9 +19,11 @@ fn package(extra: Option<&str>, method: CompressionMethod, bad_digest: bool) -> 
     let manifest=json!({"format_version":1,"id":"example.count","name":"Count","version":"1.0.0","runtime":"harness-wasm-v1","entry":"plugin.wasm","sha256":if bad_digest {"0".repeat(64)}else{hash},"permissions":{"workspace":"read","storage":false},"tools":[{"name":"count","description":"Count","parameters":{"type":"object"}}]}).to_string();
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let opt = SimpleFileOptions::default().compression_method(method);
-    for (name, bytes) in
-        [("manifest.json", manifest.as_bytes()), ("plugin.wasm", wasm.as_slice()), ("LICENSE", b"MIT".as_slice())]
-    {
+    for (name, bytes) in [
+        ("manifest.json", manifest.as_bytes()),
+        ("plugin.wasm", wasm.as_slice()),
+        ("LICENSE", b"MIT".as_slice()),
+    ] {
         writer.start_file(name, opt).unwrap();
         writer.write_all(bytes).unwrap();
     }
@@ -39,7 +41,13 @@ fn accepts_stored_and_deflated_packages() {
 }
 #[test]
 fn rejects_extra_entries_path_traversal_digest_mismatch_and_bad_zip() {
-    for name in ["../escape", "/absolute", "PLUGIN.WASM", "other.txt", "dir/file"] {
+    for name in [
+        "../escape",
+        "/absolute",
+        "PLUGIN.WASM",
+        "other.txt",
+        "dir/file",
+    ] {
         assert!(inspect_package(&package(Some(name), CompressionMethod::Stored, false)).is_err());
     }
     assert!(inspect_package(&package(None, CompressionMethod::Stored, true)).is_err());
@@ -76,22 +84,43 @@ fn rejects_crc_encryption_symlinks_and_central_directory_size_forgery() {
 fn duplicate_names_are_rejected_before_zip_reader_deduplication() {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     for name in ["manifest.json", "plugin.wasm", "PLUGIN.WASM"] {
-        writer.start_file(name, SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
+        writer
+            .start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
         writer.write_all(b"x").unwrap();
     }
     let mut bytes = writer.finish().unwrap().into_inner();
-    for offset in (0..bytes.len() - 11).filter(|&i| &bytes[i..i + 11] == b"PLUGIN.WASM").collect::<Vec<_>>() {
+    for offset in (0..bytes.len() - 11)
+        .filter(|&i| &bytes[i..i + 11] == b"PLUGIN.WASM")
+        .collect::<Vec<_>>()
+    {
         bytes[offset..offset + 11].copy_from_slice(b"plugin.wasm");
     }
-    assert!(inspect_package(&bytes).err().unwrap().to_string().contains("duplicate"));
+    assert!(
+        inspect_package(&bytes)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("duplicate")
+    );
 }
 #[test]
 fn deflate_bomb_with_forged_uncompressed_size_is_rejected() {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, bytes) in
-        [("manifest.json", b"{}".to_vec()), ("plugin.wasm", wasm()), ("LICENSE", vec![b'A'; 256 * 1024 + 1])]
-    {
-        writer.start_file(name, SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)).unwrap();
+    for (name, bytes) in [
+        ("manifest.json", b"{}".to_vec()),
+        ("plugin.wasm", wasm()),
+        ("LICENSE", vec![b'A'; 256 * 1024 + 1]),
+    ] {
+        writer
+            .start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
         writer.write_all(&bytes).unwrap();
     }
     let mut bytes = writer.finish().unwrap().into_inner();
@@ -110,7 +139,11 @@ fn packer_writes_verified_package_and_refuses_overwrites() {
     let dir = tempfile::tempdir().unwrap();
     let good = inspect_package(&package(None, CompressionMethod::Stored, false)).unwrap();
     std::fs::write(dir.path().join("plugin.wasm"), &good.wasm).unwrap();
-    std::fs::write(dir.path().join("manifest.json"), serde_json::to_vec(&good.manifest).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("manifest.json"),
+        serde_json::to_vec(&good.manifest).unwrap(),
+    )
+    .unwrap();
     std::fs::write(dir.path().join("LICENSE"), "MIT").unwrap();
     let out = dir.path().join("example.hplugin.zip");
     i_wasm_package::pack(dir.path(), &out).unwrap();

@@ -10,14 +10,14 @@
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-pack --locked
-npm ci --prefix web
+npm ci --prefix clients/web/app
 ./scripts/build_web.sh
-python3 -m http.server 8080 --bind 127.0.0.1 --directory web
+python3 -m http.server 8080 --bind 127.0.0.1 --directory clients/web/app
 ```
 
 主模块和插件校验模块默认使用 `min-size` profile。历史体积基线与复测方法见 [WASM 体积](wasm-size.md)。
 
-打开 `http://127.0.0.1:8080`。必须通过 localhost 或 HTTPS 加载，不支持双击 `file://`。构建输出为 `web/pkg/`、`web/assets.json`、`web/service-worker.js` 和 PNG 图标（均不提交生成文件）；脚本禁用额外 wasm-opt 步骤，避免隐式下载优化器，Rust release 优化仍启用。静态发布应只部署 assets.json 中的 assets 加 assets.json，不暴露 tests/node_modules 或仓库文件；支持根路径或 `/harness/` 等子路径，必须原子发布整个构建，不能混用不同版本的 JS/WASM。
+打开 `http://127.0.0.1:8080`。必须通过 localhost 或 HTTPS 加载，不支持双击 `file://`。构建输出为 `clients/web/app/pkg/`、`clients/web/app/assets.json`、`clients/web/app/service-worker.js` 和 PNG 图标（均不提交生成文件）；脚本禁用额外 wasm-opt 步骤，避免隐式下载优化器，Rust release 优化仍启用。静态发布应只部署 assets.json 中的 assets 加 assets.json，不暴露 tests/node_modules 或仓库文件；支持根路径或 `/harness/` 等子路径，必须原子发布整个构建，不能混用不同版本的 JS/WASM。
 
 原生入口仍为 `cargo run --bin i -- ...`。普通 `cargo build` 只构建根 package；需要 worker 时先 `cargo build -p i-plugins`，或 `cargo build --workspace`。WASM 通过 library 的 `cdylib` 导出，不再使用占位的 i-wasm binary。
 
@@ -73,7 +73,7 @@ OpenAI-compatible 流的异常结束会显示实际 `finish_reason`：`length` �
 
 在输入框开头输入 `/` 即显示本端可用命令和说明，继续输入按前缀筛选。上下箭头选择，Tab 或 Enter 填入候选，不自动执行；菜单关闭后 Enter 才提交。Esc 关闭菜单，手机可点选，输入法组词期间不拦截。完整键入的命令不再显示自身候选，可直接提交。`/mode ` 补全参数，`/resume ` 补全当前工作区真实会话 ID（说明显示名称），`/download ` 补全真实路径；`/download PATH` 只导出指定路径。任务中间出现的斜杠不触发。
 
-`web/commands.json` 是网页、原生主控制台和旧 readline 入口的共享命令目录，按平台过滤；帮助和候选共用目录。浏览器不展示未实现的 `/compact` 或原生审批指令。该非敏感静态目录进入 PWA 校验缓存，不包含用户会话或文件内容。
+`clients/web/app/commands.json` 是网页、原生主控制台和旧 readline 入口的共享命令目录，按平台过滤；帮助和候选共用目录。浏览器不展示未实现的 `/compact` 或原生审批指令。该非敏感静态目录进入 PWA 校验缓存，不包含用户会话或文件内容。
 
 新会话先显示“新会话”，首次非命令任务取第一句作为标题，移除简单 Markdown、折叠空白并截为约 24 字符，完整首句可悬停查看；后续普通任务不反复改名。双击标签页可手动编辑并锁定，刷新恢复后也不会被自动标题覆盖。旧自定义名称保守视为手动标题，旧 `Conversation N` 可从已有首个任务迁移。
 
@@ -133,7 +133,7 @@ Clear 仅清终端显示；Reset conversation 需确认并清当前模型上下�
 
 iframe 使用独立 opaque origin，不授予 `allow-same-origin`、forms、popups、下载或顶层导航权限。子文档 CSP 限制普通外部资源/网络，父页面 `frame-src about:` 阻止预览自行导航到 HTTP 页面。Harness 配置、API key、会话数据库从不传入预览。**CSP 不等于完整网络沙箱**，尤其不能保证可信脚本模式下所有浏览器特有通信通道都被禁用；不要将此模式用于执行敌对代码。
 
-ES 模块支持内联或 `src` 入口、相对或根路径导入、循环依赖、顶层 await，以及字符串字面量的动态导入。支持一个内联 JSON import map，可用 `imports` 和 `scopes` 声明精确别名和目录前缀。本地模块的 `import.meta.url` 是虚拟工作区地址，可用于读取本地数据；不支持 `import.meta.resolve`。依赖由 es-module-lexer 识别，再交给浏览器原生模块引擎运行；来源和许可证见 `web/module-lexer.*`。
+ES 模块支持内联或 `src` 入口、相对或根路径导入、循环依赖、顶层 await，以及字符串字面量的动态导入。支持一个内联 JSON import map，可用 `imports` 和 `scopes` 声明精确别名和目录前缀。本地模块的 `import.meta.url` 是虚拟工作区地址，可用于读取本地数据；不支持 `import.meta.resolve`。依赖由 es-module-lexer 识别，再交给浏览器原生模块引擎运行；来源和许可证见 `clients/web/app/module-lexer.*`。
 
 jsDelivr 和 UNPKG 上指定了完整版本号、且不带查询参数的 `.js` / `.mjs` 文件，可在点击「下载依赖并预览」后连同引用的模块一起保存。下载不携带凭据、不跟随重定向；每次最多 32 个文件、共 4 MiB。文件在当前挂载的 `preview-dependencies/` 下，工作台下次直接复用；普通工作区的副本也会随 ZIP 导出。原始 HTML 不改写，因此 ZIP 在工作台外运行时仍遵循原来的 import map。
 
@@ -148,11 +148,11 @@ jsDelivr 和 UNPKG 上指定了完整版本号、且不带查询参数的 `.js` 
 ## 验证与边界
 
 ```sh
-npm ci --prefix web
+npm ci --prefix clients/web/app
 ./scripts/build_web.sh
-(cd web && npx playwright install chromium webkit)
-npm --prefix web test
-npm --prefix web run test:browser
+(cd clients/web/app && npx playwright install chromium webkit)
+npm --prefix clients/web/app test
+npm --prefix clients/web/app run test:browser
 npm --prefix server test
 ```
 

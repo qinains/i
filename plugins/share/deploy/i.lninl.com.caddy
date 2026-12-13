@@ -1,0 +1,15 @@
+i.lninl.com {
+    redir /share /share/ 308
+    @share path /share/* /r/*
+    handle @share {
+        reverse_proxy 127.0.0.1:7467
+    }
+    handle {
+        # Connect to the Pages origin, never back to our own public DNS.
+        reverse_proxy https://qinains.github.io {
+            header_up Host i.lninl.com
+            header_up -Cookie
+            header_up -Authorization
+        }
+    }
+}

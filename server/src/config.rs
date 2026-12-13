@@ -21,10 +21,17 @@ pub(crate) struct Limits {
 }
 
 impl Config {
-    pub fn new(token: &str, origin: &str, endpoints: &[String], base_path: &str) -> Result<Self, &'static str> {
+    pub fn new(
+        token: &str,
+        origin: &str,
+        endpoints: &[String],
+        base_path: &str,
+    ) -> Result<Self, &'static str> {
         if !(32..=4096).contains(&token.len())
             || !token.is_ascii()
-            || token.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            || token
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
             return Err("A relay token of 32-4096 non-whitespace ASCII bytes is required");
         }
@@ -33,15 +40,20 @@ impl Config {
         if public.origin().ascii_serialization() != origin
             || !(public.scheme() == "https" || public.scheme() == "http" && local)
         {
-            return Err("Exact HTTPS public origin required (HTTP loopback is allowed for development)");
+            return Err(
+                "Exact HTTPS public origin required (HTTP loopback is allowed for development)",
+            );
         }
         if base_path.len() > 512
             || !base_path.starts_with('/')
             || !base_path.ends_with('/')
             || base_path != "/"
-                && base_path[1..base_path.len() - 1]
-                    .split('/')
-                    .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                && base_path[1..base_path.len() - 1].split('/').any(|p| {
+                    p.is_empty()
+                        || !p
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
         {
             return Err("Invalid publishing prefix");
         }
@@ -84,9 +96,13 @@ pub(crate) fn endpoint(value: &str) -> Result<Url, &'static str> {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !["/chat/completions", "/v1/messages", "/responses"].iter().any(|suffix| url.path().ends_with(suffix))
+        || !["/chat/completions", "/v1/messages", "/responses"]
+            .iter()
+            .any(|suffix| url.path().ends_with(suffix))
     {
-        return Err("Model endpoints must be complete HTTPS Chat Completions, Messages or Responses URLs");
+        return Err(
+            "Model endpoints must be complete HTTPS Chat Completions, Messages or Responses URLs",
+        );
     }
     Ok(url)
 }

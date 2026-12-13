@@ -39,10 +39,17 @@ class Screen:
         for c in self.decoder.decode(data):
             if self.escape:
                 self.escape += c
+                if self.escape.startswith('\x1b]'):
+                    if c == '\x07' or self.escape.endswith('\x1b\\'): self.escape = ''
+                    continue
                 if self.escape == '\x1b[': continue
                 if len(self.escape) > 2 and '@' <= c <= '~':
                     value = self.escape[2:-1]
-                    if c == 'K': self.lines[self.y] = [' '] * self.columns
+                    if c == 'K':
+                        if value == '2': start, end = 0, self.columns
+                        elif value == '1': start, end = 0, min(self.x + 1, self.columns)
+                        else: start, end = min(self.x, self.columns), self.columns
+                        self.lines[self.y][start:end] = [' '] * (end - start)
                     elif c == 'J':
                         if value == '2': self.full_clears += 1
                         self.lines[self.y][min(self.x,self.columns):] = [' '] * (self.columns-min(self.x,self.columns))
@@ -57,16 +64,29 @@ class Screen:
             else: self.put(c)
     def line(self): return ''.join(self.lines[self.y]).rstrip()
     def resize(self, columns):
-        # Simulate the reflow of the current editable row, including wide-cell gaps.
-        text = ''.join(self.lines[self.y]).rstrip(); cursor = self.x; old_y = self.y
-        self.columns = columns
-        self.lines = [(line + [' '] * columns)[:columns] for line in self.lines]
-        self.lines[old_y] = [' '] * columns; self.x = 0
-        cells = 0; location = None
-        for c in text:
-            if cells == cursor: location = (self.x,self.y)
-            self.put(c); cells += 2 if unicodedata.east_asian_width(c) in ('W','F') else 1
-        if location: self.x,self.y = location
+        # Reflow preceding rows as well: the timing header and output can acquire extra rows.
+        lines = [''.join(row).rstrip() for row in self.lines[:self.y + 1]]
+        cursor, old_y, height = self.x, self.y, self.rows
+        self.columns, self.rows = columns, 1
+        self.lines = [[' '] * columns]
+        self.x = self.y = 0
+        location = None
+        for i, line in enumerate(lines):
+            cells = 0
+            for c in line:
+                if i == old_y and cells == cursor: location = (self.x, self.y)
+                width = 2 if unicodedata.east_asian_width(c) in ('W','F') else 1
+                if self.x + width > columns:
+                    self.lines.append([' '] * columns); self.rows += 1
+                self.put(c); cells += width
+            if i != old_y:
+                self.lines.append([' '] * columns); self.rows += 1
+                self.down(); self.x = 0
+        x, y = location or (self.x + max(0, cursor - cells), self.y)
+        removed = max(0, self.rows - height)
+        self.lines = self.lines[removed:] + [[' '] * columns for _ in range(max(0, height - self.rows))]
+        self.rows = height
+        self.x, self.y = x, max(0, y - removed)
 
 class Console:
     def __init__(self, root, backend):
@@ -79,10 +99,10 @@ class Console:
             env.pop(key,None)
         env.update(TERM='xterm-256color', UI_TEST_ROOT=str(root), PYTHONIOENCODING='utf-8')
         for name in ('CONFIG','DATA','CACHE','RUNTIME'): env[f'I_{name}_DIR'] = str(root/name.lower())
-        self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo',f'--bin={backend}',
+        self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo','--no-statusline','--ask',f'--bin={backend}',
             f'--dir={root}','--session-name=pty'], stdin=self.slave,stdout=self.slave,stderr=self.slave,
             env=env,start_new_session=True)
-        self.wait(lambda: b'\x1b[?2004h' in self.data and 'lninl>' in self.screen.line())
+        self.wait(lambda: b'\x1b[?2004h' in self.data and self.screen.line() == '>')
         assert not termios.tcgetattr(self.slave)[3] & (termios.ECHO | termios.ICANON)
     def pump(self, seconds=.1):
         until = time.monotonic()+seconds
@@ -127,6 +147,9 @@ if task=='慢任务':
 elif task=='审批':
     sys.stderr.write('\\x1e'+os.environ['I_APPROVAL_TOKEN']+'\\x1eAllow? [y/N] ');sys.stderr.flush()
     (root/'approval.txt').write_text(sys.stdin.readline());print('APPROVED',flush=True)
+elif task=='超限草稿':
+    sys.stderr.write('\x1e'+os.environ['I_APPROVAL_TOKEN']+':draft-context-limit\x1e')
+    sys.stderr.flush();sys.exit(1)
 elif task=='模式':
     manifest=json.loads(Path(sys.argv[sys.argv.index('--plugins')+1]).read_text())
     hook=next(h for h in manifest['hooks'] if h.get('module')=='approval')
@@ -155,9 +178,13 @@ else: print('任务完成',flush=True)
     console=Console(root,backend)
     try:
         for _ in range(2):
-            console.send('你好');assert console.screen.line()=='lninl> 你好';assert console.screen.x==11
-            console.send(b'\x7f');assert console.screen.line()=='lninl> 你';assert console.screen.x==9
-            console.send(b'\x7f');assert console.screen.line()=='lninl>';assert console.screen.x==7
+            console.send('你好');assert console.screen.line()=='> 你好';assert console.screen.x==6
+            console.send(b'\x7f');assert console.screen.line()=='> 你';assert console.screen.x==4
+            console.send(b'\x7f');assert console.screen.line()=='>';assert console.screen.x==2
+        console.send('“中文”—…《》')
+        assert console.screen.line()=='> “中文”—…《》', console.screen.line()
+        assert console.screen.x==14
+        console.send(b'\x15');assert console.screen.line()=='>'
         console.send('甲丙');console.send(b'\x1b[D');console.send('乙');console.send(b'\x1b[3~\x1b[H\x1b[3~\x1b[F')
         console.send('好\r');console.wait(lambda:console.records()==['乙好'])
         console.wait(lambda:console.data.count(b'[task finished]')==1)
@@ -166,7 +193,7 @@ else: print('任务完成',flush=True)
         assert console.records()==['乙好'];assert console.child.poll() is None
         # The 32-column viewport clips the folded token; inspect both ends.
         console.send(b'\x1b[H')
-        assert console.screen.line().startswith('lninl> [Pasted Content #1'), console.screen.line()
+        assert console.screen.line().startswith('> [Pasted Content #1'), console.screen.line()
         console.send(b'\x1b[F')
         assert console.screen.line().endswith(f'#1 {len(pasted)} chars]'), console.screen.line()
         assert console.records()==['乙好'];assert console.child.poll() is None
@@ -175,8 +202,8 @@ else: print('任务完成',flush=True)
         console.wait(lambda:console.data.count(b'[task finished]')==2)
         console.send('慢任务\r');console.wait(lambda:len(console.records())==3)
         console.send('草稿中文');console.wait(lambda:'后台完成'.encode() in console.data)
-        console.wait(lambda:console.data.count(b'[task finished]')==3 and console.screen.line()=='lninl> 草稿中文')
-        assert console.screen.line()=='lninl> 草稿中文',console.screen.line()
+        console.wait(lambda:console.data.count(b'[task finished]')==3 and console.screen.line()=='> 草稿中文')
+        assert console.screen.line()=='> 草稿中文',console.screen.line()
         assert '\ufffd'.encode() not in console.data
         assert console.screen.full_clears==0,'backend escape sequence reached terminal'
         console.send('\r');console.wait(lambda:len(console.records())==4);assert console.records()[3]=='草稿中文'
@@ -189,12 +216,17 @@ else: print('任务完成',flush=True)
         console.wait(lambda:console.data.count(b'[task finished]')==5)
         console.send('未提交');console.send(b'\x1b[A');assert '审批' in console.screen.line()
         console.send(b'\x1b[B');assert '未提交' in console.screen.line();console.send(b'\x15')
-        previous_line=''.join(console.screen.lines[console.screen.y-1]).rstrip()
-        console.send('很长中文'*40);assert console.screen.x<32
+        console.send('开头'+'很长中文'*6+'结尾')
+        assert console.screen.line().endswith('结尾')
+        assert ''.join(console.screen.lines[console.screen.y-1]).startswith('> 开头')
+        console.send(b'\x1b[H');assert console.screen.line().startswith('> 开头');assert console.screen.x==2
+        console.send(b'\x15')
+        assert any(''.join(row).rstrip() == '[task finished]' for row in console.screen.lines[:console.screen.y])
+        console.send('很长中文'*3)
         console.screen.resize(20);fcntl.ioctl(console.slave,termios.TIOCSWINSZ,struct.pack('HHHH',10,20,0,0))
         console.pump(.3);assert console.screen.x<20
-        console.send(b'\x15');assert console.screen.line()=='lninl>'
-        assert ''.join(console.screen.lines[console.screen.y-1]).rstrip()==previous_line
+        console.send(b'\x15');assert console.screen.line()=='>'
+        assert any(''.join(row).rstrip() == '[task finished]' for row in console.screen.lines[:console.screen.y])
         console.send('/mode auto\r');console.send('模式\r')
         console.wait(lambda:(root/'mode-1.json').exists())
         assert json.loads((root/'mode-1.json').read_text())['decision']=='allow'
@@ -205,7 +237,11 @@ else: print('任务完成',flush=True)
         console.wait(lambda:console.data.count(b'[task finished]')==6)
         console.send('/mode\r');console.send('/mode status\r')
         assert console.records()[-1]=='模式', 'mode commands leaked into task input'
-        console.send('/exit\r');console.finish(0)
+        console.send('超限草稿\r')
+        console.wait(lambda: '超限草稿' in console.screen.line())
+        assert console.records().count('超限草稿') == 1
+        console.send(b'\x15')
+        console.send('/exit\r');console.finish(1, 'context-limited draft')
     finally: console.close()
     for action in ('ctrl-c','sigterm','error'):
         console=Console(root,root/'does-not-exist' if action=='error' else backend)
@@ -217,4 +253,4 @@ else: print('任务完成',flush=True)
                 else: console.child.send_signal(signal.SIGTERM)
                 console.finish(130,action)
         finally:console.close()
-print('PASS: PTY Chinese editing/cursor, paste, history, resize, concurrent UTF-8 output, approvals, live plugin modes, Ctrl-C/SIGTERM/error restoration')
+print('PASS: PTY Chinese editing/cursor, paste, history, resize, concurrent UTF-8 output, approvals, live plugin modes, context-limited draft, Ctrl-C/SIGTERM/error restoration')

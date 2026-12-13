@@ -13,11 +13,22 @@ fn finished_images_follow_all_results_and_missing_calls_are_not_replayed() {
     let journal = json!({"assistant":{"role":"assistant","content":null,"tool_calls":[call("a"),call("b"),call("c")]},"calls":[{"id":"b","status":"pending","result":{"images":[image()]}},{"id":"a","status":"finished","result":{"output":"Image attached.","images":[image()]}}]});
     let recovered = recover(&history, Some(&journal)).unwrap();
     assert_eq!(
-        recovered.iter().map(|v| v["role"].as_str().unwrap()).collect::<Vec<_>>(),
+        recovered
+            .iter()
+            .map(|v| v["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         ["system", "assistant", "tool", "tool", "tool", "user"]
     );
-    assert_eq!(recovered[5]["content"], json!([{"type":"text","text":"Image from tool \"a\""},image()]));
-    assert!(recovered[4]["content"].as_str().unwrap().contains("not executed"));
+    assert_eq!(
+        recovered[5]["content"],
+        json!([{"type":"text","text":"Image from tool \"a\""},image()])
+    );
+    assert!(
+        recovered[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("not executed")
+    );
     assert_eq!(recover(&history, None).unwrap(), history);
 }
 #[test]
@@ -43,7 +54,8 @@ fn duplicate_unknown_and_invalid_journal_calls_are_rejected() {
         json!([{"id":"a","status":"pending"},{"id":"a","status":"started"}]),
         json!([{"id":"a","status":"invalid"}]),
     ] {
-        let journal = json!({"assistant":{"role":"assistant","tool_calls":[call("a")]},"calls":calls});
+        let journal =
+            json!({"assistant":{"role":"assistant","tool_calls":[call("a")]},"calls":calls});
         assert!(recover(&history, Some(&journal)).is_err());
     }
     assert!(recover(&[json!({"role":"user","content":"no system"})], None).is_err());
@@ -64,7 +76,6 @@ fn image_limits_are_per_batch_and_per_file_and_base64_is_canonical() {
     assert!(recover(&history, Some(&journal)).is_err());
     let mut bytes = vec![0; 8 * 1024 * 1024 + 1];
     bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-    journal["calls"][0]["result"]["images"] =
-        json!([{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",STANDARD.encode(bytes))}}]);
+    journal["calls"][0]["result"]["images"] = json!([{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",STANDARD.encode(bytes))}}]);
     assert!(recover(&history, Some(&journal)).is_err());
 }

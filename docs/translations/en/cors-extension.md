@@ -34,14 +34,14 @@ extension disabled and do not replay requests.
 ```sh
 python3 scripts/build_cors_extension.py
 python3 scripts/build_cors_safari.py --build
-npm ci --prefix web
-(cd web && npx playwright install chromium firefox)
+npm ci --prefix clients/web/app
+(cd clients/web/app && npx playwright install chromium firefox)
 node extensions/cors-helper/test-browser.mjs
 node extensions/cors-helper/test-firefox.mjs
 ```
 
 The first command uses the standard library to create three reproducible
-source ZIPs and SHA-256 metadata under `web/downloads/`. The Safari command
+source ZIPs and SHA-256 metadata under `clients/web/app/downloads/`. The Safari command
 needs macOS and Xcode; it generates a project ZIP and compiles an unsigned
 container. Project identifiers and compiled results are not promised to be
 byte-for-byte reproducible.

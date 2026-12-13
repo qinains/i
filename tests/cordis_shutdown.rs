@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-use i::module::kernel::{Component, Context, FiberState, ServiceKey};
+use i::kernel::{Component, Context, FiberState, ServiceKey};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,7 +27,10 @@ async fn manually_disposed_instance_is_not_kept_alive_by_its_root_effect() {
         }
     })
     .await;
-    assert!(dropped.is_ok(), "root ownership retained a disposed component instance");
+    assert!(
+        dropped.is_ok(),
+        "root ownership retained a disposed component instance"
+    );
     root.shutdown().await;
 }
 
@@ -54,7 +57,10 @@ async fn terminal_shutdown_wins_over_an_in_flight_root_restart() {
     entered.acquire().await.unwrap().forget();
     let shutdown = root.shutdown();
     release.add_permits(1);
-    assert!(restarting.await.is_err(), "restart reported success after terminal closure won");
+    assert!(
+        restarting.await.is_err(),
+        "restart reported success after terminal closure won"
+    );
     assert!(shutdown.await.closed);
     assert!(root.provide(ServiceKey::<u32>::new("late"), 1).is_err());
 }
@@ -66,7 +72,10 @@ async fn retired_binding_lease_does_not_retain_released_provider_resources() {
     let weak = Arc::downgrade(&value);
     let lease = root.provide(ServiceKey::new("resource"), value).unwrap();
     lease.withdraw().await.unwrap();
-    assert!(weak.upgrade().is_none(), "retired binding retained its service value");
+    assert!(
+        weak.upgrade().is_none(),
+        "retired binding retained its service value"
+    );
     assert!(root.shutdown().await.closed);
 }
 
@@ -110,7 +119,11 @@ async fn root_restart_releases_owned_bindings_children_and_allows_reuse() {
         .mount(
             Arc::new(
                 Component::new(|ctx, _| async move {
-                    assert_eq!(ctx.service(ServiceKey::<u32>::new("foo"))?.call(|v, _| *v)?, 2);
+                    assert_eq!(
+                        ctx.service(ServiceKey::<u32>::new("foo"))?
+                            .call(|v, _| *v)?,
+                        2
+                    );
                     Ok(())
                 })
                 .requires(ServiceKey::<u32>::new("foo")),
@@ -142,7 +155,10 @@ async fn terminal_shutdown_joins_rejects_new_work_and_aggregates_cleanup_errors(
     let first = root.shutdown();
     let second = root.shutdown();
     assert!(root.provide(ServiceKey::<u32>::new("late"), 3).is_err());
-    assert!(root.mount(Arc::new(Component::new(|_, _| async { Ok(()) })), json!({})).is_err());
+    assert!(
+        root.mount(Arc::new(Component::new(|_, _| async { Ok(()) })), json!({}))
+            .is_err()
+    );
     let (first, second) = tokio::join!(first, second);
     assert_eq!(first, second);
     assert!(first.closed);
@@ -241,7 +257,11 @@ async fn dependency_withdrawal_cancels_loading_work_and_drains_its_safe_step() {
     tokio::task::yield_now().await;
     assert!(!retiring.is_finished());
     release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(1), retiring).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(1), retiring)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(task.settled().await.unwrap(), FiberState::Pending);
     root.shutdown().await;
 }

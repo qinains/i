@@ -99,12 +99,12 @@ may use a realm-local serial fallback without it.
 
 ## Regression coverage
 
-`web/tests/opfs-locks.test.mjs`: serialized writers, read-only/expired leases,
+`clients/web/app/tests/opfs-locks.test.mjs`: serialized writers, read-only/expired leases,
 nested reads, exception cleanup, early scope return, granted-lease cancellation
 while I/O remains in flight, and versioned upload conflicts. File-refresh and
 session unit tests cover stale results and deduplicated initialization.
 
-`web/tests/opfs-concurrency.spec.mjs`: real Chromium/WebKit OPFS across two windows,
+`clients/web/app/tests/opfs-concurrency.spec.mjs`: real Chromium/WebKit OPFS across two windows,
 shared readers/queued writers, duplicate bridges, 20 concurrent counter updates,
 window termination, native writer abort, cancelled plugin/upload/ZIP queues,
 Stop returning Ready before a held lock is released, directory-result ordering,

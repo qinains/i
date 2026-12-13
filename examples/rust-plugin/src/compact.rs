@@ -23,7 +23,10 @@ pub(super) fn handle(event: &Value) -> Result<Value, Box<dyn Error>> {
                 data["cut"] = json!(
                     (2..history.len().saturating_sub(3))
                         .rev()
-                        .find(|&i| matches!(history[i]["role"].as_str(), Some("user" | "assistant")))
+                        .find(|&i| matches!(
+                            history[i]["role"].as_str(),
+                            Some("user" | "assistant")
+                        ))
                 );
                 data["state"] = json!({"strategy":"local-extractive-demo"});
             }
@@ -47,7 +50,11 @@ pub(super) fn handle(event: &Value) -> Result<Value, Box<dyn Error>> {
                 } else {
                     "[non-text message omitted]".into()
                 };
-                let content = if content.contains("data:image/") { "[image data omitted]" } else { &content };
+                let content = if content.contains("data:image/") {
+                    "[image data omitted]"
+                } else {
+                    &content
+                };
                 let line = format!("{role}: {}\n", prefix(content, 512));
                 summary.push_str(prefix(&line, 2048usize.saturating_sub(summary.len())));
                 if summary.len() >= 2044 {

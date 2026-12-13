@@ -1,0 +1,21 @@
+[package]
+name = "i-session"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+serde = { version = "1", features = ["derive","rc"] }
+i-context-budget = { path = "../context" }
+i-protocol = { path = "../protocol" }
+
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4","serde"] }
+tempfile = "3"
+fs2 = "0.4"
+dunce = "1"
+base64 = "0.23"
+image = { version = "0.25.10", default-features = false, features = ["png","jpeg","webp","gif"] }

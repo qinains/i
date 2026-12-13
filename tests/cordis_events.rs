@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-use i::module::kernel::{EffectScope, Event, EventValue, ListenOptions};
+use i::kernel::{EffectScope, Event, EventValue, ListenOptions};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
@@ -18,7 +18,10 @@ async fn once_and_removed_listeners_release_captured_resources_before_scope_clos
                     let _ = &resource;
                     Ok(EventValue::Undefined)
                 },
-                ListenOptions { once, ..ListenOptions::default() },
+                ListenOptions {
+                    once,
+                    ..ListenOptions::default()
+                },
             )
             .unwrap();
         if once {
@@ -27,7 +30,10 @@ async fn once_and_removed_listeners_release_captured_resources_before_scope_clos
             subscription.remove();
         }
         drop(subscription);
-        assert!(weak.upgrade().is_none(), "callback resource retained until scope shutdown");
+        assert!(
+            weak.upgrade().is_none(),
+            "callback resource retained until scope shutdown"
+        );
         scope.close().await;
     }
 }
@@ -99,7 +105,10 @@ async fn waterfall_is_around_middleware_with_short_circuit_and_single_use_next()
         })
         .unwrap();
     assert_eq!(
-        event.waterfall((), || async { panic!("short-circuited tail ran") }).await.unwrap(),
+        event
+            .waterfall((), || async { panic!("short-circuited tail ran") })
+            .await
+            .unwrap(),
         EventValue::Value(json!(7))
     );
     assert_eq!(*trace.lock().unwrap(), ["before", "stop", "after"]);
@@ -141,7 +150,7 @@ async fn parallel_waits_for_every_listener_and_collects_independent_failures() {
 async fn removed_snapshot_listener_is_skipped_and_recursive_once_runs_only_once() {
     let event = Event::<()>::new("dispatch");
     let scope = EffectScope::new();
-    let removed = Arc::new(Mutex::new(None::<i::module::kernel::Subscription>));
+    let removed = Arc::new(Mutex::new(None::<i::kernel::Subscription>));
     let called = Arc::new(Mutex::new(Vec::new()));
     event
         .on(
@@ -182,7 +191,10 @@ async fn removed_snapshot_listener_is_skipped_and_recursive_once_runs_only_once(
                     Ok(EventValue::Undefined)
                 }
             },
-            ListenOptions { once: true, prepend: false },
+            ListenOptions {
+                once: true,
+                prepend: false,
+            },
         )
         .unwrap();
     event.emit(()).unwrap();

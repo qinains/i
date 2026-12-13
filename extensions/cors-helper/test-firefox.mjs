@@ -5,7 +5,7 @@ import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {firefox} from '../../web/node_modules/playwright/index.mjs';
+import {firefox} from '../../clients/web/app/node_modules/playwright/index.mjs';
 
 const profile=await mkdtemp(join(tmpdir(),'harness-firefox-'));
 const uuid='8dcd3ee7-1156-4b48-ac5d-fad45051bf4b';

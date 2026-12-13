@@ -89,9 +89,9 @@ linguistic words or model tokens.
 ### Install and verify in the browser
 
 ```sh
-npm ci --prefix web
+npm ci --prefix clients/web/app
 sh scripts/build_web.sh
-cd web
+cd clients/web/app
 node serve.mjs
 ```
 
@@ -107,7 +107,7 @@ To test without a model account, start from the repository root:
 ```sh
 sh scripts/build_plugin_fixtures.sh
 cargo test -p i-wasm-sdk -p i-wasm-protocol -p i-wasm-package
-cd web
+cd clients/web/app
 npx playwright install chromium webkit
 npm run test:browser -- tests/plugin-agent.spec.mjs tests/plugin-broker.spec.mjs
 ```
@@ -167,9 +167,9 @@ has no hooks, does not alter the system prompt, and uses no real provider
 credentials for the acceptance tests:
 
 ```sh
-npm ci --prefix web
+npm ci --prefix clients/web/app
 sh scripts/build_web.sh
-(cd web && npx playwright install chromium)
+(cd clients/web/app && npx playwright install chromium)
 i -C "$PWD" --plugins examples/verification-plugin.json \
   'Run verify_project_check for browser-session-recovery. If it returns running, wait retry_after_ms and poll with the same run_id; do not start a second run. Report the observed result and evidence paths.'
 ```

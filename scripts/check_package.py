@@ -88,9 +88,10 @@ def check(archive):
         environment['NO_PROXY'] = environment['no_proxy'] = '127.0.0.1,localhost'
         for name in ('CONFIG', 'DATA', 'CACHE', 'RUNTIME'):
             environment[f'I_{name}_DIR'] = str(root / name.lower())
-        def run(argv):
+        def run(argv, input_text=None):
             result = subprocess.run([str(value) for value in argv], env=environment, cwd=root,
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+                                    stdin=subprocess.DEVNULL if input_text is None else None,
+                                    input=input_text, capture_output=True, text=True, timeout=45)
             assert result.returncode == 0, (result.args, result.returncode, result.stdout, result.stderr)
             return result
         assert run([core, '--version']).stdout.strip() == 'i ' + metadata['version']
@@ -101,6 +102,8 @@ def check(archive):
         relocate_bundle(bundle, root / 'source-moved-away')
         core = installed / ('i' + suffix)
         helper = [core, '--runtime']
+        doctor = json.loads(run([core, 'doctor']).stdout)
+        assert doctor['generation_requests'] == 0 and doctor['catalog'] == 'not_requested', doctor
         manifest = json.loads(run([*helper, 'manifest']).stdout)
         for entry in manifest['tools'] + manifest['hooks'] + [manifest['provider']]:
             assert entry['exec'][0] == str(core) and entry['exec'][1] == '--runtime'
@@ -117,6 +120,7 @@ def check(archive):
             matches = json.loads(reply['data']['output'])['matches']
             assert len(matches) == 1 and matches[0]['path'] == 'unicode.txt', reply
         requests = []
+        replacement = 'replacement-' + 'x' * 600
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -127,7 +131,8 @@ def check(archive):
                 finish = 'stop'
                 if len(requests) == 1:
                     message.update(content=None, tool_calls=[{'id':'package-call', 'type':'function',
-                        'function':{'name':'memory_set','arguments':json.dumps({'key':'package_check','value':'ok'})}}])
+                        'function':{'name':'edit','arguments':json.dumps({'path':'unicode.txt',
+                            'edits':[{'old':'first\nsecond','new':replacement,'line_number':2}]})}}])
                     finish = 'tool_calls'
                 response = json.dumps({'choices':[{'message':message,'finish_reason':finish}],
                     'usage':{'prompt_tokens':256,'prompt_tokens_details':{'cached_tokens':0},'completion_tokens':4}}).encode()
@@ -146,21 +151,37 @@ def check(archive):
                 'plugins':'builtin.json','budget':{'context_window':16384}}))
             console = run([*helper,'console','--no-logo',f'--dir={workspace}','--session-name=check'])
             assert 'Type a task' in console.stderr
+            (workspace / 'unicode.txt').write_text('heading\nfirst\nsecond\n', encoding='utf-8')
+            task_report = root / 'task-report.json'
             result = run([*helper,'console','--no-logo','--config',config,'-C',workspace,'--max-steps','2','--dangerously-skip-permissions',
-                          '--task=Remember the package_check preference as ok.'])
+                          '--task-report',task_report,'--task=Edit the fixture file.'])
             assert 'packaged-ok' in result.stdout
+            assert '...\n[truncated]' in result.stderr, result.stderr
             expected_tools = {'read', 'write', 'edit', 'shell', 'view_image', 'list', 'download', 'glob', 'search',
-                              'memory_get', 'memory_set', 'memory_delete', 'skill_list', 'skill_load', 'skill_read',
-                              'web_search', 'web_fetch'}
+                              'runtime_status', 'context_history', 'read_tool_output',
+                              'skill_list', 'skill_load', 'skill_read'}
             assert len(requests) == 2
-            assert len(requests[0]['tools']) == len(expected_tools)
-            assert {tool['function']['name'] for tool in requests[0]['tools']} == expected_tools
+            names = [tool['function']['name'] for tool in requests[0]['tools']]
+            assert len(names) == len(expected_tools) and set(names) == expected_tools, names
             assert any(message.get('role')=='tool' for message in requests[1]['messages'])
-            memory = next((root/'data/workspaces').glob('*/memory.json'))
-            assert json.loads(memory.read_text())['package_check'] == 'ok'
-            report = json.loads(run([*helper,'cache-report','-C',workspace]).stdout)
-            assert report['totals']['observed_responses'] == 2
-            print(f'{archive.name}: PASS — hashes, self-install/source relocation, portable bindings, single executable, console task, 17 tools, bundled memory/steering workers, Unicode search, usage-based budget, cache accounting')
+            assert (workspace / 'unicode.txt').read_text(encoding='utf-8') == f'heading\n{replacement}\n'
+            workspace_data = Path(json.loads(run([*helper,'paths','-C',workspace]).stdout)['workspace_data'])
+            recovery = workspace_data / 'sessions' / 'recovery.json'
+            recovery.write_text(json.dumps({'version':1,'workspace':str(workspace.resolve()),'messages':[],
+                'journal':{'assistant':{'role':'assistant','tool_calls':[
+                    {'id':call_id,'type':'function','function':{'name':'write',
+                    'arguments':json.dumps({'path':'no-replay.txt','content':'unexpected'})}}
+                    for call_id in ('pending','running')]},
+                    'calls':[{'id':'pending','status':'waiting_approval'},
+                             {'id':'running','status':'executing'}]}}), encoding='utf-8')
+            resumed = run([*helper,'console','--no-logo','-C',workspace], '/resume recovery\n/exit\n')
+            assert '1 not executed, 1 outcome(s) unknown' in resumed.stderr, resumed.stderr
+            assert len(requests) == 2, 'Resume must not send a model request'
+            assert not (workspace / 'no-replay.txt').exists()
+            usage = json.loads(task_report.read_text())['usage']
+            assert usage['resources']['requests'] == 2
+            assert usage['cached_input'] == {'tokens':0, 'reported_responses':2}, usage
+            print(f'{archive.name}: PASS — hashes, self-install/source relocation, portable bindings, single executable, doctor, console task, Lean tools, exact edit, recovery without replay, Unicode search, usage-based budget, cache accounting')
         finally:
             server.shutdown()
             server.server_close()

@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-use i::module::kernel::{Component, Context, FiberState, ServiceKey};
+use i::kernel::{Component, Context, FiberState, ServiceKey};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
@@ -50,7 +50,8 @@ async fn panicking_hook_rolls_back_and_settles_failed_instead_of_orphaning_worke
             json!({}),
         )
         .unwrap();
-    let settled = tokio::time::timeout(std::time::Duration::from_millis(100), fiber.settled()).await;
+    let settled =
+        tokio::time::timeout(std::time::Duration::from_millis(100), fiber.settled()).await;
     assert!(settled.is_ok(), "panic orphaned the Fiber transition");
     assert!(settled.unwrap().is_err());
     assert_eq!(fiber.state(), FiberState::Failed);
@@ -132,7 +133,9 @@ async fn independent_fiber_progresses_and_superseded_load_rolls_back_to_latest_c
         )
         .unwrap();
     entered.acquire().await.unwrap().forget();
-    let b = root.mount(Arc::new(Component::new(|_, _| async { Ok(()) })), json!({})).unwrap();
+    let b = root
+        .mount(Arc::new(Component::new(|_, _| async { Ok(()) })), json!({}))
+        .unwrap();
     b.settled().await.unwrap();
     assert_eq!(b.state(), FiberState::Active);
     a.update(json!({"version": 2})).unwrap();
@@ -205,8 +208,13 @@ async fn definition_replacement_preserves_instance_identity_config_and_forwards_
             move |ctx, config| {
                 let trace = trace.clone();
                 async move {
-                    let value = ctx.service(ServiceKey::<u32>::new("foo"))?.call(|value, _| *value)?;
-                    trace.lock().unwrap().push((config["config"].as_u64().unwrap(), value));
+                    let value = ctx
+                        .service(ServiceKey::<u32>::new("foo"))?
+                        .call(|value, _| *value)?;
+                    trace
+                        .lock()
+                        .unwrap()
+                        .push((config["config"].as_u64().unwrap(), value));
                     Ok(())
                 }
             }

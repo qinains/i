@@ -40,5 +40,5 @@ jobs:
       - name: Audit locked Rust development tools
         run: |
           for lock in tools/*/Cargo.lock; do cargo audit --file "$lock"; done
-      - run: npm ci --prefix web
-      - run: npm audit --prefix web --audit-level=high
+      - run: npm ci --prefix clients/web/app
+      - run: npm audit --prefix clients/web/app --audit-level=high

@@ -1,0 +1,760 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+  />
+  <meta name="color-scheme" content="light dark" />
+  <title>i Share</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f7f9f8;
+      --card: #fff;
+      --fg: #152d2a;
+      --muted: #607472;
+      --line: #dce5e2;
+      --tint: #e2f4ed;
+      --accent: #096855;
+      --shadow: 0 6px 26px #103e3110;
+      --danger: #b43d35;
+      --soft: #edf2f0;
+      font:
+        16px/1.6 system-ui,
+        -apple-system,
+        sans-serif;
+    }
+    :root[data-tone="dark"] {
+      color-scheme: dark;
+      --bg: #101716;
+      --card: #192321;
+      --fg: #ebf4f1;
+      --muted: #a1b6b1;
+      --line: #32433f;
+      --tint: #1d4037;
+      --accent: #80e1bd;
+      --danger: #ffa89d;
+      --soft: #24312e;
+      --shadow: 0 6px 26px #0002;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    body {
+      margin: 0;
+      height: 100vh;
+      height: 100dvh;
+      background: var(--bg);
+      color: var(--fg);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      padding: env(safe-area-inset-top) env(safe-area-inset-right)
+        env(safe-area-inset-bottom) env(safe-area-inset-left);
+    }
+    header,
+    nav,
+    .brand,
+    .pick,
+    form,
+    .join {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    header {
+      flex: none;
+      padding: 10px max(16px, calc((100% - 1080px) / 2));
+      border-bottom: 1px solid var(--line);
+      background: var(--card);
+    }
+    .brand {
+      font-size: 19px;
+      letter-spacing: -0.7px;
+      font-weight: 700;
+    }
+    .mark {
+      display: grid;
+      place-items: center;
+      background: #106952;
+      color: #fff;
+      border-radius: 11px;
+      width: 35px;
+      height: 35px;
+      font: bold italic 26px/1 Georgia;
+    }
+    nav {
+      margin-left: auto;
+      gap: 4px;
+    }
+    svg {
+      display: block;
+      flex: none;
+    }
+    button,
+    select,
+    input,
+    textarea {
+      font: inherit;
+      color: inherit;
+      background: transparent;
+      border: none;
+      min-width: 0;
+    }
+    button,
+    .pick {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      min-height: 44px;
+      padding: 8px 14px;
+      border-radius: 13px;
+      font-size: 14px;
+      font-weight: 550;
+      gap: 7px;
+    }
+    .pick {
+      position: relative;
+      padding-inline: 10px;
+      color: var(--muted);
+    }
+    .pick select {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0;
+      cursor: pointer;
+    }
+    select option {
+      background: Canvas;
+      color: CanvasText;
+    }
+    button:disabled {
+      opacity: 0.52;
+      cursor: default;
+    }
+    :focus-visible,
+    .pick:focus-within {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .primary {
+      background: var(--accent);
+      color: var(--card);
+    }
+    @media (hover: hover) {
+      button:enabled:hover,
+      .pick:hover,
+      summary:hover {
+        background: var(--soft);
+      }
+      .primary:enabled:hover {
+        background: var(--accent);
+        filter: brightness(1.13);
+      }
+    }
+    small {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      color: var(--muted);
+      margin-left: 8px;
+    }
+    small:before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .online {
+      color: var(--accent);
+    }
+    #stop,
+    #deny {
+      color: var(--danger);
+      border: 1px solid var(--line);
+    }
+    #hero {
+      margin: auto;
+      overflow: auto;
+      text-align: center;
+      padding: 24px;
+      width: min(100%, 520px);
+    }
+    #hero svg {
+      margin: auto;
+      color: var(--accent);
+      width: 170px;
+      height: 110px;
+    }
+    h1 {
+      font-size: clamp(23px, 5vw, 30px);
+      letter-spacing: -0.8px;
+      line-height: 1.35;
+      margin: 12px 0;
+    }
+    p {
+      margin: 6px 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .join,
+    form {
+      box-shadow: var(--shadow);
+      border: 1px solid var(--line);
+      background: var(--card);
+      border-radius: 20px;
+      padding: 8px;
+    }
+    .join {
+      margin: 26px auto 16px;
+    }
+    .join input,
+    textarea,
+    section input {
+      flex: 1;
+      font-size: 16px;
+      padding: 8px;
+      outline: none;
+    }
+    .join:focus-within,
+    form:focus-within,
+    section input:focus {
+      border-color: var(--accent);
+    }
+    #privacy {
+      font-size: 12px;
+    }
+    #older {
+      align-self: center;
+      flex: none;
+      color: var(--accent);
+    }
+    main,
+    footer,
+    #gate,
+    section {
+      width: min(100%, 840px);
+      margin-inline: auto;
+    }
+    main {
+      flex: 1;
+      overflow: auto;
+      overscroll-behavior: contain;
+      overflow-anchor: none;
+      padding: 20px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.75;
+    }
+    .meter { font-size: .85em; opacity: .75; }
+    .history-page {
+      display: flow-root;
+    }
+    .user {
+      background: var(--tint);
+      padding: 11px 16px;
+      border-radius: 18px 18px 4px 18px;
+      width: fit-content;
+      max-width: 88%;
+      margin: 16px 0 16px auto;
+    }
+    .notice {
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.55;
+      margin: 5px 0;
+    }
+    details,
+    section,
+    #gate {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 12px 16px;
+    }
+    details {
+      margin: 10px 0;
+      font:
+        13px/1.65 ui-monospace,
+        monospace;
+      tab-size: 5;
+    }
+    summary {
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--accent);
+      line-height: 24px;
+      list-style: none;
+    }
+    summary::-webkit-details-marker {
+      display: none;
+    }
+    summary:before {
+      content: "▸  ";
+    }
+    details[open] > summary:before {
+      content: "▾  ";
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font:
+        13px/1.65 ui-monospace,
+        monospace;
+      padding: 10px;
+      background: var(--soft);
+      border-radius: 10px;
+    }
+    .add {
+      background: #19aa5330;
+    }
+    .remove {
+      background: #ec444430;
+    }
+    section,
+    #gate {
+      overflow: auto;
+      max-height: 42%;
+      overflow-wrap: anywhere;
+      flex-shrink: 0;
+    }
+    #gate {
+      border-color: #d29539;
+    }
+    #gate pre {
+      unicode-bidi: plaintext;
+    }
+    section button {
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: var(--soft);
+      margin-top: 7px;
+      overflow-wrap: anywhere;
+    }
+    section input {
+      width: 100%;
+      border: 1px solid var(--line);
+      margin-top: 10px;
+      border-radius: 10px;
+    }
+    section button:last-child:enabled {
+      color: var(--accent);
+      text-align: center;
+    }
+    footer {
+      padding: 10px 16px 14px;
+      flex: none;
+    }
+    form {
+      align-items: flex-end;
+      gap: 6px;
+    }
+    textarea {
+      resize: none;
+      line-height: 24px;
+      padding: 10px;
+      max-height: min(28dvh, 180px);
+      field-sizing: content;
+    }
+    #image {
+      color: var(--accent);
+      background: var(--tint);
+      margin-bottom: 6px;
+    }
+    #attach {
+      font-size: 24px;
+      background: var(--soft);
+      width: 44px;
+      height: 44px;
+    }
+    #send {
+      min-width: 48px;
+    }
+    #hint {
+      text-align: center;
+      font-size: 12px;
+      margin: 9px 0 0;
+    }
+    @media (max-width: 640px) {
+      header {
+        gap: 6px;
+        padding: 7px 10px;
+        flex-wrap: wrap;
+      }
+      .brand {
+        font-size: 17px;
+        gap: 6px;
+      }
+      .mark {
+        width: 30px;
+        height: 30px;
+        font-size: 22px;
+      }
+      .pick {
+        width: 44px;
+      }
+      .pick span,
+      #send span,
+      #hint {
+        display: none;
+      }
+      small {
+        margin-left: 2px;
+        font-size: 12px;
+      }
+      #stop {
+        padding: 5px 9px;
+        font-size: 13px;
+      }
+      main {
+        padding: 12px;
+      }
+      footer {
+        padding: 8px;
+      }
+      section,
+      #gate {
+        width: calc(100% - 16px);
+      }
+      #hero {
+        padding: 16px;
+      }
+      #send {
+        padding: 8px;
+        min-width: 44px;
+      }
+      .user {
+        max-width: 94%;
+      }
+    }
+    @media (max-height: 500px) {
+      #hero svg,
+      #hint {
+        display: none;
+      }
+      header {
+        padding-block: 2px;
+      }
+      footer {
+        padding-block: 4px;
+      }
+      textarea {
+        max-height: 20dvh;
+      }
+    }
+    dialog {
+      width: min(450px, 94%);
+      padding: 20px;
+      max-height: 88%;
+      background: var(--card);
+      color: var(--fg);
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      box-shadow: var(--shadow);
+      overflow: auto;
+    }
+    dialog::backdrop {
+      background: #08181670;
+      backdrop-filter: blur(4px);
+    }
+    dialog .row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .row > :first-child {
+      flex: 1;
+      text-align: start;
+      justify-content: start;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: block;
+    }
+    .row button {
+      padding: 7px;
+    }
+    #dismiss {
+      flex: 0 0 44px;
+      width: 44px;
+      height: 44px;
+      padding: 0;
+      border-radius: 12px;
+      background: var(--soft);
+    }
+    #dismiss:hover {
+      background: var(--tint);
+      color: var(--accent);
+    }
+    .row [aria-current="true"] {
+      color: var(--accent);
+      background: var(--tint);
+    }
+    dialog p {
+      font-size: 13px;
+    }
+    dialog .join {
+      box-shadow: none;
+      margin: 12px 0;
+    }
+    #projects {
+      padding: 4px 8px;
+      max-width: 34%;
+      font-size: 15px;
+    }
+    #projects span {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #projects:after {
+      content: "⌄";
+      color: var(--muted);
+    }
+    @media (max-width: 640px) {
+      .brand {
+        font-size: 0;
+        gap: 0;
+      }
+      header {
+        gap: 2px;
+      }
+      small {
+        order: 5;
+        flex-basis: 100%;
+        margin-left: 4px;
+      }
+      #projects {
+        max-width: 38%;
+      }
+      #stop {
+        margin-left: auto;
+      }
+    }
+    #filter {
+      width: 100%;
+      margin: 12px 0;
+      background: var(--soft);
+      border-radius: 11px;
+      padding: 10px;
+      font-size: 16px;
+    }
+    #list {
+      max-height: 40dvh;
+      overflow: auto;
+    }
+    #drafts {
+      max-height: 15dvh;
+      overflow: auto;
+      overflow-wrap: anywhere;
+    }
+    #models {
+      display: flex;
+      align-items: center;
+      font-size: 13px;
+      color: var(--muted);
+      gap: 8px;
+      min-width: 0;
+    }
+    #models button,
+    #models select {
+      max-width: 70%;
+      padding: 6px;
+      min-height: 40px;
+      color: var(--accent);
+      font-size: 14px;
+      cursor: pointer;
+    }
+    #models select {
+      background: var(--soft);
+      border-radius: 9px;
+    }
+    #models span {
+      overflow-wrap: anywhere;
+    }
+    #list .pin {
+      color: var(--accent);
+      width: 38px;
+      font-size: 18px;
+    }
+    @media (max-height: 500px) {
+      #models button,
+      #models select {
+        min-height: 32px;
+        padding: 2px;
+      }
+      #list {
+        max-height: 31dvh;
+      }
+    }
+  </style>
+  <header>
+    <div class="brand"><span class="mark">i</span>Share</div>
+    <button id="projects" aria-haspopup="dialog"><span></span></button>
+    <small role="status"></small>
+    <nav>
+      <label class="pick"
+        ><svg
+          width="19"
+          height="19"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+        >
+          <circle cx="12" cy="12" r="9.5" />
+          <ellipse cx="12" cy="12" rx="4" ry="9.5" />
+          <path d="M3 12h18" /></svg
+        ><span></span
+        ><select id="lang" aria-label="Language / 语言">
+          <option value="zh">简体中文</option>
+          <option value="en">English</option>
+        </select></label
+      >
+      <label class="pick"
+        ><svg
+          width="19"
+          height="19"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+        >
+          <circle cx="12" cy="12" r="9.5" />
+          <path fill="currentColor" d="M12 2.5a9.5 9.5 0 0 0 0 19Z" /></svg
+        ><span></span
+        ><select id="theme">
+          <option value="auto" data-t="auto"></option>
+          <option value="light" data-t="light"></option>
+          <option value="dark" data-t="dark"></option></select
+      ></label>
+    </nav>
+    <button hidden id="stop" data-t="stop"></button>
+  </header>
+  <dialog aria-labelledby="project-title">
+    <div class="row">
+      <strong id="project-title" data-t="projects"></strong
+      ><button id="dismiss">
+        <svg
+          width="20"
+          height="20"
+          viewBox="0 0 20 20"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          aria-hidden="true"
+        >
+          <path d="M5 5l10 10M15 5L5 15" />
+        </svg>
+      </button>
+    </div>
+    <input type="search" id="filter" autocomplete="off" />
+    <div id="list"></div>
+    <div class="join">
+      <input
+        type="password"
+        id="another"
+        autocomplete="off"
+        spellcheck="false"
+      /><button class="primary" data-t="add"></button>
+    </div>
+    <p data-t="tab"></p>
+  </dialog>
+  <div id="hero">
+    <svg
+      viewBox="0 0 170 110"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+    >
+      <ellipse
+        cx="85"
+        cy="55"
+        rx="79"
+        ry="34"
+        transform="rotate(-16 85 55)"
+        stroke-dasharray="3 6"
+        opacity=".38"
+      />
+      <circle cx="83" cy="55" r="50" fill="var(--tint)" stroke="none" />
+      <g transform="rotate(-8 76 48)">
+        <rect x="37" y="23" width="79" height="52" rx="8" fill="var(--card)" />
+        <path d="M37 37h79M47 30h1m6 0h1m6 0h1M52 48l8 7-8 7m15-1h12" />
+      </g>
+      <path
+        d="M98 49h32q9 0 9 9v17q0 9-9 9h-18l-13 9v-9q-10 0-10-9V58q0-9 9-9"
+        fill="currentColor"
+      />
+      <path
+        d="M104 67h.1m10 0h.1m10 0h.1"
+        stroke="var(--card)"
+        stroke-width="4"
+      />
+      <path d="M138 17v12m-6-6h12M22 74v8m-4-4h8" />
+    </svg>
+    <h1></h1>
+    <p id="subtitle"></p>
+    <div class="join" hidden>
+      <input
+        type="password"
+        id="invite"
+        autocomplete="off"
+        spellcheck="false"
+      /><button class="primary" data-t="join"></button>
+    </div>
+    <p id="privacy" data-t="privacy"></p>
+  </div>
+  <button hidden id="older" data-t="older"></button>
+  <main hidden aria-live="polite"></main>
+  <section hidden aria-live="polite"></section>
+  <aside id="gate" hidden>
+    <strong data-t="gate"></strong>
+    <pre></pre>
+    <button id="deny" data-t="deny"></button>
+    <button class="primary" id="allow" data-t="allow"></button>
+  </aside>
+  <footer hidden>
+    <div id="models" hidden>
+      <button type="button" id="catalog" data-t="models"></button
+      ><select id="model" hidden></select
+      ><span></span>
+    </div>
+    <canvas id="preview" hidden aria-hidden="true"></canvas>
+    <button id="image" hidden></button>
+    <form>
+      <button id="attach" type="button" hidden>＋</button>
+      <textarea id="message" rows="1" disabled maxlength="2048"></textarea>
+      <button id="send" class="primary" disabled>
+        <span data-t="send"></span
+        ><svg
+          width="19"
+          height="19"
+          viewBox="0 0 20 20"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M10 17V3M4 9l6-6 6 6" />
+        </svg>
+      </button>
+    </form>
+    <p id="hint" data-t="hint"></p>
+  </footer>
+  <script type="module" src="./guest.mjs"></script>
+</html>

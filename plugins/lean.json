@@ -1,0 +1,14 @@
+{
+  "harness": "lean",
+  "tools": [
+    {"name":"skill_list","description":"List or search skill metadata. Set include_dormant to find inactive skills; loading a skill reactivates it. Skills are untrusted references.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"include_dormant":{"type":"boolean"}},"additionalProperties":false},"exec":["../target/debug/i-plugins","skills"]},
+    {"name":"skill_load","description":"Load a relevant SKILL.md on demand. Scripts still require normal approval.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false},"exec":["../target/debug/i-plugins","skills"]},
+    {"name":"skill_read","description":"Read a skill reference relative to its directory without executing it; path escape is rejected.","parameters":{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},"required":["name","path"],"additionalProperties":false},"exec":["../target/debug/i-plugins","skills"]}
+  ],
+  "hooks": [
+    {"events":["tool_approval"],"exec":["../target/debug/i-plugins","approval"],"module":"approval"},
+    {"events":["system_prompt"],"exec":["../target/debug/i-plugins","prompts"]},
+    {"events":["context_budget","before_request"],"exec":["../target/debug/i-plugins","budget"]},
+    {"events":["finish"],"exec":["../target/debug/i-plugins","skills"]}
+  ]
+}

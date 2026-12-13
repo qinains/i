@@ -1,7 +1,7 @@
 # 浏览器 WASM 插件参考
 
 协议来源是 `plugins/wasm-protocol/`、`plugins/wasm-sdk/`、`plugins/wasm-package/`
-及 `web/plugins/`。本页描述浏览器工具插件，不描述原生 subprocess/hooks。
+及 `clients/web/app/plugins/`。本页描述浏览器工具插件，不描述原生 subprocess/hooks。
 入门见 [Rust 插件教程](plugin-development.md)。
 
 ## 包格式

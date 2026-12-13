@@ -9,8 +9,10 @@ use std::{
 };
 use url::Url;
 
-pub(crate) type Resolver = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<IpAddr>, ()>> + Send + Sync>;
-pub(crate) type Transport = Arc<dyn Fn(UpstreamRequest) -> BoxFuture<'static, Result<Upstream, ()>> + Send + Sync>;
+pub(crate) type Resolver =
+    Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<IpAddr>, ()>> + Send + Sync>;
+pub(crate) type Transport =
+    Arc<dyn Fn(UpstreamRequest) -> BoxFuture<'static, Result<Upstream, ()>> + Send + Sync>;
 
 pub(crate) struct UpstreamRequest {
     pub url: Url,
@@ -61,10 +63,18 @@ pub(crate) fn transport() -> Transport {
                 .resolve(host, request.pinned)
                 .build()
                 .map_err(|_| ())?;
-            let response =
-                client.post(request.url).headers(request.headers).body(request.body).send().await.map_err(|_| ())?;
+            let response = client
+                .post(request.url)
+                .headers(request.headers)
+                .body(request.body)
+                .send()
+                .await
+                .map_err(|_| ())?;
             if response.status().is_redirection()
-                || response.headers().get("content-encoding").is_some_and(|value| value != "identity")
+                || response
+                    .headers()
+                    .get("content-encoding")
+                    .is_some_and(|value| value != "identity")
             {
                 return Err(());
             }
@@ -81,7 +91,12 @@ pub(crate) fn transport() -> Transport {
                     None => Ok(None),
                 }
             });
-            Ok(Upstream { status, content_type, length, chunks: Box::pin(chunks) })
+            Ok(Upstream {
+                status,
+                content_type,
+                length,
+                chunks: Box::pin(chunks),
+            })
         })
     })
 }

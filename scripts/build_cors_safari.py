@@ -52,7 +52,7 @@ def main():
             target = resources / source.relative_to(ROOT / "dist/cors-helper/safari")
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-    output = ROOT / f"web/downloads/lninl-helper-safari-xcode-{version}.zip"
+    output = ROOT / f"clients/web/app/downloads/lninl-helper-safari-xcode-{version}.zip"
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in sorted(folder.rglob("*")):
             if path.is_file() and "xcuserdata" not in path.parts and path.name != ".DS_Store":

@@ -1,6 +1,6 @@
 use crate::claude::{self, ClaudeAuth};
+use crate::{inference, Auth};
 use anyhow::{anyhow, bail, Result};
-use i_chatgpt::{inference, Auth};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -63,7 +63,9 @@ impl Backend {
     }
     pub async fn logout(&self, account: Option<&str>) -> Result<Value> {
         match self {
-            Self::Chatgpt(a) => Ok(json!({"signed_out":true,"remote_revocation_confirmed":a.logout(account).await?})),
+            Self::Chatgpt(a) => Ok(
+                json!({"signed_out":true,"remote_revocation_confirmed":a.logout(account).await?}),
+            ),
             Self::Claude(a) => a.logout(account).await,
         }
     }
@@ -73,30 +75,55 @@ impl Backend {
             Self::Claude(a) => a.response(body).await,
         }
     }
-    pub async fn complete(&self, data: Value) -> Result<Value> {
+    pub async fn complete(
+        &self,
+        data: Value,
+        prefix: &mut InputPrefix,
+    ) -> Result<(Value, Option<i_context_budget::request_audit::Shape>)> {
         match self {
             Self::Chatgpt(a) => {
-                inference::complete(
+                let host_retries_signing_keys = data["host_retries_signing_keys"] == true;
+                let audit = data["request_audit"] == true;
+                inference::complete_audited(
                     a,
-                    responses_body(data).map_err(|_| {
+                    prefix.body(data).map_err(|_| {
                         inference::SafeDiagnostic::stage(
                             "request preparation",
                             "unsupported input/history or tool schema",
                         )
                     })?,
+                    host_retries_signing_keys,
+                    audit,
                 )
                 .await
             }
             Self::Claude(a) => {
                 let body = claude::messages_body(data)?;
-                a.complete(body).await
+                Ok((a.complete(body).await?, None))
             }
+        }
+    }
+
+    pub fn status_slots(&self, response: &Value) -> Value {
+        match self {
+            Self::Chatgpt(_) => {
+                let usage = &response["usage"];
+                json!([{
+                    "id":"input_cache", "label":"Cache",
+                    "numerator":usage["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                    "denominator":usage["prompt_tokens"].as_u64(),
+                }])
+            }
+            Self::Claude(_) => json!([]),
         }
     }
 }
 
 pub fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
-    value.get(name).and_then(Value::as_str).ok_or_else(|| anyhow!("Invalid connection request"))
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Invalid connection request"))
 }
 
 pub fn definitions(data: &Value) -> Result<Vec<Value>> {
@@ -104,7 +131,10 @@ pub fn definitions(data: &Value) -> Result<Vec<Value>> {
     let mut names = HashSet::new();
     for key in ["tools", "plugin_tools"] {
         if let Some(raw) = data.get(key) {
-            for tool in raw.as_array().ok_or_else(|| anyhow!("Invalid connection tools"))? {
+            for tool in raw
+                .as_array()
+                .ok_or_else(|| anyhow!("Invalid connection tools"))?
+            {
                 let function = tool.get("function").unwrap_or(tool);
                 let name = field(function, "name")?;
                 if tool.get("type").is_some_and(|t| t != "function")
@@ -127,19 +157,28 @@ pub fn calls(message: &Value) -> Result<Vec<Value>> {
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     if let Some(raw) = message.get("tool_calls").filter(|v| !v.is_null()) {
-        for call in raw.as_array().ok_or_else(|| anyhow!("Invalid tool history"))? {
+        for call in raw
+            .as_array()
+            .ok_or_else(|| anyhow!("Invalid tool history"))?
+        {
             let id = field(call, "id")?;
-            let function = call.get("function").ok_or_else(|| anyhow!("Invalid tool history"))?;
+            let function = call
+                .get("function")
+                .ok_or_else(|| anyhow!("Invalid tool history"))?;
             let name = field(function, "name")?;
             let arguments = field(function, "arguments")?;
             if id.is_empty()
                 || name.is_empty()
                 || !seen.insert(id)
-                || !serde_json::from_str::<Value>(arguments).map_err(|_| anyhow!("Invalid tool history"))?.is_object()
+                || !serde_json::from_str::<Value>(arguments)
+                    .map_err(|_| anyhow!("Invalid tool history"))?
+                    .is_object()
             {
                 bail!("Invalid tool history");
             }
-            result.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}));
+            result.push(
+                json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}),
+            );
         }
     }
     Ok(result)
@@ -153,24 +192,62 @@ fn parts(content: &Value, assistant: bool) -> Result<Vec<Value>> {
         return Ok(vec![json!({"type":"input_text","text":text})]);
     }
     let mut output = Vec::new();
-    for part in content.as_array().ok_or_else(|| anyhow!("Invalid message content"))? {
+    for part in content
+        .as_array()
+        .ok_or_else(|| anyhow!("Invalid message content"))?
+    {
         match field(part, "type")? {
             "text" => output.push(json!({"type":"input_text","text":field(part,"text")?})),
-            "image_url" if !assistant => {
-                output.push(json!({"type":"input_image","image_url":field(&part["image_url"],"url")?}))
-            }
+            "image_url" if !assistant => output
+                .push(json!({"type":"input_image","image_url":field(&part["image_url"],"url")?})),
             _ => bail!("Unsupported ChatGPT message content"),
         }
     }
     Ok(output)
 }
 
-pub fn responses_body(data: Value) -> Result<Value> {
-    let mut input = Vec::new();
-    for message in
-        data.get("history").and_then(Value::as_array).ok_or_else(|| anyhow!("Missing conversation history"))?
-    {
-        match field(message,"role")? {
+#[cfg(test)]
+fn responses_body(data: Value) -> Result<Value> {
+    InputPrefix::default().body(data)
+}
+
+#[derive(Default)]
+pub struct InputPrefix {
+    rows: Vec<(Value, Vec<Value>, usize)>,
+    #[cfg(test)]
+    reused: usize,
+}
+
+impl InputPrefix {
+    fn body(&mut self, data: Value) -> Result<Value> {
+        use i_context_budget::prefix::{cache_weight, same_json};
+        let reuse = data["reuse_input_prefix"] == true && data["compact"] != true;
+        if !reuse {
+            self.rows.clear();
+        }
+        let history = data["history"]
+            .as_array()
+            .ok_or_else(|| anyhow!("Missing conversation history"))?;
+        let common = self
+            .rows
+            .iter()
+            .zip(history)
+            .take_while(|((old, _, _), new)| same_json(old, new))
+            .count();
+        #[cfg(test)]
+        {
+            self.reused = common;
+        }
+        self.rows.truncate(common);
+        let mut weight: usize = self.rows.iter().map(|(_, _, size)| size).sum();
+        let mut input: Vec<_> = self
+            .rows
+            .iter()
+            .flat_map(|(_, items, _)| items.iter().cloned())
+            .collect();
+        for (index, message) in history.iter().enumerate().skip(common) {
+            let start = input.len();
+            match field(message,"role")? {
             "system" | "developer" | "user" => input.push(json!({"role":if message["role"] == "system" {"developer"} else {field(message,"role")?},"content":parts(&message["content"],false)?})),
             "tool" => input.push(json!({"type":"function_call_output","call_id":field(message,"tool_call_id")?,"output":parts(&message["content"],false)?})),
             "assistant" => {
@@ -207,22 +284,41 @@ pub fn responses_body(data: Value) -> Result<Value> {
             },
             _ => bail!("Unsupported conversation role"),
         }
-    }
-    let mut body = json!({"model":field(&data,"model")?,"input":input,"tools":definitions(&data)?,"include":["reasoning.encrypted_content"],"store":false,"stream":true});
-    if let Some(extra) = data.get("extra_body").filter(|v| !v.is_null()) {
-        for (key, value) in extra.as_object().ok_or_else(|| anyhow!("Invalid extra body"))? {
-            if matches!(key.as_str(), "reasoning" | "text" | "parallel_tool_calls" | "tool_choice") {
-                body[key] = value.clone();
+            if reuse && index == self.rows.len() && index < 4096 {
+                let size =
+                    cache_weight(message) + input[start..].iter().map(cache_weight).sum::<usize>();
+                weight += size;
+                if weight <= 2 * 1024 * 1024 {
+                    self.rows
+                        .push((message.clone(), input[start..].to_vec(), size));
+                }
             }
         }
+        let mut body = json!({"model":field(&data,"model")?,"input":input,"tools":definitions(&data)?,"include":["reasoning.encrypted_content"],"store":false,"stream":true});
+        if let Some(extra) = data.get("extra_body").filter(|v| !v.is_null()) {
+            for (key, value) in extra
+                .as_object()
+                .ok_or_else(|| anyhow!("Invalid extra body"))?
+            {
+                if matches!(
+                    key.as_str(),
+                    "reasoning" | "text" | "parallel_tool_calls" | "tool_choice"
+                ) {
+                    body[key] = value.clone();
+                }
+            }
+        }
+        if data["compact"] == true {
+            let object = body
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("Invalid compact request"))?;
+            object.remove("tools");
+            object.remove("tool_choice");
+            object.remove("parallel_tool_calls");
+        }
+        // Validate the entire assembled request even when some rows were reused.
+        inference::prepare(body)
     }
-    if data["compact"] == true {
-        let object = body.as_object_mut().ok_or_else(|| anyhow!("Invalid compact request"))?;
-        object.remove("tools");
-        object.remove("tool_choice");
-        object.remove("parallel_tool_calls");
-    }
-    inference::prepare(body)
 }
 
 #[cfg(test)]
@@ -233,24 +329,78 @@ mod tests {
     fn manifests_match_strict_connection_schema() {
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         for claude in [false, true] {
-            let manifest =
-                Backend::at(claude, dir.path().join(if claude { "claude" } else { "chatgpt" })).unwrap().manifest();
-            let mut keys = manifest.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();
+            let manifest = Backend::at(
+                claude,
+                dir.path().join(if claude { "claude" } else { "chatgpt" }),
+            )
+            .unwrap()
+            .manifest();
+            let mut keys = manifest
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
             keys.sort_unstable();
-            assert_eq!(keys, vec!["format_version", "id", "kind", "name", "protocol"]);
+            assert_eq!(
+                keys,
+                vec!["format_version", "id", "kind", "name", "protocol"]
+            );
             assert_eq!(manifest["format_version"], 1);
         }
     }
 
     #[test]
+    fn chatgpt_supplies_cache_as_an_optional_ratio_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let backend = Backend::at(false, root.join("chatgpt")).unwrap();
+        let usage =
+            json!({"usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":30}}});
+        assert_eq!(
+            backend.status_slots(&usage),
+            json!([{"id":"input_cache","label":"Cache","numerator":30,"denominator":120}])
+        );
+        assert!(
+            backend.status_slots(&json!({"usage":{"prompt_tokens":120}}))[0]["numerator"].is_null()
+        );
+        let other = Backend::at(true, root.join("claude")).unwrap();
+        assert_eq!(other.status_slots(&usage), json!([]));
+    }
+
+    #[test]
     fn compact_requests_do_not_advertise_tools() {
         let data = json!({"model":"test","history":[{"role":"user","content":"summarize"}],"compact":true,"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],"plugin_tools":[{"name":"custom","parameters":{"type":"object"}}],"extra_body":{"tool_choice":{"type":"function","name":"read"}}});
-        for body in [responses_body(data.clone()).unwrap(), claude::messages_body(data).unwrap()] {
+        for body in [
+            responses_body(data.clone()).unwrap(),
+            claude::messages_body(data).unwrap(),
+        ] {
             assert!(body.get("tools").is_none());
             assert!(body.get("tool_choice").is_none());
         }
     }
 
+    #[test]
+    fn worker_reuses_only_exact_public_prefixes() {
+        let mut cache = InputPrefix::default();
+        let mut data = json!({"model":"test","history":[{"role":"system","content":"rules"},{"role":"user","content":"abc"}],"tools":[],"plugin_tools":[],"reuse_input_prefix":true});
+        for expected in [0, 2, 1] {
+            if expected == 1 {
+                data["history"][1]["content"] = json!("xyz");
+            }
+            assert_eq!(
+                cache.body(data.clone()).unwrap(),
+                responses_body(data.clone()).unwrap()
+            );
+            assert_eq!(cache.reused, expected);
+        }
+        data["history"][1]["role"] = json!("unsupported");
+        assert!(cache.body(data.clone()).is_err());
+        data["history"][1]["role"] = json!("user");
+        data["reuse_input_prefix"] = json!(false);
+        cache.body(data).unwrap();
+        assert!(cache.rows.is_empty());
+    }
     #[test]
     fn responses_history_keeps_namespace_tools_and_images() {
         let body = responses_body(json!({"model":"test","history":[{"role":"system","content":"rules"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aA=="}}]},{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"result"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],"plugin_tools":[]})).unwrap();

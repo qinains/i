@@ -17,13 +17,21 @@ use std::{
 };
 
 fn member(name: &str, seen: &mut HashSet<String>) -> Result<PathBuf> {
-    ensure!(!name.is_empty() && !name.starts_with('/') && !name.contains(['\\', '\0', ':']), "Unsafe package member");
+    ensure!(
+        !name.is_empty() && !name.starts_with('/') && !name.contains(['\\', '\0', ':']),
+        "Unsafe package member"
+    );
     let parts: Vec<_> = name.trim_end_matches('/').split('/').collect();
     ensure!(
-        parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".." && !p.ends_with(['.', ' '])),
+        parts
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != ".." && !p.ends_with(['.', ' '])),
         "Unsafe package path"
     );
-    ensure!(seen.insert(name.trim_end_matches('/').to_lowercase()), "Duplicate package member");
+    ensure!(
+        seen.insert(name.trim_end_matches('/').to_lowercase()),
+        "Duplicate package member"
+    );
     Ok(parts.iter().collect())
 }
 pub fn extract(archive: &Path, out: &Path) -> Result<PathBuf> {
@@ -39,8 +47,13 @@ pub fn extract(archive: &Path, out: &Path) -> Result<PathBuf> {
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
             let path = member(entry.name()?.as_ref(), &mut seen)?;
-            ensure!(!entry.is_symlink() && !entry.encrypted(), "Unsupported package entry");
-            total = total.checked_add(entry.size()).ok_or_else(|| anyhow::anyhow!("Package size overflow"))?;
+            ensure!(
+                !entry.is_symlink() && !entry.encrypted(),
+                "Unsupported package entry"
+            );
+            total = total
+                .checked_add(entry.size())
+                .ok_or_else(|| anyhow::anyhow!("Package size overflow"))?;
             ensure!(total <= 512 * 1024 * 1024, "Package too large");
             let target = out.join(path);
             if entry.is_dir() {
@@ -48,7 +61,9 @@ pub fn extract(archive: &Path, out: &Path) -> Result<PathBuf> {
             } else {
                 fs::create_dir_all(target.parent().unwrap())?;
                 let mut bytes = vec![];
-                (&mut entry).take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                (&mut entry)
+                    .take(512 * 1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)?;
                 ensure!(bytes.len() as u64 == entry.size(), "Invalid member size");
                 fs::write(&target, bytes)?;
                 #[cfg(unix)]
@@ -81,13 +96,22 @@ pub fn extract(archive: &Path, out: &Path) -> Result<PathBuf> {
                 entry.header().entry_type().is_file() || entry.header().entry_type().is_dir(),
                 "Package links and special files are forbidden"
             );
-            total = total.checked_add(entry.size()).ok_or_else(|| anyhow::anyhow!("Package size overflow"))?;
+            total = total
+                .checked_add(entry.size())
+                .ok_or_else(|| anyhow::anyhow!("Package size overflow"))?;
             ensure!(total <= 512 * 1024 * 1024, "Package too large");
-            ensure!(entry.unpack_in(out)?, "Unsafe tar member: {}", path.display());
+            ensure!(
+                entry.unpack_in(out)?,
+                "Unsafe tar member: {}",
+                path.display()
+            );
         }
     }
     let entries: Vec<_> = fs::read_dir(out)?.collect::<Result<_, _>>()?;
-    ensure!(entries.len() == 1 && entries[0].file_type()?.is_dir(), "Package needs one bundle root");
+    ensure!(
+        entries.len() == 1 && entries[0].file_type()?.is_dir(),
+        "Package needs one bundle root"
+    );
     Ok(entries[0].path())
 }
 pub fn check(archive: &Path) -> Result<()> {
@@ -96,18 +120,29 @@ pub fn check(archive: &Path) -> Result<()> {
     let extract_root = root.join("unpack");
     fs::create_dir(&extract_root)?;
     let bundle = extract(archive, &extract_root)?;
-    ensure!(fs::read_to_string(bundle.join("LICENSE.txt"))?.contains("MIT License"), "Missing license");
     ensure!(
-        fs::read(bundle.join("THIRD_PARTY_LICENSES.txt"))? == fs::read(crate::root().join("THIRD_PARTY_LICENSES.txt"))?,
+        fs::read_to_string(bundle.join("LICENSE.txt"))?.contains("MIT License"),
+        "Missing license"
+    );
+    ensure!(
+        fs::read(bundle.join("THIRD_PARTY_LICENSES.txt"))?
+            == fs::read(crate::root().join("THIRD_PARTY_LICENSES.txt"))?,
         "Stale package notices"
     );
     for line in fs::read_to_string(bundle.join("SHA256SUMS"))?.lines() {
-        let (digest, name) = line.split_once("  ").ok_or_else(|| anyhow::anyhow!("Invalid checksum line"))?;
+        let (digest, name) = line
+            .split_once("  ")
+            .ok_or_else(|| anyhow::anyhow!("Invalid checksum line"))?;
         let path = member(name, &mut HashSet::new())?;
-        ensure!(format!("{:x}", Sha256::digest(fs::read(bundle.join(path))?)) == digest, "Package checksum mismatch");
+        ensure!(
+            format!("{:x}", Sha256::digest(fs::read(bundle.join(path))?)) == digest,
+            "Package checksum mismatch"
+        );
     }
     ensure!(
-        fs::read_to_string(PathBuf::from(format!("{}.sha256", archive.display())))?.split_whitespace().next()
+        fs::read_to_string(PathBuf::from(format!("{}.sha256", archive.display())))?
+            .split_whitespace()
+            .next()
             == Some(format!("{:x}", Sha256::digest(fs::read(archive)?)).as_str()),
         "Archive checksum mismatch"
     );
@@ -115,14 +150,27 @@ pub fn check(archive: &Path) -> Result<()> {
     ensure!(metadata["layout"] == "bundled", "Expected bundled package");
     let executable = if cfg!(windows) { "i.exe" } else { "i" };
     let mut binary = bundle.join("bin").join(executable);
-    ensure!(metadata["binary_total_bytes"].as_u64() == Some(fs::metadata(&binary)?.len()), "Binary size mismatch");
-    ensure!(fs::read_dir(bundle.join("bin"))?.count() == 1, "Unexpected sidecars");
+    ensure!(
+        metadata["binary_total_bytes"].as_u64() == Some(fs::metadata(&binary)?.len()),
+        "Binary size mismatch"
+    );
+    ensure!(
+        fs::read_dir(bundle.join("bin"))?.count() == 1,
+        "Unexpected sidecars"
+    );
     let exec = |binary: &Path, args: &[String], input: &[u8]| -> Result<std::process::Output> {
         let mut command = Command::new(binary);
         crate::isolated(&mut command, &root);
-        command.env("I_PACKAGE_TEST_KEY", "offline-fixture-only").current_dir(&root).args(args);
+        command
+            .env("I_PACKAGE_TEST_KEY", "offline-fixture-only")
+            .current_dir(&root)
+            .args(args);
         let result = crate::run(&mut command, input)?;
-        ensure!(result.status.success(), "Package command failed: {}", String::from_utf8_lossy(&result.stderr));
+        ensure!(
+            result.status.success(),
+            "Package command failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         Ok(result)
     };
     let args = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -132,15 +180,30 @@ pub fn check(archive: &Path) -> Result<()> {
         "Version mismatch"
     );
     let logo = fs::read(bundle.join("logo.svg"))?;
-    ensure!(logo.starts_with(b"<svg ") && logo.ends_with(b"</svg>\n"), "Invalid package logo");
-    ensure!(exec(&binary, &args(&["--runtime", "logo", "--svg"]), b"")?.stdout == logo, "Package logo mismatch");
+    ensure!(
+        logo.starts_with(b"<svg ") && logo.ends_with(b"</svg>\n"),
+        "Invalid package logo"
+    );
+    ensure!(
+        exec(&binary, &args(&["--runtime", "logo", "--svg"]), b"")?.stdout == logo,
+        "Package logo mismatch"
+    );
     exec(&binary, &args(&["--runtime", "init"]), b"")?;
     let installed = root.join("installed/bin");
-    exec(&binary, &["install".into(), "--bin-dir".into(), installed.to_string_lossy().into()], b"")?;
+    exec(
+        &binary,
+        &[
+            "install".into(),
+            "--bin-dir".into(),
+            installed.to_string_lossy().into(),
+        ],
+        b"",
+    )?;
     fs::rename(&bundle, root.join("source-moved-away"))?;
     binary = installed.join(executable);
     let installed_binary = binary.canonicalize()?;
-    let manifest: Value = serde_json::from_slice(&exec(&binary, &args(&["--runtime", "manifest"]), b"")?.stdout)?;
+    let manifest: Value =
+        serde_json::from_slice(&exec(&binary, &args(&["--runtime", "manifest"]), b"")?.stdout)?;
     for entry in manifest["tools"]
         .as_array()
         .unwrap()
@@ -148,7 +211,9 @@ pub fn check(archive: &Path) -> Result<()> {
         .chain(manifest["hooks"].as_array().unwrap())
         .chain(std::iter::once(&manifest["provider"]))
     {
-        let binding = entry["exec"][0].as_str().ok_or_else(|| anyhow::anyhow!("Invalid executable binding"))?;
+        let binding = entry["exec"][0]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Invalid executable binding"))?;
         ensure!(
             Path::new(binding).is_absolute()
                 && fs::canonicalize(binding)? == installed_binary
@@ -162,11 +227,17 @@ pub fn check(archive: &Path) -> Result<()> {
     for (query, regex) in [("hello", false), ("σ", false), (r"\p{Script=Han}+", true)] {
         let frame = json!({"id":1,"event":"tool","workspace":workspace,"data":{"name":"search","arguments":{"query":query,"regex":regex}}});
         let reply: Value = serde_json::from_slice(
-            &exec(&binary, &args(&["--runtime", "search"]), format!("{frame}\n").as_bytes())?.stdout,
+            &exec(
+                &binary,
+                &args(&["--runtime", "search"]),
+                format!("{frame}\n").as_bytes(),
+            )?
+            .stdout,
         )?;
         let output: Value = serde_json::from_str(reply["data"]["output"].as_str().unwrap())?;
         ensure!(
-            output["matches"].as_array().unwrap().len() == 1 && output["matches"][0]["path"] == "unicode.txt",
+            output["matches"].as_array().unwrap().len() == 1
+                && output["matches"][0]["path"] == "unicode.txt",
             "Unicode search failed"
         );
     }
@@ -185,7 +256,10 @@ pub fn check(archive: &Path) -> Result<()> {
         ],
         b"",
     )?;
-    ensure!(String::from_utf8_lossy(&result.stderr).contains("Type a task"), "Console did not start");
+    ensure!(
+        String::from_utf8_lossy(&result.stderr).contains("Type a task"),
+        "Console did not start"
+    );
     let result = exec(
         &binary,
         &[
@@ -201,16 +275,26 @@ pub fn check(archive: &Path) -> Result<()> {
         ],
         b"",
     )?;
-    ensure!(String::from_utf8_lossy(&result.stdout).contains("packaged-ok"), "Packaged model task failed");
+    ensure!(
+        String::from_utf8_lossy(&result.stdout).contains("packaged-ok"),
+        "Packaged model task failed"
+    );
     let requests = server.requests.lock().unwrap();
     ensure!(requests.len() == 2, "Unexpected model rounds");
-    let schema: Value = serde_json::from_slice(&fs::read(crate::root().join("src/tools.json"))?)?;
+    let schema: Value =
+        serde_json::from_slice(&fs::read(crate::root().join("plugins/tools/tools.json"))?)?;
     let expected: HashSet<String> = schema
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v["function"]["name"].as_str().unwrap().into())
-        .chain(manifest["tools"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap().into()))
+        .chain(
+            manifest["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap().into()),
+        )
         .collect();
     let actual: Vec<String> = requests[0]["tools"]
         .as_array()
@@ -222,7 +306,14 @@ pub fn check(archive: &Path) -> Result<()> {
         actual.len() == expected.len() && actual.into_iter().collect::<HashSet<_>>() == expected,
         "Tool schemas mismatch"
     );
-    ensure!(requests[1]["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool"), "Missing tool result");
+    ensure!(
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool"),
+        "Missing tool result"
+    );
     drop(requests);
     let memory = glob::glob(root.join("data/workspaces/*/memory.json").to_str().unwrap())?
         .next()
@@ -232,13 +323,24 @@ pub fn check(archive: &Path) -> Result<()> {
     let report: Value = serde_json::from_slice(
         &exec(
             &binary,
-            &["--runtime".into(), "cache-report".into(), "-C".into(), workspace.to_string_lossy().into()],
+            &[
+                "--runtime".into(),
+                "cache-report".into(),
+                "-C".into(),
+                workspace.to_string_lossy().into(),
+            ],
             b"",
         )?
         .stdout,
     )?;
-    ensure!(report["totals"]["observed_responses"] == 2, "Cache accounting failed");
-    println!("PASS: {} integrity, relocation, workers, Unicode, model loop, memory and cache", archive.display());
+    ensure!(
+        report["totals"]["observed_responses"] == 2,
+        "Cache accounting failed"
+    );
+    println!(
+        "PASS: {} integrity, relocation, workers, Unicode, model loop, memory and cache",
+        archive.display()
+    );
     Ok(())
 }
 pub struct Mock {
@@ -265,7 +367,9 @@ impl Mock {
                         continue;
                     }
                 };
-                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let mut header = vec![];
                 loop {
                     let mut b = [0];
@@ -282,7 +386,9 @@ impl Mock {
                 let n: usize = text
                     .lines()
                     .find_map(|l| {
-                        l.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse().unwrap())
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse().unwrap())
                     })
                     .unwrap_or(0);
                 let mut body = vec![0; n];
@@ -299,7 +405,12 @@ impl Mock {
                 );
             }
         });
-        Ok(Self { address, requests, stop, task: Some(task) })
+        Ok(Self {
+            address,
+            requests,
+            stop,
+            task: Some(task),
+        })
     }
 }
 impl Drop for Mock {
@@ -320,15 +431,26 @@ mod tests {
             let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
             for name in names {
                 if link {
-                    writer.add_symlink(name, "../../escape", zip::write::SimpleFileOptions::default()).unwrap();
+                    writer
+                        .add_symlink(
+                            name,
+                            "../../escape",
+                            zip::write::SimpleFileOptions::default(),
+                        )
+                        .unwrap();
                 } else {
-                    writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                    writer
+                        .start_file(*name, zip::write::SimpleFileOptions::default())
+                        .unwrap();
                     writer.write_all(b"bad").unwrap();
                 }
             }
             writer.finish().unwrap();
         } else {
-            let gz = flate2::write::GzEncoder::new(fs::File::create(&path).unwrap(), flate2::Compression::default());
+            let gz = flate2::write::GzEncoder::new(
+                fs::File::create(&path).unwrap(),
+                flate2::Compression::default(),
+            );
             let mut writer = tar::Builder::new(gz);
             for name in names {
                 let mut header = tar::Header::new_gnu();
@@ -343,7 +465,9 @@ mod tests {
                     header.set_size(3);
                 }
                 header.set_cksum();
-                writer.append(&header, if link { &b""[..] } else { &b"bad"[..] }).unwrap();
+                writer
+                    .append(&header, if link { &b""[..] } else { &b"bad"[..] })
+                    .unwrap();
             }
             writer.into_inner().unwrap().finish().unwrap();
         }
@@ -367,7 +491,10 @@ mod tests {
                 let input = archive(temp.path(), extension, &names, false);
                 let out = temp.path().join("out");
                 fs::create_dir(&out).unwrap();
-                assert!(extract(&input, &out).is_err(), "accepted {extension}: {names:?}");
+                assert!(
+                    extract(&input, &out).is_err(),
+                    "accepted {extension}: {names:?}"
+                );
                 assert!(!temp.path().join("escape").exists());
             }
             let temp = tempfile::tempdir().unwrap();
@@ -387,7 +514,10 @@ mod tests {
             fs::create_dir_all(out.join("bundle")).unwrap();
             fs::write(out.join("bundle/file"), b"audited existing file").unwrap();
             assert!(extract(&input, &out).is_err());
-            assert_eq!(fs::read(out.join("bundle/file")).unwrap(), b"audited existing file");
+            assert_eq!(
+                fs::read(out.join("bundle/file")).unwrap(),
+                b"audited existing file"
+            );
         }
     }
     #[cfg(unix)]
@@ -411,9 +541,15 @@ mod tests {
     }
     #[test]
     fn rejects_unsafe_and_duplicate_archive_names() {
-        for path in
-            ["../escape", "/escape", "C:/escape", "bundle/../escape", "bundle\\escape", "bundle/end.", "bundle/end "]
-        {
+        for path in [
+            "../escape",
+            "/escape",
+            "C:/escape",
+            "bundle/../escape",
+            "bundle\\escape",
+            "bundle/end.",
+            "bundle/end ",
+        ] {
             assert!(member(path, &mut HashSet::new()).is_err(), "{path}");
         }
         let mut seen = HashSet::new();
@@ -427,18 +563,22 @@ mod tests {
             let archive = temp.path().join(format!("fixture.{ext}"));
             if ext == "zip" {
                 let mut z = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-                z.start_file("bundle/bin/i.exe", zip::write::SimpleFileOptions::default()).unwrap();
+                z.start_file("bundle/bin/i.exe", zip::write::SimpleFileOptions::default())
+                    .unwrap();
                 z.write_all(b"fixture").unwrap();
                 z.finish().unwrap();
             } else {
-                let gz =
-                    flate2::write::GzEncoder::new(fs::File::create(&archive).unwrap(), flate2::Compression::default());
+                let gz = flate2::write::GzEncoder::new(
+                    fs::File::create(&archive).unwrap(),
+                    flate2::Compression::default(),
+                );
                 let mut tar = tar::Builder::new(gz);
                 let mut h = tar::Header::new_gnu();
                 h.set_size(7);
                 h.set_mode(0o755);
                 h.set_cksum();
-                tar.append_data(&mut h, "bundle/bin/i.exe", &b"fixture"[..]).unwrap();
+                tar.append_data(&mut h, "bundle/bin/i.exe", &b"fixture"[..])
+                    .unwrap();
                 tar.into_inner().unwrap().finish().unwrap();
             }
             let out = temp.path().join(ext);

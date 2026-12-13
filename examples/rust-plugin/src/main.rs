@@ -11,13 +11,17 @@ fn handle(event: &Value) -> Result<Value, Box<dyn Error>> {
     match event["event"].as_str() {
         Some("system_prompt") => {
             let prompt = data["prompt"].as_str().ok_or("missing prompt")?;
-            data["prompt"] = json!(format!("{prompt}\nPrefer focused changes with explicit test results."));
+            data["prompt"] = json!(format!(
+                "{prompt}\nPrefer focused changes with explicit test results."
+            ));
         }
         Some("tool") => {
             if data["name"] != "rust_word_count" {
                 return Err("unknown tool".into());
             }
-            let text = data["arguments"]["text"].as_str().ok_or("text must be a string")?;
+            let text = data["arguments"]["text"]
+                .as_str()
+                .ok_or("text must be a string")?;
             data = json!({"output":json!({"words":text.split_whitespace().count(),"characters":text.chars().count()}).to_string()});
         }
         _ => {}
@@ -30,7 +34,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let compactor = std::env::args().any(|arg| arg == "--compact");
     loop {
         let mut bytes = Vec::new();
-        input.by_ref().take(48 * 1024 * 1024 + 1).read_until(b'\n', &mut bytes)?;
+        input
+            .by_ref()
+            .take(48 * 1024 * 1024 + 1)
+            .read_until(b'\n', &mut bytes)?;
         if bytes.is_empty() {
             break;
         }
@@ -39,7 +46,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let event: Value = serde_json::from_slice(&bytes)?;
         let id = event["id"].as_u64().ok_or("missing id")?;
-        let result = match if compactor { compact::handle(&event) } else { handle(&event) } {
+        let result = match if compactor {
+            compact::handle(&event)
+        } else {
+            handle(&event)
+        } {
             Ok(data) => json!({"id":id,"data":data}),
             Err(error) => json!({"id":id,"error":error.to_string()}),
         };

@@ -1,23 +1,43 @@
 use super::*;
 use std::io::IsTerminal;
 fn prompt(label: &str, default: &str) -> Result<String> {
-    ensure!(io::stdin().is_terminal(), "{label} is required without a TTY; supply setup options");
-    eprint!("{label}{}: ", if default.is_empty() { String::new() } else { format!(" [{default}]") });
+    ensure!(
+        io::stdin().is_terminal(),
+        "{label} is required without a TTY; supply setup options"
+    );
+    eprint!(
+        "{label}{}: ",
+        if default.is_empty() {
+            String::new()
+        } else {
+            format!(" [{default}]")
+        }
+    );
     io::stderr().flush()?;
     let mut line = String::new();
     io::stdin().lock().take(8193).read_line(&mut line)?;
     ensure!(line.len() <= 8192, "input too long");
     let line = line.trim();
-    Ok(if line.is_empty() { default.into() } else { line.into() })
+    Ok(if line.is_empty() {
+        default.into()
+    } else {
+        line.into()
+    })
 }
 fn presets(name: &str) -> Result<(&'static str, &'static str, &'static str)> {
     match name {
         "deepseek" => Ok(("deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY")),
         "openai" | "responses" => Ok(("responses", "https://api.openai.com/v1", "OPENAI_API_KEY")),
         "openai-chat" => Ok(("openai", "https://api.openai.com/v1", "OPENAI_API_KEY")),
-        "anthropic" => Ok(("anthropic", "https://api.anthropic.com", "ANTHROPIC_API_KEY")),
+        "anthropic" => Ok((
+            "anthropic",
+            "https://api.anthropic.com",
+            "ANTHROPIC_API_KEY",
+        )),
         _ => {
-            bail!("choose deepseek, openai, openai-chat or anthropic; custom adapters remain configurable in API JSON")
+            bail!(
+                "choose deepseek, openai, openai-chat or anthropic; custom adapters remain configurable in API JSON"
+            )
         }
     }
 }
@@ -36,12 +56,22 @@ fn endpoint(value: &str) -> Result<String> {
 fn env_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
-        && value.bytes().enumerate().all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit())
+        && value
+            .bytes()
+            .enumerate()
+            .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit())
 }
 fn generated_legacy(old: &Value, new: &Value) -> bool {
-    if old
-        .as_object()
-        .is_none_or(|o| o.keys().any(|k| !matches!(k.as_str(), "tools" | "hooks" | "provider" | "analyses")))
+    if old.as_object().is_none_or(|o| {
+        o.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "tools" | "hooks" | "provider" | "analyses" | "harness" | "output_paging"
+            )
+        })
+    }) || ["harness", "output_paging"]
+        .iter()
+        .any(|key| old.get(*key) != new.get(*key))
     {
         return false;
     }
@@ -55,7 +85,9 @@ fn generated_legacy(old: &Value, new: &Value) -> bool {
             }
         }
         let old = if section == "provider" {
-            old.get(section).map(|v| vec![v.clone()]).unwrap_or_default()
+            old.get(section)
+                .map(|v| vec![v.clone()])
+                .unwrap_or_default()
         } else {
             old[section].as_array().cloned().unwrap_or_default()
         };
@@ -72,20 +104,26 @@ fn generated_legacy(old: &Value, new: &Value) -> bool {
         }
         for (mut a, mut b) in old.into_iter().zip(new) {
             let module = b["module"].as_str().unwrap_or("");
-            let standard = a["exec"].as_array().is_some_and(|v| {
-                let name =
-                    v.first().and_then(Value::as_str).and_then(|s| Path::new(s).file_stem()).and_then(|s| s.to_str());
+            let builtin_exec = a["exec"].as_array().is_some_and(|v| {
+                let name = v
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(|s| Path::new(s).file_stem())
+                    .and_then(|s| s.to_str());
                 matches!(name, Some("i" | "i-plugins"))
-                    && (v.len() == 2 && v[1] == module || v.len() == 3 && v[1] == "--runtime" && v[2] == module)
+                    && (v.len() == 2 && v[1] == module
+                        || v.len() == 3 && v[1] == "--runtime" && v[2] == module)
             });
             if a["cwd"] != b["cwd"]
                 || a.get("module").is_some_and(|m| m != &b["module"])
-                || !(standard || a["exec"] == b["exec"])
+                || !(builtin_exec || a["exec"] == b["exec"])
             {
                 return false;
             }
             for value in [&mut a, &mut b] {
-                let Some(o) = value.as_object_mut() else { return false };
+                let Some(o) = value.as_object_mut() else {
+                    return false;
+                };
                 for key in ["exec", "cwd", "module"] {
                     o.remove(key);
                 }
@@ -134,7 +172,10 @@ fn secret() -> Result<String> {
     let result = (|| -> Result<String> {
         let mut bytes = Vec::new();
         loop {
-            ensure!(!cancelled.load(Ordering::Acquire), "credential entry cancelled");
+            ensure!(
+                !cancelled.load(Ordering::Acquire),
+                "credential entry cancelled"
+            );
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(b'\r' | b'\n') => break,
                 Ok(3 | 4) => bail!("credential entry cancelled"),
@@ -159,7 +200,13 @@ fn secret() -> Result<String> {
 pub(super) fn run(args: &[String]) -> Result<i32> {
     let opts = options(
         args,
-        &["--provider", "--url", "--model", "--key-env", "--context-window"],
+        &[
+            "--provider",
+            "--url",
+            "--model",
+            "--key-env",
+            "--context-window",
+        ],
         &["--confirm", "--key-stdin", "--migrate-builtins"],
     )?;
     ensure!(
@@ -169,31 +216,54 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     let paths = paths::AppPaths::desktop()?;
     let file = paths.config_dir.join("config.json");
     regular(&file)?;
-    let before = if file.try_exists()? { Some(state::read_bounded(&file, 1_000_000)?) } else { None };
-    let mut config: Value =
-        before.as_ref().map(|v| serde_json::from_slice(v)).transpose()?.unwrap_or(json!({"plugins":"builtin.json"}));
+    let before = if file.try_exists()? {
+        Some(state::read_bounded(&file, 1_000_000)?)
+    } else {
+        None
+    };
+    let mut config: Value = before
+        .as_ref()
+        .map(|v| serde_json::from_slice(v))
+        .transpose()?
+        .unwrap_or(json!({"plugins":"builtin.json"}));
     ensure!(config.is_object(), "API config must be an object");
     let existing = config["protocol"].as_str().unwrap_or("deepseek");
     let provider = opts.get("--provider").cloned().map(Ok).unwrap_or_else(|| {
         prompt(
             "Provider (deepseek / openai / openai-chat / anthropic)",
-            if existing == "openai" { "openai-chat" } else { existing },
+            if existing == "openai" {
+                "openai-chat"
+            } else {
+                existing
+            },
         )
     })?;
     let (protocol, default_url, default_env) = presets(&provider)?;
     let same = config["protocol"].as_str() == Some(protocol);
-    let default_url = if same { config["base_url"].as_str().unwrap_or(default_url) } else { default_url };
+    let default_url = if same {
+        config["base_url"].as_str().unwrap_or(default_url)
+    } else {
+        default_url
+    };
     let url = opts.get("--url").cloned().map(Ok).unwrap_or_else(|| {
         let default_url = endpoint(default_url)?;
-        if io::stdin().is_terminal() { prompt("URL", &default_url) } else { Ok(default_url) }
+        if io::stdin().is_terminal() {
+            prompt("URL", &default_url)
+        } else {
+            Ok(default_url)
+        }
     })?;
     let model = opts.get("--model").cloned().map(Ok).unwrap_or_else(|| {
-        prompt("Model (required; no paid discovery/probing)", config["model"].as_str().unwrap_or(""))
+        prompt(
+            "Model (required; no paid discovery/probing)",
+            config["model"].as_str().unwrap_or(""),
+        )
     })?;
     ensure!(
         !model.trim().is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
         "model is required and must be a valid identifier"
     );
+    super::model_settings::bind_config_budget(&mut config);
     config["protocol"] = json!(protocol);
     config["base_url"] = json!(endpoint(&url)?);
     config["model"] = json!(model);
@@ -203,29 +273,80 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     if let Some(window) = opts.get("--context-window") {
         let window: u64 = window.parse().context("invalid context window")?;
         ensure!(
-            window > config["max_tokens"].as_u64().unwrap_or(8192).saturating_add(512) && window <= 1_000_000_000_000,
+            window
+                > config["max_tokens"]
+                    .as_u64()
+                    .unwrap_or(8192)
+                    .saturating_add(512)
+                && window <= 1_000_000_000_000,
             "context window is too small or implausible"
         );
-        ensure!(config["budget"].is_null() || config["budget"].is_object(), "existing budget is not an object");
+        ensure!(
+            config["budget"].is_null() || config["budget"].is_object(),
+            "existing budget is not an object"
+        );
         if config["budget"].is_null() {
             config["budget"] = json!({});
         }
+        let scope = super::model_settings::budget_connection(
+            &config["provider"],
+            protocol,
+            config["base_url"].as_str().unwrap_or_default(),
+        );
         config["budget"]["enabled"] = json!(true);
-        config["budget"]["context_window"] = json!(window);
+        ensure!(
+            config["budget"]["connections"].is_null()
+                || config["budget"]["connections"].is_object(),
+            "budget.connections must be an object"
+        );
+        ensure!(
+            config["budget"]["connections"][&scope].is_null()
+                || config["budget"]["connections"][&scope].is_object(),
+            "connection budgets must be an object"
+        );
+        let entry = &mut config["budget"]["connections"][&scope][&model];
+        ensure!(
+            entry.is_null() || entry.is_object(),
+            "model budget must be an object"
+        );
+        entry["context_window"] = json!(window);
     } else if config.get("budget").is_none() {
         config["budget"] = json!({"enabled":false});
     }
     let mut store = opts.contains_key("--key-stdin");
     if store {
-        ensure!(!io::stdin().is_terminal(), "--key-stdin requires a pipe, never type a key into an echoing terminal");
+        ensure!(
+            !io::stdin().is_terminal(),
+            "--key-stdin requires a pipe, never type a key into an echoing terminal"
+        );
     }
     let key_env = opts.get("--key-env").cloned().unwrap_or_else(|| {
-        if same { config["api_key_env"].as_str().unwrap_or(default_env).to_owned() } else { default_env.to_owned() }
+        if same {
+            config["api_key_env"]
+                .as_str()
+                .unwrap_or(default_env)
+                .to_owned()
+        } else {
+            default_env.to_owned()
+        }
     });
-    ensure!(env_name(&key_env), "invalid API key environment variable name");
+    ensure!(
+        env_name(&key_env),
+        "invalid API key environment variable name"
+    );
     if !store && !opts.contains_key("--key-env") && io::stdin().is_terminal() {
-        let mode = prompt("Key storage (env / store)", if env::var_os(&key_env).is_some() { "env" } else { "store" })?;
-        ensure!(matches!(mode.as_str(), "env" | "store"), "choose env or store");
+        let mode = prompt(
+            "Key storage (env / store)",
+            if env::var_os(&key_env).is_some() {
+                "env"
+            } else {
+                "store"
+            },
+        )?;
+        ensure!(
+            matches!(mode.as_str(), "env" | "store"),
+            "choose env or store"
+        );
         store = mode == "store";
     }
     config["api_key_env"] = json!(key_env);
@@ -234,8 +355,10 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             config["plugins"] == "desktop.json",
             "migration only supports the legacy desktop.json reference; custom manifests are preserved"
         );
-        let old: Value =
-            serde_json::from_slice(&state::read_bounded(&paths.config_dir.join("desktop.json"), 1_000_000)?)?;
+        let old: Value = serde_json::from_slice(&state::read_bounded(
+            &paths.config_dir.join("desktop.json"),
+            1_000_000,
+        )?)?;
         ensure!(
             generated_legacy(&old, &desktop::manifest(&paths, None)?),
             "legacy manifest contains custom changes; inspect it manually, nothing replaced"
@@ -251,32 +374,45 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     if before.is_some() {
         ensure!(
             opts.contains_key("--confirm")
-                || confirm("Update connection settings, preserve advanced fields and keep a backup?")?,
+                || confirm(
+                    "Update connection settings, preserve advanced fields and keep a backup?"
+                )?,
             "existing config preserved; rerun with --confirm"
         );
     }
     std::fs::create_dir_all(&paths.config_dir)?;
     let _lock = state::Lock::acquire(&paths.config_dir.join("setup.lock"))?;
     regular(&file)?;
-    let current = if file.try_exists()? { Some(state::read_bounded(&file, 1_000_000)?) } else { None };
-    ensure!(current == before, "config changed concurrently; retry setup");
+    let current = if file.try_exists()? {
+        Some(state::read_bounded(&file, 1_000_000)?)
+    } else {
+        None
+    };
+    ensure!(
+        current == before,
+        "config changed concurrently; retry setup"
+    );
     let marker = json!({"builtin_profile":"configured","tools":[]});
     let builtin = paths.config_dir.join("builtin.json");
     regular(&builtin)?;
     if config["plugins"] == "builtin.json" {
         if builtin.try_exists()? {
             ensure!(
-                serde_json::from_slice::<Value>(&state::read_bounded(&builtin, 1_000_000)?)? == marker,
+                serde_json::from_slice::<Value>(&state::read_bounded(&builtin, 1_000_000)?)?
+                    == marker,
                 "custom builtin.json preserved; review before setup"
             );
         }
         desktop::create(&builtin, &marker)?;
     }
     for (name, value) in [
-        ("plugins.json", json!({"profile":"standard","disabled":[]})),
+        ("plugins.json", json!({"profile":"lean","disabled":[]})),
         ("bindings.json", json!({})),
         ("provider.json", json!({"images":"base64"})),
-        ("cache.json", json!({"mode":"observe","target_hit_ratio":0.99})),
+        (
+            "cache.json",
+            json!({"mode":"observe","target_hit_ratio":0.99}),
+        ),
     ] {
         desktop::create(&paths.config_dir.join(name), &value)?;
     }
@@ -285,7 +421,9 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             let mut bytes = Vec::new();
             io::stdin().take(8193).read_to_end(&mut bytes)?;
             ensure!(bytes.len() <= 8192, "key input too long");
-            String::from_utf8(bytes)?.trim_end_matches(['\r', '\n']).to_owned()
+            String::from_utf8(bytes)?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()
         } else {
             secret()?
         };
@@ -297,8 +435,15 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     };
     let saved = (|| -> Result<()> {
         regular(&file)?;
-        let current = if file.try_exists()? { Some(state::read_bounded(&file, 1_000_000)?) } else { None };
-        ensure!(current == before, "config changed during credential entry; existing config preserved");
+        let current = if file.try_exists()? {
+            Some(state::read_bounded(&file, 1_000_000)?)
+        } else {
+            None
+        };
+        ensure!(
+            current == before,
+            "config changed during credential entry; existing config preserved"
+        );
         if before.is_some() {
             eprintln!("Config backup: {}", backup(&file)?.display());
         }
@@ -308,7 +453,9 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         && let Some(reference) = reference
         && super::super::credentials::remove(&reference).is_err()
     {
-        eprintln!("OS credential rollback failed; remove unused reference {reference} from OS storage manually.");
+        eprintln!(
+            "OS credential rollback failed; remove unused reference {reference} from OS storage manually."
+        );
     }
     saved?;
     if config["budget"]["enabled"] == false {
@@ -359,7 +506,12 @@ mod migration_tests {
         changed = new.clone();
         changed["analyses"][0]["cwd"] = json!("/custom/config");
         assert!(!generated_legacy(&changed, &new));
-        for analyses in [json!(null), json!({}), json!([]), json!([{"name":"custom"}])] {
+        for analyses in [
+            json!(null),
+            json!({}),
+            json!([]),
+            json!([{"name":"custom"}]),
+        ] {
             changed = new.clone();
             changed["analyses"] = analyses;
             assert!(!generated_legacy(&changed, &new));

@@ -1,7 +1,13 @@
 use anyhow::{anyhow, bail, Result};
+mod backend;
+mod bridge;
+mod claude;
+mod cli;
 pub mod inference;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+pub use cli::run;
 use fs2::FileExt;
+use inference::{RetryableRefresh, RetryableSigningKeys, SafeDiagnostic};
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,7 +28,8 @@ const ISSUER: &str = "https://auth.openai.com";
 const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
 const RESOURCE: &str = "https://api.openai.com/v1";
 const DIRECT: &str = "chatgpt.tokens.use.direct";
-const SCOPES: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+const SCOPES: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const FAILURE: &str = "ChatGPT authentication could not be completed";
 
 #[cfg(test)]
@@ -98,7 +105,10 @@ struct Claims {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 fn opaque() -> String {
     let mut bytes = Vec::with_capacity(48);
@@ -146,7 +156,8 @@ impl Auth {
 
     pub fn at(root: PathBuf) -> Result<Self> {
         check_path(&root)?;
-        fs::create_dir_all(&root).map_err(|_| anyhow!("Cannot create ChatGPT credential storage"))?;
+        fs::create_dir_all(&root)
+            .map_err(|_| anyhow!("Cannot create ChatGPT credential storage"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -155,19 +166,35 @@ impl Auth {
         }
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|_| anyhow!(FAILURE))?;
         let inference_http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| anyhow!(FAILURE))?;
-        let this = Self { root, http, inference_http };
+        let this = Self {
+            root,
+            http,
+            inference_http,
+        };
         let lock = this.lock_file("state.lock")?;
-        lock.lock_exclusive().map_err(|_| anyhow!("Cannot lock ChatGPT credential storage"))?;
-        if !this.root.join("accounts.json").try_exists().map_err(|_| anyhow!(FAILURE))? {
-            this.write(&Store { host: format!("urn:uuid:{}", Uuid::new_v4()), active: None, accounts: vec![] })?;
+        lock.lock_exclusive()
+            .map_err(|_| anyhow!("Cannot lock ChatGPT credential storage"))?;
+        if !this
+            .root
+            .join("accounts.json")
+            .try_exists()
+            .map_err(|_| anyhow!(FAILURE))?
+        {
+            this.write(&Store {
+                host: format!("urn:uuid:{}", Uuid::new_v4()),
+                active: None,
+                accounts: vec![],
+            })?;
         }
         this.read()?;
         Ok(this)
@@ -177,11 +204,14 @@ impl Auth {
         check_path(&self.root)?;
         let path = self.root.join(name);
         check_path(&path)?;
-        let file = private_options().open(path).map_err(|_| anyhow!("Cannot lock ChatGPT credential storage"))?;
+        let file = private_options()
+            .open(path)
+            .map_err(|_| anyhow!("Cannot lock ChatGPT credential storage"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| anyhow!(FAILURE))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| anyhow!(FAILURE))?;
         }
         Ok(file)
     }
@@ -208,7 +238,9 @@ impl Auth {
         let path = self.root.join("accounts.json");
         check_path(&path)?;
         let mut data = String::new();
-        let file = private_options().open(path).map_err(|_| anyhow!("Cannot read ChatGPT credential storage"))?;
+        let file = private_options()
+            .open(path)
+            .map_err(|_| anyhow!("Cannot read ChatGPT credential storage"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -218,7 +250,8 @@ impl Auth {
         file.take(4 * 1024 * 1024)
             .read_to_string(&mut data)
             .map_err(|_| anyhow!("Cannot read ChatGPT credential storage"))?;
-        let store: Store = serde_json::from_str(&data).map_err(|_| anyhow!("Invalid ChatGPT credential storage"))?;
+        let store: Store = serde_json::from_str(&data)
+            .map_err(|_| anyhow!("Invalid ChatGPT credential storage"))?;
         if !store.host.starts_with("urn:uuid:") || Uuid::parse_str(&store.host[9..]).is_err() {
             bail!("Invalid ChatGPT host identity");
         }
@@ -233,13 +266,20 @@ impl Auth {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            temp.as_file().set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| anyhow!(FAILURE))?;
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| anyhow!(FAILURE))?;
         }
         serde_json::to_writer(&mut temp, store).map_err(|_| anyhow!(FAILURE))?;
-        temp.flush().and_then(|_| temp.as_file().sync_all()).map_err(|_| anyhow!(FAILURE))?;
-        temp.persist(path).map_err(|_| anyhow!("Cannot save ChatGPT credentials"))?;
+        temp.flush()
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| anyhow!(FAILURE))?;
+        temp.persist(path)
+            .map_err(|_| anyhow!("Cannot save ChatGPT credentials"))?;
         #[cfg(unix)]
-        File::open(&self.root).and_then(|f| f.sync_all()).map_err(|_| anyhow!(FAILURE))?;
+        File::open(&self.root)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| anyhow!(FAILURE))?;
         Ok(())
     }
 
@@ -247,7 +287,11 @@ impl Auth {
         let _lock = self.lock("state.lock").await?;
         let store = self.read()?;
         Ok(Status {
-            accounts: store.accounts.iter().map(|a| summary(a, store.active.as_deref())).collect(),
+            accounts: store
+                .accounts
+                .iter()
+                .map(|a| summary(a, store.active.as_deref()))
+                .collect(),
             active: store.active,
         })
     }
@@ -255,7 +299,11 @@ impl Auth {
     pub async fn select(&self, id: &str) -> Result<()> {
         let _lock = self.lock("state.lock").await?;
         let mut store = self.read()?;
-        if !store.accounts.iter().any(|a| a.id == id && a.credentials.is_some()) {
+        if !store
+            .accounts
+            .iter()
+            .any(|a| a.id == id && a.credentials.is_some())
+        {
             bail!("ChatGPT account must be signed in first");
         }
         store.active = Some(id.to_owned());
@@ -263,7 +311,8 @@ impl Auth {
     }
 
     pub async fn login(&self, account: Option<&str>) -> Result<AccountSummary> {
-        self.login_with(account, |url| async move { open_browser(&url).await }).await
+        self.login_with(account, |url| async move { open_browser(&url).await })
+            .await
     }
 
     async fn login_with<F, Fut>(&self, account: Option<&str>, launch: F) -> Result<AccountSummary>
@@ -291,18 +340,26 @@ impl Auth {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| anyhow!("Cannot start ChatGPT callback listener"))?;
-        let redirect =
-            format!("http://127.0.0.1:{}/auth/callback", listener.local_addr().map_err(|_| anyhow!(FAILURE))?.port());
+        let redirect = format!(
+            "http://127.0.0.1:{}/auth/callback",
+            listener.local_addr().map_err(|_| anyhow!(FAILURE))?.port()
+        );
         let state = opaque();
         let nonce = opaque();
         let verifier = opaque();
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut url =
-            url::Url::parse("https://auth.openai.com/api/accounts/authorize").map_err(|_| anyhow!(FAILURE))?;
+        let mut url = url::Url::parse("https://auth.openai.com/api/accounts/authorize")
+            .map_err(|_| anyhow!(FAILURE))?;
         {
             let mut query = url.query_pairs_mut();
             query.extend_pairs([
-                ("client_id", existing.as_ref().map(|a| a.client_id.as_str()).unwrap_or("dynamic_agent_client")),
+                (
+                    "client_id",
+                    existing
+                        .as_ref()
+                        .map(|a| a.client_id.as_str())
+                        .unwrap_or("dynamic_agent_client"),
+                ),
                 ("ext_agent_host_id", &host),
                 ("response_type", "code"),
                 ("redirect_uri", &redirect),
@@ -321,16 +378,21 @@ impl Auth {
                     query.append_pair("login_hint", email);
                 }
             } else {
-                query.append_pair("agent_name_hint", "i / lninl");
+                query.append_pair("agent_name_hint", "i");
             }
         }
         launch(url.to_string()).await?;
         let (code, client_id) = tokio::time::timeout(
             Duration::from_secs(600),
-            receive_callback(listener, &state, existing.as_ref().map(|a| a.client_id.as_str())),
+            receive_callback(
+                listener,
+                &state,
+                existing.as_ref().map(|a| a.client_id.as_str()),
+            ),
         )
         .await
         .map_err(|_| anyhow!("ChatGPT sign-in timed out"))??;
+        let keys = self.signing_keys(false).await?;
         let tokens = self
             .token(&[
                 ("grant_type", "authorization_code"),
@@ -342,7 +404,7 @@ impl Auth {
             ])
             .await?;
         let id_token = tokens.id_token.as_deref().ok_or_else(|| anyhow!(FAILURE))?;
-        let claims = self.verify(id_token, &client_id, Some(&nonce)).await?;
+        let claims = Self::verify(&keys, id_token, &client_id, Some(&nonce))?;
         if let Some(a) = &existing {
             if a.subject != claims.sub || a.issuer != claims.iss || a.client_id != client_id {
                 bail!("ChatGPT account identity did not match");
@@ -352,7 +414,10 @@ impl Auth {
         let _lock = self.lock("state.lock").await?;
         let mut store = self.read()?;
         let record = Account {
-            id: existing.as_ref().map(|a| a.id.clone()).unwrap_or_else(|| Uuid::new_v4().to_string()),
+            id: existing
+                .as_ref()
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
             label: existing
                 .as_ref()
                 .map(|a| a.label.clone())
@@ -374,21 +439,56 @@ impl Auth {
     }
 
     async fn token(&self, form: &[(&str, &str)]) -> Result<Tokens> {
-        let refresh = form.iter().any(|(key, value)| *key == "grant_type" && *value == "refresh_token");
-        let stage = if refresh { "session refresh" } else { "sign-in code exchange" };
-        let response = self.http.post(TOKEN).form(form).send().await.map_err(|error| {
-            anyhow!(
-                "ChatGPT {stage} failed ({}); check network/proxy and try again",
-                if error.is_timeout() {
-                    "timeout"
-                } else if error.is_connect() {
-                    "connection failure"
+        let refresh = form
+            .iter()
+            .any(|(key, value)| *key == "grant_type" && *value == "refresh_token");
+        let stage = if refresh {
+            "session refresh"
+        } else {
+            "sign-in code exchange"
+        };
+        let response = self
+            .http
+            .post(TOKEN)
+            .form(form)
+            .send()
+            .await
+            .map_err(|error| {
+                let diagnostic = SafeDiagnostic::stage(
+                    stage,
+                    "token service connection failed; check network/proxy",
+                );
+                if refresh && inference::pre_submission_can_retry(&error) {
+                    anyhow::Error::new(RetryableRefresh(diagnostic, Duration::ZERO))
                 } else {
-                    "transport failure"
+                    diagnostic.into()
                 }
-            )
-        })?;
+            })?;
         if !response.status().is_success() {
+            if refresh && response.status().as_u16() == 503 {
+                if let Some(wait) = refresh_retry_after(response.headers()) {
+                    if wait > Duration::from_secs(300) {
+                        return Err(SafeDiagnostic::authentication_http(stage, 503, "authorization service requested a wait longer than five minutes; try again later").into());
+                    }
+                    if temporary_refusal(response).await {
+                        return Err(RetryableRefresh(
+                            SafeDiagnostic::authentication_http(
+                                stage,
+                                503,
+                                "authorization service explicitly rejected the refresh temporarily",
+                            ),
+                            wait,
+                        )
+                        .into());
+                    }
+                }
+                return Err(SafeDiagnostic::authentication_http(
+                    stage,
+                    503,
+                    "authorization service unavailable; try again later",
+                )
+                .into());
+            }
             let status = response.status();
             // Never echo the token response or its free-form descriptions: they may contain credentials.
             let hint = match status.as_u16() {
@@ -399,47 +499,116 @@ impl Auth {
                 500..=599 => "authorization service unavailable; try again later",
                 _ => "unexpected authorization response; check network/proxy and helper version",
             };
-            return Err(inference::SafeDiagnostic::authentication_http(stage, status.as_u16(), hint).into());
+            return Err(inference::SafeDiagnostic::authentication_http(
+                stage,
+                status.as_u16(),
+                hint,
+            )
+            .into());
         }
-        response.json().await.map_err(|_| anyhow!("ChatGPT {stage} returned an invalid token response"))
+        response.json().await.map_err(|_| {
+            SafeDiagnostic::stage(stage, "invalid or incomplete token response").into()
+        })
     }
 
-    async fn verify(&self, token: &str, client: &str, nonce: Option<&str>) -> Result<Claims> {
-        let header = decode_header(token).map_err(|_| anyhow!(FAILURE))?;
-        if header.alg != Algorithm::RS256 {
-            bail!(FAILURE);
+    async fn signing_keys(&self, delegated: bool) -> Result<JwkSet> {
+        for attempt in 0..=2 {
+            match self.fetch_signing_keys().await {
+                Ok(keys) => return Ok(keys),
+                Err((error, false)) => return Err(error),
+                Err((error, true)) if delegated => return Err(RetryableSigningKeys(error).into()),
+                Err((error, true)) if attempt == 2 => return Err(error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(250 << attempt)).await,
+            }
         }
-        let kid = header.kid.ok_or_else(|| anyhow!(FAILURE))?;
+        unreachable!()
+    }
+
+    async fn fetch_signing_keys(&self) -> Result<JwkSet, (anyhow::Error, bool)> {
         let response = self
             .http
             .get("https://auth.openai.com/.well-known/jwks.json")
             .send()
             .await
-            .map_err(|_| anyhow!(FAILURE))?;
+            .map_err(|error| {
+                (
+                    SafeDiagnostic::stage(
+                        "signing keys",
+                        "could not load identity verification keys",
+                    )
+                    .into(),
+                    inference::idempotent_request_can_retry(&error),
+                )
+            })?;
         if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let wait = response
+                .headers()
+                .contains_key(reqwest::header::RETRY_AFTER);
+            let hint = if wait {
+                "server requested a retry delay; wait before trying again"
+            } else {
+                "could not load identity verification keys"
+            };
+            return Err((
+                SafeDiagnostic::authentication_http("signing keys", status, hint).into(),
+                !wait && matches!(status, 408 | 500 | 502 | 503 | 504),
+            ));
+        }
+        response.json().await.map_err(|error| {
+            (
+                SafeDiagnostic::stage("signing keys", "invalid signing key response").into(),
+                inference::idempotent_request_can_retry(&error),
+            )
+        })
+    }
+
+    fn verify(jwks: &JwkSet, token: &str, client: &str, nonce: Option<&str>) -> Result<Claims> {
+        let header = decode_header(token).map_err(|_| anyhow!(FAILURE))?;
+        if header.alg != Algorithm::RS256 {
             bail!(FAILURE);
         }
-        let jwks: JwkSet = response.json().await.map_err(|_| anyhow!(FAILURE))?;
+        let kid = header.kid.ok_or_else(|| anyhow!(FAILURE))?;
         let key = jwks.find(&kid).ok_or_else(|| anyhow!(FAILURE))?;
         let key = DecodingKey::from_jwk(key).map_err(|_| anyhow!(FAILURE))?;
         verify_signed(token, &key, client, nonce)
     }
 
     pub async fn access_token(&self) -> Result<String> {
+        self.access_token_with_host_retry(false).await
+    }
+    async fn access_token_with_host_retry(&self, delegated: bool) -> Result<String> {
         // This lock spans the exchange and atomic replacement, serializing rotating refreshes across processes.
-        let _lock = self.lock("state.lock").await?;
-        let mut store = self.read()?;
-        let active = store.active.as_deref().ok_or_else(|| anyhow!("Sign in with ChatGPT first"))?;
-        let index =
-            store.accounts.iter().position(|a| a.id == active).ok_or_else(|| anyhow!("Sign in with ChatGPT first"))?;
+        let _lock = self.lock("state.lock").await.map_err(|_| {
+            SafeDiagnostic::stage("authorization", "could not acquire the account lock")
+        })?;
+        let mut store = self.read().map_err(|_| {
+            SafeDiagnostic::stage("authorization", "could not read the saved account")
+        })?;
+        let active = store
+            .active
+            .as_deref()
+            .ok_or_else(|| anyhow!("Sign in with ChatGPT first"))?;
+        let index = store
+            .accounts
+            .iter()
+            .position(|a| a.id == active)
+            .ok_or_else(|| anyhow!("Sign in with ChatGPT first"))?;
         let account = &store.accounts[index];
-        let saved = account.credentials.as_ref().ok_or_else(|| anyhow!("Sign in with ChatGPT first"))?;
+        let saved = account
+            .credentials
+            .as_ref()
+            .ok_or_else(|| anyhow!("Sign in with ChatGPT first"))?;
         require_direct(&saved.scopes)?;
         if saved.expires_at > now().saturating_add(60) {
             return Ok(saved.access_token.clone());
         }
-        let refresh =
-            saved.refresh_token.as_deref().ok_or_else(|| anyhow!("ChatGPT session expired; sign in again"))?;
+        let refresh = saved
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| anyhow!("ChatGPT session expired; sign in again"))?;
+        // Never consume a rotating token until verification keys are available.
+        let keys = self.signing_keys(delegated).await?;
         let tokens = self
             .token(&[
                 ("grant_type", "refresh_token"),
@@ -449,16 +618,32 @@ impl Auth {
             ])
             .await?;
         if let Some(id) = &tokens.id_token {
-            let claims = self.verify(id, &account.client_id, None).await?;
+            let claims = Self::verify(&keys, id, &account.client_id, None).map_err(|_| {
+                SafeDiagnostic::stage("identity validation", "invalid renewed ID token")
+            })?;
             if claims.sub != account.subject || claims.iss != account.issuer {
-                bail!("ChatGPT account identity did not match");
+                return Err(SafeDiagnostic::stage(
+                    "identity validation",
+                    "renewed account identity did not match the saved account",
+                )
+                .into());
             }
         }
-        let renewed = credentials(tokens, Some(saved))?;
+        let renewed = credentials(tokens, Some(saved)).map_err(|_| {
+            SafeDiagnostic::stage("authorization", "renewed token fields were invalid")
+        })?;
         let access = renewed.access_token.clone();
         store.accounts[index].credentials = Some(renewed);
-        self.write(&store)?;
-        require_direct(&store.accounts[index].credentials.as_ref().ok_or_else(|| anyhow!(FAILURE))?.scopes)?;
+        self.write(&store).map_err(|_| {
+            SafeDiagnostic::stage("authorization", "could not save the renewed session")
+        })?;
+        require_direct(
+            &store.accounts[index]
+                .credentials
+                .as_ref()
+                .ok_or_else(|| anyhow!(FAILURE))?
+                .scopes,
+        )?;
         Ok(access)
     }
 
@@ -469,7 +654,12 @@ impl Auth {
         .await
     }
 
-    async fn logout_using<F, Fut>(&self, id: Option<&str>, remote_timeout: Duration, revoke: F) -> Result<bool>
+    async fn logout_using<F, Fut>(
+        &self,
+        id: Option<&str>,
+        remote_timeout: Duration,
+        revoke: F,
+    ) -> Result<bool>
     where
         F: FnOnce(String, String) -> Fut,
         Fut: std::future::Future<Output = bool>,
@@ -477,11 +667,21 @@ impl Auth {
         let _oauth = self.lock("oauth.lock").await?;
         let lock = self.lock("state.lock").await?;
         let mut store = self.read()?;
-        let id = id.or(store.active.as_deref()).ok_or_else(|| anyhow!("No ChatGPT account selected"))?.to_owned();
-        let index = store.accounts.iter().position(|a| a.id == id).ok_or_else(|| anyhow!("Unknown ChatGPT account"))?;
+        let id = id
+            .or(store.active.as_deref())
+            .ok_or_else(|| anyhow!("No ChatGPT account selected"))?
+            .to_owned();
+        let index = store
+            .accounts
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or_else(|| anyhow!("Unknown ChatGPT account"))?;
         let a = &store.accounts[index];
-        let renewable =
-            a.credentials.as_ref().and_then(|c| c.refresh_token.clone()).map(|refresh| (refresh, a.client_id.clone()));
+        let renewable = a
+            .credentials
+            .as_ref()
+            .and_then(|c| c.refresh_token.clone())
+            .map(|refresh| (refresh, a.client_id.clone()));
         store.accounts[index].credentials = None;
         if store.active.as_deref() == Some(&id) {
             store.active = None;
@@ -491,7 +691,9 @@ impl Auth {
         // Cancellation or a slow remote endpoint must never resurrect local credentials.
         Ok(match renewable {
             Some((refresh, client)) => {
-                tokio::time::timeout(remote_timeout, revoke(refresh, client)).await.unwrap_or(false)
+                tokio::time::timeout(remote_timeout, revoke(refresh, client))
+                    .await
+                    .unwrap_or(false)
             }
             None => false,
         })
@@ -513,7 +715,8 @@ impl Auth {
             return Ok(false);
         }
         let discovery: Discovery = response.json().await.map_err(|_| anyhow!(FAILURE))?;
-        let endpoint = url::Url::parse(&discovery.revocation_endpoint).map_err(|_| anyhow!(FAILURE))?;
+        let endpoint =
+            url::Url::parse(&discovery.revocation_endpoint).map_err(|_| anyhow!(FAILURE))?;
         if discovery.issuer != ISSUER
             || endpoint.scheme() != "https"
             || endpoint.host_str() != Some("auth.openai.com")
@@ -528,7 +731,11 @@ impl Auth {
             match self
                 .http
                 .post(endpoint.clone())
-                .form(&[("token", refresh), ("token_type_hint", "refresh_token"), ("client_id", client)])
+                .form(&[
+                    ("token", refresh),
+                    ("token_type_hint", "refresh_token"),
+                    ("client_id", client),
+                ])
                 .send()
                 .await
             {
@@ -555,8 +762,57 @@ impl Auth {
         if !response.status().is_success() {
             bail!("ChatGPT model catalog unavailable");
         }
-        response.json().await.map_err(|_| anyhow!("ChatGPT model catalog unavailable"))
+        response
+            .json()
+            .await
+            .map_err(|_| anyhow!("ChatGPT model catalog unavailable"))
     }
+}
+
+fn refresh_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let Some(value) = headers.get(reqwest::header::RETRY_AFTER) else {
+        return Some(Duration::ZERO);
+    };
+    let value = value.to_str().ok()?;
+    value.parse().ok().map(Duration::from_secs).or_else(|| {
+        httpdate::parse_http_date(value).ok().map(|deadline| {
+            deadline
+                .duration_since(SystemTime::now())
+                .unwrap_or_default()
+        })
+    })
+}
+
+async fn temporary_refusal(mut response: reqwest::Response) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Refusal {
+        error: ErrorBody,
+        #[serde(rename = "error_description")]
+        _description: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ErrorBody {
+        Code(String),
+        Detail(Detail),
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Detail {
+        code: String,
+        #[serde(rename = "message")]
+        _message: Option<String>,
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= 16384 => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    matches!(serde_json::from_slice::<Refusal>(&body), Ok(Refusal { error: ErrorBody::Code(code) | ErrorBody::Detail(Detail{code,..}), .. }) if code == "temporarily_unavailable")
 }
 
 fn summary(a: &Account, active: Option<&str>) -> AccountSummary {
@@ -580,13 +836,20 @@ fn validate_claims(claims: &Claims, nonce: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn verify_signed(token: &str, key: &DecodingKey, client: &str, nonce: Option<&str>) -> Result<Claims> {
+fn verify_signed(
+    token: &str,
+    key: &DecodingKey,
+    client: &str,
+    nonce: Option<&str>,
+) -> Result<Claims> {
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_issuer(&[ISSUER]);
     validation.set_audience(&[client]);
     validation.set_required_spec_claims(&["sub", "iss", "aud", "exp", "iat"]);
     validation.leeway = 5;
-    let claims = decode::<Claims>(token, key, &validation).map_err(|_| anyhow!(FAILURE))?.claims;
+    let claims = decode::<Claims>(token, key, &validation)
+        .map_err(|_| anyhow!(FAILURE))?
+        .claims;
     validate_claims(&claims, nonce)?;
     Ok(claims)
 }
@@ -612,38 +875,57 @@ fn credentials(tokens: Tokens, saved: Option<&Credentials>) -> Result<Credential
     };
     Ok(Credentials {
         access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token.or_else(|| saved.and_then(|c| c.refresh_token.clone())),
-        id_token: tokens.id_token.or_else(|| saved.map(|c| c.id_token.clone())).ok_or_else(|| anyhow!(FAILURE))?,
+        refresh_token: tokens
+            .refresh_token
+            .or_else(|| saved.and_then(|c| c.refresh_token.clone())),
+        id_token: tokens
+            .id_token
+            .or_else(|| saved.map(|c| c.id_token.clone()))
+            .ok_or_else(|| anyhow!(FAILURE))?,
         scopes,
         expires_at: now().saturating_add(tokens.expires_in),
     })
 }
 
 fn callback(target: &str, state: &str, existing: Option<&str>) -> Result<(String, String)> {
-    let url = url::Url::parse(&format!("http://127.0.0.1{target}")).map_err(|_| anyhow!(FAILURE))?;
+    let url =
+        url::Url::parse(&format!("http://127.0.0.1{target}")).map_err(|_| anyhow!(FAILURE))?;
     if url.path() != "/auth/callback" || url.fragment().is_some() {
         bail!(FAILURE);
     }
     let mut params = HashMap::new();
     for (key, value) in url.query_pairs() {
-        if params.insert(key.into_owned(), value.into_owned()).is_some() {
+        if params
+            .insert(key.into_owned(), value.into_owned())
+            .is_some()
+        {
             bail!(FAILURE);
         }
     }
     if params.get("state").map(String::as_str) != Some(state) || params.contains_key("error") {
         bail!(FAILURE);
     }
-    let code = params.get("code").filter(|s| !s.is_empty()).ok_or_else(|| anyhow!(FAILURE))?.clone();
+    let code = params
+        .get("code")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!(FAILURE))?
+        .clone();
     let client = match (existing, params.get("client_id")) {
         (Some(expected), Some(received)) if expected != received => bail!(FAILURE),
         (Some(expected), _) => expected.to_owned(),
-        (None, Some(received)) if !received.is_empty() && received != "dynamic_agent_client" => received.clone(),
+        (None, Some(received)) if !received.is_empty() && received != "dynamic_agent_client" => {
+            received.clone()
+        }
         _ => bail!(FAILURE),
     };
     Ok((code, client))
 }
 
-async fn receive_callback(listener: TcpListener, state: &str, existing: Option<&str>) -> Result<(String, String)> {
+async fn receive_callback(
+    listener: TcpListener,
+    state: &str,
+    existing: Option<&str>,
+) -> Result<(String, String)> {
     loop {
         let (mut stream, peer) = listener.accept().await.map_err(|_| anyhow!(FAILURE))?;
         if !peer.ip().is_loopback() {
@@ -653,7 +935,10 @@ async fn receive_callback(listener: TcpListener, state: &str, existing: Option<&
             let mut bytes = Vec::new();
             loop {
                 let mut chunk = [0u8; 1024];
-                let n = stream.read(&mut chunk).await.map_err(|_| anyhow!(FAILURE))?;
+                let n = stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|_| anyhow!(FAILURE))?;
                 if n == 0 {
                     bail!(FAILURE);
                 }
@@ -676,7 +961,11 @@ async fn receive_callback(listener: TcpListener, state: &str, existing: Option<&
         .map_err(|_| anyhow!(FAILURE))?;
         let target = request?;
         if !target.starts_with("/auth/callback?") {
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
             continue;
         }
         // The first callback consumes the listener; success and failure both end this attempt.
@@ -742,7 +1031,11 @@ mod tests {
                 access_token: format!("secret-access-{id}"),
                 refresh_token: None,
                 id_token: format!("secret-id-{id}"),
-                scopes: if direct { vec![DIRECT.into()] } else { vec!["openid".into(), "email".into()] },
+                scopes: if direct {
+                    vec![DIRECT.into()]
+                } else {
+                    vec!["openid".into(), "email".into()]
+                },
                 expires_at: now() + 3600,
             }),
         }
@@ -770,7 +1063,10 @@ mod tests {
                 .await
         });
         reached.notified().await;
-        let cleared = tokio::time::timeout(Duration::from_secs(1), auth.status()).await.unwrap().unwrap();
+        let cleared = tokio::time::timeout(Duration::from_secs(1), auth.status())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(cleared.active.is_none());
         assert!(!cleared.accounts[0].signed_in);
         task.abort();
@@ -794,7 +1090,9 @@ mod tests {
         auth.write(&store).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            auth.logout_using(None, Duration::from_millis(5), |_, _| std::future::pending::<bool>()),
+            auth.logout_using(None, Duration::from_millis(5), |_, _| {
+                std::future::pending::<bool>()
+            }),
         )
         .await
         .unwrap()
@@ -813,9 +1111,19 @@ mod tests {
         store.accounts = vec![account(&a, true), account(&b, true)];
         auth.write(&store).unwrap();
         auth.select(&a).await.unwrap();
-        assert_eq!(auth.access_token().await.unwrap(), format!("secret-access-{a}"));
+        assert_eq!(
+            auth.access_token().await.unwrap(),
+            format!("secret-access-{a}")
+        );
         let serialized = serde_json::to_string(&auth.status().await.unwrap()).unwrap();
-        for forbidden in ["secret-", "client-", "subject-", "refresh_token", "access_token", "id_token"] {
+        for forbidden in [
+            "secret-",
+            "client-",
+            "subject-",
+            "refresh_token",
+            "access_token",
+            "id_token",
+        ] {
             assert!(!serialized.contains(forbidden));
         }
         assert!(!auth.logout(Some(&a)).await.unwrap());
@@ -825,7 +1133,10 @@ mod tests {
         assert!(saved.accounts[1].credentials.is_some());
         assert!(auth.select(&a).await.is_err());
         auth.select(&b).await.unwrap();
-        assert_eq!(auth.access_token().await.unwrap(), format!("secret-access-{b}"));
+        assert_eq!(
+            auth.access_token().await.unwrap(),
+            format!("secret-access-{b}")
+        );
     }
 
     #[tokio::test]
@@ -836,14 +1147,20 @@ mod tests {
         store.accounts = vec![account("one", false)];
         store.active = Some("one".into());
         auth.write(&store).unwrap();
-        assert!(auth.access_token().await.unwrap_err().to_string().contains("permission"));
+        assert!(auth
+            .access_token()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("permission"));
     }
 
     #[tokio::test]
     async fn callback_listener_consumes_exactly_one_validated_callback() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move { receive_callback(listener, "state", Some("issued")).await });
+        let task =
+            tokio::spawn(async move { receive_callback(listener, "state", Some("issued")).await });
         let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
         socket
             .write_all(b"GET /auth/callback?code=secret-code&state=state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
@@ -855,13 +1172,20 @@ mod tests {
         assert!(reply.contains("no-store"));
         assert!(reply.contains("Login is not complete yet"));
         assert!(reply.contains("token exchange and verification"));
-        assert_eq!(task.await.unwrap().unwrap(), ("secret-code".into(), "issued".into()));
+        assert_eq!(
+            task.await.unwrap().unwrap(),
+            ("secret-code".into(), "issued".into())
+        );
         // Concurrent TLS fixtures can reuse the released ephemeral port. A SYN
         // succeeding does not mean this consumed OAuth listener accepted again.
         if let Ok(mut second) = tokio::net::TcpStream::connect(address).await {
             let _=second.write_all(b"GET /auth/callback?code=secret-code&state=state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
             let mut bytes = Vec::new();
-            let _ = tokio::time::timeout(Duration::from_millis(100), second.take(4096).read_to_end(&mut bytes)).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(100),
+                second.take(4096).read_to_end(&mut bytes),
+            )
+            .await;
             assert!(!String::from_utf8_lossy(&bytes).contains("Sign-in received"));
         }
     }
@@ -872,15 +1196,22 @@ mod tests {
         let auth = Auth::at(dir.path().join("auth")).unwrap();
         let other = Auth::at(auth.root.clone()).unwrap();
         let held = auth.lock("state.lock").await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(120), other.lock("state.lock")).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), other.lock("state.lock"))
+                .await
+                .is_err()
+        );
         drop(held);
-        assert!(tokio::time::timeout(Duration::from_secs(1), other.lock("state.lock")).await.unwrap().is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), other.lock("state.lock"))
+                .await
+                .unwrap()
+                .is_ok()
+        );
     }
 
-    #[tokio::test]
-    async fn jwt_rejects_algorithm_confusion_without_network() {
-        let dir = tempdir();
-        let auth = Auth::at(dir.path().join("auth")).unwrap();
+    #[test]
+    fn jwt_rejects_algorithm_confusion_without_network() {
         let header = jsonwebtoken::Header::new(Algorithm::HS256);
         let token = jsonwebtoken::encode(
             &header,
@@ -888,7 +1219,7 @@ mod tests {
             &jsonwebtoken::EncodingKey::from_secret(b"not-a-public-key"),
         )
         .unwrap();
-        assert!(auth.verify(&token, "issued", Some("n")).await.is_err());
+        assert!(Auth::verify(&JwkSet { keys: Vec::new() }, &token, "issued", Some("n")).is_err());
     }
 
     #[test]
@@ -921,19 +1252,28 @@ mod tests {
         let path = auth.root.join("accounts.json");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         auth.read().unwrap();
-        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
     fn signed_jwt_validates_signature_issuer_audience_expiry_and_nonce() {
         // Public test key and precomputed signatures only; no signing key is shipped.
-        let fixture: serde_json::Value = serde_json::from_str(include_str!("test-jwt.json")).unwrap();
-        let key =
-            DecodingKey::from_rsa_components(fixture["n"].as_str().unwrap(), fixture["e"].as_str().unwrap()).unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("test-jwt.json")).unwrap();
+        let key = DecodingKey::from_rsa_components(
+            fixture["n"].as_str().unwrap(),
+            fixture["e"].as_str().unwrap(),
+        )
+        .unwrap();
         let token = fixture["valid"].as_str().unwrap();
         assert!(verify_signed(token, &key, "issued", Some("nonce")).is_ok());
         for invalid in fixture["invalid"].as_array().unwrap() {
-            assert!(verify_signed(invalid.as_str().unwrap(), &key, "issued", Some("nonce")).is_err());
+            assert!(
+                verify_signed(invalid.as_str().unwrap(), &key, "issued", Some("nonce")).is_err()
+            );
         }
         let mut parts: Vec<_> = token.split('.').map(str::to_owned).collect();
         parts[2] = URL_SAFE_NO_PAD.encode([0; 256]);
@@ -946,7 +1286,10 @@ mod tests {
         let auth = Auth::at(dir.path().join("auth")).unwrap();
         let first = auth.read().unwrap();
         assert!(first.host.starts_with("urn:uuid:"));
-        assert_eq!(first.host, Auth::at(auth.root.clone()).unwrap().read().unwrap().host);
+        assert_eq!(
+            first.host,
+            Auth::at(auth.root.clone()).unwrap().read().unwrap().host
+        );
         let status = auth.status().await.unwrap();
         assert!(status.active.is_none());
         assert!(status.accounts.is_empty());
@@ -955,11 +1298,26 @@ mod tests {
 
     #[test]
     fn callback_rejects_duplicate_state_and_client_replacement() {
-        assert!(callback("/auth/callback?state=s&state=s&code=c&client_id=issued", "s", None).is_err());
-        assert!(callback("/auth/callback?state=s&code=c&client_id=other", "s", Some("issued")).is_err());
+        assert!(callback(
+            "/auth/callback?state=s&state=s&code=c&client_id=issued",
+            "s",
+            None
+        )
+        .is_err());
+        assert!(callback(
+            "/auth/callback?state=s&code=c&client_id=other",
+            "s",
+            Some("issued")
+        )
+        .is_err());
         assert!(callback("/auth/callback?state=s&code=c", "s", None).is_err());
         assert!(callback("/auth/callback?state=x&code=c", "s", Some("issued")).is_err());
-        assert!(callback("/auth/callback?state=s&error=access_denied&code=c", "s", Some("issued")).is_err());
+        assert!(callback(
+            "/auth/callback?state=s&error=access_denied&code=c",
+            "s",
+            Some("issued")
+        )
+        .is_err());
         assert_eq!(
             callback("/auth/callback?state=s&code=c", "s", Some("issued")).unwrap(),
             ("c".into(), "issued".into())
@@ -975,13 +1333,31 @@ mod tests {
         assert!(Auth::at(dir.path().join("link")).is_err());
         assert!(Auth::at(dir.path().join("link").join("nested-auth")).is_err());
         let auth = Auth::at(dir.path().join("auth")).unwrap();
-        assert_eq!(std::fs::metadata(auth.root.join("accounts.json")).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(&auth.root).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(auth.root.join("accounts.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&auth.root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         std::fs::remove_file(auth.root.join("accounts.json")).unwrap();
-        symlink(dir.path().join("unrelated-secret"), auth.root.join("accounts.json")).unwrap();
+        symlink(
+            dir.path().join("unrelated-secret"),
+            auth.root.join("accounts.json"),
+        )
+        .unwrap();
         assert!(auth.read().is_err());
         assert!(auth
-            .write(&Store { host: format!("urn:uuid:{}", Uuid::new_v4()), active: None, accounts: vec![] })
+            .write(&Store {
+                host: format!("urn:uuid:{}", Uuid::new_v4()),
+                active: None,
+                accounts: vec![]
+            })
             .is_err());
     }
 }

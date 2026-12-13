@@ -24,7 +24,7 @@ class LocalLinks(HTMLParser):
 
 class WebsiteTests(unittest.TestCase):
     def test_unlisted_downloads_never_enter_the_public_site(self):
-        with tempfile.NamedTemporaryFile(dir=ROOT / "web/downloads", suffix="-private-canary.json") as canary:
+        with tempfile.NamedTemporaryFile(dir=ROOT / "clients/web/app/downloads", suffix="-private-canary.json") as canary:
             subprocess.run(["python3", str(ROOT / "scripts/build_site.py")], check=True)
             self.assertFalse((ROOT / "dist/site/downloads" / Path(canary.name).name).exists())
 

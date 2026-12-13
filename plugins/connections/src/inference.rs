@@ -2,7 +2,7 @@
 use crate::Auth;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, error::Error as _, io, time::Duration};
 
 const FAILURE: &str = "ChatGPT response could not be completed";
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
@@ -10,13 +10,84 @@ const MAX_STREAM: usize = 48 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(1800);
 
 #[derive(Debug)]
-pub struct SafeDiagnostic(String);
+pub struct SafeDiagnostic(String, Option<&'static str>);
+
+#[derive(Debug)]
+pub(crate) struct RetryableSigningKeys(pub(crate) anyhow::Error);
+impl std::fmt::Display for RetryableSigningKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for RetryableSigningKeys {}
+
+#[derive(Debug)]
+pub(crate) struct RetryableRefresh(pub(crate) SafeDiagnostic, pub(crate) Duration);
+impl std::fmt::Display for RetryableRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for RetryableRefresh {}
+
+#[derive(Debug)]
+enum ConnectFailure {
+    Timeout,
+    Interrupted,
+    Unreachable,
+}
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "ChatGPT response connection failed: network timeout; check proxy",
+            Self::Interrupted => {
+                "ChatGPT response connection failed: connection closed before TLS or proxy setup completed"
+            }
+            Self::Unreachable => "ChatGPT response connection failed: proxy or remote host unreachable",
+        })
+    }
+}
+impl std::error::Error for ConnectFailure {}
+pub fn retryable_connection_kind(error: &anyhow::Error) -> Option<&'static str> {
+    if error.is::<RetryableSigningKeys>() {
+        return Some("auth_signing_keys_unavailable");
+    }
+    if error.is::<RetryableRefresh>() {
+        return Some("auth_refresh_not_applied");
+    }
+    Some(match error.downcast_ref::<ConnectFailure>()? {
+        ConnectFailure::Timeout => "connect_timeout",
+        ConnectFailure::Interrupted => "connect_interrupted",
+        ConnectFailure::Unreachable => "connect_unreachable",
+    })
+}
+pub fn refresh_retry_after_seconds(error: &anyhow::Error) -> Option<u64> {
+    let delay = error.downcast_ref::<RetryableRefresh>()?.1;
+    Some(
+        delay
+            .as_secs()
+            .saturating_add(u64::from(delay.subsec_nanos() != 0)),
+    )
+}
 impl SafeDiagnostic {
     pub fn authentication_http(stage: &'static str, status: u16, hint: &'static str) -> Self {
-        Self(format!("ChatGPT {stage} failed (HTTP {status}): {hint}"))
+        Self(
+            format!("ChatGPT {stage} failed (HTTP {status}): {hint}"),
+            Some("authorization"),
+        )
     }
     pub fn stage(stage: &'static str, hint: &'static str) -> Self {
-        Self(format!("ChatGPT {stage} failed: {hint}"))
+        let phase = match stage {
+            "request preparation" => Some("request_preparation"),
+            "authorization" => Some("authorization"),
+            "response connection" => Some("response_transport"),
+            "response stream" => Some("response_body"),
+            "response conversion" | "response decoding" | "response JSON" => {
+                Some("response_decode")
+            }
+            _ => None,
+        };
+        Self(format!("ChatGPT {stage} failed: {hint}"), phase)
     }
 }
 impl std::fmt::Display for SafeDiagnostic {
@@ -25,7 +96,32 @@ impl std::fmt::Display for SafeDiagnostic {
     }
 }
 impl std::error::Error for SafeDiagnostic {}
+pub fn worker_diagnostic_phase(error: &anyhow::Error) -> Option<&'static str> {
+    if error.is::<RetryableRefresh>() || error.is::<RetryableSigningKeys>() {
+        return Some("authorization");
+    }
+    if error.is::<ConnectFailure>() {
+        return Some("connector");
+    }
+    error.chain().find_map(|error| {
+        error
+            .downcast_ref::<SafeDiagnostic>()
+            .and_then(|diagnostic| diagnostic.1)
+    })
+}
+pub fn worker_context_rejection(error: &anyhow::Error) -> bool {
+    worker_diagnostic_phase(error) == Some("context_rejection")
+}
 pub fn worker_diagnostic(error: &anyhow::Error) -> String {
+    if let Some(failure) = error.downcast_ref::<RetryableSigningKeys>() {
+        return failure.to_string();
+    }
+    if let Some(failure) = error.downcast_ref::<RetryableRefresh>() {
+        return failure.to_string();
+    }
+    if let Some(failure) = error.downcast_ref::<ConnectFailure>() {
+        return failure.to_string();
+    }
     error
         .chain()
         .find_map(|error| error.downcast_ref::<SafeDiagnostic>())
@@ -87,23 +183,50 @@ fn http_diagnostic(status: u16, request_id: Option<&str>, body: Option<&Value>) 
         .filter(|id| {
             id.starts_with("req_")
                 && id.len() <= 128
-                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
         })
         .unwrap_or("unavailable");
+    let context_rejected = matches!(status, 400 | 422) && code == "context_length_exceeded";
     let hint = match status {
-        400 | 422 => "request/model/tool or thinking options were rejected; check /model settings; do not replay the same invalid request",
-        401 => "selected account or signed ChatGPT plan permission was not accepted; check login/scopes",
-        403 => "account/workspace/region or direct-route permission was denied; repeated login may not resolve policy restrictions",
+        _ if context_rejected => "the provider rejected the input because its context was too long",
+        400 | 422 => {
+            "request/model/tool or thinking options were rejected; check /model settings; do not replay the same invalid request"
+        }
+        401 => {
+            "selected account or signed ChatGPT plan permission was not accepted; check login/scopes"
+        }
+        403 => {
+            "account/workspace/region or direct-route permission was denied; repeated login may not resolve policy restrictions"
+        }
         404 => "model or endpoint unavailable for this account; check /model",
         429 => "usage or rate limit reached; check ChatGPT usage and wait before retrying",
-        500..=599 => "provider/direct-route service unavailable; credentials were preserved; try later",
+        500..=599 => {
+            "provider/direct-route service unavailable; credentials were preserved; try later"
+        }
         _ => "unexpected provider response; check connection settings",
     };
-    SafeDiagnostic(format!("ChatGPT response request failed (HTTP {status}; body={shape}; code={code}; param={param}; request_id={request_id}): {hint}"))
+    SafeDiagnostic(
+        format!(
+            "ChatGPT response request failed (HTTP {status}; body={shape}; code={code}; param={param}; request_id={request_id}): {hint}"
+        ),
+        Some(if context_rejected {
+            "context_rejection"
+        } else if status >= 300 {
+            "http_rejection"
+        } else {
+            "response_decode"
+        }),
+    )
 }
 async fn rejected_response(mut response: reqwest::Response) -> SafeDiagnostic {
     let status = response.status().as_u16();
-    let request_id = response.headers().get("x-request-id").and_then(|value| value.to_str().ok()).map(str::to_owned);
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = tokio::time::timeout(Duration::from_secs(5), async {
         let mut bytes = Vec::new();
         while let Ok(Some(chunk)) = response.chunk().await {
@@ -121,11 +244,20 @@ async fn rejected_response(mut response: reqwest::Response) -> SafeDiagnostic {
 }
 
 pub fn prepare(mut body: Value) -> Result<Value> {
-    if serde_json::to_vec(&body).map_err(|_| anyhow!(FAILURE))?.len() > MAX_REQUEST {
+    if serde_json::to_vec(&body)
+        .map_err(|_| anyhow!(FAILURE))?
+        .len()
+        > MAX_REQUEST
+    {
         bail!("ChatGPT request is too large");
     }
-    let object = body.as_object_mut().ok_or_else(|| anyhow!("ChatGPT request must be an object"))?;
-    let model = object.get("model").and_then(Value::as_str).ok_or_else(|| anyhow!("Choose a ChatGPT model"))?;
+    let object = body
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("ChatGPT request must be an object"))?;
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Choose a ChatGPT model"))?;
     if model.trim().is_empty() || model.len() > 256 {
         bail!("Invalid ChatGPT model");
     }
@@ -159,7 +291,9 @@ pub fn prepare(mut body: Value) -> Result<Value> {
         bail!("ChatGPT input has too many items");
     }
     for item in input {
-        let item = item.as_object_mut().ok_or_else(|| anyhow!("Invalid ChatGPT input item"))?;
+        let item = item
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("Invalid ChatGPT input item"))?;
         if item.get("role").and_then(Value::as_str) == Some("system") {
             item.insert("role".into(), Value::String("developer".into()));
         }
@@ -170,7 +304,9 @@ pub fn prepare(mut body: Value) -> Result<Value> {
                 }
                 item.insert("namespace".into(), Value::String("i".into()));
             }
-            Some("additional_tools" | "input_audio" | "input_video") => bail!("Unsupported ChatGPT input type"),
+            Some("additional_tools" | "input_audio" | "input_video") => {
+                bail!("Unsupported ChatGPT input type")
+            }
             _ => {}
         }
         if let Some(content) = item.get("content").and_then(Value::as_array) {
@@ -187,15 +323,19 @@ pub fn prepare(mut body: Value) -> Result<Value> {
     }
     let mut names = HashSet::new();
     if let Some(raw) = object.remove("tools") {
-        let tools = raw.as_array().ok_or_else(|| anyhow!("Invalid ChatGPT tools"))?;
+        let tools = raw
+            .as_array()
+            .ok_or_else(|| anyhow!("Invalid ChatGPT tools"))?;
         let mut functions = vec![];
         for tool in tools {
             if tool.get("type").and_then(Value::as_str) == Some("namespace") {
                 if tool.get("name").and_then(Value::as_str) != Some("i") {
                     bail!("Unsupported ChatGPT tool namespace");
                 }
-                let nested =
-                    tool.get("tools").and_then(Value::as_array).ok_or_else(|| anyhow!("Invalid ChatGPT tools"))?;
+                let nested = tool
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!("Invalid ChatGPT tools"))?;
                 for function in nested {
                     validate_tool(function, &mut names)?;
                     functions.push(function.clone());
@@ -219,13 +359,20 @@ pub fn prepare(mut body: Value) -> Result<Value> {
     }
     if let Some(choice) = object.get_mut("tool_choice") {
         if let Some(value) = choice.as_str() {
-            if !matches!(value, "auto" | "none" | "required") || (value == "required" && names.is_empty()) {
+            if !matches!(value, "auto" | "none" | "required")
+                || (value == "required" && names.is_empty())
+            {
                 bail!("Invalid ChatGPT tool choice");
             }
         } else {
-            let selection = choice.as_object_mut().ok_or_else(|| anyhow!("Invalid ChatGPT tool choice"))?;
+            let selection = choice
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("Invalid ChatGPT tool choice"))?;
             if selection.get("type").and_then(Value::as_str) != Some("function")
-                || !selection.get("name").and_then(Value::as_str).is_some_and(|name| names.contains(name))
+                || !selection
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| names.contains(name))
                 || selection.get("namespace").is_some_and(|n| n != "i")
             {
                 bail!("Invalid ChatGPT tool choice");
@@ -237,13 +384,20 @@ pub fn prepare(mut body: Value) -> Result<Value> {
 }
 
 fn validate_tool(tool: &Value, names: &mut HashSet<String>) -> Result<()> {
-    if tool.get("type").and_then(Value::as_str) != Some("function") || tool.get("namespace").is_some_and(|n| n != "i") {
+    if tool.get("type").and_then(Value::as_str) != Some("function")
+        || tool.get("namespace").is_some_and(|n| n != "i")
+    {
         bail!("Only local function tools are supported");
     }
-    let name = tool.get("name").and_then(Value::as_str).ok_or_else(|| anyhow!("Invalid ChatGPT tool name"))?;
+    let name = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Invalid ChatGPT tool name"))?;
     if name.is_empty()
         || name.len() > 64
-        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
         || !names.insert(name.to_owned())
     {
         bail!("Invalid or duplicate ChatGPT tool name");
@@ -258,7 +412,13 @@ fn content_type(response: &reqwest::Response) -> &'static str {
     let Some(value) = response.headers().get(reqwest::header::CONTENT_TYPE) else {
         return "missing";
     };
-    let value = value.to_str().unwrap_or("").split(';').next().unwrap_or("").trim();
+    let value = value
+        .to_str()
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
     [
         "text/event-stream",
         "application/json",
@@ -274,13 +434,26 @@ fn content_type(response: &reqwest::Response) -> &'static str {
 async fn unexpected_content_type(response: reqwest::Response) -> SafeDiagnostic {
     let mime = content_type(&response);
     let diagnostic = rejected_response(response).await;
-    SafeDiagnostic(format!("ChatGPT response format failed (content_type={mime}); {diagnostic}; expected Responses SSE or completed JSON, not HTML, errors or partial tools"))
+    SafeDiagnostic(
+        format!(
+            "ChatGPT response format failed (content_type={mime}); {diagnostic}; expected Responses SSE or completed JSON, not HTML, errors or partial tools"
+        ),
+        Some("response_decode"),
+    )
 }
-async fn send_response(auth: &Auth, body: Value) -> Result<reqwest::Response> {
-    let body = prepare(body)
-        .map_err(|_| SafeDiagnostic::stage("request preparation", "unsupported input/history or tool schema"))?;
-    let token = auth.access_token().await.map_err(|error| {
-        if error.downcast_ref::<SafeDiagnostic>().is_some() {
+async fn send_response(
+    auth: &Auth,
+    body: Value,
+    host_retries_signing_keys: bool,
+) -> Result<reqwest::Response> {
+    let body = prepare(body).map_err(|_| {
+        SafeDiagnostic::stage(
+            "request preparation",
+            "unsupported input/history or tool schema",
+        )
+    })?;
+    let token = auth.access_token_with_host_retry(host_retries_signing_keys).await.map_err(|error| {
+        if error.is::<SafeDiagnostic>() || error.is::<RetryableSigningKeys>() || error.is::<RetryableRefresh>() {
             return error;
         }
         SafeDiagnostic::stage(
@@ -291,34 +464,84 @@ async fn send_response(auth: &Auth, body: Value) -> Result<reqwest::Response> {
     })?;
     let response = tokio::time::timeout(
         DEADLINE,
-        auth.inference_http.post("https://api.openai.com/v1/responses").bearer_auth(token).json(&body).send(),
+        auth.inference_http
+            .post("https://api.openai.com/v1/responses")
+            .bearer_auth(token)
+            .json(&body)
+            .send(),
     )
     .await
-    .map_err(|_| SafeDiagnostic::stage("response connection", "request timed out; check network/proxy"))?
-    .map_err(|error| {
+    .map_err(|_| {
         SafeDiagnostic::stage(
             "response connection",
-            if error.is_timeout() {
-                "network timeout; check proxy"
-            } else if error.is_connect() {
-                "connection/TLS/proxy failure"
-            } else {
-                "transport failure; check network/proxy"
-            },
+            "request timed out; check network/proxy",
         )
-    })?;
+    })?
+    .map_err(connection_diagnostic)?;
     if !response.status().is_success() {
         return Err(rejected_response(response).await.into());
     }
     Ok(response)
 }
+fn classify_connect(error: &reqwest::Error) -> Option<ConnectFailure> {
+    // Only connector failures establish that the HTTP request was never sent.
+    if error.is_connect() {
+        if error.is_timeout() {
+            return Some(ConnectFailure::Timeout);
+        }
+        let mut cause = error.source();
+        while let Some(inner) = cause {
+            if let Some(io) = inner.downcast_ref::<io::Error>() {
+                match io.kind() {
+                    io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted => return Some(ConnectFailure::Interrupted),
+                    io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable => return Some(ConnectFailure::Unreachable),
+                    _ => {}
+                }
+            }
+            cause = inner.source();
+        }
+    }
+    None
+}
+pub(super) fn idempotent_request_can_retry(error: &reqwest::Error) -> bool {
+    classify_connect(error).is_some() || error.is_timeout() || error.is_body()
+}
+pub(super) fn pre_submission_can_retry(error: &reqwest::Error) -> bool {
+    classify_connect(error).is_some()
+}
+fn connection_diagnostic(error: reqwest::Error) -> anyhow::Error {
+    if let Some(failure) = classify_connect(&error) {
+        return failure.into();
+    }
+    SafeDiagnostic::stage(
+        "response connection",
+        if error.is_timeout() {
+            "network timeout; check proxy"
+        } else if error.is_connect() {
+            "connection/TLS/proxy failure"
+        } else {
+            "transport failure; check network/proxy"
+        },
+    )
+    .into()
+}
 pub async fn response(auth: &Auth, body: Value) -> Result<reqwest::Response> {
-    let body = prepare(body)
-        .map_err(|_| SafeDiagnostic::stage("request preparation", "unsupported input/history or tool schema"))?;
-    let mut response = send_response(auth, body.clone()).await?;
+    let body = prepare(body).map_err(|_| {
+        SafeDiagnostic::stage(
+            "request preparation",
+            "unsupported input/history or tool schema",
+        )
+    })?;
+    let mut response = send_response(auth, body.clone(), false).await?;
     let mime = content_type(&response);
     if mime == "text/event-stream" {
-        response.headers_mut().insert("content-type", "text/event-stream".parse().unwrap());
+        response
+            .headers_mut()
+            .insert("content-type", "text/event-stream".parse().unwrap());
         return Ok(response);
     }
     if !matches!(mime, "application/json" | "missing") {
@@ -345,29 +568,50 @@ fn completed_stream(completed: &Value) -> Result<Vec<u8>> {
     fn append(stream: &mut Vec<u8>, event: Value) -> Result<()> {
         let event = format!("data: {event}\n\n");
         if stream.len().saturating_add(event.len()) > MAX_STREAM {
-            return Err(SafeDiagnostic::stage("response conversion", "converted stream exceeds 48 MiB limit").into());
+            return Err(SafeDiagnostic::stage(
+                "response conversion",
+                "converted stream exceeds 48 MiB limit",
+            )
+            .into());
         }
         stream.extend_from_slice(event.as_bytes());
         Ok(())
     }
     let invalid = || {
-        SafeDiagnostic::stage("response conversion", "invalid Responses output item; pending tools were not executed")
+        SafeDiagnostic::stage(
+            "response conversion",
+            "invalid Responses output item; pending tools were not executed",
+        )
     };
     let mut stream = Vec::new();
     append(
         &mut stream,
         json!({"type":"response.created","response":{"id":completed["id"],"object":"response","status":"in_progress","output":[]}}),
     )?;
-    for (index, item) in completed["output"].as_array().ok_or_else(invalid)?.iter().enumerate() {
+    for (index, item) in completed["output"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .enumerate()
+    {
         if index >= 1000 || item["id"].as_str().is_none_or(str::is_empty) {
             return Err(invalid().into());
         }
-        append(&mut stream, json!({"type":"response.output_item.added","output_index":index,"item":item}))?;
+        append(
+            &mut stream,
+            json!({"type":"response.output_item.added","output_index":index,"item":item}),
+        )?;
         let (parts, kind, position) = match item["type"].as_str() {
-            Some("message") if item["status"] == "completed" => {
-                (Some(&item["content"]), "response.content_part.added", "content_index")
-            }
-            Some("reasoning") => (Some(&item["summary"]), "response.reasoning_summary_part.added", "summary_index"),
+            Some("message") if item["status"] == "completed" => (
+                Some(&item["content"]),
+                "response.content_part.added",
+                "content_index",
+            ),
+            Some("reasoning") => (
+                Some(&item["summary"]),
+                "response.reasoning_summary_part.added",
+                "summary_index",
+            ),
             Some("function_call") => (None, "", ""),
             _ => return Err(invalid().into()),
         };
@@ -379,40 +623,86 @@ fn completed_stream(completed: &Value) -> Result<Vec<u8>> {
                 )?;
             }
         }
-        append(&mut stream, json!({"type":"response.output_item.done","output_index":index,"item":item}))?;
+        append(
+            &mut stream,
+            json!({"type":"response.output_item.done","output_index":index,"item":item}),
+        )?;
     }
-    append(&mut stream, json!({"type":"response.completed","response":completed}))?;
+    append(
+        &mut stream,
+        json!({"type":"response.completed","response":completed}),
+    )?;
     Ok(stream)
 }
 
 pub async fn complete(auth: &Auth, body: Value) -> Result<Value> {
-    let body = prepare(body)
-        .map_err(|_| SafeDiagnostic::stage("request preparation", "unsupported input/history or tool schema"))?;
-    let response = send_response(auth, body.clone()).await?;
+    complete_with_host_retry(auth, body, false).await
+}
+
+pub async fn complete_with_host_retry(
+    auth: &Auth,
+    body: Value,
+    host_retries_signing_keys: bool,
+) -> Result<Value> {
+    Ok(
+        complete_audited(auth, body, host_retries_signing_keys, false)
+            .await?
+            .0,
+    )
+}
+
+pub async fn complete_audited(
+    auth: &Auth,
+    body: Value,
+    host_retries_signing_keys: bool,
+    audit: bool,
+) -> Result<(Value, Option<i_context_budget::request_audit::Shape>)> {
+    let body = prepare(body).map_err(|_| {
+        SafeDiagnostic::stage(
+            "request preparation",
+            "unsupported input/history or tool schema",
+        )
+    })?;
+    let response = send_response(auth, body.clone(), host_retries_signing_keys).await?;
     let mime = content_type(&response);
     if !matches!(mime, "text/event-stream" | "application/json" | "missing") {
         return Err(unexpected_content_type(response).await.into());
     }
-    Ok(read_complete(response, &body, mime).await?.0)
+    let response = read_complete(response, &body, mime).await?.0;
+    Ok((
+        response,
+        audit.then(|| i_context_budget::request_audit::Shape::from_body(&body)),
+    ))
 }
 
-async fn read_complete(mut response: reqwest::Response, body: &Value, mime: &'static str) -> Result<(Value, Vec<u8>)> {
+async fn read_complete(
+    mut response: reqwest::Response,
+    body: &Value,
+    mime: &'static str,
+) -> Result<(Value, Vec<u8>)> {
     tokio::time::timeout(DEADLINE, async {
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| SafeDiagnostic::stage("response stream", "stream read was interrupted; check network/proxy"))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            SafeDiagnostic::stage(
+                "response stream",
+                "stream read was interrupted; check network/proxy",
+            )
+        })? {
             if bytes.len().saturating_add(chunk.len()) > MAX_STREAM {
-                return Err(SafeDiagnostic::stage("response stream", "stream exceeds 48 MiB limit").into());
+                return Err(SafeDiagnostic::stage(
+                    "response stream",
+                    "stream exceeds 48 MiB limit",
+                )
+                .into());
             }
             bytes.extend_from_slice(&chunk);
         }
         Ok((decode_complete(&bytes, body, mime)?, bytes))
     })
     .await
-    .map_err(|_| SafeDiagnostic::stage("response stream", "request timed out; no automatic replay"))?
+    .map_err(|_| {
+        SafeDiagnostic::stage("response stream", "request timed out; no automatic replay")
+    })?
 }
 
 fn decode_complete(bytes: &[u8], request: &Value, mime: &'static str) -> Result<Value> {
@@ -422,7 +712,10 @@ fn decode_complete(bytes: &[u8], request: &Value, mime: &'static str) -> Result<
         "empty"
     } else if start.starts_with(b"{") {
         "json"
-    } else if [b"data:".as_slice(), b"event:", b":", b"id:", b"retry:"].iter().any(|prefix| start.starts_with(prefix)) {
+    } else if [b"data:".as_slice(), b"event:", b":", b"id:", b"retry:"]
+        .iter()
+        .any(|prefix| start.starts_with(prefix))
+    {
         "sse"
     } else {
         "unrecognized"
@@ -445,6 +738,9 @@ fn decode_complete(bytes: &[u8], request: &Value, mime: &'static str) -> Result<
         .into())
     };
     parsed.map_err(|error: anyhow::Error| {
+        if worker_diagnostic_phase(&error) == Some("response_stream_error") {
+            return error;
+        }
         let safe = error
             .chain()
             .find_map(|error| error.downcast_ref::<SafeDiagnostic>())
@@ -453,7 +749,7 @@ fn decode_complete(bytes: &[u8], request: &Value, mime: &'static str) -> Result<
         SafeDiagnostic(format!(
             "ChatGPT response decoding failed (content_type={mime}; format={format}; bytes={}): {safe}",
             bytes.len()
-        ))
+        ), Some("response_decode"))
         .into()
     })
 }
@@ -462,15 +758,21 @@ fn parse_json(bytes: &[u8], request: &Value) -> Result<Value> {
     if bytes.len() > MAX_STREAM {
         return Err(SafeDiagnostic::stage("response JSON", "response exceeds 48 MiB").into());
     }
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|_| SafeDiagnostic::stage("response JSON", "invalid JSON; pending tools were not executed"))?;
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| {
+        SafeDiagnostic::stage(
+            "response JSON",
+            "invalid JSON; pending tools were not executed",
+        )
+    })?;
     if value.get("error").is_some_and(|error| !error.is_null()) || value.get("detail").is_some() {
         return Err(http_diagnostic(200, None, Some(&value)).into());
     }
     if value["object"] != "response"
         || value["status"] != "completed"
         || value["id"].as_str().is_none_or(str::is_empty)
-        || value.get("incomplete_details").is_some_and(|details| !details.is_null())
+        || value
+            .get("incomplete_details")
+            .is_some_and(|details| !details.is_null())
     {
         return Err(SafeDiagnostic::stage(
             "response JSON",
@@ -479,7 +781,11 @@ fn parse_json(bytes: &[u8], request: &Value) -> Result<Value> {
         .into());
     }
     normalize(value, request).map_err(|_| {
-        SafeDiagnostic::stage("response JSON", "invalid output or tool call; pending tools were not executed").into()
+        SafeDiagnostic::stage(
+            "response JSON",
+            "invalid output or tool call; pending tools were not executed",
+        )
+        .into()
     })
 }
 
@@ -487,7 +793,9 @@ fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
     if bytes.len() > MAX_STREAM {
         bail!(FAILURE);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| anyhow!(FAILURE))?.replace("\r\n", "\n");
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow!(FAILURE))?
+        .replace("\r\n", "\n");
     if !text.ends_with("\n\n") {
         bail!("ChatGPT response stream was interrupted");
     }
@@ -527,7 +835,10 @@ fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
             bail!(FAILURE);
         }
         let event: Value = serde_json::from_str(&data).map_err(|_| anyhow!(FAILURE))?;
-        let kind = event.get("type").and_then(Value::as_str).ok_or_else(|| anyhow!(FAILURE))?;
+        let kind = event
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!(FAILURE))?;
         let failed_event = match kind {
             "error" => Some("error"),
             "response.error" => Some("response.error"),
@@ -536,25 +847,54 @@ fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
             _ => None,
         };
         if let Some(kind) = failed_event {
-            let error = event.pointer("/response/error").or_else(|| event.get("error")).unwrap_or(&event);
-            let diagnostic = http_diagnostic(200, None, Some(&json!({"error":error})));
-            let reason = event
+            let error = event
+                .pointer("/response/error")
+                .or_else(|| event.get("error"))
+                .unwrap_or(&event);
+            let reason = match event
                 .pointer("/response/incomplete_details/reason")
                 .and_then(Value::as_str)
-                .filter(|reason| matches!(*reason, "max_output_tokens" | "content_filter"))
-                .unwrap_or("unrecognized");
-            return Err(SafeDiagnostic(format!("ChatGPT stream event={kind}; incomplete_reason={reason}; {diagnostic}; pending tools were not executed")).into());
+            {
+                Some("max_output_tokens") => {
+                    "response reached the output limit (max_output_tokens)"
+                }
+                Some("content_filter") => "response was stopped by the provider's content filter",
+                _ => match error
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .or_else(|| error.get("type").and_then(Value::as_str))
+                {
+                    Some("rate_limit_exceeded") => "provider reported a rate limit",
+                    Some("server_error" | "overloaded_error" | "service_unavailable") => {
+                        "provider reported a temporary service error"
+                    }
+                    Some("context_length_exceeded") => "provider reported a context limit",
+                    Some("model_not_found") => {
+                        "provider could not access the selected model (model_not_found)"
+                    }
+                    _ => "provider did not supply a recognized reason",
+                },
+            };
+            return Err(SafeDiagnostic(format!("ChatGPT ended the response stream ({kind}): {reason}. Pending tools were not executed; no automatic replay."),
+                Some("response_stream_error")).into());
         }
         if event.get("error").is_some_and(|error| !error.is_null())
-            || event.pointer("/response/error").is_some_and(|error| !error.is_null())
-            || event.pointer("/response/incomplete_details").is_some_and(|details| !details.is_null())
+            || event
+                .pointer("/response/error")
+                .is_some_and(|error| !error.is_null())
+            || event
+                .pointer("/response/incomplete_details")
+                .is_some_and(|details| !details.is_null())
         {
             bail!(FAILURE);
         }
         if event_name.is_some_and(|name| name != kind) {
             bail!(FAILURE);
         }
-        if matches!(kind, "error" | "response.error" | "response.failed" | "response.incomplete") {
+        if matches!(
+            kind,
+            "error" | "response.error" | "response.failed" | "response.incomplete"
+        ) {
             bail!(FAILURE);
         }
         if let Some(id) = event.get("response_id") {
@@ -589,11 +929,17 @@ fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
             completed = Some(response.clone());
         }
     }
-    normalize(completed.ok_or_else(|| anyhow!("ChatGPT response stream ended without completion"))?, request)
+    normalize(
+        completed.ok_or_else(|| anyhow!("ChatGPT response stream ended without completion"))?,
+        request,
+    )
 }
 
 fn normalize(response: Value, request: &Value) -> Result<Value> {
-    let output = response.get("output").and_then(Value::as_array).ok_or_else(|| anyhow!(FAILURE))?;
+    let output = response
+        .get("output")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!(FAILURE))?;
     let allowed: HashSet<_> = request
         .get("tools")
         .and_then(Value::as_array)
@@ -620,31 +966,47 @@ fn normalize(response: Value, request: &Value) -> Result<Value> {
                 {
                     bail!(FAILURE);
                 }
-                for part in item.get("content").and_then(Value::as_array).ok_or_else(|| anyhow!(FAILURE))? {
+                for part in item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!(FAILURE))?
+                {
                     match part.get("type").and_then(Value::as_str) {
-                        Some("output_text") => {
-                            content.push(part.get("text").and_then(Value::as_str).ok_or_else(|| anyhow!(FAILURE))?)
-                        }
-                        Some("refusal") => {
-                            content.push(part.get("refusal").and_then(Value::as_str).ok_or_else(|| anyhow!(FAILURE))?)
-                        }
+                        Some("output_text") => content.push(
+                            part.get("text")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| anyhow!(FAILURE))?,
+                        ),
+                        Some("refusal") => content.push(
+                            part.get("refusal")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| anyhow!(FAILURE))?,
+                        ),
                         _ => bail!(FAILURE),
                     }
                 }
             }
             Some("function_call") => {
-                let name = item.get("name").and_then(Value::as_str).ok_or_else(|| anyhow!(FAILURE))?;
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!(FAILURE))?;
                 let id = item
                     .get("call_id")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!(FAILURE))?;
-                let arguments = item.get("arguments").and_then(Value::as_str).ok_or_else(|| anyhow!(FAILURE))?;
+                let arguments = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!(FAILURE))?;
                 if item.get("status").and_then(Value::as_str) != Some("completed")
                     || item.get("namespace").is_some_and(|n| n != "i")
                     || !allowed.contains(name)
                     || !ids.insert(id)
-                    || !serde_json::from_str::<Value>(arguments).map_err(|_| anyhow!(FAILURE))?.is_object()
+                    || !serde_json::from_str::<Value>(arguments)
+                        .map_err(|_| anyhow!(FAILURE))?
+                        .is_object()
                 {
                     bail!("ChatGPT returned an invalid local tool call");
                 }
@@ -654,15 +1016,141 @@ fn normalize(response: Value, request: &Value) -> Result<Value> {
             _ => bail!("ChatGPT returned an unsupported output item"),
         }
     }
-    let usage = response.get("usage").cloned().unwrap_or_else(|| json!({}));
+    let usage = &response["usage"];
+    let mut tokens = json!({});
+    for (from, to) in [
+        ("input_tokens", "prompt_tokens"),
+        ("output_tokens", "completion_tokens"),
+        ("total_tokens", "total_tokens"),
+    ] {
+        if let Some(count) = usage[from].as_u64() {
+            tokens[to] = json!(count);
+        }
+    }
+    if let Some(count) = usage["input_tokens_details"]["cached_tokens"].as_u64() {
+        tokens["prompt_tokens_details"] = json!({"cached_tokens":count});
+    }
+    if let Some(count) = usage["input_tokens_details"]["image_tokens"].as_u64() {
+        tokens["prompt_tokens_details"]["image_tokens"] = json!(count);
+    }
     Ok(
-        json!({"id":response.get("id"),"object":"chat.completion","model":request.get("model"),"choices":[{"index":0,"finish_reason":if calls.is_empty() {"stop"} else {"tool_calls"},"message":{"role":"assistant","content":content.join("\n"),"tool_calls":calls,"_responses_output":output}}],"usage":{"prompt_tokens":usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),"completion_tokens":usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),"total_tokens":usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0)}}),
+        json!({"id":response.get("id"),"object":"chat.completion","model":request.get("model"),"choices":[{"index":0,"finish_reason":if calls.is_empty() {"stop"} else {"tool_calls"},"message":{"role":"assistant","content":content.join("\n"),"tool_calls":calls,"_responses_output":output}}],"usage":tokens}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_timeout_during_connection_is_marked_for_retry() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut tls, _) = listener.accept().await.unwrap();
+            assert_eq!(tls.read_u8().await.unwrap(), 0x16);
+            let (mut http, _) = listener.accept().await.unwrap();
+            assert_eq!(http.read_u8().await.unwrap(), b'P');
+            std::future::pending::<()>().await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let connect_error = client
+            .post(format!("https://{address}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            retryable_connection_kind(&connection_diagnostic(connect_error)),
+            Some("connect_timeout")
+        );
+
+        let headers_error = client
+            .post(format!("http://{address}/"))
+            .timeout(Duration::from_millis(200))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(headers_error.is_timeout());
+        assert_eq!(
+            retryable_connection_kind(&connection_diagnostic(headers_error)),
+            None
+        );
+        server.abort();
+    }
+    #[tokio::test]
+    async fn dropped_tls_tunnel_retries_but_an_invalid_tls_reply_does_not() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for invalid in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut connect = Vec::new();
+                while !connect.ends_with(b"\r\n\r\n") {
+                    connect.push(socket.read_u8().await.unwrap());
+                }
+                assert!(connect.starts_with(b"CONNECT fixture.invalid:443 "));
+                socket
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut header = [0u8; 5];
+                socket.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 0x16);
+                let length = u16::from_be_bytes([header[3], header[4]]) as usize;
+                socket.read_exact(&mut vec![0u8; length]).await.unwrap();
+                if invalid {
+                    socket.write_all(b"not a TLS record").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let proxy = reqwest::Proxy::all(format!("http://{address}")).unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for expected in [Some("connect_interrupted"), None] {
+            let failure = client
+                .post("https://fixture.invalid")
+                .send()
+                .await
+                .unwrap_err();
+            let debug = format!("{failure:?}");
+            assert_eq!(
+                retryable_connection_kind(&connection_diagnostic(failure)),
+                expected,
+                "{debug}"
+            );
+        }
+        server.await.unwrap();
+    }
+    #[test]
+    fn normalized_usage_preserves_cached_tokens_without_synthesizing_zeros() {
+        let body = prepare(json!({"model":"test","input":[]})).unwrap();
+        let mut response = json!({"id":"r1","object":"response","status":"completed","output":[]});
+        assert_eq!(
+            normalize(response.clone(), &body).unwrap()["usage"],
+            json!({})
+        );
+        response["usage"] =
+            json!({"input_tokens":10,"input_tokens_details":{"cached_tokens":0},"output_tokens":2});
+        assert_eq!(
+            normalize(response, &body).unwrap()["usage"],
+            json!({"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":2})
+        );
+    }
     #[test]
     fn json_conversion_preserves_output_items_and_emits_the_full_browser_lifecycle() {
         let response = json!({"id":"r1","object":"response","status":"completed","output":[
@@ -682,7 +1170,9 @@ mod tests {
         for (index, item) in response["output"].as_array().unwrap().iter().enumerate() {
             let items: Vec<_> = events
                 .iter()
-                .filter(|event| event["type"] == "response.output_item.done" && event["output_index"] == index)
+                .filter(|event| {
+                    event["type"] == "response.output_item.done" && event["output_index"] == index
+                })
                 .collect();
             assert_eq!(items.len(), 1);
             assert_eq!(items[0]["item"], *item);
@@ -710,27 +1200,66 @@ mod tests {
         }
     }
     #[test]
+    fn only_a_structured_context_http_rejection_is_recoverable() {
+        let body = json!({"error":{"code":"context_length_exceeded","message":"PRIVATE"}});
+        for status in [400, 422] {
+            let error = anyhow::Error::new(http_diagnostic(status, None, Some(&body)));
+            assert!(worker_context_rejection(&error));
+            assert!(!worker_diagnostic(&error).contains("PRIVATE"));
+        }
+        for status in [200, 413, 429, 503] {
+            assert!(!worker_context_rejection(
+                &http_diagnostic(status, None, Some(&body)).into()
+            ));
+        }
+        let vague = json!({"error":{"message":"prompt is too long; context_length_exceeded"}});
+        assert!(!worker_context_rejection(
+            &http_diagnostic(400, None, Some(&vague)).into()
+        ));
+    }
+
+    #[test]
     fn worker_reports_only_typed_safe_diagnostics_and_never_response_secrets() {
         let body = json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"reasoning.effort","message":"PRIVATE_TOKEN_AND_PROMPT"}});
         let error = http_diagnostic(400, Some("req_fixture"), Some(&body));
-        let displayed = worker_diagnostic(&anyhow::Error::new(error).context("untrusted PRIVATE_TOKEN_AND_PROMPT"));
-        assert!(displayed.contains("HTTP 400") && displayed.contains("subscription_sharing_unsupported_capability"));
+        let error = anyhow::Error::new(error).context("untrusted PRIVATE_TOKEN_AND_PROMPT");
+        let displayed = worker_diagnostic(&error);
+        assert_eq!(worker_diagnostic_phase(&error), Some("http_rejection"));
+        assert_eq!(retryable_connection_kind(&error), None);
+        assert!(
+            displayed.contains("HTTP 400")
+                && displayed.contains("subscription_sharing_unsupported_capability")
+        );
         assert!(displayed.contains("reasoning.effort") && displayed.contains("req_fixture"));
         assert!(!displayed.contains("PRIVATE_TOKEN_AND_PROMPT"));
-        let error = http_diagnostic(403, Some("PRIVATE_TOKEN"), Some(&json!({"detail":"PRIVATE_TOKEN"})));
+        let error = http_diagnostic(
+            403,
+            Some("PRIVATE_TOKEN"),
+            Some(&json!({"detail":"PRIVATE_TOKEN"})),
+        );
         let displayed = error.to_string();
         assert!(displayed.contains("HTTP 403") && displayed.contains("detail"));
         assert!(!displayed.contains("PRIVATE_TOKEN"));
         assert!(!worker_diagnostic(&anyhow!("PRIVATE_TOKEN")).contains("PRIVATE_TOKEN"));
         let body = json!({"error":{"code":"PRIVATE_TOKEN","param":"PRIVATE_TOKEN"}});
-        assert!(!http_diagnostic(400, None, Some(&body)).to_string().contains("PRIVATE_TOKEN"));
+        assert!(!http_diagnostic(400, None, Some(&body))
+            .to_string()
+            .contains("PRIVATE_TOKEN"));
     }
     #[test]
     fn failed_and_incomplete_stream_events_keep_only_safe_metadata() {
         let body = prepare(json!({"model":"fixture","input":[]})).unwrap();
         for (kind, error, reason) in [
-            ("response.failed", json!({"code":"model_not_found","message":"PRIVATE_PROMPT"}), Value::Null),
-            ("response.incomplete", Value::Null, json!({"reason":"max_output_tokens","message":"PRIVATE_PROMPT"})),
+            (
+                "response.failed",
+                json!({"code":"model_not_found","message":"PRIVATE_PROMPT"}),
+                Value::Null,
+            ),
+            (
+                "response.incomplete",
+                Value::Null,
+                json!({"reason":"max_output_tokens","message":"PRIVATE_PROMPT"}),
+            ),
         ] {
             let bytes = format!(
                 "data: {}\n\ndata: {}\n\n",
@@ -739,7 +1268,10 @@ mod tests {
             );
             let error = parse_sse(bytes.as_bytes(), &body).unwrap_err();
             let text = worker_diagnostic(&error);
-            assert!(text.contains(kind) && !text.contains("PRIVATE_PROMPT"), "{text}");
+            assert!(
+                text.contains(kind) && !text.contains("PRIVATE_PROMPT"),
+                "{text}"
+            );
             assert!(text.contains("model_not_found") || text.contains("max_output_tokens"));
         }
     }
@@ -748,8 +1280,12 @@ mod tests {
     #[test]
     fn multiple_output_parts_normalize_with_newlines() {
         let output = json!([{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"first"},{"type":"refusal","refusal":"second"}]},{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"third"}]}]);
-        let response = normalize(json!({"id":"r","output":output}), &json!({"model":"test"})).unwrap();
-        assert_eq!(response["choices"][0]["message"]["content"], "first\nsecond\nthird");
+        let response =
+            normalize(json!({"id":"r","output":output}), &json!({"model":"test"})).unwrap();
+        assert_eq!(
+            response["choices"][0]["message"]["content"],
+            "first\nsecond\nthird"
+        );
     }
 
     #[test]
@@ -793,20 +1329,44 @@ mod tests {
 
     #[test]
     fn completed_sse_normalizes_text_and_function_calls() {
-        let body = prepare(json!({"model":"test","input":[],"tools":[{"type":"function","name":"read"}]})).unwrap();
+        let body =
+            prepare(json!({"model":"test","input":[],"tools":[{"type":"function","name":"read"}]}))
+                .unwrap();
         let bytes = stream(
             json!([{"type":"message","status":"completed","content":[{"type":"output_text","text":"hello"}]},{"type":"function_call","status":"completed","namespace":"i","name":"read","id":"item1","call_id":"call1","arguments":"{\"path\":\"README.md\"}"}]),
         );
         let result = parse_sse(&bytes, &body).unwrap();
         assert_eq!(result["choices"][0]["message"]["content"], "hello");
         assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
-        assert_eq!(result["choices"][0]["message"]["tool_calls"][0]["id"], "call1");
+        assert_eq!(
+            result["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call1"
+        );
         assert_eq!(result["usage"]["prompt_tokens"], 2);
     }
 
     #[test]
+    fn declared_sse_failure_without_content_type_is_not_reported_as_decode_failure() {
+        let body = prepare(json!({"model":"test","input":[]})).unwrap();
+        let bytes=b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp1\"}}\n\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"PRIVATE\",\"param\":\"PRIVATE\"}}\n\n";
+        let error = decode_complete(bytes, &body, "missing").unwrap_err();
+        assert_eq!(
+            worker_diagnostic_phase(&error),
+            Some("response_stream_error")
+        );
+        let text = worker_diagnostic(&error);
+        assert!(
+            text.contains("temporary service error") && text.contains("no automatic replay"),
+            "{text}"
+        );
+        assert!(!text.contains("PRIVATE"), "{text}");
+    }
+
+    #[test]
     fn sse_rejects_failures_truncation_and_unsafe_tools() {
-        let body = prepare(json!({"model":"test","input":[],"tools":[{"type":"function","name":"read"}]})).unwrap();
+        let body =
+            prepare(json!({"model":"test","input":[],"tools":[{"type":"function","name":"read"}]}))
+                .unwrap();
         for bytes in [
             b"data: {\"type\":\"response.failed\"}\n\n".to_vec(),
             b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp1\"}}\n\n".to_vec(),
@@ -843,28 +1403,42 @@ mod tests {
         );
         let fixture = String::from_utf8(bytes).unwrap().replace("\n", "\r\n");
         let result = parse_sse(fixture.as_bytes(), &body).unwrap();
-        assert_eq!(result["choices"][0]["message"]["_responses_output"][0]["encrypted_content"], "opaque");
-        assert_eq!(result["choices"][0]["message"]["content"], "hello \u{1f30d}");
+        assert_eq!(
+            result["choices"][0]["message"]["_responses_output"][0]["encrypted_content"],
+            "opaque"
+        );
+        assert_eq!(
+            result["choices"][0]["message"]["content"],
+            "hello \u{1f30d}"
+        );
         let multiline = b": heartbeat\n\nevent: response.created\ndata: {\"type\":\"response.created\",\ndata: \"response\":{\"id\":\"r\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\ndata: \"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
         assert!(parse_sse(multiline, &body).is_ok());
     }
 
     #[test]
     fn sse_rejects_duplicate_call_ids_foreign_namespace_and_post_completion_errors() {
-        let body = prepare(json!({"model":"test","input":[],"tools":[{"type":"function","name":"read"}]})).unwrap();
+        let body =
+            prepare(json!({"model":"test","input":[],"tools":[{"type":"function","name":"read"}]}))
+                .unwrap();
         let call = json!({"type":"function_call","status":"completed","name":"read","namespace":"i","call_id":"c","arguments":"{}"});
         assert!(parse_sse(&stream(json!([call.clone(), call.clone()])), &body).is_err());
         let mut foreign = call;
         foreign["namespace"] = json!("foreign");
         assert!(parse_sse(&stream(json!([foreign])), &body).is_err());
         let mut late_error = stream(json!([]));
-        late_error.extend_from_slice(b"data: {\"type\":\"error\",\"message\":\"secret server detail\"}\n\n");
+        late_error.extend_from_slice(
+            b"data: {\"type\":\"error\",\"message\":\"secret server detail\"}\n\n",
+        );
         let error = parse_sse(&late_error, &body).unwrap_err().to_string();
         assert!(!error.contains("secret server detail"));
         let missing_created = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
         assert!(parse_sse(missing_created, &body).is_err());
         for kind in ["response.failed", "response.incomplete", "error"] {
-            assert!(parse_sse(format!("data: {{\"type\":\"{kind}\"}}\n\n").as_bytes(), &body).is_err());
+            assert!(parse_sse(
+                format!("data: {{\"type\":\"{kind}\"}}\n\n").as_bytes(),
+                &body
+            )
+            .is_err());
         }
     }
 
@@ -873,16 +1447,20 @@ mod tests {
         let body = prepare(json!({"model":"test","input":[],"tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],"tool_choice":{"type":"function","name":"read"}})).unwrap();
         assert_eq!(body["tool_choice"]["namespace"], "i");
         assert_eq!(prepare(body.clone()).unwrap(), body);
-        assert!(prepare(json!({"model":"test","input":vec![json!({"role":"user","content":"x"});4097]})).is_err());
+        assert!(prepare(
+            json!({"model":"test","input":vec![json!({"role":"user","content":"x"});4097]})
+        )
+        .is_err());
         assert!(prepare(json!({"model":"x".repeat(257),"input":[]})).is_err());
     }
 
     #[test]
     fn completed_status_cannot_hide_an_explicit_response_error() {
         let body = prepare(json!({"model":"test","input":[]})).unwrap();
-        let bytes = String::from_utf8(stream(json!([])))
-            .unwrap()
-            .replace("\"status\":\"completed\"", "\"status\":\"completed\",\"error\":{\"message\":\"private\"}");
+        let bytes = String::from_utf8(stream(json!([]))).unwrap().replace(
+            "\"status\":\"completed\"",
+            "\"status\":\"completed\",\"error\":{\"message\":\"private\"}",
+        );
         assert!(parse_sse(bytes.as_bytes(), &body).is_err());
     }
 }

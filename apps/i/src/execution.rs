@@ -1,0 +1,390 @@
+use super::*;
+
+// The console can switch to ask during a turn, including when a write link opens.
+fn tools_preapproved(enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Some(path) = env::var_os("I_CONSOLE_APPROVAL_MODE_FILE") else {
+        return true;
+    };
+    i_session::state::read_bounded(Path::new(&path), 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|state| state["mode"] == "auto")
+}
+
+pub(super) fn shell_program() -> &'static str {
+    if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }
+}
+pub(super) struct ToolLifecycle<'a> {
+    pub(super) waiting: &'a (dyn Fn() -> Result<()> + Sync),
+    pub(super) executing: &'a (dyn Fn() -> Result<()> + Sync),
+    pub(super) cancelled: &'a (dyn Fn() -> bool + Sync),
+    pub(super) record: Option<&'a (dyn Fn(i::workspace::rewind::FileChange) -> Result<()> + Sync)>,
+}
+
+impl Workspace {
+    pub(super) fn image(&self, name: &str) -> Result<Value> {
+        let path = self.path(name)?;
+        ensure!(path.metadata()?.is_file(), "expected an image file");
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .context("open image")?
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 8 * 1024 * 1024, "image exceeds 8 MiB");
+        let mime = image_mime(&bytes)?;
+        Ok(json!({"type":"image_url", "image_url":{
+            "url":format!("data:{mime};base64,{}", STANDARD.encode(&bytes))}}))
+    }
+    pub(super) fn path(&self, name: &str) -> Result<PathBuf> {
+        let relative = Path::new(name);
+        let valid = !name.is_empty()
+            && relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        ensure!(valid, "path must be relative and cannot contain '..'");
+        let candidate = self.root.join(relative);
+        // Resolve each existing ancestor, including symlinks, before allowing new files.
+        let mut ancestor = candidate.as_path();
+        loop {
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().context("no existing parent")?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let resolved = dunce::canonicalize(ancestor).context("resolve path")?;
+        ensure!(resolved.starts_with(&self.root), "path escapes workspace");
+        Ok(candidate)
+    }
+    pub(super) fn approve(&self, description: &str, ask: bool) -> Result<()> {
+        if ask {
+            let _span = self.meter.span("approval_wait");
+            eprintln!("\n{description}");
+            if env::var_os("I_CONSOLE_GATE").is_some() && description.len() <= 16384 {
+                console_phase(i::agent::lifecycle::Phase::ApprovalRequested);
+                console_frame(&format!(":gate:{}", serde_json::to_string(description)?));
+            }
+            ensure!(
+                prompt("Allow? [y/N] ")?.eq_ignore_ascii_case("y"),
+                blockers::Kind::ApprovalDenied
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn authorize_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        plugins: &Plugins,
+        plugin: Option<&Value>,
+        read_only: bool,
+        waiting: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        ensure!(args.is_object(), "tool arguments must be an object");
+        ensure!(
+            !plugins.tool_policy.denies(name, args),
+            blockers::Kind::PolicyDenied
+        );
+        let shell_opt_in = name == "shell" && plugin.is_none() && plugins.allow_unsandboxed_shell;
+        let mandatory = (if shell_opt_in {
+            plugins
+                .tool_policy
+                .explicitly_requires_confirmation(name, args)
+        } else {
+            plugins.tool_policy.requires_confirmation(name, args)
+        }) || plugin.is_some_and(|plugin| plugin["risk"] == "high");
+        let decision = if self.yes || read_only || shell_opt_in {
+            "allow"
+        } else {
+            "ask"
+        };
+        let event =
+            json!({"name":name,"arguments":args,"external":plugin.is_some(),"decision":decision});
+        let gate = plugins.emit("tool_approval", event)?;
+        let decision = field(&gate, "decision")?;
+        if decision == "deny" {
+            bail!(blockers::Kind::ApprovalDenied);
+        }
+        ensure!(
+            matches!(decision, "allow" | "ask"),
+            "approval denied or invalid: {decision}"
+        );
+        let description =
+            format!("TOOL {name} (not sandboxed)\nArguments: {args}\nPlugin: {plugin:?}");
+        let ask = (decision == "ask" || mandatory) && !tools_preapproved(plugins.allow_all);
+        if ask {
+            waiting()?;
+        }
+        self.approve(&description, ask)
+    }
+    #[cfg(test)]
+    pub(super) async fn tool(
+        &self,
+        name: &str,
+        args: &Value,
+        plugins: &Plugins,
+        slots: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Value> {
+        self.dispatch_tool(
+            name,
+            args,
+            plugins,
+            slots,
+            ToolLifecycle {
+                waiting: &|| Ok(()),
+                executing: &|| Ok(()),
+                cancelled,
+                record: None,
+            },
+        )
+        .await
+    }
+    pub(super) async fn dispatch_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        plugins: &Plugins,
+        slots: usize,
+        lifecycle: ToolLifecycle<'_>,
+    ) -> Result<Value> {
+        let ToolLifecycle {
+            waiting,
+            executing,
+            cancelled,
+            record,
+        } = lifecycle;
+        ensure!(!cancelled(), "cancelled");
+        ensure!(args.is_object(), "tool arguments must be an object");
+        let shell_limit = if name == "shell" {
+            Some(shell_call_timeout(args, self.timeout)?)
+        } else {
+            None
+        };
+        let plugin = plugins.tools.iter().find(|p| p["name"] == name);
+        let native = tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == name);
+        ensure!(plugin.is_some() || native, "unknown tool: {name}");
+        let original = if name == "edit" {
+            Some(read_text(&self.path(field(args, "path")?)?)?)
+        } else {
+            None
+        };
+        self.authorize_tool(
+            name,
+            args,
+            plugins,
+            plugin,
+            matches!(name, "read" | "view_image" | "list" | "glob" | "search"),
+            waiting,
+        )?;
+        ensure!(!cancelled(), "cancelled");
+        console_frame(&format!(":tool-name:{name}"));
+        let _timing = ConsoleToolTiming(Instant::now());
+        if let Some(plugin) = plugin {
+            executing()?;
+            return plugins.call(plugin, "tool", json!({"name":name,"arguments":args}));
+        }
+        let mut shared = i::workspace::Workspace::new(
+            i::platform::native::NativeFs::new(self.root.clone())?,
+            i::workspace::Limits {
+                file_bytes: 2_000_000,
+                write_bytes: usize::MAX,
+                output_bytes: self.io_limit,
+            },
+        );
+        shared.exclude_downloads = true;
+        shared.read_versions = self.read_versions.clone();
+        if name == "download" {
+            let request: i::workspace::archive::DownloadRequest =
+                serde_json::from_value(args.clone())?;
+            let archive = shared.archive(&request).await?;
+            let relative = format!(".i/downloads/{}", archive.filename);
+            if let Some(paths) = &request.paths {
+                for source in paths {
+                    let source = i::workspace::path::validate(source, false)?;
+                    ensure!(
+                        !Path::new(&relative).starts_with(source),
+                        "archive output overlaps selected source"
+                    );
+                }
+            }
+            let target = shared.fs.archive_target(Path::new(&relative))?;
+            let overwrite = target.exists() && !tools_preapproved(plugins.allow_all);
+            if overwrite {
+                waiting()?;
+            }
+            self.approve(&format!("OVERWRITE {}", target.display()), overwrite)?;
+            ensure!(!cancelled(), "cancelled");
+            executing()?;
+            shared
+                .fs
+                .write_archive(Path::new(&relative), &archive.bytes)?;
+            return Ok(
+                json!({"output":format!("Saved ZIP: {} ({} entries)", target.display(), archive.entries)}),
+            );
+        }
+        if matches!(
+            name,
+            "read" | "write" | "edit" | "view_image" | "list" | "glob" | "search"
+        ) {
+            if name == "view_image" {
+                ensure!(slots > 0, "at most 8 images per tool batch");
+                shared.limits.file_bytes = 8 * 1024 * 1024;
+            }
+            if let Some(original) = original {
+                ensure!(
+                    read_text(&self.path(field(args, "path")?)?)? == original,
+                    "file changed during approval; retry"
+                );
+            }
+            executing()?;
+            return if let Some(record) = record {
+                shared
+                    .execute_recorded(
+                        name,
+                        args,
+                        Some(|change| std::future::ready(record(change))),
+                    )
+                    .await
+            } else {
+                shared.execute(name, args).await
+            };
+        }
+        ensure!(name == "shell", "unknown tool: {name}");
+        executing()?;
+        let (output, timed_out) = self.shell(
+            field(args, "command")?,
+            shell_limit.context("missing shell timeout policy")?,
+            cancelled,
+        )?;
+        Ok(json!({"output":output,"_i_shell_timed_out":timed_out}))
+    }
+    pub(super) fn shell(
+        &self,
+        command: &str,
+        limit: Duration,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(String, bool)> {
+        let mut cmd = Command::new(shell_program());
+        cmd.args(if cfg!(windows) {
+            &["/D", "/C"][..]
+        } else {
+            &["-c"][..]
+        })
+        .arg(command)
+        .current_dir(&self.root)
+        .env_remove("I_APPROVAL_TOKEN")
+        .env_remove("I_CONSOLE_CANCEL_FILE")
+        .env_remove(i_session::steering::INBOX_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.group_spawn().context("start shell")?;
+        let stdout = drain(
+            child.inner().stdout.take().context("missing stdout")?,
+            self.io_limit,
+        );
+        let stderr = drain(
+            child.inner().stderr.take().context("missing stderr")?,
+            self.io_limit,
+        );
+        let started = Instant::now();
+        console_frame(&format!(":shell:{}", limit.as_secs()));
+        let outcome = wait_process(child, started, limit, cancelled);
+        let elapsed = started.elapsed();
+        console_frame(":shell-done");
+        let (status, timed_out, cancelled) = outcome?;
+        let hint = if timed_out {
+            "\nThe effective shell time limit was reached. Do not retry the same command unchanged without checking partial results."
+        } else {
+            ""
+        };
+        // Detached descendants can retain pipes; never block forever joining reader threads.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !(stdout.is_finished() && stderr.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok((
+            format!(
+                "status: {status}; timed_out: {timed_out}; cancelled: {cancelled}; elapsed: {:.1}s; timeout: {}{hint}\nstdout:\n{}\nstderr:\n{}",
+                elapsed.as_secs_f64(),
+                if limit.is_zero() {
+                    "none".into()
+                } else {
+                    format!("{}s", limit.as_secs_f64())
+                },
+                collected(stdout, self.io_limit),
+                collected(stderr, self.io_limit)
+            ),
+            timed_out,
+        ))
+    }
+}
+
+pub(super) fn shell_call_timeout(args: &Value, host: Duration) -> Result<Duration> {
+    let Some(timeout) = args.get("timeout_seconds") else {
+        return Ok(host);
+    };
+    let seconds = timeout
+        .as_u64()
+        .filter(|value| (1..=86_400).contains(value))
+        .context("shell timeout_seconds must be an integer in 1..=86400")?;
+    let requested = Duration::from_secs(seconds);
+    Ok(if host.is_zero() {
+        requested
+    } else {
+        host.min(requested)
+    })
+}
+pub(super) fn wait_process(
+    mut child: GroupChild,
+    start: Instant,
+    limit: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(ExitStatus, bool, bool)> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let _ = child.kill();
+            return Ok((status, false, false));
+        }
+        let was_cancelled = cancelled();
+        let timed_out = !was_cancelled && !limit.is_zero() && start.elapsed() >= limit;
+        if was_cancelled || timed_out {
+            let _ = child.kill();
+            return Ok((child.wait()?, timed_out, was_cancelled));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+pub(super) fn drain(
+    mut reader: impl Read + Send + 'static,
+    limit: usize,
+) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buffer = [0; 8192];
+        while let n @ 1.. = reader.read(&mut buffer)? {
+            let retain = n.min((limit + 1).saturating_sub(kept.len()));
+            kept.extend_from_slice(&buffer[..retain]);
+        }
+        Ok(kept)
+    })
+}
+pub(super) fn collected(handle: thread::JoinHandle<io::Result<Vec<u8>>>, limit: usize) -> String {
+    if !handle.is_finished() {
+        return "[output unavailable: pipe still open]".into();
+    }
+    match handle.join() {
+        Ok(Ok(bytes)) => clip(&String::from_utf8_lossy(&bytes), limit),
+        _ => "[failed to capture output]".into(),
+    }
+}

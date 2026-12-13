@@ -1,0 +1,22 @@
+[Unit]
+Description=i Share discovery and encrypted fallback relay
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/i-share/web
+ExecStart=/usr/bin/node relay.mjs
+Environment=PORT=7467
+DynamicUser=yes
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LimitNOFILE=2048
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

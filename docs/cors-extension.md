@@ -25,14 +25,14 @@ Direct。使用后关闭；浏览器重启后默认关闭，不自动重发旧�
 ```sh
 python3 scripts/build_cors_extension.py
 python3 scripts/build_cors_safari.py --build
-npm ci --prefix web
-(cd web && npx playwright install chromium firefox)
+npm ci --prefix clients/web/app
+(cd clients/web/app && npx playwright install chromium firefox)
 node extensions/cors-helper/test-browser.mjs
 node extensions/cors-helper/test-firefox.mjs
 ```
 
 第一个命令用标准库生成三套确定性源码 ZIP 和 SHA-256 metadata，输出
-`web/downloads/`。Safari 命令要求 macOS/Xcode，生成工程 ZIP并编译未签名容器。
+`clients/web/app/downloads/`。Safari 命令要求 macOS/Xcode，生成工程 ZIP并编译未签名容器。
 源代码包可以重现；Xcode 工程生成器本身不保证项目 ID 或编译结果逐字节一致。
 
 Safari 本地未签名开发可能需要开启 Allow Unsigned Extensions，此设置在退出

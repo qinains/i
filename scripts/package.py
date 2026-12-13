@@ -55,20 +55,21 @@ system CA certificates. No external curl/Python process handles networking.
 API config supports proxy (HTTP CONNECT, SOCKS5, SOCKS5h), with an empty string
 forcing direct connections; omit it to inherit proxy environment variables.
 Web tools disable proxies and validate the actual resolved destination addresses.
-Transient model failures retry up to 5 times (network_retries: 0..8), with bounded
-backoff and a 180-second overall network deadline. A lost response may be billed
-again. Local tools are never replayed. Configured session checkpoints survive
-exhaustion; no partial response is executed. Ctrl-C aborts the console task.
+Model connection failures known to precede delivery may retry with bounded
+backoff. Interrupted bodies and requests with unknown submission state are not
+replayed, nor are local tools. Run i doctor for local connection diagnostics or
+i doctor --online for a managed model-catalog check (no generation).
+Configured session checkpoints survive failures. Esc stops the current task.
 
-Approval is a replaceable approval worker: /mode ask|auto switches console mode,
-/mode shows status. Auto is NOT a sandbox;
+Approval is a replaceable approval worker: /approval ask|auto switches console mode,
+/approval shows status. Auto is NOT a sandbox;
 a custom policy can still ask or deny. Pending questions need an explicit answer.
 Bindings can replace approval with an absolute worker argv; console workers receive
 --mode-file PATH. Invalid decisions or worker failures never fall back to allowing.
 
 Provider workers own vendor wire formats: openai, deepseek, anthropic, responses.
 Core HTTP/TLS, credentials, origin checks, retries and tool gates remain generic.
-Use protocol=responses with a standard manifest, not the legacy responses hook.
+Use protocol=responses with the lean manifest, not the legacy responses hook.
 A core-only build requires an external provider worker or sibling i-plugins;
 this bundled binary includes one. Provider failures never fall back to another.
 DeepSeek Files mode is opt-in: API config provider_operations=true plus provider.json
@@ -117,10 +118,9 @@ Build profiles:
             panic=abort, no incremental compilation. Agent/plugin modules stay enabled.
   Optional --outline: additional AArch64 min-size machine outlining; flags are
             recorded in BUILD.json. Only macOS arm64 was locally exercised.
-Full regex Unicode syntax remains enabled. Globset uses unmodified upstream
-Rust sources with narrower backend features: literal prefiltering is retained,
-extra DFA/backtracking engines omitted. Search performance may differ.
-The globset MIT notice is included; this is not a complete dependency-license audit. TLS uses system trust. The pinned ureq version also bundles Mozilla root data;
+Full regex Unicode syntax remains enabled. Globset uses the official crates.io release.
+THIRD_PARTY_LICENSES.txt records notices for locked native dependencies.
+TLS uses system trust. The pinned ureq version also bundles Mozilla root data;
 its native-tls feature must remain enabled for the actual HTTPS connector.
 BPE vocabularies are not bundled. Budgeting uses returned usage where valid,
 with conservative byte/image estimates for unmeasured history and new content.
@@ -211,7 +211,6 @@ def main():
         shutil.copy2(ROOT / 'assets/lninl.svg', package / 'logo.svg')
         shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE.txt')
         shutil.copy2(ROOT / 'THIRD_PARTY_LICENSES.txt', package / 'THIRD_PARTY_LICENSES.txt')
-        shutil.copy2(ROOT / 'vendor/globset/LICENSE-MIT', package / 'LICENSE-globset.txt')
         metadata = dict(version=version, target=host, profile=args.profile, layout='bundled',
                         tls='platform-native', rustc=rustc.splitlines()[0],
                         rustc_flags=rustc_flags if not args.skip_build else None,

@@ -19,8 +19,13 @@ struct Exchange {
     nonce: String,
     challenge: String,
     requests: Vec<(String, String, String)>,
+    inference_peers: Vec<std::net::SocketAddr>,
     refreshes: usize,
     reject_refresh: bool,
+    refresh_503_body: Option<&'static str>,
+    refresh_retry_after: Option<&'static str>,
+    reject_jwks: bool,
+    jwks_retry_after: Option<&'static str>,
     reject_code: bool,
     wrong_subject: bool,
     inference_status: u16,
@@ -94,49 +99,88 @@ fn openssl(directory: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
 fn ephemeral_signing_keys(directory: &Path) -> (EncodingKey, Value) {
     let pem = openssl(directory, &["genrsa", "2048"], b"");
     let signing = EncodingKey::from_rsa_pem(&pem).unwrap();
-    let modulus = String::from_utf8(openssl(directory, &["rsa", "-noout", "-modulus"], &pem)).unwrap();
+    let modulus =
+        String::from_utf8(openssl(directory, &["rsa", "-noout", "-modulus"], &pem)).unwrap();
     let hex = modulus.trim().strip_prefix("Modulus=").unwrap();
-    let modulus: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let modulus: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
     let jwks = json!({"keys":[{"kty":"RSA","kid":"ephemeral","alg":"RS256","use":"sig","n":URL_SAFE_NO_PAD.encode(modulus),"e":"AQAB"}]});
     (signing, jwks)
 }
 
 #[test]
 fn ephemeral_key_generation_is_native_path_safe_and_verifiable() {
-    let directory = tempfile::Builder::new().prefix("oauth key \u{6d4b}\u{8bd5} ").tempdir().unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("oauth key \u{6d4b}\u{8bd5} ")
+        .tempdir()
+        .unwrap();
     let command = openssl_command(directory.path());
     let program = Path::new(command.get_program()).file_stem().unwrap();
-    assert_eq!(program, "openssl", "ephemeral key generation must not launch a shell");
-    assert!(command.get_envs().any(|(key, value)| key == "OPENSSL_CONF" && value == Some(std::ffi::OsStr::new(""))));
+    assert_eq!(
+        program, "openssl",
+        "ephemeral key generation must not launch a shell"
+    );
+    assert!(command
+        .get_envs()
+        .any(|(key, value)| key == "OPENSSL_CONF" && value == Some(std::ffi::OsStr::new(""))));
     let (first, jwks) = ephemeral_signing_keys(directory.path());
     let (_, second_jwks) = ephemeral_signing_keys(directory.path());
-    assert_ne!(jwks["keys"][0]["n"], second_jwks["keys"][0]["n"], "each fixture needs fresh RSA entropy");
+    assert_ne!(
+        jwks["keys"][0]["n"], second_jwks["keys"][0]["n"],
+        "each fixture needs fresh RSA entropy"
+    );
     assert_eq!(jwks["keys"][0]["e"], "AQAB");
-    let modulus = URL_SAFE_NO_PAD.decode(jwks["keys"][0]["n"].as_str().unwrap()).unwrap();
+    let modulus = URL_SAFE_NO_PAD
+        .decode(jwks["keys"][0]["n"].as_str().unwrap())
+        .unwrap();
     assert_eq!(modulus.len(), 256, "lifecycle tests require RSA-2048");
     let jwks: JwkSet = serde_json::from_value(jwks).unwrap();
-    let token = encode(&Header::new(Algorithm::RS256), &json!({"exp":now()+60,"fixture":true}), &first).unwrap();
+    let token = encode(
+        &Header::new(Algorithm::RS256),
+        &json!({"exp":now()+60,"fixture":true}),
+        &first,
+    )
+    .unwrap();
     let mut validation = Validation::new(Algorithm::RS256);
     validation.validate_aud = false;
-    let claims = decode::<Value>(&token, &DecodingKey::from_jwk(&jwks.keys[0]).unwrap(), &validation).unwrap();
+    let claims = decode::<Value>(
+        &token,
+        &DecodingKey::from_jwk(&jwks.keys[0]).unwrap(),
+        &validation,
+    )
+    .unwrap();
     assert_eq!(claims.claims["fixture"], true);
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0, "key generation must not need any file paths");
+    assert_eq!(
+        fs::read_dir(directory.path()).unwrap().count(),
+        0,
+        "key generation must not need any file paths"
+    );
 }
 impl Fixture {
     async fn start() -> Self {
         let keys = tempfile::tempdir().unwrap();
         let (signing, jwks) = ephemeral_signing_keys(keys.path());
-        let cert = rcgen::generate_simple_self_signed(vec!["auth.openai.com".into(), "api.openai.com".into()]).unwrap();
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-            )
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "auth.openai.com".into(),
+            "api.openai.com".into(),
+        ])
+        .unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
             .unwrap();
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -152,7 +196,7 @@ impl Fixture {
         let task = tokio::spawn(async move {
             let acceptor = TlsAcceptor::from(Arc::new(tls));
             loop {
-                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, peer) = listener.accept().await.unwrap();
                 let acceptor = acceptor.clone();
                 let shared = shared.clone();
                 let signing = signing.clone();
@@ -172,14 +216,27 @@ impl Fixture {
                                 .get("authorization")
                                 .map(|v| v.to_str().unwrap().to_owned())
                                 .unwrap_or_default();
-                            let body =
-                                String::from_utf8(request.into_body().collect().await.unwrap().to_bytes().to_vec())
-                                    .unwrap();
+                            let body = String::from_utf8(
+                                request
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .unwrap()
+                                    .to_bytes()
+                                    .to_vec(),
+                            )
+                            .unwrap();
                             let mut state = shared.lock().unwrap();
-                            state.requests.push((path.clone(), auth.clone(), body.clone()));
+                            state
+                                .requests
+                                .push((path.clone(), auth.clone(), body.clone()));
                             let mut status = 200;
                             let mut content_type = "application/json";
                             let mut output = match path.as_str() {
+                                "/.well-known/jwks.json" if state.reject_jwks => {
+                                    status = 503;
+                                    json!({"error":"private fixture message"}).to_string()
+                                }
                                 "/.well-known/jwks.json" => jwks.to_string(),
                                 "/api/accounts/oauth/token" => {
                                     let form: HashMap<String, String> =
@@ -203,6 +260,9 @@ impl Fixture {
                                     } else if refresh && state.reject_refresh {
                                         status = 401;
                                         json!({"error":"fixture expired"}).to_string()
+                                    } else if let Some(body) = state.refresh_503_body.filter(|_| refresh) {
+                                        status = 503;
+                                        body.to_owned()
                                     } else {
                                         let mut header = Header::new(Algorithm::RS256);
                                         header.kid = Some("ephemeral".into());
@@ -211,6 +271,7 @@ impl Fixture {
                                     }
                                 }
                                 "/v1/responses" => {
+                                    state.inference_peers.push(peer);
                                     assert_eq!(auth, "Bearer fixture-access-two");
                                     let body: Value = serde_json::from_str(&body).unwrap();
                                     assert_eq!(body["store"], false);
@@ -256,18 +317,39 @@ impl Fixture {
                                     content_type = mime;
                                 }
                             }
-                            let mut response = Response::builder().status(status).header("x-request-id", "req_fixture");
+                            let mut response = Response::builder()
+                                .status(status)
+                                .header("x-request-id", "req_fixture");
+                            if path == "/api/accounts/oauth/token" && status == 503 {
+                                if let Some(value) = state.refresh_retry_after {
+                                    response = response.header("retry-after", value);
+                                }
+                            }
+                            if path == "/.well-known/jwks.json" && status == 503 {
+                                if let Some(value) = state.jwks_retry_after {
+                                    response = response.header("retry-after", value);
+                                }
+                            }
                             if path != "/v1/responses" || !state.omit_inference_content_type {
                                 response = response.header("content-type", content_type);
                             }
-                            Ok::<_, Infallible>(response.body(Full::new(Bytes::from(output))).unwrap())
+                            Ok::<_, Infallible>(
+                                response.body(Full::new(Bytes::from(output))).unwrap(),
+                            )
                         }
                     });
-                    let _ = http1::Builder::new().serve_connection(TokioIo::new(socket), service).await;
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
                 });
             }
         });
-        Self { http, exchange, task, _keys: keys }
+        Self {
+            http,
+            exchange,
+            task,
+            _keys: keys,
+        }
     }
     fn auth(&self, root: PathBuf) -> Auth {
         let mut auth = Auth::at(root.canonicalize().unwrap()).unwrap();
@@ -282,6 +364,7 @@ impl Fixture {
             let url = url::Url::parse(&url)?;
             assert_eq!(url.origin().ascii_serialization(), ISSUER);
             let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+            assert_eq!(query.get("agent_name_hint").map(String::as_str), Some("i"));
             assert_eq!(query["client_id"], "dynamic_agent_client");
             assert_eq!(query["code_challenge_method"], "S256");
             {
@@ -311,8 +394,14 @@ async fn failed_code_exchange_is_not_reported_as_a_refresh_and_never_leaks_respo
     let auth = fixture.auth(root.path().to_path_buf());
     fixture.exchange.lock().unwrap().reject_code = true;
     let error = fixture.login(&auth).await.unwrap_err().to_string();
-    assert!(error.contains("code exchange") && error.contains("HTTP 400"), "{error}");
-    assert!(!error.contains("renewed") && !error.contains("fixture-private"), "{error}");
+    assert!(
+        error.contains("code exchange") && error.contains("HTTP 400"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("renewed") && !error.contains("fixture-private"),
+        "{error}"
+    );
     assert!(auth.status().await.unwrap().accounts.is_empty());
 }
 
@@ -323,7 +412,9 @@ async fn oauth_tls_lifecycle_rotates_once_across_instances_and_revokes_without_l
     let auth = fixture.auth(root.path().to_path_buf());
     let account = fixture.login(&auth).await.unwrap();
     assert!(account.signed_in);
-    assert!(!serde_json::to_string(&auth.status().await.unwrap()).unwrap().contains("fixture-access"));
+    assert!(!serde_json::to_string(&auth.status().await.unwrap())
+        .unwrap()
+        .contains("fixture-access"));
     {
         let mut store = auth.read().unwrap();
         store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
@@ -334,22 +425,47 @@ async fn oauth_tls_lifecycle_rotates_once_across_instances_and_revokes_without_l
     assert_eq!(a.unwrap(), "fixture-access-two");
     assert_eq!(b.unwrap(), "fixture-access-two");
     assert_eq!(fixture.exchange.lock().unwrap().refreshes, 1);
-    let result =
-        inference::complete(&auth, json!({"model":"fixture","input":[{"role":"user","content":"offline test"}]}))
-            .await
-            .unwrap();
+    let result = inference::complete(
+        &auth,
+        json!({"model":"fixture","input":[{"role":"user","content":"offline test"}]}),
+    )
+    .await
+    .unwrap();
     assert_eq!(result["choices"][0]["message"]["content"], "offline reply");
+    inference::complete(
+        &auth,
+        json!({"model":"fixture","input":[{"role":"user","content":"second model step"}]}),
+    )
+    .await
+    .unwrap();
+    {
+        let state = fixture.exchange.lock().unwrap();
+        assert_eq!(state.inference_peers.len(), 2);
+        assert_eq!(state.inference_peers[0], state.inference_peers[1]);
+    }
     assert!(auth.logout(None).await.unwrap());
     assert!(second.access_token().await.is_err());
     let stored = fs::read_to_string(root.path().join("accounts.json")).unwrap();
     assert!(!stored.contains("fixture-access"));
     assert!(!stored.contains("fixture-refresh"));
     let state = fixture.exchange.lock().unwrap();
-    assert_eq!(state.requests.iter().filter(|(path, _, _)| path == "/revoke").count(), 1);
-    assert!(state.requests.iter().filter(|(path, _, _)| path != "/v1/responses").all(|(_, auth, _)| auth.is_empty()));
+    assert_eq!(
+        state
+            .requests
+            .iter()
+            .filter(|(path, _, _)| path == "/revoke")
+            .count(),
+        1
+    );
+    assert!(state
+        .requests
+        .iter()
+        .filter(|(path, _, _)| path != "/v1/responses")
+        .all(|(_, auth, _)| auth.is_empty()));
 }
 #[tokio::test]
-async fn inference_http_failure_reaches_worker_diagnostics_without_leaks_replay_or_credential_loss() {
+async fn inference_http_failure_reaches_worker_diagnostics_without_leaks_replay_or_credential_loss()
+{
     let fixture = Fixture::start().await;
     let root = tempfile::tempdir().unwrap();
     let auth = fixture.auth(root.path().to_path_buf());
@@ -363,17 +479,32 @@ async fn inference_http_failure_reaches_worker_diagnostics_without_leaks_replay_
     let before = fs::read(root.path().join("accounts.json")).unwrap();
     for status in [400, 403, 429, 503] {
         fixture.exchange.lock().unwrap().inference_status = status;
-        let error =
-            inference::complete(&auth, json!({"model":"fixture","input":[{"role":"user","content":"offline test"}]}))
-                .await
-                .unwrap_err();
+        let error = inference::complete(
+            &auth,
+            json!({"model":"fixture","input":[{"role":"user","content":"offline test"}]}),
+        )
+        .await
+        .unwrap_err();
         let displayed = inference::worker_diagnostic(&error);
-        assert!(displayed.contains(&format!("HTTP {status}")) && displayed.contains("req_fixture"), "{displayed}");
-        assert!(!displayed.contains("fixture-private") && !displayed.contains("prompt"), "{displayed}");
+        assert!(
+            displayed.contains(&format!("HTTP {status}")) && displayed.contains("req_fixture"),
+            "{displayed}"
+        );
+        assert!(
+            !displayed.contains("fixture-private") && !displayed.contains("prompt"),
+            "{displayed}"
+        );
         assert_eq!(fs::read(root.path().join("accounts.json")).unwrap(), before);
     }
     assert_eq!(
-        fixture.exchange.lock().unwrap().requests.iter().filter(|(path, _, _)| path == "/v1/responses").count(),
+        fixture
+            .exchange
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(path, _, _)| path == "/v1/responses")
+            .count(),
         4
     );
 }
@@ -399,7 +530,14 @@ async fn nonstream_completed_json_uses_the_same_request_without_replay_and_html_
     assert!(displayed.contains("content_type=text/html"), "{displayed}");
     assert!(!displayed.contains("offline reply") && !displayed.contains("fixture-access"));
     assert_eq!(
-        fixture.exchange.lock().unwrap().requests.iter().filter(|(path, _, _)| path == "/v1/responses").count(),
+        fixture
+            .exchange
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(path, _, _)| path == "/v1/responses")
+            .count(),
         2
     );
 }
@@ -425,16 +563,31 @@ async fn missing_content_type_accepts_only_complete_responses_and_never_retries_
     for (body, shape) in [
         ("", "empty"),
         ("<html>PRIVATE_TOKEN_AND_PROMPT</html>", "unrecognized"),
-        ("data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n", "sse"),
+        (
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+            "sse",
+        ),
     ] {
         fixture.exchange.lock().unwrap().inference_body = Some(body);
-        let error = inference::complete(&auth, request.clone()).await.unwrap_err();
+        let error = inference::complete(&auth, request.clone())
+            .await
+            .unwrap_err();
         let text = inference::worker_diagnostic(&error);
-        assert!(text.contains("content_type=missing") && text.contains(&format!("format={shape}")), "{text}");
+        assert!(
+            text.contains("content_type=missing") && text.contains(&format!("format={shape}")),
+            "{text}"
+        );
         assert!(!text.contains("PRIVATE_TOKEN_AND_PROMPT"), "{text}");
     }
     assert_eq!(
-        fixture.exchange.lock().unwrap().requests.iter().filter(|(path, _, _)| path == "/v1/responses").count(),
+        fixture
+            .exchange
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(path, _, _)| path == "/v1/responses")
+            .count(),
         5
     );
 }
@@ -459,30 +612,173 @@ async fn browser_relay_validates_missing_mime_and_json_before_returning_sse_with
         let response = inference::response(&auth, request.clone()).await.unwrap();
         assert_eq!(response.headers()["content-type"], "text/event-stream");
         let text = response.text().await.unwrap();
-        assert!(text.contains("response.output_item.added") && text.contains("response.output_item.done"));
+        assert!(
+            text.contains("response.output_item.added")
+                && text.contains("response.output_item.done")
+        );
         let completed: Value = text
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .find(|event| event["type"] == "response.completed")
             .unwrap();
-        assert_eq!(completed["response"]["output"][0]["content"][0]["text"], "offline reply");
+        assert_eq!(
+            completed["response"]["output"][0]["content"][0]["text"],
+            "offline reply"
+        );
     }
     for (body, shape) in [
         ("", "empty"),
         ("<html>PRIVATE_TOKEN_AND_PROMPT</html>", "unrecognized"),
-        ("data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n", "sse"),
+        (
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+            "sse",
+        ),
     ] {
         fixture.exchange.lock().unwrap().inference_body = Some(body);
-        let error = inference::response(&auth, request.clone()).await.unwrap_err();
+        let error = inference::response(&auth, request.clone())
+            .await
+            .unwrap_err();
         let text = inference::worker_diagnostic(&error);
         assert!(text.contains(&format!("format={shape}")), "{text}");
         assert!(!text.contains("PRIVATE_TOKEN_AND_PROMPT"));
     }
     assert_eq!(
-        fixture.exchange.lock().unwrap().requests.iter().filter(|(path, _, _)| path == "/v1/responses").count(),
+        fixture
+            .exchange
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(path, _, _)| path == "/v1/responses")
+            .count(),
         7
     );
+}
+
+#[tokio::test]
+async fn signing_key_outage_does_not_spend_a_rotating_refresh_token() {
+    let fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let auth = fixture.auth(root.path().to_path_buf());
+    fixture.login(&auth).await.unwrap();
+    let mut saved = auth.read().unwrap();
+    saved.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+    auth.write(&saved).unwrap();
+    let key_requests = {
+        let mut state = fixture.exchange.lock().unwrap();
+        state.reject_jwks = true;
+        state
+            .requests
+            .iter()
+            .filter(|(path, _, _)| path == "/.well-known/jwks.json")
+            .count()
+    };
+    let failure = inference::complete(&auth, json!({"model":"fixture","input":[]}))
+        .await
+        .unwrap_err();
+    let diagnostic = inference::worker_diagnostic(&failure);
+    assert!(
+        diagnostic.contains("signing keys failed (HTTP 503)"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("private fixture"));
+    {
+        let mut state = fixture.exchange.lock().unwrap();
+        assert_eq!(state.refreshes, 0);
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(path, _, _)| path == "/.well-known/jwks.json")
+                .count(),
+            key_requests + 3
+        );
+        state.reject_jwks = false;
+    }
+    assert_eq!(auth.access_token().await.unwrap(), "fixture-access-two");
+    assert_eq!(fixture.exchange.lock().unwrap().refreshes, 1);
+}
+
+#[tokio::test]
+async fn signing_key_retry_after_stops_both_local_and_host_retries() {
+    let fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let auth = fixture.auth(root.path().to_path_buf());
+    fixture.login(&auth).await.unwrap();
+    let mut store = auth.read().unwrap();
+    store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+    auth.write(&store).unwrap();
+    let previous = fs::read(root.path().join("accounts.json")).unwrap();
+    {
+        let mut state = fixture.exchange.lock().unwrap();
+        state.reject_jwks = true;
+        state.jwks_retry_after = Some("60");
+        state.requests.clear();
+    }
+    for delegated in [false, true] {
+        let error = auth
+            .access_token_with_host_retry(delegated)
+            .await
+            .unwrap_err();
+        assert_eq!(inference::retryable_connection_kind(&error), None);
+        assert!(inference::worker_diagnostic(&error).contains("retry delay"));
+        let mut state = fixture.exchange.lock().unwrap();
+        assert_eq!(state.requests.len(), 1);
+        assert_eq!(state.requests[0].0, "/.well-known/jwks.json");
+        assert_eq!(state.refreshes, 0);
+        state.requests.clear();
+        assert_eq!(
+            fs::read(root.path().join("accounts.json")).unwrap(),
+            previous
+        );
+    }
+}
+
+#[tokio::test]
+async fn console_delegates_signing_key_retries_without_spending_the_refresh_token() {
+    let fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let auth = fixture.auth(root.path().to_path_buf());
+    fixture.login(&auth).await.unwrap();
+    let mut store = auth.read().unwrap();
+    store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+    auth.write(&store).unwrap();
+    let previous = fs::read(root.path().join("accounts.json")).unwrap();
+    fixture.exchange.lock().unwrap().reject_jwks = true;
+    let body = json!({"model":"fixture","input":[]});
+    for tried in 1..=4 {
+        let error = inference::complete_with_host_retry(&auth, body.clone(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            inference::retryable_connection_kind(&error),
+            Some("auth_signing_keys_unavailable")
+        );
+        assert!(inference::worker_diagnostic(&error).contains("signing keys failed (HTTP 503)"));
+        let state = fixture.exchange.lock().unwrap();
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(path, _, _)| path == "/.well-known/jwks.json")
+                .count(),
+            tried + 1
+        );
+        assert_eq!(state.refreshes, 0);
+        assert!(state.inference_peers.is_empty());
+        assert_eq!(
+            fs::read(root.path().join("accounts.json")).unwrap(),
+            previous
+        );
+    }
+    fixture.exchange.lock().unwrap().reject_jwks = false;
+    assert!(inference::complete_with_host_retry(&auth, body, true)
+        .await
+        .is_ok());
+    let state = fixture.exchange.lock().unwrap();
+    assert_eq!(state.refreshes, 1);
+    assert_eq!(state.inference_peers.len(), 1);
 }
 
 #[tokio::test]
@@ -507,4 +803,81 @@ async fn oauth_refresh_rejection_or_identity_change_never_replaces_saved_credent
     }
     assert!(auth.access_token().await.is_err());
     assert_eq!(fs::read(root.path().join("accounts.json")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn oauth_503_retries_are_only_advertised_for_explicit_temporary_refusals() {
+    let fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let auth = fixture.auth(root.path().to_path_buf());
+    fixture.login(&auth).await.unwrap();
+    let mut store = auth.read().unwrap();
+    store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+    auth.write(&store).unwrap();
+    let original = fs::read(root.path().join("accounts.json")).unwrap();
+    let request = json!({"model":"fixture","input":[]});
+    for (body, delay, retry) in [
+        ("<html>private fixture proxy error</html>", "7", false),
+        (
+            r#"{"error":"server_error","error_description":"private fixture"}"#,
+            "7",
+            false,
+        ),
+        (
+            r#"{"error":"temporarily_unavailable","access_token":"private fixture"}"#,
+            "7",
+            false,
+        ),
+        (
+            r#"{"error":"temporarily_unavailable","error_description":"private fixture"}"#,
+            "301",
+            false,
+        ),
+        (
+            r#"{"error":"temporarily_unavailable","error_description":"private fixture"}"#,
+            "7",
+            true,
+        ),
+        (
+            r#"{"error":{"code":"temporarily_unavailable","message":"private fixture"}}"#,
+            "7",
+            true,
+        ),
+    ] {
+        let before = {
+            let mut state = fixture.exchange.lock().unwrap();
+            state.refresh_503_body = Some(body);
+            state.refresh_retry_after = Some(delay);
+            state.refreshes
+        };
+        let error = inference::complete_with_host_retry(&auth, request.clone(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            inference::retryable_connection_kind(&error),
+            retry.then_some("auth_refresh_not_applied")
+        );
+        assert_eq!(
+            inference::refresh_retry_after_seconds(&error),
+            retry.then_some(7)
+        );
+        let diagnostic = inference::worker_diagnostic(&error);
+        assert!(
+            diagnostic.contains("session refresh failed (HTTP 503)"),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("private fixture"), "{diagnostic}");
+        let state = fixture.exchange.lock().unwrap();
+        assert_eq!(state.refreshes, before + 1);
+        assert!(state.inference_peers.is_empty());
+        assert_eq!(
+            fs::read(root.path().join("accounts.json")).unwrap(),
+            original
+        );
+    }
+    fixture.exchange.lock().unwrap().refresh_503_body = None;
+    assert!(inference::complete_with_host_retry(&auth, request, true)
+        .await
+        .is_ok());
+    assert_eq!(fixture.exchange.lock().unwrap().inference_peers.len(), 1);
 }

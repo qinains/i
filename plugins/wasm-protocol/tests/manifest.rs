@@ -10,7 +10,12 @@ fn valid_manifest_and_arguments() {
     assert!(validate_manifest(&m).is_ok());
     let schema = &m["tools"][0]["parameters"];
     assert!(validate_arguments(schema, &json!({"path":"notes.txt"})).is_ok());
-    for bad in [json!({}), json!({"path":""}), json!({"path":3}), json!({"path":"x","extra":1})] {
+    for bad in [
+        json!({}),
+        json!({"path":""}),
+        json!({"path":3}),
+        json!({"path":"x","extra":1}),
+    ] {
         assert!(validate_arguments(schema, &bad).is_err());
     }
 }
@@ -72,8 +77,12 @@ fn schema_rejects_unknown_keywords_refs_and_unbounded_complexity() {
 fn nested_schema_enforces_types_ranges_arrays_and_unicode_lengths() {
     let schema = json!({"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":3},"a":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":2}}},"required":["n","a"],"additionalProperties":false});
     assert!(validate_arguments(&schema, &json!({"n":2,"a":["中文"]})).is_ok());
-    for bad in [json!({"n":0,"a":["x"]}), json!({"n":1.5,"a":["x"]}), json!({"n":2,"a":[]}), json!({"n":2,"a":["abc"]})]
-    {
+    for bad in [
+        json!({"n":0,"a":["x"]}),
+        json!({"n":1.5,"a":["x"]}),
+        json!({"n":2,"a":[]}),
+        json!({"n":2,"a":["abc"]}),
+    ] {
         assert!(validate_arguments(&schema, &bad).is_err());
     }
 }
@@ -89,11 +98,21 @@ fn public_namespace_is_deterministic_bounded_and_plugin_specific() {
 fn protocol_frames_roundtrip_and_reject_unrecognized_fields() {
     use i_wasm_protocol::{StepInput, StepOutput, validate_schema};
     let start = json!({"type":"start","request":{"id":"call1","event":"tool","workspace_id":"default","data":{"name":"count","arguments":{}}}});
-    assert_eq!(serde_json::to_value(serde_json::from_value::<StepInput>(start.clone()).unwrap()).unwrap(), start);
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<StepInput>(start.clone()).unwrap()).unwrap(),
+        start
+    );
     let done = json!({"type":"done","output":"result"});
-    assert_eq!(serde_json::to_value(serde_json::from_value::<StepOutput>(done.clone()).unwrap()).unwrap(), done);
-    assert!(serde_json::from_value::<StepOutput>(json!({"type":"done","output":"x","exec":"evil"})).is_err());
-    let props: serde_json::Map<String, Value> =
-        (0..1025).map(|i| (format!("p{i}"), json!({"type":"boolean"}))).collect();
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<StepOutput>(done.clone()).unwrap()).unwrap(),
+        done
+    );
+    assert!(
+        serde_json::from_value::<StepOutput>(json!({"type":"done","output":"x","exec":"evil"}))
+            .is_err()
+    );
+    let props: serde_json::Map<String, Value> = (0..1025)
+        .map(|i| (format!("p{i}"), json!({"type":"boolean"})))
+        .collect();
     assert!(validate_schema(&json!({"type":"object","properties":props})).is_err());
 }

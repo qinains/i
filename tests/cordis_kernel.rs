@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-use i::module::kernel::{Component, Context, FiberState, RealmId, ServiceKey};
+use i::kernel::{Component, Context, FiberState, RealmId, ServiceKey};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +15,9 @@ async fn same_definition_mounts_distinct_configured_instances() {
             Ok(())
         }
     }));
-    let a = root.mount(component.clone(), json!({"instance": 1})).unwrap();
+    let a = root
+        .mount(component.clone(), json!({"instance": 1}))
+        .unwrap();
     let b = root.mount(component, json!({"instance": 2})).unwrap();
     a.settled().await.unwrap();
     b.settled().await.unwrap();
@@ -32,17 +34,26 @@ async fn independent_missing_dependencies_settle_pending() {
     let root = Context::new();
     let foo = ServiceKey::<u32>::new("foo");
     let a = root
-        .mount(Arc::new(Component::new(|_, _| async { panic!("unready component ran") }).requires(foo)), json!({}))
-        .unwrap();
-    let b = root
         .mount(
             Arc::new(
-                Component::new(|_, _| async { panic!("cyclic component ran") }).requires(ServiceKey::<u32>::new("bar")),
+                Component::new(|_, _| async { panic!("unready component ran") }).requires(foo),
             ),
             json!({}),
         )
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(1), a.settled()).await.unwrap().unwrap();
+    let b = root
+        .mount(
+            Arc::new(
+                Component::new(|_, _| async { panic!("cyclic component ran") })
+                    .requires(ServiceKey::<u32>::new("bar")),
+            ),
+            json!({}),
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), a.settled())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(a.state(), FiberState::Pending);
     b.settled().await.unwrap();
     assert_eq!(b.state(), FiberState::Pending);

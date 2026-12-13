@@ -6,7 +6,10 @@ pub struct Abi<P: Plugin> {
 }
 impl<P: Plugin> Default for Abi<P> {
     fn default() -> Self {
-        Self { buffers: BTreeMap::new(), machine: Machine::default() }
+        Self {
+            buffers: BTreeMap::new(),
+            machine: Machine::default(),
+        }
     }
 }
 impl<P: Plugin> Abi<P> {
@@ -34,9 +37,13 @@ impl<P: Plugin> Abi<P> {
             .and_then(|v| serde_json::from_slice::<StepInput>(v).ok())
         {
             Some(input) => self.machine.step(input),
-            None => StepOutput::Error { error: "invalid input frame or allocation".into() },
+            None => StepOutput::Error {
+                error: "invalid input frame or allocation".into(),
+            },
         };
-        let mut output = serde_json::to_vec(&result).expect("serializable protocol output").into_boxed_slice();
+        let mut output = serde_json::to_vec(&result)
+            .expect("serializable protocol output")
+            .into_boxed_slice();
         let n = output.len();
         if n > FRAME_LIMIT || self.buffers.len() >= 4 {
             return (0, 0);

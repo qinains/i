@@ -1,0 +1,352 @@
+# Share: one executor, multiple clients
+
+Use a bundled Unix build. In a workspace, run `i host demo` to start an independent
+background console. Check it with `i host demo status`, attach with
+`i start --session-name demo` or `/resume demo` (once saved), detach with
+`/leave` and stop after the current turn with `i host demo stop`. An idle
+background host exits after five minutes without clients or a bridge. It is
+not an OS service: there is no automatic restart or boot registration.
+Unattended approval prompts are denied. A normal interactive console can
+also own the session; closing that console stops its local endpoint.
+
+Local clients use private Unix sockets under the same OS account. Plain
+text during a run steers at a safe boundary, `/queue TEXT` submits a follow-up.
+The host owns tool permissions. It journals submissions before acknowledging
+them. If a local console loses the acknowledgement, it looks up the original
+ID rather than submitting again. An unresolved lookup restores the draft;
+check the host before resending as it may already be running.
+
+The console claims pending steering for the active turn in FIFO order,
+appends the batch to the runner inbox in one atomic replacement, then records
+the applied receipts together. Each input remains a separate user message.
+Reads and saves without changes do not rewrite the inbox. Share reserves checkpoint space for terminal receipt status and completion
+keys before accepting new submissions. After an interrupted append, only
+a lease holder may repair the tail. Claimed work is not replayed.
+The inbox and
+journal are separate files, not a single transaction.
+
+At 128 entries the host compacts completed and interrupted submissions,
+retaining up to 1024 recent IDs, input digests and receipts for deduplication.
+If all 128 entries are active, new submissions are refused. Claimed work,
+stale steering and pending background inputs are not automatically replayed
+on restart. The Unix console also interrupts queued follow-ups on rebind:
+the new owner may have different permissions.
+
+### Storage and upgrades
+
+The private Share directory contains `submissions.json`. Despite the historical
+filename this is now a versioned journal, **not** the session transcript.
+Only the `i-share-v1` checkpoint and incremental records are supported.
+An unsupported file stops startup; it is never converted or overwritten.
+Use a new session, or stop the host and archive the old queue separately
+after checking for unresolved work. A fresh queue has no previous deduplication
+receipts. Do not resubmit work without checking its outcome.
+
+An ordinary claim, delivery change or turn counter update appends only the
+changed fields. The host syncs the record before acknowledging it. Entries
+share immutable input buffers in memory. Retirement of old entries, 256
+accumulated changes or the 8 MiB write threshold triggers a fresh checkpoint
+on the next applicable write. A checkpoint that cannot fit is rejected.
+The reader checks the SHA-256 chain and record order. Only an unterminated
+tail after a valid checkpoint is discarded. A corrupt complete record stops
+opening the queue; an uncertain append prevents further commits until reopen.
+Checksums detect damage, not hostile rewriting or loss of a whole suffix.
+
+### Interaction contract
+
+Both CLI attachments and the Web bridge observe the same ordered events:
+start, user text, output bytes/end, tool, question, receipt, notice and finish.
+The bridge decodes output and sends structured completion status and receipts
+alongside human-readable notices. Local IPC v3 requires an explicit access
+scope and a tagged interaction (`kind`). Each ordinary guest submission must
+carry its own UUID. Reconnecting guests query pending IDs rather than replaying
+them. A history page is not a live action.
+
+Web history uses the same newest-first dialogue traversal as terminal resume,
+without building the terminal editor history or grouping every saved tool.
+On first access the host validates the full checkpoint and journal, then
+formats only the requested pages. Each client owns its opaque `before` token;
+the host pins up to three read-only versions for ten minutes of inactivity.
+It indexes source byte ranges with fingerprints, not parsed message trees or
+temporary cache files. Snapshot and journal are scanned separately (64 MiB
+each, up to 1,000,000 indexed messages); a page seeks and verifies its spans.
+Old tokens return `history_expired`, never an offset into another conversation.
+The writer stores one UUID per appended message range (new seed on suffix
+replacement); entry ordinal and event kind distinguish tool calls and results.
+This metadata never enters model messages. The browser uses provisional live
+events until the committed history is available. After a successful turn or
+stream gap the browser searches up to eight pages for its last saved
+message ID and replaces only the live suffix. Without overlap it rebuilds
+from those pages. A late initial history page is inserted before live events.
+If the connection drops during catch-up, the browser keeps the displayed
+anchor but discards the pending pages and restarts at the newest checkpoint.
+Live pages split near 32 events or 128 Ki characters
+between tool batches. Two of eight local connection slots are reserved
+against long polls. The index is never used for execution or crash recovery.
+
+The first original image read verifies the full blob and records digests of
+192 KiB chunks. Later reads seek and verify individual chunks. Image I/O and
+thumbnail decoding run outside the history lock. Serve the full Share asset
+set: guest, projects, history, render, input, labels and wire modules.
+
+Each page contains up to 32 events with a 128 KiB target. A call and result
+stay together even if the pair alone exceeds the byte target. Entries are
+oldest first within the page. Send `next` as `before`, or stop at null.
+The browser virtualizes saved pages and completed operator turns.
+
+Private turns publish neither start nor finish. Ordinary task output and
+questions are shared; do not put secrets in them.
+
+The status snapshot includes the event cursor, visible active turn and pending
+question under one lock. Clients render subsequent question events directly;
+on a stream gap they fetch a fresh snapshot. Each event is stored once.
+Authorized observers share its immutable payload until transport encoding.
+Restricted readers get only a tool name or no event, and the cursor advances
+even over hidden results.
+
+`i host NAME wait` waits for the public turn active when the command starts.
+It does not fetch output pages, so a verbose tool cannot evict the completion
+it is waiting for. The host retains the last 128 public exit statuses in memory,
+not across restarts. An unavailable turn is an error, never a successful exit.
+
+The authenticated local owner can narrow each bridge request to the link
+mode. The bridge sets this restriction, not the peer. The host strips tool
+arguments and results for view links before sending the event page,
+while still advancing its cursor. Write also permits history, tools, images, model selection, submission and interruption, but no approvals. Control adds approvals
+with an explicit control invitation, but only the local owner may stop the host itself.
+Update the host, bridge and clients together; no protocol downgrade is offered.
+
+### Recovery of a missing completion receipt
+
+For a non-private shared follow-up, the host commits the turn number,
+applied receipt and a fresh completion key in one journal record before
+passing the key to the task runner. The runner can
+record that key alongside the session meter after a successful run and clean
+shutdown. This is separate from the client-generated submission ID.
+Non-private local turns also get a key so steering can be reconciled.
+Each steering claim stores the turn key before inbox delivery. Its inbox
+marker is derived from that key and the submission ID. Recovery needs both
+the completed key and the marker on a saved user message, even if the host
+stopped before recording the applied receipt. Text alone never suffices.
+
+If the host exits before publishing the final receipt, the next console bind
+can reconcile an applied follow-up against the last committed key in that
+session. Only an exact match yields completed status 0. Missing or unreadable
+state, absent or unmatched keys and unresolved steering
+remain interrupted. No recovery path here dispatches a model or tool again.
+This narrows the acknowledgement gap; it does not guarantee exactly-once
+execution of external side effects. Normal live receipts still use child exit status.
+
+## Decisions
+
+A detached host can pause at a built-in `ask_user` call. Attached terminals
+and `i join` clients can reply with `/answer B: details` or `/answer TEXT`.
+The shared browser has a separate answer panel; the normal message box
+still queues follow-ups. A newly connected client gets the current question,
+not the history. View links can see a question but cannot answer it.
+Only the first valid answer for the current question ID wins. An unanswered
+question stays pending while clients reconnect. Stopping the host closes the
+question; restarting does not rerun it. An interactive owner answers locally.
+
+Answers are model inputs, not approvals. The host still denies unattended
+approval prompts. Never put secrets in a question or reply.
+
+## Optional network plugin (Node 22+)
+
+From the repository root:
+
+```sh
+npm ci --prefix plugins/share --ignore-scripts
+export I_SHARE_PLUGIN="$PWD/plugins/share/main.mjs"
+node plugins/share/relay.mjs
+```
+
+The relay serves the viewer and WebSocket signaling on 127.0.0.1:7466
+(PORT overrides it). For other devices, put this behind a trusted HTTPS
+reverse proxy at the root of a dedicated origin or at `/share/` on a
+trusted site, forwarding WebSocket upgrades under `/r/` and allowing long connections.
+All applications on the same origin share a browser trust boundary.
+Set access and rate
+limits on the proxy. The default loopback URL is only for local testing.
+In a separate shell export the same absolute I_SHARE_PLUGIN path (or
+install the plugin directory under the app config directory as share/)
+and set I_SHARE_URL to that origin before starting i. Example:
+
+```sh
+export I_SHARE_URL=https://i.lninl.com/share/
+# Optional for NAT discovery: export I_SHARE_STUN=stun:stun.example.org:3478
+i host demo
+i share demo view
+```
+
+To remember the HTTPS viewer base, store the origin or its `/share/` URL
+(e.g. `https://i.lninl.com/share/`) in `~/.i/config/share-origin` or
+`$I_CONFIG_DIR/share-origin`. `I_SHARE_URL` overrides this file. Without
+either setting the host uses the loopback relay. Guests use the origin of
+the invitation. The domain hosts the viewer and signaling, not a public
+session directory. Only share the complete link with intended participants.
+
+In the owning Unix console, `/share` or `/share control` gives trusted operators full session access including one-shot approvals. `/share write` allows history, tool details, image upload/download, model selection, queued input and interruption without approvals. No detached host is needed. Ordinary
+local text joins the same FIFO while sharing; use `/steer TEXT` explicitly
+for an in-turn change. `/share view` is read-only. Revoke older persistent write links before reuse if the expanded permissions are not intended. Interactive invitations persist per mode.
+`/share write` always selects ask. Control also selects ask unless the operator
+started `i --allow-unsandboxed-shell`. With this explicit flag, control keeps
+the current mode: in auto, **all control link holders (including earlier
+recipients of a persistent link) can run unsandboxed commands without prompts**.
+Explicit confirmation and denial rules still apply. Use `/approval ask` to
+require confirmation. Stopping does not undo queued tasks or restore auto.
+Review queued work before switching back to `/approval auto`.
+
+Use `/share device NAME` for up to two separate one-hour links with the same
+rights as the primary. `/share devices` shows connection counts per link and
+the last eight count changes in memory. A link is a bearer grant, not proof
+of a person's identity. `/share revoke NAME` stops just that secondary.
+Stopping, restarting or switching the primary also invalidates secondaries.
+The encrypted hello advertises a protocol range; the guest selects the highest
+common version. Missing fields mean baseline 1. No common version means no
+application traffic. The permission name remains `write`.
+
+`/share stop` disconnects the bridge without removing invitations;
+`/share revoke` stops it and removes all saved links for this session.
+Switching sessions or exiting stops the interactive bridge. Already accepted
+work is not undone. In contrast, standalone `i share demo` defaults to
+temporary view; standalone write/control require a detached host. Open the
+printed link in a browser or run `i join` with the plugin on another Unix
+machine and paste it at the prompt. With write or control access, enter
+`/history` for the latest saved messages or `/history older` to page back.
+These commands never submit a task. An interrupted read resumes from the
+latest saved page on reconnect, not a cursor into an outdated snapshot.
+After a live gap, both guests search up to eight saved pages backwards for
+the last known message ID and display the missing suffix oldest first.
+The CLI needs an initial `/history` read to establish an anchor; without it
+the first gap fetches the latest page. Live output may overlap saved text.
+Relays advertising `peerClose` let the host release one failed guest socket
+without tearing down the room. The guest reconnects using its replay cursor;
+other browser and CLI connections keep their streams. With an older relay
+the host does not send this extension.
+`i join URL` also works but exposes
+the link to process listings and shell history.
+
+The shared-domain example in `plugins/share/deploy/` runs Node on loopback
+port 7467. Caddy routes `/share/*` and `/r/*` there and serves the remaining
+paths from the GitHub Pages origin. Keep the Pages custom domain configured;
+check that the upstream still serves this host after each Pages deployment.
+When changing viewer origins, revoke persistent links on the old host and
+issue new ones. Never forward invitation fragments to another origin.
+
+- The project menu supports search and pinned invitations. Write and
+  control guests can select a model for queued messages. The host checks
+  the ID against its catalog and applies it to that task only. The browser
+  remembers the choice per invite in this tab. The bridge caches the list
+  for one minute. For API hosts without a managed catalog, start with
+  `I_SHARE_MODELS=model-a,model-b i host demo` to offer additional IDs.
+  This setting replaces catalog discovery; the host default remains available.
+- Standalone CLI links expire after one hour by default. To reuse an invitation run
+  `i share demo write --persistent`. The bridge stores a mode-specific
+  secret in the private session directory and reuses it on restart.
+  Restart the host first if necessary. Neither process runs at boot.
+  Use `i share demo write --revoke` to remove that secret and stop its
+  active bridge within about a second. Ctrl-C alone stops the bridge but
+  does not rotate a persistent invitation. Never commit or copy the secrets.
+- Use separate browser tabs for simultaneous sessions. The project menu
+  stores invitations and custom names in tab session storage; changing
+  projects reloads the client, not the host. Refresh reconnects using
+  a random project ID in history.state, not the invitation itself. The viewer accepts only the current origin and path, without credentials or query. Removing a project does not revoke access.
+  Language and theme preferences are shared across tabs on that origin.
+- Up to eight guests per link. The
+  fragment is a bearer secret; share only with trusted participants.
+  A write link allows spending model quota and asking about existing
+  session data. Stopping a link does not undo already accepted work.
+- WebRTC data channel first; after 12 seconds or negotiation failure
+  use encrypted WebSocket forwarding. Both paths use AES-GCM. The relay
+  is still needed for signaling and lifetime control. Direct peers measure
+  encrypted round-trip time every 15 seconds. A stalled probe triggers
+  reconnect after 35 seconds at the next check. While on relay, the guest
+  retries direct negotiation after one minute, doubling up to five minutes.
+  Ordered relay markers fence the switch; no submission is retried.
+  Peers may learn network addresses. The relay operator serves the browser
+  code and must be trusted. This is not authenticated per-person access.
+- For a trusted browser operator, run `i share demo control` against a
+  detached host or use `/share control` in the owning console. This separate link grants access to the saved conversation
+  (paged previews), tool arguments/results and recorded diffs. For visible
+  saved user attachments, click once to fetch a bounded 160 px PNG preview,
+  again to fetch the original in chunks. No image bytes are fetched when
+  listing history. Only previously listed references in a retained version
+  qualify; the host checks the session and blob digest. View does not grant image reads. The browser
+  can send one PNG/JPEG/WebP per queued message (resized locally to PNG,
+  up to 360,000 base64 characters), stop the current turn and approve or
+  deny one operation at a time. This can authorize unsandboxed commands.
+  Treat the link like access to your computer. A prompt expires in two
+  minutes or after eight seconds without a browser heartbeat. Approval
+  changes trigger an immediate operator refresh; a separate 3.5 s heartbeat
+  maintains liveness. Write guests have no approval lease: their status
+  check slows to once per minute when idle and returns to 3.5 s on a
+  turn-start event. Returning to the tab refreshes status immediately.
+  View and disconnected guests have no status timer. Transport keepalives
+  are independent. Only control links receive the live turn meter (elapsed
+  time, model cache ratio, request and pricing coverage, reference cost and
+  last usage). The first
+  decision wins. Stopping a task cannot roll back earlier effects.
+- View only: live text, tool names and task status only. No history download, raw
+  tool arguments/results, image transfer, slash commands, approvals or
+  local control RPC. Private-memory turns suppress text and tool events.
+  Other prompts and model outputs may themselves contain sensitive data.
+  Remote text always queues a separate follow-up. Delivery order is
+  assigned at the host, not by client clocks. On disconnect clients retry
+  with backoff (up to eight retries for the CLI guest, ongoing for
+  browser guests) and request missed output from a bounded buffer.
+  The bridge retains at most 128 packets and 512 KiB, and at most
+  128 reconnect tickets. A fresh ticket starts at the current head.
+  A continuing guest acknowledges only consumed sequence numbers, skips
+  duplicates, and gets a gap notice when the retained suffix is insufficient.
+  Questions are refreshed separately. Tickets are not access grants.
+  Inputs are not replayed. Write and control viewers refresh saved history on a gap,
+  deferring replacement during an active turn. Unsaved output lost outside
+  the replay buffer cannot be reconstructed. Check progress before resubmitting anything.
+- Test: build `cargo build --release --features bundled --bin i`, install
+  web Playwright and Chromium, then run `npm test --prefix plugins/share`.
+  Uses a temporary workspace, loopback relay and a fake model endpoint.
+
+
+## Automated Share releases
+
+`.github/workflows/share.yml` verifies Share changes on PRs. Deployment is
+restricted to main pushes affecting Share or the workflow, or manual dispatch
+on main, after verification and the `share-production` environment gate.
+It does not publish Pages, replace the local CLI or migrate a running host.
+
+One-time operator setup (not performed by the workflow):
+
+1. Configure the HTTPS reverse proxy for /share/ and /r/ including WebSocket
+   upgrades. Preserve the public Host header. Browser Origin must match that
+   HTTPS host; HTTP is accepted only for loopback development. Native clients
+   may omit Origin. Neither Origin nor room ID replaces invitation authentication.
+2. On Linux install Node 22, tar and flock. Prepare a dedicated release tree
+   under /opt/i-share with a writable releases/ directory and web pointing
+   to a known-good release via a relative symlink (e.g. releases/base).
+   Migrate an existing real web directory only in a planned maintenance
+   window, preserving its contents. The installer refuses a non-symlink.
+   The service must start from /opt/i-share/web/relay.mjs on each restart
+   as a separate unprivileged user. Keep private host files outside the tree.
+3. Give share-deploy write access to this release tree only. Install
+   `plugins/share/deploy/activate.sh` as a root-owned forced SSH command
+   outside the tree, with key restrictions (no forwarding or PTY). Permit
+   passwordless sudo only for the exact restart of i-share-web.service.
+   Provision the dedicated private key as SHARE_KEY and the independently
+   verified i.lninl.com SSH host key line as SHARE_KNOWN_HOSTS in the
+   protected environment. Restrict deployments to reviewed main revisions.
+4. The activator serializes releases, stages the archive and atomically
+   replaces the web symlink. After restart it checks every viewer asset
+   against the staged bytes and performs a random-room WebSocket round trip.
+   A failed restart or probe restores the preceding pointer and restarts it.
+   Rollback runs the previous release's own health probe against the same
+   public address. Exit 2 indicates rollback failed or cannot be verified;
+   inspect the service and previous release.
+   A machine crash or SIGKILL requires manual verification. Retain the last
+   known-good release when pruning older builds. Test locally using
+   `bash plugins/share/deploy/test.sh` after installing Share dependencies:
+   the simulated service manager stops and reaps each real loopback relay
+   and starts the next from the active release on the same port. The test
+   checks distinct candidate bytes, forces a mismatch and verifies the old
+   assets and WebSocket round trip after rollback. It does not exercise
+   SSH, systemd or the public reverse proxy.

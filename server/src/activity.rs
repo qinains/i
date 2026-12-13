@@ -44,7 +44,14 @@ impl Activity {
                 }
             }
         });
-        Self { heartbeat, expired, streaming, connection, task, duration }
+        Self {
+            heartbeat,
+            expired,
+            streaming,
+            connection,
+            task,
+            duration,
+        }
     }
 
     pub fn touch(&self) {
