@@ -90,14 +90,14 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
 export function terminalPanel({$,send,tr}) {
   const panel = $("#terminal"), toggle = $("#terminal-toggle");
   const log = $("#terminal pre"), line = $("#terminal input"), submit = $("#terminal-send");
-  let ticket, job, seq = 0, timer, refresh;
+  let ticket, job, revision, seq = 0, timer, refresh;
   function clear(){
     clearTimeout(timer);
     clearTimeout(refresh);
     seq++;
     line.hidden = submit.hidden = true;
     line.value = log.textContent = "";
-    ticket = job = null;
+    ticket = job = revision = null;
   }
   function request(data, background=false){
     if (!background) clear();
@@ -112,7 +112,7 @@ export function terminalPanel({$,send,tr}) {
   function follow(){
     if (panel.hidden || toggle.hidden) return;
     if (document.hidden) return;
-    request({terminal:"tail"},true);
+    request({terminal:"tail",job,revision},true);
   }
   document.addEventListener("visibilitychange",()=>{
     if (!document.hidden && job != null) {
@@ -152,7 +152,8 @@ export function terminalPanel({$,send,tr}) {
         if (job!==terminal.job || ticket!==terminal.ticket) line.value="";
         const bottom=job!==terminal.job || log.scrollHeight-log.scrollTop-log.clientHeight<24;
         job=terminal.job;
-        const text="#"+job+"\n"+terminal.text;
+        revision=terminal.revision;
+        const text=terminal.unchanged ? log.textContent : "#"+job+"\n"+terminal.text;
         const changed=log.textContent!==text;
         if (changed) log.textContent=text;
         if (bottom) log.scrollTop=log.scrollHeight;

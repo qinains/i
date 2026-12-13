@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { deviceRoster, monitorInvite, readPrivate } from "./devices.mjs";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import { join as pathJoin } from "node:path";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline/promises";
@@ -309,14 +310,18 @@ async function serve() {
       if (Number.isSafeInteger(msg.terminalId)) {
         const reply = terminal => send({terminalId:msg.terminalId,terminal});
         if (mode !== "control") return reply(null);
-        const ticket = terminalTickets.get(send);
-        terminalTickets.delete(send);
         if (msg.terminal === "tail") {
           const result = await readPage({method:"terminal_tail"});
+          terminalTickets.delete(send);
           if (result.type !== "terminal") return reply(null);
           if (result.ticket) terminalTickets.set(send, result.ticket);
-          return reply({job:result.job,text:maskText(result.text),ticket:result.ticket});
+          const text = maskText(result.text);
+          const revision = createHash("sha256").update(text).digest("hex");
+          const body = msg.job === result.job && msg.revision === revision ? {unchanged:true} : {text};
+          return reply({job:result.job,...body,revision,ticket:result.ticket});
         }
+        const ticket = terminalTickets.get(send);
+        terminalTickets.delete(send);
         if (msg.terminal !== "input" || !ticket || ticket !== msg.ticket ||
             typeof msg.line !== "string" || Buffer.byteLength(msg.line)>4096) return reply(null);
         const result = await change({method:"terminal_input",ticket,line:msg.line});

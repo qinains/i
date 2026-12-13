@@ -6,7 +6,9 @@ to paired control browsers. After starting a control bridge, use
 PTY. Input can execute commands as the host user, without another prompt.
 Only grant it for a trusted job and trusted controllers. Use `/bg share off`
 to revoke; changing foreground bridges clears the grant. It is not persisted.
-The Terminal panel refreshes while open and visible, slowing down on unchanged output. Each input ticket
+The Terminal panel refreshes while open and visible. When the job and hash
+of the masked output match, the bridge returns only metadata, not another
+copy of the log. It still checks the live grant on every refresh. Each input ticket
 is consumed once, not replayed after disconnect. A queued line cannot be
 recalled. Terminal output masking is best effort. View and write links
 and private turns cannot use this channel.

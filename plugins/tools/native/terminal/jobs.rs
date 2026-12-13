@@ -111,26 +111,37 @@ fn shared_pty_input_is_granted_to_one_job_and_revocable() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 #[test]
 fn pty_receives_input_resize_and_one_exit_event() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut jobs = Terminals::default();
     let path = dir.path();
-    jobs.command(
-        path,
+    #[cfg(unix)]
+    let (script, expected, blocked) = (
         "pty test -t 0 && test -t 1 && read -r line && stty size && echo result:$line",
-    )?;
+        "result:hello world",
+        "pty sleep 60",
+    );
+    #[cfg(windows)]
+    let (script, expected, blocked) = (
+        "pty set /p I_PTY_TEST= && set I_PTY_TEST",
+        "I_PTY_TEST=hello world",
+        "pty set /p I_PTY_TEST=",
+    );
+    jobs.command(path, script)?;
     assert!(jobs.command(path, "send 1 bad\nline").is_err());
     assert!(jobs.command(path, "resize 1 0 0").is_err());
     jobs.command(path, "resize 1 100 30")?;
     jobs.command(path, "send 1 hello world")?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut exits = Vec::new();
     loop {
         exits.extend(jobs.poll()?);
         let output = jobs.command(path, "tail 1")?;
-        if jobs.count() == 0 && output.contains("30 100") && output.contains("result:hello world") {
+        if jobs.count() == 0 && output.contains(expected) {
+            #[cfg(unix)]
+            assert!(output.contains("30 100"));
             break;
         }
         ensure!(Instant::now() < deadline, "PTY timeout: {output}");
@@ -139,7 +150,7 @@ fn pty_receives_input_resize_and_one_exit_event() -> Result<()> {
     assert_eq!(exits.len(), 1);
     assert!(jobs.poll()?.is_empty());
     assert!(jobs.command(path, "send 1 stale").is_err());
-    jobs.command(path, "pty sleep 60")?;
+    jobs.command(path, blocked)?;
     assert!(jobs.command(path, "stop 2")?.contains("stopped"));
     assert_eq!(jobs.count(), 0);
     Ok(())

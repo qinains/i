@@ -837,10 +837,16 @@ test(
     await historyView.click("#terminal-toggle");
     await historyView.evaluate(()=>{
       const {terminalId}=window.sent.findLast(m=>m.terminal==="tail");
-      window.inject({terminalId,terminal:{job:7,text:"<b>output</b>",ticket:"once"}});
+      window.inject({terminalId,terminal:{job:7,text:"<b>output</b>",revision:"current",ticket:"once"}});
     });
     assert.equal(await historyView.locator("#terminal pre").textContent(),"#7\n<b>output</b>");
     await historyView.fill("#terminal input","hello");
+    await historyView.waitForFunction(()=>window.sent.some(m=>m.terminal==="tail" && m.job===7 && m.revision==="current"));
+    await historyView.evaluate(()=>{
+      const {terminalId}=window.sent.findLast(m=>m.terminal==="tail");
+      window.inject({terminalId,terminal:{job:7,unchanged:true,revision:"current",ticket:"once"}});
+    });
+    assert.equal(await historyView.locator("#terminal pre").textContent(),"#7\n<b>output</b>");
     await historyView.click("#terminal-send");
     assert.deepEqual(await historyView.evaluate(()=>window.sent.filter(m=>m.terminal==="input").map(m=>[m.ticket,m.line])),[["once","hello"]]);
     assert.ok(await historyView.locator("#terminal input").isHidden());
