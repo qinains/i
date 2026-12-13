@@ -26,9 +26,9 @@ pub fn enabled() -> bool {
 
 pub fn schema() -> Value {
     json!({"type":"function","function":{"name":TOOL,
-        "description":"Local unsandboxed PTYs for this session. Start with command, list, tail or stop by job, send one line by job. Only model-created jobs. Do not send secrets.",
+        "description":"Local unsandboxed PTYs. Start with command, list, tail or stop by job, send one line by job. Use wait by job for exit status and log instead of polling. Only model-created jobs. Do not send secrets.",
         "parameters":{"type":"object","properties":{
-            "action":{"type":"string","enum":["start","list","tail","send","stop"]},
+            "action":{"type":"string","enum":["start","list","tail","send","wait","stop"]},
             "command":{"type":"string"},"job":{"type":"integer","minimum":1},"line":{"type":"string"}
         },"required":["action"],"additionalProperties":false}}})
 }
@@ -39,6 +39,7 @@ pub enum Action {
     Start { command: String },
     List {},
     Tail { job: u64 },
+    Wait { job: u64 },
     Send { job: u64, line: String },
     Stop { job: u64 },
 }

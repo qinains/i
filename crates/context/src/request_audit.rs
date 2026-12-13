@@ -77,6 +77,8 @@ pub struct Shape {
     sections: BTreeMap<String, usize>,
     system: u64,
     tools: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_items: Option<Vec<(u64, u64)>>,
     items: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_hashes: Option<BTreeMap<usize, u64>>,
@@ -189,6 +191,14 @@ impl Shape {
             }
         }
         let (tools_size, tools) = measure(&body["tools"], true);
+        let tool_items = body["tools"].as_array().map(|list| {
+            list.iter()
+                .map(|tool| {
+                    let name = tool.pointer("/function/name").unwrap_or(&tool["name"]);
+                    (measure(name, true).1, measure(tool, true).1)
+                })
+                .collect()
+        });
         if body.get("tools").is_some() {
             sections.insert("tool_schema".into(), tools_size);
         }
@@ -199,6 +209,7 @@ impl Shape {
             sections,
             system: system_hash.finish(),
             tools,
+            tool_items,
             items: hashes,
             image_hashes: Some(image_hashes),
             input_items: items.len(),
@@ -253,7 +264,20 @@ impl Shape {
             }
             Some(self.image_hashes.as_ref()?.get(&n) != p.image_hashes.as_ref()?.get(&n))
         });
-        json!({"body_bytes":self.body_bytes,"first_changed_item":first,"image_changed":image_changed,"section_json_bytes":self.sections,
+        let tool_change = previous.filter(|p| p.tools != self.tools).and_then(|p| {
+            let old = p.tool_items.as_ref()?;
+            let new = self.tool_items.as_ref()?;
+            let n = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+            let reason = match (old.get(n), new.get(n)) {
+                (Some(a), Some(b)) if a.0 == b.0 => "schema",
+                (Some(_), Some(_)) => "name_or_order",
+                (None, Some(_)) => "added",
+                (Some(_), None) => "removed",
+                _ => return None,
+            };
+            Some(json!({"index":n,"kind":reason}))
+        });
+        json!({"body_bytes":self.body_bytes,"first_changed_item":first,"first_changed_tool":tool_change,"image_changed":image_changed,"section_json_bytes":self.sections,
             "input_items":self.input_items,"compared_prefix_items":prefix,
             "prefix_scan_capped":self.items.len()<self.input_items || previous.is_some_and(|p|p.items.len()<p.input_items),
             "system_unchanged":previous.map(|p|p.system==self.system),
@@ -315,6 +339,22 @@ mod tests {
         assert_eq!(report["compared_prefix_items"], 1);
         assert_eq!(report["system_unchanged"], true);
         assert_eq!(report["tool_schema_unchanged"], false);
+        assert_eq!(
+            report["first_changed_tool"],
+            json!({"index":0,"kind":"removed"})
+        );
+        let changed = Shape::from_body(&json!({"tools":[{"name":"read","description":"PRIVATE"}]}));
+        let audit = changed.compare(Some(&first));
+        assert_eq!(
+            audit["first_changed_tool"],
+            json!({"index":0,"kind":"schema"})
+        );
+        assert!(!audit.to_string().contains("PRIVATE"));
+        let expanded = Shape::from_body(&json!({"tools":[{"name":"read"},{"name":"PRIVATE"}]}));
+        assert_eq!(
+            expanded.compare(Some(&first))["first_changed_tool"],
+            json!({"index":1,"kind":"added"})
+        );
         assert!(!report.to_string().contains("SECRET"));
     }
 }

@@ -5,11 +5,12 @@ import {meterDetails} from '../meter.js';
 test('paired tokens use only paired responses; prefix is not a cache hit',()=>{
     const text=meterDetails({data:{requests:2,priced_responses:1,cache_read_discount_usd:-.01,
         model:{requests:2,responses:2,cache_paired_responses:1,cache_basis_points:2500,paired_cached:10,paired_input:40},
-        prefix:{compared_prefix_items:0,input_items:6,first_changed_item:0,system_unchanged:true,tool_schema_unchanged:false,first_change:'tools'}}});
+        prefix:{compared_prefix_items:0,input_items:6,first_changed_item:0,system_unchanged:true,tool_schema_unchanged:false,first_change:'tools',first_changed_tool:{index:1,kind:'name_or_order'}}}});
     assert.match(text,/25.0% \(1\/2 responses\)/);
     assert.match(text,/10 cached \/ 40 input; 30 not read/);
     assert.ok(text.includes('$-0.01000000 (already included; priced 1/2)'));
     assert.match(text,/system unchanged; tools changed/);
+    assert.match(text,/first differing tool index 1: name or order/);
     assert.match(text,/first differing index 0/);
 });
 

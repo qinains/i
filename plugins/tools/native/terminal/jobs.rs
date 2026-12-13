@@ -339,6 +339,16 @@ impl Terminals {
         }
     }
 
+    // Keep the worker's single pending tool request open, not the UI thread.
+    // Revocation and cancellation must immediately release this wait.
+    pub fn model_waiting(&self, args: &Value) -> bool {
+        self.model_enabled
+            && args["action"] == "wait"
+            && self.jobs.iter().any(|job| {
+                job.model_owned && job.child.is_some() && Some(job.id) == args["job"].as_u64()
+            })
+    }
+
     pub fn model_request(&mut self, workspace: &Path, args: &Value) -> Result<String> {
         ensure!(self.model_enabled, "terminal disabled");
         let action = Action::parse(args)?;
@@ -364,7 +374,9 @@ impl Terminals {
             Action::Send { job, line } if owned(job) => {
                 self.command(workspace, &format!("send {job} {line}"))
             }
-            Action::Tail { job } if owned(job) => self.command(workspace, &format!("tail {job}")),
+            Action::Tail { job } | Action::Wait { job } if owned(job) => {
+                self.command(workspace, &format!("tail {job}"))
+            }
             Action::Stop { job } if owned(job) => self.command(workspace, &format!("stop {job}")),
             _ => anyhow::bail!("unknown model terminal"),
         }

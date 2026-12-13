@@ -30,3 +30,15 @@ These are individual local runs, not provider savings. Reproduce with
 `I_BENCH_MESSAGES=10000 cargo test -p i-services -p i-agent -p i-session --lib measure_ -- --ignored --nocapture --test-threads=1`
 and, after building the Rust fixtures,
 `cargo test --features bundled -p i --test agent cache_benchmark_exercises -- --ignored`.
+
+## Live comparison (2026-12-13)
+
+Sol 6.2 and Luna 5.6, evidence and cross-file, six steps per arm, no
+automatic retries. 20/48 requests issued; 19 responses. Full files: 4/4
+correct, 11 requests, 0/23,405 cached input, $0.0253594 reference total.
+Deferred files: 3 correct, one Luna cross-file connection error, 9 requests,
+1,536/15,183 paired cached input, $0.0177518 recorded, **total unknown**.
+The three jointly correct pairs cost $0.0239664 vs $0.0177518 (25.93%
+lower on that subset). A single sample with missing usage is not evidence
+of an overall win. Binary SHA-256:
+`424bb0109237530b7cb63d092716c13eaaad04250331a0ae02901d7c58cb3b50`.

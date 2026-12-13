@@ -146,13 +146,9 @@ def check_terminal_tool():
         def log_message(self,*args): pass
         def do_POST(self):
             requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
-            actions=[None,dict(action='start',command='read -r line && echo seen:$line && touch ready'),
-                     dict(action='send',job=1,line='abc'),dict(action='tail',job=1),None,None]
+            actions=[None,dict(action='start',command='read -r line && sleep 1 && echo seen:$line'),
+                     dict(action='send',job=1,line='abc'),dict(action='wait',job=1),None,None]
             i=len(requests)-1
-            if i==3:
-                deadline=time.monotonic()+3
-                while not (Path(root)/'ready').exists() and time.monotonic()<deadline:
-                    time.sleep(.02)
             action=actions[i] if i<len(actions) else None
             message={'role':'assistant','content':'fixture-complete'}
             if action:
@@ -180,7 +176,8 @@ def check_terminal_tool():
             console.send('after\r')
             console.wait(lambda:console.finished(3))
             assert [any(t['function']['name']=='background_terminal' for t in r['tools']) for r in requests]==[False,True,True,True,True,False]
-            assert 'seen:abc' in requests[4]['messages'][-1]['content'], requests[4]['messages'][-1]
+            result=requests[4]['messages'][-1]['content']
+            assert 'seen:abc' in result and '#1 running' not in result, result
             console.send('/exit\r')
             console.finish(0)
         finally:

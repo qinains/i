@@ -345,7 +345,12 @@ pub fn run(args: &[String]) -> Result<i32> {
             ui.note(&event)?;
         }
         if let Some(task) = &mut running
-            && let Some(args) = task.signals.terminal.lock().unwrap().take()
+            && let Some(args) = task
+                .signals
+                .terminal
+                .lock()
+                .unwrap()
+                .take_if(|args| exiting || !terminals.model_waiting(args))
             && let Some(stdin) = task.child.inner().stdin.as_mut()
         {
             let reply = if task.draft.as_ref().is_some_and(|t| t.terminal) && !exiting {

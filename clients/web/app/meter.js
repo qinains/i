@@ -24,6 +24,8 @@ export function meterDetails(meter){
         lines.push(`Local comparison (not a cache hit): system ${state(prefix.system_unchanged)}; tools ${state(prefix.tool_schema_unchanged)}`);
         const reasons=[prefix.first_change?.replaceAll('_',' ')??'no change'];
         if(prefix.first_changed_item!=null)reasons.push('first differing index '+prefix.first_changed_item);
+        const tool=prefix.first_changed_tool;
+        if(tool)reasons.push('first differing tool index '+tool.index+': '+tool.kind.replaceAll('_',' '));
         if(prefix.image_changed)reasons.push('image changed');
         if(prefix.prefix_scan_capped)reasons.push('scan capped');
         lines.push(`Wire prefix: ${prefix.compared_prefix_items}/${prefix.input_items} items (${reasons.join('; ')})`);

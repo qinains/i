@@ -448,6 +448,7 @@ impl Run {
             "remaining_estimate":self.context["remaining_estimated_input_tokens"],"state":self.context["state"],
             "active_images":visible,"inactive_images":all.saturating_sub(visible),
             "prefix_change":stats["prefix"]["first_change"],"first_changed_item":stats["prefix"]["first_changed_item"],
+            "first_changed_tool":stats["prefix"]["first_changed_tool"],
             "image_changed":stats["prefix"]["image_changed"],
             "section_json_bytes":stats["prefix"]["section_json_bytes"],
             "shared_items":stats["prefix"]["compared_prefix_items"]})

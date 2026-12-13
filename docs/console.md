@@ -54,7 +54,10 @@ groups. Detached daemons are not managed.
 **Model access is off by default.** At the idle local prompt, use
 `/bg model on` to offer `background_terminal` to eligible local tasks.
 The model can start unsandboxed PTYs, list, tail, send a line to, or stop
-only jobs created under this grant. Start and send also pass shell policy.
+only jobs created under this grant. The model can call `wait` once for a
+job's exit and log. The console stays responsive and requires no additional
+model requests during the wait. Completion does not start a new task after
+the current one ends. Start and send also pass shell policy.
 With `--allow-all`, commands may execute without a prompt. Logs returned to
 the model can enter saved history. Do not send secrets. `/bg model off`
 revokes access, not the processes; use `/bg stop ID` to stop them.
@@ -165,7 +168,10 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   Long text is archived once per completed
   tool batch, not as output arrives. Keep the adjacent `.outputs` directory
   when moving a session file. It may contain sensitive local tool output.
-- `/cache` shows task diagnostics without a provider lookup. Only responses with
+- `/cache` shows task diagnostics without a provider lookup. Structural changes
+  include the first different message and tool index (zero-based), and whether
+  the tool was added, removed, reordered/renamed or its schema changed.
+  Tool names and schemas are not exported by the comparison. Only responses with
   valid input and cached token counts contribute to the weighted hit rate.
   Tokens not read from cache may include cache writes. The signed read
   discount covers priced responses only; it is already reflected in the

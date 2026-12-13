@@ -290,7 +290,22 @@ struct Prefix {
     prefix_scan_capped: bool,
     first_change: Option<PrefixChange>,
     first_changed_item: Option<u64>,
+    first_changed_tool: Option<ToolChange>,
     image_changed: Option<bool>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+struct ToolChange {
+    index: u64,
+    kind: ToolChangeKind,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ToolChangeKind {
+    Schema,
+    NameOrOrder,
+    Added,
+    Removed,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -435,6 +450,15 @@ pub fn detail(context: Option<ContextMeter>, resources: Option<Resources>) -> St
                 change(prefix.system_unchanged),
                 change(prefix.tool_schema_unchanged)
             ));
+            if let Some(tool) = prefix.first_changed_tool {
+                let kind = match tool.kind {
+                    ToolChangeKind::Schema => "schema changed",
+                    ToolChangeKind::NameOrOrder => "name or order changed",
+                    ToolChangeKind::Added => "added",
+                    ToolChangeKind::Removed => "removed",
+                };
+                lines.push(format!("First differing tool index {}: {kind}", tool.index));
+            }
             let reason = match prefix.first_change {
                 Some(PrefixChange::System) => "system instructions changed",
                 Some(PrefixChange::Tools) => "tool schemas changed",
@@ -688,12 +712,13 @@ mod tests {
     fn cache_diagnostics_separate_partial_usage_and_structural_match() {
         let report = json!({"requests":2,"priced_responses":1,"cache_read_discount_usd":-0.01,
             "model":{"requests":2,"responses":2,"cache_paired_responses":1,"cache_basis_points":2500,"paired_cached":10,"paired_input":40},
-            "prefix":{"compared_prefix_items":4,"input_items":6,"prefix_scan_capped":false,"system_unchanged":true,"tool_schema_unchanged":false,"first_change":"tools"}});
+            "prefix":{"compared_prefix_items":4,"input_items":6,"prefix_scan_capped":false,"system_unchanged":true,"tool_schema_unchanged":false,"first_change":"tools","first_changed_tool":{"index":2,"kind":"schema"}}});
         let text = detail(None, Resources::parse(report.to_string().as_bytes()));
         assert!(text.contains("25.0% (1/2 responses)"));
         assert!(text.contains("10 cached / 40 input; 30 not read"));
         assert!(text.contains("$-0.01000000 (already included; priced 1/2)"));
         assert!(text.contains("system unchanged; tools changed"));
+        assert!(text.contains("First differing tool index 2: schema changed"));
     }
 
     #[test]
