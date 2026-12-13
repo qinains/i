@@ -84,6 +84,10 @@ const steps=limit('--steps',suite==='hard'||folding||attempts||skills?6:artifact
 const approved=limit('--max-requests',24,2000);
 const singleModel=flags.has('--single-model');
 const requestCap=(singleModel?1:2)*arms.length*tasks.length*repeats*steps;
+if (action === '--run') {
+    if ((attempts||skills) && !flags.has('--max-requests')) throw new Error('This suite requires an explicit --max-requests budget');
+    if (requestCap>approved) throw new Error(`Suite can send up to ${requestCap} requests; exceeds budget ${approved}. Narrow --only, reduce steps/repeats, or explicitly raise --max-requests.`);
+}
 const configDir=process.env.I_CONFIG_DIR ?? join(homedir(), '.i', 'config');
 let source;
 try { source=JSON.parse(readFileSync(join(configDir,'config.json'))); }
@@ -117,8 +121,6 @@ if (action === '--plan') {
     console.log(JSON.stringify({...plan,withinBudget:requestCap<=approved,schedule},null,2));
     process.exit(0);
 }
-if ((attempts||skills) && !flags.has('--max-requests')) throw new Error('This suite requires an explicit --max-requests budget');
-if (requestCap>approved) throw new Error(`Suite can send up to ${requestCap} requests; exceeds budget ${approved}. Narrow --only, reduce steps/repeats, or explicitly raise --max-requests.`);
 if (source.provider?.managed_connection !== 'chatgpt' || source.provider.completion !== 'plugin'
     || !singleModel && (!/^[\w.-]+$/u.test(source.model ?? '') || source.model === secondModel)) {
     throw new Error('Requires the configured ChatGPT connection and distinct model IDs in two-model mode.');

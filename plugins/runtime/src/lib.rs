@@ -12,7 +12,7 @@ use i_services::{
 };
 use i_session::state;
 pub use i_terminal::readline;
-use i_terminal::{console, share, terminal_mode};
+use i_terminal::{console, terminal_mode};
 mod deployment;
 mod doctor;
 mod handoff;
@@ -59,7 +59,7 @@ fn run(args: Vec<String>) -> Result<i32> {
         args.first().map(String::as_str),
         Some("host" | "share" | "join")
     ) {
-        return share::commands::run(&args);
+        return i_terminal::share::commands::run(&args);
     }
     let command = args
         .first()
