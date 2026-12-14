@@ -48,11 +48,8 @@ impl Ui {
                     self.pause_tool_mouse(MouseMode::Selection)?;
                 }
                 if self.keys.expire_escape() {
-                    self.acknowledge_completion()?;
-                    self.clear()?;
-                    self.editor.completion_key(&Key::Escape);
-                    self.draw()?;
-                    return Ok(Some(Input::Escape));
+                    self.deferred_keys.push(Key::Escape);
+                    return Ok(None);
                 }
                 if self.mode.is_some() && editor_size() != self.size {
                     self.clear()?;
@@ -76,6 +73,9 @@ impl Ui {
                 let mut decoded = VecDeque::from(std::mem::take(&mut self.deferred_keys));
                 decoded.extend(self.keys.feed(&bytes));
                 while let Some(key) = decoded.pop_front() {
+                    if matches!(key, Key::ToggleToolMouse | Key::Mouse { .. }) {
+                        self.disarm_escape();
+                    }
                     match key {
                         Key::ToggleToolMouse if self.mode.is_some() => {
                             if std::env::var_os("I_NO_MOUSE").is_none() {
@@ -257,12 +257,8 @@ impl Ui {
                     return Ok(None);
                 }
                 self.clear()?;
-                if self.tools.mouse_mode == MouseMode::Scrollback
-                    && keys.iter().any(|key| !matches!(key, Key::Focus(false)))
-                {
-                    self.tools.mouse_mode = MouseMode::Auto;
-                }
-                for key in keys {
+                let mut keys = keys.into_iter();
+                while let Some(key) = keys.next() {
                     if let Key::Focus(focused) = key {
                         self.unfocused = !focused;
                         if focused {
@@ -270,6 +266,12 @@ impl Ui {
                             self.acknowledge_completion()?;
                         }
                         continue;
+                    }
+                    if key != Key::Escape {
+                        self.disarm_escape();
+                        if self.tools.mouse_mode != MouseMode::Interactive {
+                            self.tools.mouse_mode = MouseMode::Selection;
+                        }
                     }
                     if matches!(key, Key::PageUp | Key::PageDown)
                         && let Some(history) = &mut self.history
@@ -324,8 +326,16 @@ impl Ui {
                         continue;
                     }
                     if key == Key::Escape {
+                        self.tools.mouse_mode = MouseMode::Auto;
+                        let completing =
+                            self.picker.is_none() && !self.editor.suggestions().is_empty();
                         self.editor.completion_key(&key);
+                        if completing {
+                            self.disarm_escape();
+                            continue;
+                        }
                         self.pending.push_back(Input::Escape);
+                        self.deferred_keys.extend(keys);
                         break;
                     }
                     if self.picker.is_none() && self.editor.completion_key(&key) {

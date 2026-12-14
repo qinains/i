@@ -322,6 +322,7 @@ printf 'Saved choice.\n'
             text.contains("history line 60") && text.contains("[task finished]")
         });
         console.expect(b"draft", |text| text.contains("> draft"));
+        console.expect(b"\x1b", |text| text.contains("\x1b[?1000h"));
         let frame = console.expect(b"\x1b[<64;2;1M", |text| {
             text.contains("history line 57") && text.contains("\x1b[29;8H")
         });
@@ -618,7 +619,7 @@ printf 'Saved choice.\n'
     console.expect(b"/jobs\r", |text| {
         text.contains("Waiting for your answer") && text.contains("queued")
     });
-    console.expect(b"\x1b", |text| text.contains("task interrupted by Esc"));
+    console.expect(b"\x1b\x1b", |text| text.contains("task interrupted by Esc"));
     console.expect(b"Ask and answer\r", |text| text.contains("Choose a route"));
     console.expect(b"\x1b[B", |text| text.contains("> B. Scenic"));
     console.expect(b"\r", |text| {
@@ -634,10 +635,11 @@ printf 'Saved choice.\n'
         "{compact}"
     );
     assert!(
-        compact.contains("\x1b[?1000h") && !compact.contains("Ctrl+T for tools"),
+        !compact.contains("\x1b[?1000h") && compact.contains("Esc for mouse"),
         "{compact}"
     );
-    let open = console.click(&compact, "1 tool call", 7, |text| {
+    let active = console.expect(b"\x1b", |text| text.contains("\x1b[?1000h"));
+    let open = console.click(&active, "1 tool call", 7, |text| {
         text.contains("    ▸ #1 edit")
     });
     let first_page = console.click(&open, "    ▸ #1 edit", 9, |text| {
@@ -658,9 +660,9 @@ printf 'Saved choice.\n'
     });
     console.expect(b"\x1b[<64;15;1M", |text| text.contains("\x1b[6n"));
     console.expect(b"\x1b[30;3R", |text| {
-        text.contains("\x1b[?1000l") && text.contains("Ctrl+T for tools")
+        text.contains("\x1b[?1000l") && text.contains("Esc for mouse")
     });
-    console.expect(b"\x1b[I", |text| text.contains("\x1b[?1000h"));
+    console.expect(b"\x1b", |text| text.contains("\x1b[?1000h"));
     let details = console.expect(b"/tools 1\r", |text| {
         text.contains("Arguments:") && text.contains("Changes: notes.txt")
     });
@@ -680,7 +682,7 @@ printf 'Saved choice.\n'
         text.contains("No tools needed.") && text.contains("task finished")
     });
     assert!(!next_turn.contains("[task:"), "{next_turn}");
-    assert!(next_turn.contains("\x1b[?1000l"), "{next_turn}");
+    assert!(!next_turn.contains("\x1b[?1000h"), "{next_turn}");
     let current = next_turn.split_once("No tools needed.").unwrap().1;
     assert!(!current.contains("1 tool call"), "{current}");
     assert!(

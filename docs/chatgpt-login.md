@@ -56,7 +56,7 @@
 
 ### 查看 Codex 套餐额度
 
-终端可用 `/usage` 手动读取官方 Codex CLI 的额度。需要 PATH 中有 `codex`，且 Codex 已用与当前 i 连接邮箱一致的 ChatGPT 个人账号登录。组织或无法确认的套餐不显示。只显示 Codex 返回的窗口，底栏以 `Codex` 标识，不代表 i 的应用上限。结果仅保存在当前控制台内存，不定时查询，不调用模型；i 的应用上限仍在 [ChatGPT 用量设置](https://chatgpt.com/settings/usage) 查看。
+交互终端每轮结束后在后台读取官方 Codex CLI 的 5 小时和周额度，查询未完成时合并后续刷新。关闭状态栏或移除 `quota` 可停用自动查询。失败时隐藏额度，用 `/usage` 手动查看详情或错误。需要 PATH 中有 `codex`，且 Codex 已用与当前 i 连接邮箱一致的 ChatGPT 个人账号登录。组织或无法确认的套餐不显示。只显示 Codex 返回的窗口，底栏以 `Codex` 标识，不代表 i 的应用上限。结果仅保存在当前控制台内存，不定时查询，不调用模型；i 的应用上限仍在 [ChatGPT 用量设置](https://chatgpt.com/settings/usage) 查看。
 Responses 使用 `reasoning.effort`，Chat Completions 使用 `reasoning_effort`；
 Claude 使用 `output_config.effort` 与 adaptive thinking，`none` 请求关闭思考，
 只适用于支持相应模式的模型。不要将高等级或关闭思考视为所有模型都支持。

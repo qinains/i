@@ -152,7 +152,7 @@ fn show_connection_message(
 pub fn run(args: &[String]) -> Result<i32> {
     if args.iter().any(|arg| arg == "--help") {
         eprintln!(
-            "lninl / i console: i-plugins console [--bin PATH] [--task TEXT] [--no-logo] [--no-statusline] [--ask] [--allow-unsandboxed-shell | --allow-all] [i options]\n/new starts a new conversation; /resume [NAME] lists or resumes workspace sessions; /approval ask|auto switches policy; Esc stops the current task; /exit finishes; Ctrl-C exits."
+            "lninl / i console: i-plugins console [--bin PATH] [--task TEXT] [--no-logo] [--no-statusline] [--ask] [--allow-unsandboxed-shell | --allow-all] [i options]\n/new starts a new conversation; /resume [NAME] lists or resumes workspace sessions; /approval ask|auto switches policy; Esc twice stops the current task; /exit finishes; Ctrl-C exits."
         );
         return Ok(0);
     }
@@ -261,7 +261,34 @@ pub fn run(args: &[String]) -> Result<i32> {
     let last_context = RefCell::new(None::<statusline::ContextMeter>);
     let last_resources = RefCell::new(None::<statusline::Resources>);
     let quota = RefCell::new(Vec::<codex_usage::Window>::new());
-    let mut quota_job: Option<(thread::JoinHandle<Result<Vec<codex_usage::Window>>>, bool)> = None;
+    struct QuotaJob {
+        handle: thread::JoinHandle<Result<Vec<codex_usage::Window>>>,
+        manual: bool,
+        stale: bool,
+    }
+    let start_quota = |args: &[String], manual| -> std::io::Result<QuotaJob> {
+        let paths = paths.clone();
+        let args = args.to_owned();
+        let handle = thread::Builder::new().spawn(move || {
+            use super::connections::active_chatgpt_email;
+            let email = active_chatgpt_email(&paths, &args)
+                .context("a managed i ChatGPT login with a matching email is required")?;
+            let windows = codex_usage::read(&email)?;
+            ensure!(
+                active_chatgpt_email(&paths, &args)
+                    .is_ok_and(|current| current.eq_ignore_ascii_case(&email)),
+                "the i ChatGPT account changed while loading usage"
+            );
+            Ok(windows)
+        })?;
+        Ok(QuotaJob {
+            handle,
+            manual,
+            stale: false,
+        })
+    };
+    let mut quota_job: Option<QuotaJob> = None;
+    let mut quota_due = false;
     let refresh_footer = |ui: &mut Ui, backend: &[String], session: &Path| -> Result<()> {
         if statusline_enabled && ui.is_interactive() {
             let (model, effort, connection_plugin) =
@@ -304,7 +331,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     let mut last_turn: Option<TurnTiming> = None;
     let approval = Arc::new(AtomicBool::new(false));
     let (mut eof, mut exiting, mut status) = (false, false, 0);
-    ui.note("Type a task; Ctrl-V attaches a clipboard image. /new starts fresh; /resume lists saved conversations.\nWhile busy: Esc stops the current task; plain text or /steer TEXT steers, /queue TEXT follows up.\nApprovals: y/n or /approve /deny ONLY when prompted. /approval ask|auto switches policy; /exit finishes; Ctrl-C exits.")?;
+    ui.note("Type a task; Ctrl-V attaches a clipboard image. /new starts fresh; /resume lists saved conversations.\nEsc twice within 2s stops the current task or exits when idle. While busy: plain text or /steer TEXT steers, /queue TEXT follows up.\nApprovals: y/n or /approve /deny ONLY when prompted. /approval ask|auto switches policy; /exit finishes; Ctrl-C exits.")?;
     ui.note(&format!(
         "[mode: {initial_mode}; auto may allow actions without asking; shell is NOT sandboxed]"
     ))?;
@@ -460,21 +487,35 @@ pub fn run(args: &[String]) -> Result<i32> {
                 followups.push_back(task);
             }
         }
-        if quota_job.as_ref().is_some_and(|(job, _)| job.is_finished()) {
-            let (job, stale) = quota_job.take().expect("finished quota job");
-            let result = job
+        if quota_job
+            .as_ref()
+            .is_some_and(|job| job.handle.is_finished())
+        {
+            let QuotaJob {
+                handle,
+                manual,
+                stale,
+            } = quota_job.take().expect("finished quota job");
+            let result = handle
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("usage lookup stopped")));
             if !stale {
                 match result {
                     Ok(windows) => {
-                        ui.note(&codex_usage::details(&windows))?;
+                        if manual {
+                            ui.note(&codex_usage::details(&windows))?;
+                        }
                         quota.replace(windows);
                     }
-                    Err(error) => ui.note(&format!(
-                        "Codex usage unavailable: {error}. ChatGPT usage: {}",
-                        codex_usage::SETTINGS
-                    ))?,
+                    Err(error) => {
+                        quota.borrow_mut().clear();
+                        if manual {
+                            ui.note(&format!(
+                                "Codex usage unavailable: {error}. ChatGPT usage: {}",
+                                codex_usage::SETTINGS
+                            ))?;
+                        }
+                    }
                 }
                 refresh_footer(&mut ui, &backend, &current_session)?;
             }
@@ -522,6 +563,8 @@ pub fn run(args: &[String]) -> Result<i32> {
             .then(|| task.draft.take())
             .flatten();
             running = None;
+            quota_due = true;
+            ui.disarm_escape();
             let finished_goal = std::mem::take(&mut goal_running);
             ui.drain()?;
             #[cfg(unix)]
@@ -610,11 +653,27 @@ pub fn run(args: &[String]) -> Result<i32> {
             let _ = console_sessions::remember_title(&store, &current_session);
             refresh_footer(&mut ui, &backend, &current_session)?;
         }
+        if quota_due
+            && quota_job.is_none()
+            && !connections.working()
+            && !connections.awaits_choice()
+        {
+            quota_due = false;
+            if statusline_enabled
+                && ui.is_interactive()
+                && !exiting
+                && !eof
+                && layout.borrow().bottom.contains(&statusline::Bottom::Quota)
+            {
+                quota_job = start_quota(&backend, false).ok();
+            }
+        }
         if running.is_none() {
             if exiting || (eof && followups.is_empty()) {
                 break;
             }
             if let Some(mut task) = followups.pop_front() {
+                ui.disarm_escape();
                 #[cfg(unix)]
                 let local = task.submission.is_none() && bridge.access().is_none();
                 #[cfg(not(unix))]
@@ -734,7 +793,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 for option in options {
                     label.push_str(&format!("\n  {option}"));
                 }
-                label.push_str("\nType your answer. Esc stops the task.");
+                label.push_str("\nType your answer. Esc twice stops the task.");
                 ui.choice_note(&label)?;
             }
         }
@@ -775,6 +834,17 @@ pub fn run(args: &[String]) -> Result<i32> {
             };
             let count = terminals.count();
             let mut labels = status.into_iter().collect::<Vec<_>>();
+            let mut timings = layout.timings(timings);
+            if ui.escape_armed() {
+                if running.is_some() {
+                    labels.insert(0, "[Esc again to stop]".into());
+                } else {
+                    // Keep the clickable history rows stationary while confirming.
+                    timings
+                        .get_or_insert_default()
+                        .insert(0, "[Esc again to exit]".into());
+                }
+            }
             if goal_running {
                 labels.push(goal_label.clone());
             }
@@ -786,7 +856,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
             ui.task_status(
                 (!labels.is_empty()).then(|| labels.join(" · ")),
-                layout.timings(timings),
+                timings,
                 running.is_some() && !pending && !backing_off && question.is_none(),
             )?;
             if running.is_some() {
@@ -858,6 +928,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             };
             ui.next(Duration::from_millis(tick))?
         };
+        let local_escape = !interrupt && matches!(&event, Some(Input::Escape));
         let event = match event {
             Some(Input::Line(line)) if goal_running && line.trim() == "/goal pause" => {
                 Some(Input::Escape)
@@ -938,11 +1009,23 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
             Some(Input::Escape) => {
                 let picker = ui.picker_kind();
-                ui.close_picker()?;
-                if picker.is_none() && ui.close_saved_tools()? {
+                if local_escape && picker.is_none() && ui.close_saved_tools()? {
+                    ui.disarm_escape();
                     continue;
                 }
-                if picker == Some(PickerKind::Tool) {
+                let dismissing = local_escape
+                    && (picker.is_some_and(|kind| kind != PickerKind::Question)
+                        || (running.is_none()
+                            && (connections.awaits_choice() || connections.working()))
+                        || !memory_choices.is_empty()
+                        || !memory_draft.is_empty()
+                        || !resume_choices.is_empty());
+                if local_escape && !dismissing && !ui.confirm_escape() {
+                    continue;
+                }
+                ui.disarm_escape();
+                ui.close_picker()?;
+                if dismissing && picker == Some(PickerKind::Tool) {
                     continue;
                 }
                 if running.is_none() && (connections.awaits_choice() || connections.working()) {
@@ -963,7 +1046,14 @@ pub fn run(args: &[String]) -> Result<i32> {
                     resume_choices.clear();
                     ui.note("[session selection cancelled]")?;
                 }
+                if dismissing {
+                    continue;
+                }
+                if local_escape && running.is_none() {
+                    break;
+                }
                 if let Some(task) = running.take() {
+                    quota_due = true;
                     task.show_tools(&mut ui)?;
                     ui.interrupt_tools();
                     last_turn = Some(remember_turn(
@@ -1186,8 +1276,9 @@ pub fn run(args: &[String]) -> Result<i32> {
             ) {
                 Ok(Some(message)) => {
                     quota.borrow_mut().clear();
-                    if let Some((_, stale)) = &mut quota_job {
-                        *stale = true;
+                    quota_due = false;
+                    if let Some(job) = &mut quota_job {
+                        job.stale = true;
                     }
                     if !memory_draft.is_empty() {
                         memory_draft.clear();
@@ -1537,8 +1628,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                 Ok(()) => {
                     memory_draft.clear();
                     quota.borrow_mut().clear();
-                    if let Some((_, stale)) = &mut quota_job {
-                        *stale = true;
+                    quota_due = false;
+                    if let Some(job) = &mut quota_job {
+                        job.stale = true;
                     }
                     refresh_footer(&mut ui, &backend, &current_session)?;
                     ui.note("[plugins reloaded for next task; private memory selection cleared]")?;
@@ -1643,28 +1735,15 @@ pub fn run(args: &[String]) -> Result<i32> {
         if command_name == Some("/usage") {
             if command.len() != 1 {
                 ui.note("[usage: /usage]")?;
-            } else if quota_job.is_some() {
+            } else if let Some(job) = &mut quota_job {
+                job.manual = true;
                 ui.note("[Codex usage lookup already running]")?;
             } else if connections.awaits_choice() || connections.working() {
                 ui.note("[finish the connection selection before checking usage]")?;
             } else {
                 quota.borrow_mut().clear();
                 refresh_footer(&mut ui, &backend, &current_session)?;
-                let paths = paths.clone();
-                let args = backend.clone();
-                let job = thread::Builder::new().spawn(move || {
-                    use super::connections::active_chatgpt_email;
-                    let email = active_chatgpt_email(&paths, &args)
-                        .context("a managed i ChatGPT login with a matching email is required")?;
-                    let windows = codex_usage::read(&email)?;
-                    ensure!(
-                        active_chatgpt_email(&paths, &args)
-                            .is_ok_and(|current| current.eq_ignore_ascii_case(&email)),
-                        "the i ChatGPT account changed while loading usage"
-                    );
-                    Ok(windows)
-                })?;
-                quota_job = Some((job, false));
+                quota_job = Some(start_quota(&backend, true)?);
                 ui.note("[Reading Codex allowance; no model request]")?;
             }
             continue;

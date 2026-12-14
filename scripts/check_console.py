@@ -89,7 +89,7 @@ class Screen:
         self.x, self.y = x, max(0, y - removed)
 
 class Console:
-    def __init__(self, root, backend, session='pty', extra=(), share_fixture=False):
+    def __init__(self, root, backend, session='pty', extra=(), share_fixture=False, quota_fixture=False):
         self.root = root; self.screen = Screen(); self.data = bytearray()
         self.master,self.slave = os.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH',10,32,0,0))
@@ -102,7 +102,11 @@ class Console:
         for name in ('CONFIG','DATA','CACHE','RUNTIME'): env[f'I_{name}_DIR'] = str(root/name.lower())
         if share_fixture:
             env['I_SHARE_PLUGIN']=str(Path(__file__).resolve().with_name('fixture_share_approval.mjs'))
-        self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo','--no-statusline',
+        if quota_fixture:
+            self.screen = Screen(112)
+            env['PATH']=str(root)+os.pathsep+env['PATH']
+            fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH',10,112,0,0))
+        self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo',*(() if quota_fixture else ('--no-statusline',)),
             '--allow-all' if share_fixture else '--ask',f'--bin={backend}',
             f'--dir={root}',f'--session-name={session}',*extra], stdin=self.slave,stdout=self.slave,stderr=self.slave,
             env=env,start_new_session=True)
@@ -277,6 +281,51 @@ def check_share_approval(mode):
 for share_mode in ('view','control'):
     check_share_approval(share_mode)
 
+def check_quota(root, backend):
+    import hashlib
+    config, data = root/'config', root/'data'
+    config.mkdir(parents=True)
+    (data/'login').mkdir(parents=True)
+    plugin = data/'account'
+    plugin.write_text('''#!/usr/bin/env python3
+print('{"accounts":[{"active":true,"signed_in":true,"email":"test@example.invalid"}]}')
+''')
+    plugin.chmod(0o755)
+    (config/'native-plugins.json').write_text(json.dumps({'chatgpt':{
+        'enabled':True, 'executable':plugin.name, 'sha256':hashlib.sha256(plugin.read_bytes()).hexdigest()}}))
+    (config/'config.json').write_text(json.dumps({'provider':{
+        'managed_connection':'chatgpt','exec':[str(plugin),'--data-dir',str(data/'login')]}}))
+    codex = root/'codex'
+    codex.write_text('''#!/usr/bin/env python3
+import sys, json, os
+from pathlib import Path
+root = Path(os.environ['UI_TEST_ROOT'])
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request: continue
+    result = {}
+    if request['method']=='account/read':
+        result = {'account':{'type':'chatgpt','planType':'plus','email':(root/'email').read_text()}}
+    if request['method']=='account/rateLimits/read':
+        result = {'rateLimits':{'primary':{'usedPercent':int((root/'used').read_text()),'windowDurationMins':300}}}
+    print(json.dumps({'id':request['id'],'result':result}),flush=True)
+''')
+    codex.chmod(0o755)
+    (root/'email').write_text('test@example.invalid')
+    console=Console(root,backend,quota_fixture=True)
+    try:
+        for used in (12,34):
+            (root/'used').write_text(str(used))
+            console.send('test\r')
+            console.wait(lambda:f'Codex 5h {100-used}% left'.encode() in console.data)
+        (root/'email').write_text('other@example.invalid')
+        console.send('test\r')
+        console.wait(lambda:console.finished(3))
+        console.wait(lambda:b'Codex' not in console.data.rsplit(b'\x1b[0J',1)[-1])
+        console.send('/exit\r')
+        console.finish(0, 'quota refresh')
+    finally: console.close()
+
 with tempfile.TemporaryDirectory(prefix='i-console-check-') as temporary:
     root=Path(temporary)
     backend=root/'backend'
@@ -330,6 +379,7 @@ elif task=='等待':
 else: print('任务完成',flush=True)
 ''')
     backend.chmod(0o755)
+    check_quota(root/'quota',backend)
     console=Console(root,backend)
     try:
         for _ in range(2):
@@ -434,12 +484,25 @@ else: print('任务完成',flush=True)
         console.send('/goal resume\r')
         console.wait(lambda:b'GOAL_WAITING' in console.data)
         console.send(b'\x1b')
+        console.wait(lambda:b'Esc again to stop' in console.data)
+        assert b'goal paused' not in console.data
+        console.send(b'\x1b')
         console.wait(lambda:b'goal paused' in console.data)
         console.send('/goal done\r')
         console.wait(lambda:b'Goal marked done' in console.data)
         console.send('/goal clear\r')
         console.wait(lambda:b'Goal cleared' in console.data)
         console.send('/exit\r');console.finish(130, 'goal restart')
+    finally: console.close()
+    console=Console(root,backend,session='double-escape')
+    try:
+        console.send(b'\x1b')
+        console.wait(lambda:b'Esc again to exit' in console.data)
+        console.send(b'a')
+        console.wait(lambda:b'> a' in console.data)
+        console.send(b'\x7f')
+        console.send(b'\x1b\x1b')
+        console.finish(0, 'double escape')
     finally: console.close()
     for action in ('ctrl-c','sigterm','error'):
         console=Console(root,root/'does-not-exist' if action=='error' else backend)

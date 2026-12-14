@@ -193,6 +193,7 @@ pub(super) struct Ui {
     deferred_keys: Vec<Key>,
     closed: bool,
     keys: Keys,
+    escape_confirm: Option<Instant>,
     editor: Editor,
     utf8: [Vec<u8>; 2],
     markdown: bool,
@@ -260,9 +261,9 @@ struct ToolPanel {
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum MouseMode {
-    #[default]
     Auto,
     Interactive,
+    #[default]
     Selection,
     Scrollback,
 }
@@ -316,7 +317,7 @@ impl ToolPanel {
                 if self.archived { "saved " } else { "" },
                 if items.len() == 1 { "call" } else { "calls" },
                 if !self.mouse_mode.enabled(true) {
-                    "Ctrl+T for tools · "
+                    "Esc for mouse · "
                 } else {
                     ""
                 },
@@ -474,7 +475,9 @@ impl PickerKind {
     fn hint(self) -> &'static str {
         match self {
             Self::Session => "Up/Down selects | Enter resumes | Esc cancels",
-            Self::Question => "↑/↓ Enter · A/B/C · B: details · or type a reply · Esc stops task",
+            Self::Question => {
+                "↑/↓ Enter · A/B/C · B: details · or type a reply · Esc twice stops task"
+            }
             Self::Memory | Self::Connection | Self::Tool => {
                 "Up/Down selects | Enter confirms | Esc closes"
             }
@@ -562,6 +565,7 @@ impl Ui {
             deferred_keys: Vec::new(),
             closed: false,
             keys: Keys::default(),
+            escape_confirm: None,
             editor: Editor::default(),
             utf8: [Vec::new(), Vec::new()],
             markdown: std::env::var_os("NO_COLOR").is_none()
@@ -694,6 +698,21 @@ impl Ui {
             stream: usize::from(stderr),
         }
     }
+    pub fn escape_armed(&self) -> bool {
+        self.escape_confirm
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+    }
+
+    pub fn disarm_escape(&mut self) {
+        self.escape_confirm = None;
+    }
+
+    pub fn confirm_escape(&mut self) -> bool {
+        let confirmed = self.escape_armed();
+        self.escape_confirm = (!confirmed).then(Instant::now);
+        confirmed
+    }
+
     pub fn is_interactive(&self) -> bool {
         self.mode.is_some()
     }

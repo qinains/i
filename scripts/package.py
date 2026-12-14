@@ -59,7 +59,7 @@ Model connection failures known to precede delivery may retry with bounded
 backoff. Interrupted bodies and requests with unknown submission state are not
 replayed, nor are local tools. Run i doctor for local connection diagnostics or
 i doctor --online for a managed model-catalog check (no generation).
-Configured session checkpoints survive failures. Esc stops the current task.
+Configured session checkpoints survive failures. Esc twice stops the current task.
 
 Approval is a replaceable approval worker: /approval ask|auto switches console mode,
 /approval shows status. Auto is NOT a sandbox;

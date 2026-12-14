@@ -560,11 +560,11 @@ pub(super) fn command(
     let prompt = goal.prompt();
     let label = if goal.turns > 0 {
         format!(
-            "Goal running; up to {} turns; Esc pauses, /goal done marks completion",
+            "Goal running; up to {} turns; Esc twice pauses, /goal done marks completion",
             goal.turns
         )
     } else {
-        "Goal running; Esc pauses, /goal done marks completion".into()
+        "Goal running; Esc twice pauses, /goal done marks completion".into()
     };
     let mut task = Task::from(prompt);
     task.goal_budget = goal.budget.as_ref().map(|b| b.id);

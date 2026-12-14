@@ -170,7 +170,7 @@ Native and external tools use the same validation → approval → execution →
 - `--yolo` (alias `--dangerously-skip-permissions`) selects auto approval; `--yes` was removed. Use only in trusted environments. Explicit ask/deny policies still apply; these flags do not grant Files cleanup permissions.
 - File paths reject workspace escape. Reads reject non-regular files; images check type signatures, size, and paths.
 - `--image FILE` and tool results support PNG/JPEG/GIF/WebP; at most 8 images per task/batch and 8 MiB per image. Aggregate transport limits can be reached earlier.
-- Shell has no timeout by default. Use `i start --timeout SECONDS` to opt into a per-command deadline. In the console, Esc stops the current task. Windows uses `cmd.exe /D /C` and Job Objects through `command-group`.
+- Shell has no timeout by default. Use `i start --timeout SECONDS` to opt into a per-command deadline. In the console, Esc twice stops the current task. Windows uses `cmd.exe /D /C` and Job Objects through `command-group`.
 - Workers have a 15-second call deadline, including blocked writes, and 48 MiB request/response frame caps. Failure evicts and kills the worker; a **later call** can start a fresh one. No transparent retry of side effects.
 - Workers are scoped to the running core process, not a daemon shared across separate CLI invocations.
 
@@ -187,9 +187,9 @@ While a request or tool is running:
 - `/steer TEXT`: apply at the next safe boundary.
 - `/queue TEXT`: submit after the current task ends.
 - `/approve`, `/deny`: answer a pending approval.
-- When the model asks a question, the console flashes `!`. Enter a choice number or `/answer TEXT`; neither grants tool permission. In Web, answer in the separate question panel. Esc in the console, or **Stop task** in Web, cancels the task.
+- When the model asks a question, the console flashes `!`. Enter a choice number or `/answer TEXT`; neither grants tool permission. In Web, answer in the separate question panel. Esc twice in the console, or **Stop task** in Web, cancels the task.
 - `/jobs` shows local task state, elapsed time and queued work. It does not poll the model or reconnect a process after a restart.
-- The native composer stays at the bottom in terminals that report cursor position. Expand the current turn's tool calls directly with the mouse; on success they appear above `[task finished]`. Ctrl+T toggles between native text selection and mouse interaction (including caret placement); scrolling outside the tool group returns wheel control to the terminal. Open a call to see its step, line-numbered changes, arguments, and result. `/tools NUMBER` works without mouse capture. Set `I_NO_MOUSE=1` to disable mouse reporting entirely. Shell output is not treated as a file diff.
+- The native composer stays at the bottom in terminals that report cursor position. Drag to select by default. Press Esc once for mouse interaction with the current turn’s tool calls; on success they appear above `[task finished]`. Ctrl+T toggles between native text selection and mouse interaction (including caret placement); scrolling outside the tool group returns wheel control to the terminal. Open a call to see its step, line-numbered changes, arguments, and result. `/tools NUMBER` works without mouse capture. Set `I_NO_MOUSE=1` to disable mouse reporting entirely. Shell output is not treated as a file diff.
 - `/approval ask|auto`: switch approval policy mode; `/approval` shows status. The console starts in auto unless launched with `i start --ask`. Replaceable policies can still ask or deny; see [approval plugins](docs/approval.md).
 - `/new` starts a fresh session; `/resume [NAME]` lists or selects saved workspace sessions. Neither sends a model request.
 - `/exit`: finish the current task, then exit; Ctrl-C aborts the active task and cleans up the console child.

@@ -6,7 +6,7 @@ owns terminal input and redraws the input area after background output.
 ## Session goals and local background commands
 
 `/goal TEXT` saves one objective per workspace session and starts a normal
-agent turn. Inspect with `/goal`. Esc or `/goal pause` interrupts the turn;
+agent turn. Inspect with `/goal`. Esc twice or `/goal pause` interrupts the turn;
 `/goal resume` explicitly starts another turn with the saved objective and
 current session history, including after a restart. A new goal creates its
 session checkpoint before the first request. Even if interrupted before
@@ -195,7 +195,8 @@ The current tool can finish, but pending steering skips the rest of its tool
 batch before the next dispatch. The next model request receives completed tool
 results, explicit skip results, and then the queued user messages in order.
 `/queue TEXT` instead starts a separate follow-up after the current task.
-Esc stops the current task without closing the console. Pending steering and
+Press Esc twice within two seconds to interrupt a task or exit when idle.
+One Esc dismisses a menu; typing cancels exit confirmation. Pending steering and
 follow-ups are appended to the draft, not submitted. If the draft cannot fit
 everything, use `/restore` to retrieve the remaining items kept in memory.
 Ctrl-C still exits the console. A timed-out
@@ -317,7 +318,7 @@ answer directly; `/answer TEXT` forces literal text even for `B` or a slash
 command. In Web, type details before clicking an option, or submit the text
 alone. In the Web reply field use Up/Down to focus an option, then a letter
 or number to move to another option and Enter to confirm. Switching tabs
-keeps your unsent reply in memory for that question. Esc in the terminal
+keeps your unsent reply in memory for that question. Esc twice in the terminal
 or Web question panel stops the task. This is separate from permission prompts, and
 numbered lists in ordinary assistant text are not treated as questions.
 Restored conversations show saved replies alongside their questions. A question
@@ -371,7 +372,8 @@ on the provider's identity.
 
 In Zed's terminal, the timing, input, and optional statusline remain fixed at
 the bottom while mouse wheel or Page Up/Down scroll the output above them.
-Ctrl+T gives mouse selection back to the terminal; Page Up/Down still scrolls
+Drag to select and copy using the terminal by default. Esc enables mouse
+interaction until the next keystroke. Page Up/Down still scrolls
 locally. Submitting input returns to the latest output. Collapsing the tool
 panel immediately refills the freed rows. When scrolled back, the first visible
 line stays in place if there is enough output below it to fill the viewport.
@@ -410,7 +412,7 @@ Use `I_FIXED_COMPOSER=0 i` in Zed to keep native terminal scrollback, or
 stays at the bottom of the live screen, and terminals without cursor reports
 fall back to inline input.
 
-The current turn's tool calls are directly clickable and appear above
+After Esc, the current turn's tool calls are clickable and appear above
 `[task finished]` on success. A compact summary remains in scrollback after
 the next task starts. Ctrl+T toggles between terminal selection and mouse
 interaction (including caret placement). Scrolling outside the tool list
@@ -418,7 +420,7 @@ scrolls the history above it in fixed mode, or hands the wheel back to the
 terminal in normal mode.
 The native console waits for low disk space to clear before starting a task,
 sending another model request, entering a tool batch, or saving a checkpoint.
-It checks the workspace and session volumes with a 1–30 second backoff; Esc
+It checks the workspace and session volumes with a 1–30 second backoff; Esc twice
 cancels. The check never replays requests, tools, or a failed write.
 
 Interactive editing requires stdin, stdout and stderr to be terminals and

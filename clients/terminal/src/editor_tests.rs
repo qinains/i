@@ -487,6 +487,7 @@ fn decoder() -> Ui {
         deferred_keys: Vec::new(),
         closed: false,
         keys: Keys::default(),
+        escape_confirm: None,
         editor: Editor::default(),
         utf8: [Vec::new(), Vec::new()],
         markdown: false,
@@ -516,6 +517,27 @@ fn decoder() -> Ui {
         live_tool_group: None,
     }
 }
+#[test]
+fn native_selection_and_escape_confirmation_reset_on_typing() {
+    let mut ui = decoder();
+    assert!(!ui.tools.mouse_mode.enabled(true));
+    ui.deferred_keys.push(Key::Escape);
+    assert!(matches!(
+        ui.next(Duration::ZERO).unwrap(),
+        Some(Input::Escape)
+    ));
+    assert!(ui.tools.mouse_mode.enabled(true));
+    assert!(!ui.confirm_escape());
+    ui.deferred_keys.push(Key::Backspace);
+    ui.next(Duration::ZERO).unwrap();
+    assert!(!ui.tools.mouse_mode.enabled(true));
+    assert!(!ui.confirm_escape());
+    ui.escape_confirm = Some(Instant::now() - Duration::from_secs(3));
+    assert!(!ui.confirm_escape());
+    assert!(ui.confirm_escape());
+    assert!(!ui.escape_armed());
+}
+
 #[test]
 fn expanded_tool_calls_follow_execution_order() {
     let mut panel = ToolPanel {

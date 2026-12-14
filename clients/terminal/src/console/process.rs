@@ -207,7 +207,7 @@ impl Running {
         let status = if approval_pending {
             "[Waiting for approval]".into()
         } else if self.signals.question.lock().unwrap().is_some() {
-            "[Waiting for your answer | Esc stops]".into()
+            "[Waiting for your answer | Esc twice stops]".into()
         } else {
             let progress = *self.signals.progress.lock().unwrap();
             match progress {
@@ -227,7 +227,7 @@ impl Running {
                 }) => {
                     let attempt = attempt.map_or_else(String::new, |n| format!(" #{n}"));
                     format!(
-                        "[{stage} retry{attempt} in {} | Esc cancels]",
+                        "[{stage} retry{attempt} in {} | Esc twice cancels]",
                         elapsed_label(delay.saturating_sub(started.elapsed().as_secs()))
                     )
                 }

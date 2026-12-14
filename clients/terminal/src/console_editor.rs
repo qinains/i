@@ -85,6 +85,10 @@ impl Keys {
                 }
                 continue;
             }
+            if byte == 27 && self.bytes == [27] {
+                keys.push(Key::Escape);
+                self.bytes.clear();
+            }
             self.bytes.push(byte);
             if self.bytes[0] == 27 {
                 self.escape_at = Some(Instant::now());
