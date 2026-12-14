@@ -957,7 +957,21 @@ test(
     },{id:submissionId, room:new URL(link).hash.split(".")[0]});
     await page.reload();
     await page.getByText(/#2 已完成/).waitFor({ timeout: 16000 });
-    await page.getByText(/恢复草稿.*unsent draft/).click({ timeout: 3000 });
+    // Firefox can preserve the previous field across reload. Exercise both
+    // confirmation paths consistently, without assuming the field starts empty.
+    const recoverDraft = page.getByText(/恢复草稿.*unsent draft/);
+    await page.fill("#message", "current draft");
+    const dialogs = [];
+    for (const accept of [false, true]) {
+      page.once("dialog", async d => {
+        dialogs.push(d.message());
+        await (accept ? d.accept() : d.dismiss());
+      });
+      await recoverDraft.click({timeout:3000});
+      if (!accept) assert.equal(await page.inputValue("#message"), "current draft");
+    }
+    assert.equal(dialogs.length, 2);
+    assert.match(dialogs[0], /替换/);
     assert.equal(await page.inputValue("#message"), "unsent draft");
     assert.equal(await page.getByText(/恢复草稿.*second/).count(),0);
     assert.equal(count, 2);
@@ -1437,6 +1451,9 @@ test(
               await tab.click("#name-save");
               assert.equal(await tab.textContent("#profile"),"Bob");
               await tab.goto(bridge.line);
+              // Both projects are read-only. Same-document fragment navigation
+              // can resolve before the hashchange handler reloads the old page.
+              await tab.locator("#profile").filter({hasText:/^Ada$/}).waitFor();
               await tab.getByText("Relay · Read only").waitFor();
               assert.equal(await tab.textContent("#profile"),"Ada");
             }

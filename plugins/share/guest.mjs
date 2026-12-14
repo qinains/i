@@ -544,7 +544,7 @@ function offerDraft(id, rejected = false) {
   el.type = "button";
   item.button = el;
   el.onclick = () => {
-    if ((input.value || png) && !confirm(tr("discard"))) return;
+    if ((input.value || png) && !confirm(tr("replaceDraft"))) return;
     restored = item.payload;
     input.value = restored.text;
     png = restored.png;

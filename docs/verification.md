@@ -51,6 +51,15 @@ after a POST. The checkpoint benchmark uses synthetic 1/8/32 MiB histories
 and reports 12 samples per size. Compare like profiles and filesystems;
 resume time here excludes process startup and network activity.
 
+On macOS arm64, 12 consecutive runs of the following six filtered tests
+passed (72 executions). This combines real child-process termination,
+local network failures and injected storage faults; it does not demonstrate
+survival of physical disk failure or network conditions outside loopback.
+
+```sh
+cargo test --locked --offline --features bundled -p i -p i-session --lib --bins --test agent -- native_kill refused_connection_recovers full_disk_mid_frame cancellation_wins simultaneous_restarts native_tool_failure_recovers
+```
+
 ## Fast checks before native CI
 
 With the corresponding Rust targets installed, the following checks exercise

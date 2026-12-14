@@ -82,6 +82,7 @@ export const words = {
     "仅保存在当前标签页。移除不会撤销链接。",
     "Saved in this tab only. Removing an invite does not revoke it.",
   ],
+  replaceDraft: ["用这份草稿替换当前未发送的内容？", "Replace your unsent input with this draft?"],
   discard: [
     "切换会清空未发送的内容，继续吗？",
     "Discard unsent input and switch sessions?",
