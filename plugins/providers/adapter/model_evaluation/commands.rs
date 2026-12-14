@@ -328,6 +328,45 @@ impl Job {
     }
 }
 
+fn check_probe_policy(
+    config: &Value,
+    caps: &Value,
+    effort: &str,
+    roundtrip: bool,
+    images: bool,
+) -> Result<()> {
+    model_caps::check(caps, Some(effort), images, true)?;
+    let mut settings = json!({});
+    if let Some(protocol) = config.get("protocol") {
+        settings["protocol"] = protocol.clone();
+    }
+    model_settings::edit(&mut settings, None, Some(effort))?;
+    let resources = &config["resources"];
+    let requests = if roundtrip {
+        2
+    } else if images {
+        4
+    } else {
+        3
+    };
+    ensure!(
+        resources.is_null() || resources.is_object(),
+        "invalid resource policy; no test sent"
+    );
+    ensure!(
+        resources["max_requests"].is_null()
+            || resources["max_requests"]
+                .as_u64()
+                .is_some_and(|n| n >= requests),
+        "synthetic suite requires up to {requests} requests; configured limit too low"
+    );
+    ensure!(
+        resources["max_estimated_usd"].is_null(),
+        "probe cost cannot be bounded with a configured USD ceiling; no test sent"
+    );
+    Ok(())
+}
+
 fn execute(
     paths: &AppPaths,
     backend: &[String],
@@ -376,11 +415,23 @@ fn execute(
         "no fresh catalog entry for the selected model; no test sent"
     );
     let direct = transport(paths, &config, backend)?;
+    let (model, selected, _) = model_settings::selected(&config, backend);
+    let effort = if selected == "default" {
+        "auto"
+    } else {
+        selected.as_str()
+    };
     ensure!(
         model_caps::config_scope(&config, backend).as_ref() == Some(&target.scope)
-            && model_settings::selected(&config, backend).0 == target.model,
+            && model == target.model
+            && effort == target.effort,
         "model connection changed; no test sent"
     );
+    let facts = target.evidence();
+    let roundtrip = action == Action::Roundtrip;
+    let images = !roundtrip && facts["supports_vision"] == true;
+    let caps = model_caps::for_config(&config, backend, std::slice::from_ref(&target.model))?;
+    check_probe_policy(&config, &caps[&target.model], effort, roundtrip, images)?;
     if auto
         && !update(&target.file, |data| {
             Ok(data.enabled(&target.effort) && data.reserve(now(), true))
@@ -392,9 +443,6 @@ fn execute(
     if !active() {
         return Ok(None);
     }
-    let facts = target.evidence();
-    let roundtrip = action == Action::Roundtrip;
-    let images = !roundtrip && facts["supports_vision"] == true;
     let flag = if roundtrip {
         Some("--roundtrip")
     } else {
@@ -458,6 +506,55 @@ fn execute(
         )));
     }
     target.describe(false).map(Some)
+}
+
+#[test]
+fn probes_respect_configured_caps_before_reserving_the_interval() {
+    let two = json!({"resources":{"max_requests":2}});
+    let normal = json!({});
+    assert!(check_probe_policy(&two, &normal, "auto", true, false).is_ok());
+    assert!(check_probe_policy(&two, &normal, "auto", false, false).is_err());
+    assert!(
+        check_probe_policy(
+            &json!({"resources":{"max_estimated_usd":1.0}}),
+            &normal,
+            "auto",
+            false,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        check_probe_policy(
+            &normal,
+            &json!({"supports_tools":false}),
+            "auto",
+            true,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        check_probe_policy(
+            &normal,
+            &json!({"supports_vision":false}),
+            "auto",
+            false,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        check_probe_policy(
+            &normal,
+            &json!({"supported_reasoning_efforts":["low"]}),
+            "high",
+            true,
+            false
+        )
+        .is_err()
+    );
+    assert!(check_probe_policy(&normal, &normal, "invalid", true, false).is_err());
 }
 
 // Called at interactive boundaries only. No timer, no model request by default.

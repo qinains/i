@@ -729,7 +729,7 @@ mod tests {
             json!({"role":"system","content":"rules"}),
             json!({"role":"user","content":"keep"}),
             json!({"role":"assistant","content":"visible".repeat(300)}),
-            json!({"role":"user","content":"new task"}),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"unpriced"}}]}),
         ];
         let fold = json!({"action":"fold_reply","index":2});
         let undo = json!({"action":"unfold_reply","index":2});

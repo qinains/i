@@ -973,20 +973,27 @@ impl Folds {
         if old.0 == new.0 {
             return None;
         }
-        let estimate = |plan: &ProjectionPlan| {
-            let mut total = Some(0u64);
-            plan.visit(history, |rows| {
-                total = total.and_then(|n| {
-                    rows.iter()
-                        .try_fold(n, |sum, row| sum.checked_add(weight(row, image)?))
-                });
-            });
-            total
+        // Compare only changed replacements against their original slices.
+        // Unrelated history (including unpriced images) cancels out.
+        let estimate = |rows: &[Value]| {
+            rows.iter().try_fold(0i128, |sum, row| {
+                sum.checked_add(i128::from(weight(row, image)?))
+            })
+        };
+        let savings = |plan: &ProjectionPlan, other: &ProjectionPlan| {
+            plan.0.iter().try_fold(0i128, |total, (&start, entry)| {
+                if other.0.get(&start) == Some(entry) {
+                    return Some(total);
+                }
+                let (end, replacement) = entry;
+                let delta = estimate(&history[start..*end])? - estimate(replacement)?;
+                total.checked_add(delta)
+            })
         };
         Some(
-            estimate(&old)
-                .zip(estimate(&new))
-                .and_then(|(a, b)| i64::try_from(i128::from(a) - i128::from(b)).ok()),
+            savings(&new, &old)
+                .zip(savings(&old, &new))
+                .and_then(|(a, b)| i64::try_from(a.checked_sub(b)?).ok()),
         )
     }
 
