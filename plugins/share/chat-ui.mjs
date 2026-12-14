@@ -8,7 +8,7 @@ export function resolveTheme(mode,dark){
 }
 
 export function bindComposer(input,button){
-    let composing=false,width;
+    let composing=false,width,resizePending=false;
     function resize(){
         const scroll=input.scrollTop;
         input.style.height='auto';
@@ -24,8 +24,17 @@ export function bindComposer(input,button){
     });
     input.addEventListener('input',resize);
     input.form.addEventListener('submit',()=>requestAnimationFrame(resize));
-    new ResizeObserver(([entry])=>{
-        if(width!==entry.contentRect.width){width=entry.contentRect.width;resize();}
+    new ResizeObserver(()=>{
+        const nextWidth=input.offsetWidth;
+        if(width===nextWidth)return;
+        width=nextWidth;
+        if(resizePending)return;
+        // Do not change the observed element's size during observer delivery.
+        resizePending=true;
+        requestAnimationFrame(()=>{
+            resizePending=false;
+            resize();
+        });
     }).observe(input);
     return resize;
 }
