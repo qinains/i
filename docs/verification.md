@@ -172,6 +172,32 @@ or the first model response. On macOS arm64 (debug, 50,000 turns, 3,739,041
 bytes), observed prompt times were 268, 201 and 206 ms; maximum child RSS
 was 25,427,968 bytes. No model or real session is used.
 
+### 2026-12-14 synthetic runtime check (macOS arm64)
+
+The comparison uses bundled min-size builds of `9e8475e` and `5cd3e8f`,
+not the earlier v0.1.4 tag. The tag is suitable for the separate upgrade
+exercise but did not produce the required task reports in the runtime harness.
+One run per arm, no automatic retries. These observations predate the JSON
+dependency update and are not release-build certification.
+
+```sh
+node scripts/eval_lean.mjs --run "$NEW" gpt-6.2-sol --single-model --suite runtime-ab --baseline-binary "$OLD" --steps 6 --max-requests 24 --rates scripts/eval_lean_rates.json
+node scripts/eval_lean.mjs --run "$NEW" deepseek-flash --single-model --deepseek --suite runtime-ab --baseline-binary "$OLD" --steps 6 --max-requests 24 --rates scripts/eval_lean_rates.json
+```
+
+| Model / build | Correct | Reference USD incl. cache | Requests | Seconds | Cached/input |
+|---|---:|---:|---:|---:|---:|
+| Sol before | 2/2 | 0.034166 | 7 | 19.4 | 0/15163 |
+| Sol after | 2/2 | 0.025720 | 6 | 15.0 | 0/12045 |
+| Flash before | 1/2 | 0.001484898 | 8 | 6.7 | 22016/28199 |
+| Flash after | 1/2 | 0.001099326 | 6 | 4.0 | 14592/19909 |
+
+Both Flash runs returned 4427 cents and four records instead of 3127 and
+three, consistent with counting the superseded B sale. Only the archive
+task was correct on both Flash arms ($0.001045986 vs $0.000396810).
+Totals include failed answers; prices use the local rate table, not a bill.
+Do not promote a capability or route models from one pair.
+
 In a macOS arm64 debug comparison with one million synthetic messages,
 building spans during decoding instead of retaining a separate array of
 borrowed rows reduced peak RSS from 93,192,192 to 76,546,048 bytes.
