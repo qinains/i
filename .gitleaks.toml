@@ -7,3 +7,20 @@ id = "jwt"
 [[rules.allowlists]]
 description = "Synthetic JWT signature/claim fixtures, with a public JWK and no private signing key"
 paths = ['''^plugins/connections/src/test-jwt\.json$''']
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Literal public sentinel for the browser note isolation test"
+condition = "AND"
+paths = ['''^clients/web/app/tests/private-memory\.spec\.mjs$''']
+regexTarget = "line"
+regexes = ['''^\s*const secret='SYNTHETIC_PRIVATE_PROOF_308';\s*$''']
+
+[[rules.allowlists]]
+description = "Two numeric evaluation totals, not an API key"
+condition = "AND"
+paths = ['''^scripts/eval_lean_summary\.mjs$''']
+regexTarget = "line"
+regexes = ['''^\s*const x=a\.total_api_equivalent_usd,y=b\.total_api_equivalent_usd;\s*$''']
