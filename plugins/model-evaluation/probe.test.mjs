@@ -15,7 +15,11 @@ const both=ok(null,{tool_calls:[lookup('B4'),lookup('A7')]});
 
 // Execute exactly the stdin form used by i. No branch falls through to a real transport.
 function mock(responses,flags=[...args,'--images','--run'],extra={},status=0,viaProxy=false) {
+    // Some Node releases abort before evaluating stdin for unknown proxy protocols.
+    // Inject that case after bootstrap to exercise the plugin's own rejection.
+    const invalidScheme=viaProxy && extra.HTTPS_PROXY?.startsWith('socks5:');
     const stub=`
+        ${invalidScheme ? 'process.env.HTTPS_PROXY='+JSON.stringify(extra.HTTPS_PROXY)+';' : ''}
         const responses=${JSON.stringify(responses)};
         const payloads=[];
         globalThis.fetch=async (url,options)=>{
@@ -47,7 +51,8 @@ function mock(responses,flags=[...args,'--images','--run'],extra={},status=0,via
     const runtime=viaProxy?['--no-warnings','--use-env-proxy']:[];
     const result=spawnSync(process.execPath,[...runtime,'--input-type=module','-',...flags],{
         input:stub+readFileSync(script,'utf8'),timeout:6000,encoding:'utf8',
-        env:{API_KEY:key,API_BASE_URL:'https://example.invalid/',...extra}
+        env:{API_KEY:key,API_BASE_URL:'https://example.invalid/',...extra,
+            ...(invalidScheme?{HTTPS_PROXY:'http://127.0.0.1:3067/'}:{})}
     });
     assert.ok(!(result.stdout+result.stderr).includes(key));
     assert.equal(result.status,status,result.stderr);

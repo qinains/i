@@ -516,7 +516,11 @@ impl Terminals {
                 #[cfg(windows)]
                 let mut cmd = Command::new("cmd.exe");
                 #[cfg(windows)]
-                cmd.args(["/D", "/S", "/C", script]);
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.args(["/D", "/S", "/C"])
+                        .raw_arg(format!("\"{script}\""));
+                }
                 #[cfg(not(windows))]
                 let mut cmd = Command::new("/bin/sh");
                 #[cfg(not(windows))]

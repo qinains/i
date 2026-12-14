@@ -420,18 +420,21 @@ impl Workspace {
         stdin: Stdio,
     ) -> Result<(String, bool)> {
         let (mut cmd, _snapshot) = share_sandbox::command(&self.root, shell_program())?;
-        cmd.args(if cfg!(windows) {
-            &["/D", "/C"][..]
-        } else {
-            &["-c"][..]
-        })
-        .arg(command)
-        .env_remove("I_APPROVAL_TOKEN")
-        .env_remove("I_CONSOLE_CANCEL_FILE")
-        .env_remove(i_session::steering::INBOX_ENV)
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // cmd /S removes the outer quotes. CRT escaping would corrupt inner quotes.
+            cmd.args(["/D", "/S", "/C"])
+                .raw_arg(format!("\"{command}\""));
+        }
+        #[cfg(not(windows))]
+        cmd.arg("-c").arg(command);
+        cmd.env_remove("I_APPROVAL_TOKEN")
+            .env_remove("I_CONSOLE_CANCEL_FILE")
+            .env_remove(i_session::steering::INBOX_ENV)
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         ensure!(!cancelled(), "cancelled");
         let mut child = cmd.group_spawn().context("start shell")?;
         let stdout = drain(
