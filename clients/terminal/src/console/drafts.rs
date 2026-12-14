@@ -6,10 +6,18 @@ pub(super) struct Task {
     pub(super) model: Option<String>,
     #[cfg(unix)]
     pub(super) submission: Option<uuid::Uuid>,
+    #[cfg(unix)]
+    pub(super) local_ticket: bool,
     pub(super) text: String,
     pub(super) images: Vec<(tempfile::NamedTempFile, String)>,
     pub(super) image_markers: Vec<Marker>,
     pub(super) memory: Vec<String>,
+}
+#[cfg(unix)]
+impl Task {
+    pub(super) fn requires_share_gate(&self) -> bool {
+        self.submission.is_some() && !self.local_ticket
+    }
 }
 
 #[derive(Default)]
@@ -64,6 +72,8 @@ impl From<String> for Task {
             memory: Vec::new(),
             #[cfg(unix)]
             submission: None,
+            #[cfg(unix)]
+            local_ticket: false,
             model: None,
         }
     }
@@ -161,6 +171,8 @@ pub(super) fn image_task(
         memory: Vec::new(),
         #[cfg(unix)]
         submission: None,
+        #[cfg(unix)]
+        local_ticket: false,
         model: None,
     })
 }

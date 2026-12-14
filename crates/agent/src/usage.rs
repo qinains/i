@@ -1,6 +1,7 @@
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+mod folds;
 
 fn token_total(sum: u128) -> Value {
     match u64::try_from(sum) {
@@ -78,8 +79,60 @@ pub struct TaskUsage {
     summary_request: bool,
     model_lane: Lane,
     summary_lane: Lane,
+    prefix_stats: PrefixStats,
+    folds: folds::Stats,
     prefix: Option<Value>,
     last_model_input: Option<u64>,
+}
+
+// Compare completed model requests within one turn. A stable local prefix
+// is not evidence that the remote provider actually reused any tokens.
+#[derive(Default)]
+struct PrefixStats {
+    http_body_samples: u64,
+    stable: u64,
+    system: u64,
+    tools: u64,
+    history: u64,
+    images: u64,
+    unknown: u64,
+    reuse: Ratio,
+}
+
+impl PrefixStats {
+    fn observe(&mut self, prefix: &Value, input: Option<u64>, cached: Option<u64>) {
+        self.http_body_samples += u64::from(prefix["body_bytes"].as_u64().is_some_and(|n| n > 0));
+        if prefix["compared_prefix_items"].as_u64().is_none() {
+            return;
+        }
+        match prefix["first_change"].as_str() {
+            Some("system") => self.system += 1,
+            Some("tools") => self.tools += 1,
+            Some("history" | "history_shortened") if prefix["image_changed"] == true => {
+                self.images += 1
+            }
+            Some("history" | "history_shortened") => self.history += 1,
+            Some("append_only") | None
+                if prefix["prefix_scan_capped"] == false
+                    && prefix["compared_prefix_items"].as_u64() > Some(0) =>
+            {
+                self.stable += 1;
+                if let (Some(n), Some(hit)) = (input, cached)
+                    && n > 0
+                    && hit <= n
+                {
+                    self.reuse.add(hit, n);
+                }
+            }
+            _ => self.unknown += 1,
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({"http_body_samples":self.http_body_samples,"stable":self.stable,"system":self.system,"tools":self.tools,"history":self.history,
+            "images":self.images,"unknown":self.unknown,"paired":self.reuse.paired,
+            "basis_points":self.reuse.basis_points()})
+    }
 }
 
 #[derive(Default)]
@@ -133,7 +186,7 @@ impl Ratio {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Pressure {
-    context: u64,
+    context: u8,
     price: u8,
     requests: Option<u64>,
 }
@@ -162,18 +215,28 @@ impl TaskUsage {
         });
         // This note is transient: changing it every batch breaks an otherwise
         // append-only request prefix. Keep exact values in the UI instead.
+        let thresholds: i_context_budget::PressureThresholds =
+            serde_json::from_value(context["pressure_percent"].clone()).unwrap_or_default();
         let current = Pressure {
-            context: percent.filter(|p| *p >= 70).unwrap_or(0) / 5,
+            context: percent.map_or(0, |p| thresholds.band(p)),
             price,
-            requests: remaining.filter(|n| *n <= 2),
+            // The penultimate note would disappear from the final request's prefix.
+            requests: remaining.filter(|n| *n == 1),
         };
         let old = std::mem::replace(previous, current);
-        if current == old || current == Pressure::default() {
+        if current.context <= old.context
+            && current.price <= old.price
+            && (current.requests.is_none() || current.requests == old.requests)
+        {
             return None;
         }
         let mut fields = Vec::new();
         if let Some(p) = percent {
             fields.push(format!("ctx ~{p}%"));
+        }
+        if current.context >= 2 && old.context < 2 {
+            fields
+                .push("consider folding recoverable old context; keep current constraints".into());
         }
         if let Some(n) = remaining {
             fields.push(format!("requests left: {n}"));
@@ -318,6 +381,10 @@ impl TaskUsage {
         }
     }
 
+    pub(super) fn observe_fold(&mut self, delta: Option<i64>) {
+        self.folds.observe(delta);
+    }
+
     pub fn last_total_tokens(&self) -> Option<u64> {
         let [input, _, output] = self.last?;
         input?.checked_add(output?)
@@ -345,7 +412,7 @@ impl TaskUsage {
             "last_usage":self.last.map(|[input,cached,output]| json!({"input":input,"cached":cached,"output":output})),
             "unpriced_requests":self.requests.saturating_sub(self.priced_responses),
             "model":self.model_lane.snapshot(),"summary":self.summary_lane.snapshot(),
-            "prefix":self.prefix,"reported_image_input":self.image_input.snapshot()})
+            "prefix":self.prefix,"prefix_stats":self.prefix_stats.snapshot(),"fold_stats":self.folds.snapshot(),"reported_image_input":self.image_input.snapshot()})
     }
 
     pub fn resource_frame(&self) -> String {
@@ -393,6 +460,9 @@ impl TaskUsage {
         let counts = i_context_budget::accounting::cache_usage(usage);
         let cached = counts.map(|c| c.read);
         let creation = counts.map(|c| c.write);
+        if !self.summary_request {
+            self.folds.response(cached, self.prefix.as_ref());
+        }
         let chat = usage.get("prompt_tokens").is_some() || usage.get("completion_tokens").is_some();
         let output = usage[if chat {
             "completion_tokens"
@@ -465,6 +535,11 @@ impl TaskUsage {
                         .as_u64()
                         .is_some_and(|items| items > 0)
             });
+        if !self.summary_request
+            && let Some(prefix) = &self.prefix
+        {
+            self.prefix_stats.observe(prefix, input, cached);
+        }
         let lane = self.lane();
         lane.responses += 1;
         lane.input.add(input);
@@ -545,10 +620,17 @@ mod tests {
         let mut usage = TaskUsage::default();
         let mut previous = Pressure::default();
         for (used, show) in [
-            (70, true),
+            (59, false),
+            (60, true),
+            (70, false),
             (71, false),
             (74, false),
             (75, true),
+            (80, false),
+            (85, true),
+            (90, false),
+            (95, true),
+            (99, false),
             (60, false),
             (75, true),
         ] {
@@ -566,8 +648,8 @@ mod tests {
         usage.max_requests = Some(2);
         for left in [2, 1, 0] {
             usage.requests = 2 - left;
-            let note = usage.feedback(&Value::Null, 3, &mut previous).unwrap();
-            assert!(note.contains(&format!("requests left: {left}")));
+            let note = usage.feedback(&Value::Null, 3, &mut previous);
+            assert_eq!(note.is_some(), left == 1);
         }
     }
 
@@ -603,7 +685,7 @@ mod tests {
         assert!(
             usage
                 .feedback(
-                    &json!({"estimated_input_tokens":60,"window":100}),
+                    &json!({"estimated_input_tokens":59,"window":100}),
                     1,
                     &mut Pressure::default()
                 )
@@ -637,6 +719,48 @@ mod tests {
                 .unwrap()
                 .contains("requests left: 1")
         );
+    }
+
+    #[test]
+    fn fold_measurement_separates_local_estimates_and_reported_reads() {
+        let mut run = crate::harness::Run::new();
+        let mut usage = TaskUsage::default();
+        let history = [
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"keep"}),
+            json!({"role":"assistant","content":"visible".repeat(300)}),
+            json!({"role":"user","content":"new task"}),
+        ];
+        let fold = json!({"action":"fold_reply","index":2});
+        let undo = json!({"action":"unfold_reply","index":2});
+        let backup = run.projection_checkpoint();
+        run.context_history(&history, &fold).unwrap();
+        run.rollback(backup);
+        run.measure_folds(&history, &mut usage);
+        assert!(usage.resources()["fold_stats"].is_null());
+        let report = |n| json!({"input_tokens":120,"input_tokens_details":{"cached_tokens":n},"output_tokens":4});
+        usage.begin_request().unwrap();
+        usage.record(&report(80), "responses");
+        run.context_history(&history, &fold).unwrap();
+        usage.begin_summary().unwrap();
+        usage.record(&report(0), "responses");
+        run.measure_folds(&history, &mut usage);
+        usage.begin_request().unwrap();
+        usage.observe_prefix(
+            json!({"first_change":"history","prefix_scan_capped":false,"compared_prefix_items":2}),
+        );
+        usage.record(&report(20), "responses");
+        run.context_history(&history, &undo).unwrap();
+        run.measure_folds(&history, &mut usage);
+        usage.begin_request().unwrap();
+        usage.record(&json!({"input_tokens":120}), "responses");
+        let stats = &usage.resources()["fold_stats"];
+        assert_eq!(stats["changes"], 2);
+        assert!(stats["estimated_reduced"].as_u64().unwrap() > 0);
+        assert_eq!(stats["estimated_reduced"], stats["estimated_restored"]);
+        assert_eq!(stats["paired_cache_reads"], 1);
+        assert_eq!(stats["observed_read_decrease"], 60);
+        assert_eq!(stats["changed_prefixes"], 1);
     }
 
     #[test]
@@ -726,6 +850,61 @@ mod tests {
     }
 
     #[test]
+    fn prefix_stats_track_tool_and_image_changes_across_a_turn() {
+        use i_context_budget::request_audit::Shape;
+        let mut stats = PrefixStats::default();
+        let mut previous = None;
+        let mut record = |body: &Value| {
+            let shape = Shape::from_body(body);
+            stats.observe(&shape.compare(previous.as_ref()), Some(100), Some(80));
+            previous = Some(shape);
+        };
+        let mut body = json!({"instructions":"initial","tools":[{"name":"read"}],
+            "messages":[{"role":"user","content":"inspect"}]});
+        record(&body);
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"result"}),
+        ]);
+        record(&body);
+        body["messages"].as_array_mut().unwrap().push(
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"first"}}]}),
+        );
+        record(&body);
+        body["messages"][3]["content"][0]["image_url"]["url"] = json!("replacement");
+        record(&body);
+        body["messages"][2]["content"] = json!("folded");
+        record(&body);
+        body["tools"] = json!([{"name":"read"},{"name":"search"}]);
+        record(&body);
+        body["instructions"] = json!("changed");
+        record(&body);
+        assert_eq!(
+            stats.snapshot(),
+            json!({"http_body_samples":7,"stable":2,"paired":2,"basis_points":8000,
+            "history":1,"tools":1,"images":1,"system":1,"unknown":0})
+        );
+    }
+
+    #[test]
+    fn body_audit_coverage_counts_completed_primary_responses_only() {
+        let mut usage = TaskUsage::default();
+        usage.begin_request().unwrap();
+        usage.observe_prefix(json!({"body_bytes":123,"compared_prefix_items":null}));
+        usage.record(&Value::Null, "responses");
+        usage.begin_request().unwrap();
+        usage.record(&Value::Null, "responses");
+        usage.begin_summary().unwrap();
+        usage.record(&Value::Null, "responses");
+        let resources = usage.resources();
+        assert_eq!(resources["prefix_stats"]["http_body_samples"], 1);
+        assert_eq!(resources["model"]["responses"], 2);
+        assert_eq!(resources["prefix_stats"]["stable"], 0);
+        assert!(resources["prefix_stats"]["basis_points"].is_null());
+        assert!(resources["prefix"].is_null());
+    }
+
+    #[test]
     fn cache_diagnostics_require_matched_response_and_uncapped_comparison() {
         let mut usage = TaskUsage::default();
         for (capped, cached) in [
@@ -750,6 +929,10 @@ mod tests {
         assert_eq!(report["model"]["cache_paired_responses"], 3);
         assert_eq!(report["model"]["cache_zero_reads"], 2);
         assert_eq!(report["model"]["cache_zero_after_append"], 1);
+        assert_eq!(report["prefix_stats"]["stable"], 3);
+        assert_eq!(report["prefix_stats"]["unknown"], 1);
+        assert_eq!(report["prefix_stats"]["paired"], 2);
+        assert_eq!(report["prefix_stats"]["basis_points"], 2500);
         assert_eq!(report["summary"]["cache_zero_after_append"], 0);
         usage.begin_request().unwrap();
         assert!(usage.resources()["prefix"].is_null());

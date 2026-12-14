@@ -8,6 +8,8 @@ impl BrowserAgent {
         notes_json: &str,
         plan_json: &str,
     ) -> Result<JsValue> {
+        self.goal_notice.take();
+        let (requests, usd) = self.goal_allowance.take();
         let verifier = Verification::parse(plan_json, &self.workspace.fs)?;
         ensure!(notes_json.len() <= 8192, "selected memories exceed 8 KiB");
         let notes: Vec<Value> =
@@ -79,7 +81,10 @@ impl BrowserAgent {
         self.cancelled.set(false);
         let controller = controller();
         self.controller.replace(Some(controller.clone()));
-        let usage = TaskUsage::with_policy(&config.resources, &config.model)?;
+        let mut usage = TaskUsage::with_policy(&config.resources, &config.model)?;
+        if requests.is_some() || usd.is_some() {
+            usage.restrict(requests.unwrap_or(1_000_000).into(), usd)?;
+        }
         let max_steps = config.max_steps.unwrap_or(usize::MAX);
         let limits = usage.limit_hint(max_steps);
         let criteria = verifier.as_ref().map(Verification::criteria);
@@ -89,6 +94,7 @@ impl BrowserAgent {
             None
         };
         let mut host = BrowserHost {
+            goal_notice: self.goal_notice.clone(),
             config,
             read_versions: Default::default(),
             workspace: self.workspace.clone(),

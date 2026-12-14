@@ -1,15 +1,15 @@
 use super::*;
 
 impl BrowserHost {
-    pub(super) fn fit_weight(
+    pub(super) fn calibrated_weight(
         &self,
         history: &[Value],
         body: &Value,
         image_tokens: Option<u64>,
-    ) -> Result<(u64, &'static str)> {
-        let estimate = request_weight(body, image_tokens)?;
+        estimate: u64,
+    ) -> (u64, &'static str) {
         let Some(scope) = self.budget_identity.as_ref() else {
-            return Ok((estimate, "estimate"));
+            return (estimate, "estimate");
         };
         let mut shape = None;
         for message in history
@@ -30,12 +30,15 @@ impl BrowserHost {
             else {
                 continue;
             };
-            if items > 128 || weight > estimate || reported == 0 {
+            let Ok(items) = usize::try_from(items) else {
+                continue;
+            };
+            if weight > estimate || reported == 0 {
                 continue;
             }
             let matched = shape
                 .get_or_insert_with(|| Shape::from_body(body))
-                .prefix_key(items as usize);
+                .prefix_key(items);
             if let Some(matched) = matched
                 && anchor["prefix"].as_str() == Some(matched.as_str())
             {
@@ -56,10 +59,10 @@ impl BrowserHost {
                         .saturating_sub(fallback.saturating_mul(repeated))
                         .saturating_add(tokens.saturating_mul(repeated));
                 }
-                return Ok((reported.saturating_add(tail), "usage+estimate"));
+                return (reported.saturating_add(tail), "usage+estimate");
             }
         }
-        Ok((estimate, "estimate"))
+        (estimate, "estimate")
     }
 
     pub(super) fn can_restore_images(&self) -> bool {
@@ -147,52 +150,84 @@ impl BrowserHost {
         };
         let image_tokens = policy.image_tokens;
         let trigger = limits.trigger;
-        let (mut used, mut source) = self.fit_weight(history, &body, image_tokens)?;
+        let weigh = |host: &Self, body: &Value| -> Result<_> {
+            let estimate = request_weight(body, image_tokens)?;
+            Ok(host.calibrated_weight(history, body, image_tokens, estimate))
+        };
+        let (mut used, mut source) = weigh(self, &body)?;
         let mut folded = 0;
+        let can_read = !self
+            .config
+            .tool_policy
+            .denies("context_history", &json!({"action":"read"}));
+        let old_outputs = policy.fold_old_outputs;
+        let old_replies = policy.fold_old_replies;
+        let mut apply_fold = |host: &mut Self,
+                              used: &mut u64,
+                              apply: &dyn Fn(&mut harness::Run) -> usize|
+         -> Result<usize> {
+            let backup = (*used < limits.capacity).then(|| host.run.projection_checkpoint());
+            let count = apply(&mut host.run);
+            if count == 0 {
+                return Ok(0);
+            }
+            let candidate = host.request_body(history, definitions).and_then(|body| {
+                let weight = weigh(host, &body)?;
+                Ok((body, weight))
+            });
+            if let Some(backup) = backup
+                && !candidate
+                    .as_ref()
+                    .is_ok_and(|(_, (after, _))| *after < *used)
+            {
+                host.run.rollback(backup);
+                return candidate.map(|_| 0);
+            }
+            (body, (*used, source)) = candidate?;
+            Ok(count)
+        };
         for (kind, enabled) in [
-            (harness::TextFold::Output, policy.fold_old_outputs),
-            (harness::TextFold::Reply, policy.fold_old_replies),
+            (harness::TextFold::Output, old_outputs),
+            (harness::TextFold::Reply, old_replies),
         ] {
             if used < trigger {
                 break;
             }
-            if enabled == Some(false) {
+            if enabled == Some(false) || (!can_read && used < limits.capacity) {
                 continue;
             }
-            for target in [harness::TextFold::target(used, trigger), usize::MAX] {
-                let more = kind.apply(&mut self.run, history, target);
-
-                if more > 0 {
-                    folded += more;
-                    body = self.request_body(history, definitions)?;
-                    (used, source) = self.fit_weight(history, &body, image_tokens)?;
-                }
+            for target in [
+                harness::TextFold::target(used, limits.fold_target(used)),
+                usize::MAX,
+            ] {
+                folded += apply_fold(self, &mut used, &|run| kind.apply(run, history, target))?;
                 if used < limits.capacity {
                     break;
                 }
             }
         }
         let mut folded_images = 0;
-        if self.can_restore_images()
+        if used >= trigger
+            && self.can_restore_images()
             && let Some(cost) = image_tokens
         {
-            let count = harness::Run::image_folds_needed(used, limits.capacity, cost);
-            folded_images = self.run.trim_old_images(history, count);
-            if folded_images > 0 {
-                body = self.request_body(history, definitions)?;
-                (used, source) = self.fit_weight(history, &body, image_tokens)?;
-                if used >= limits.capacity {
-                    let extra = self.run.trim_old_images(history, 1);
-                    if extra > 0 {
-                        folded_images += extra;
-                        body = self.request_body(history, definitions)?;
-                        (used, source) = self.fit_weight(history, &body, image_tokens)?;
-                    }
-                }
+            let target = if cost > 256 {
+                limits.image_target(used)
+            } else {
+                limits.capacity
+            };
+            let count = harness::Run::image_folds_needed(used, target, cost);
+            if count > 0 {
+                folded_images =
+                    apply_fold(self, &mut used, &|run| run.trim_old_images(history, count))?;
+            }
+            if folded_images > 0 && used >= limits.capacity {
+                folded_images +=
+                    apply_fold(self, &mut used, &|run| run.trim_old_images(history, 1))?;
             }
         }
         self.run.context = json!({"estimated_input_tokens":used,"image_tokens_per_part":image_tokens,"window":limits.window,"capacity":limits.capacity,
-            "input_trigger":trigger,"state":limits.state(used),"window_source":"configured","source":source,
+            "input_trigger":trigger,"pressure_percent":limits.pressure,"state":limits.state(used),"window_source":"configured","source":source,
             "remaining_estimated_input_tokens":limits.capacity.saturating_sub(used),
             "over_budget_by":used.saturating_sub(limits.capacity.saturating_sub(1)),
             "current_image_count":harness::Run::current_image_count(history),

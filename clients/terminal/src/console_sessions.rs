@@ -750,10 +750,14 @@ pub(super) fn rename(store: &Path, session: &Path, text: &str) -> Result<String>
 }
 
 fn first_input(session: &Path) -> Option<String> {
-    let saved = read(session, 2 * 1024 * 1024)?;
-    let first = saved["messages"]
-        .as_array()?
-        .iter()
+    // A pre-dispatch checkpoint can be empty, with the first turn in the journal.
+    let metadata = fs::symlink_metadata(session).ok()?;
+    if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let index = i_session::session_log::index::Index::shared(session, None).ok()?;
+    let first = (0..index.len())
+        .map_while(|pos| index.read(pos).ok())
         .find(|message| message["role"] == "user")?;
     let content = &first["content"];
     let text = content.as_str().or_else(|| {

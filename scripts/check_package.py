@@ -17,18 +17,35 @@ import time
 import zipfile
 
 
+def check_member(name, seen, size, total):
+    parts = name.removesuffix('/').split('/')
+    key = name.removesuffix('/').casefold()
+    if (any(not part or part.endswith(('.', ' ')) for part in parts)
+            or any(c in name for c in ('\\', ':', '\0'))
+            or PureWindowsPath(name).drive or key in seen):
+        raise ValueError(f'Unsafe or duplicate package member: {name!r}')
+    seen.add(key)
+    if len(seen) > 10000 or size < 0 or total + size > 512 * 1024 * 1024:
+        raise ValueError('Package exceeds extraction limits')
+    return total + size
+
+
 def extract_package(archive, root):
+    seen = set()
+    total = 0
     if not zipfile.is_zipfile(archive):
         with tarfile.open(archive) as package:
+            for entry in package:
+                if not (entry.isfile() or entry.isdir()):
+                    raise ValueError('Package links and special files are forbidden')
+                total = check_member(entry.name, seen, entry.size, total)
             package.extractall(root, filter='data')
         return
     with zipfile.ZipFile(archive) as package:
         for entry in package.infolist():
             name = entry.orig_filename
-            path = PurePosixPath(name)
-            if (not path.parts or path.is_absolute() or PureWindowsPath(name).drive
-                    or '..' in path.parts or '\\' in name
-                    or stat.S_ISLNK(entry.external_attr >> 16)):
+            total = check_member(name, seen, entry.file_size, total)
+            if stat.S_ISLNK(entry.external_attr >> 16) or entry.flag_bits & 1:
                 raise ValueError(f'Unsafe ZIP member: {name!r}')
         for entry in package.infolist():
             target = root.joinpath(*PurePosixPath(entry.filename).parts)
@@ -52,33 +69,40 @@ def relocate_bundle(source, target):
             time.sleep(0.05)
 
 
+def verify_manifest(bundle):
+    remaining = {p.relative_to(bundle).as_posix(): p for p in bundle.rglob('*') if p.is_file()}
+    manifest = remaining.pop('SHA256SUMS')
+    for line in manifest.read_text(encoding='utf-8').splitlines():
+        digest, name = line.split('  ', 1)
+        path = remaining.pop(name, None)
+        if path is None or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f'Invalid or duplicate checksum: {name!r}')
+    if remaining:
+        raise ValueError(f'Files missing from SHA256SUMS: {sorted(remaining)}')
+
+
 def check(archive):
+    sidecar = Path(str(archive) + '.sha256')
+    if sidecar.read_text().split()[0] != hashlib.sha256(archive.read_bytes()).hexdigest():
+        raise ValueError('Archive checksum mismatch')
     with tempfile.TemporaryDirectory(prefix='i-package-check-') as temporary:
         root = Path(temporary)
         extract_package(archive, root)
-        bundle = next(root.iterdir())
+        bundle, = root.iterdir()
+        verify_manifest(bundle)
         expected_notices = {
             'LICENSE.txt': 'LICENSE',
             'THIRD_PARTY_LICENSES.txt': 'THIRD_PARTY_LICENSES.txt',
         }
-        checked = set()
-        for line in (bundle / 'SHA256SUMS').read_text().splitlines():
-            digest, name = line.split('  ', 1)
-            data = (bundle / name).read_bytes()
-            assert hashlib.sha256(data).hexdigest() == digest, name
-            if name in expected_notices:
-                source = Path(__file__).resolve().parents[1] / expected_notices[name]
-                assert data == source.read_bytes(), name
-                checked.add(name)
-        assert checked == set(expected_notices), 'Package license notices missing from SHA256SUMS'
+        for name, original in expected_notices.items():
+            source = Path(__file__).resolve().parents[1] / original
+            assert (bundle / name).read_bytes() == source.read_bytes(), name
         suffix = '.exe' if os.name == 'nt' else ''
         core = bundle / 'bin' / ('i' + suffix)
         helper = [core, '--runtime']
         metadata = json.loads((bundle / 'BUILD.json').read_text())
         assert metadata['layout'] == 'bundled'
         assert metadata['binary_total_bytes'] == core.stat().st_size
-        sidecar = Path(str(archive) + '.sha256')
-        assert sidecar.read_text().split()[0] == hashlib.sha256(archive.read_bytes()).hexdigest()
         assert len(list((bundle / 'bin').iterdir())) == 1
         if os.name != 'nt':
             subprocess.run([sys.executable, str(Path(__file__).with_name('check_tls.py')), str(core), '--web'],

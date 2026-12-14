@@ -1,21 +1,55 @@
 //! Optional provider facts only. Absence of metadata is not a negative capability.
-use crate::{paths::AppPaths, state};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::fs;
+
+mod catalog;
+mod discovery;
+pub(crate) use catalog::remember;
+pub use catalog::report;
+pub(crate) use discovery::deepseek_key;
+pub(crate) use discovery::direct_chat;
+pub use discovery::{apply_chat_thinking, config_scope, refresh, scope};
 
 fn facts(row: &Value) -> Value {
     let mut facts = json!({});
-    if let Some(window) = row["context_window"]
-        .as_u64()
-        .filter(|n| (1..=1_000_000_000_000).contains(n))
-    {
-        facts["context_window"] = json!(window);
+    for key in ["context_window", "max_output_tokens"] {
+        if let Some(n) = row[key]
+            .as_u64()
+            .filter(|n| (1..=1_000_000_000_000).contains(n))
+        {
+            facts[key] = json!(n);
+        }
+    }
+    if let Some(name) = row["name"].as_str().filter(|name| {
+        name.starts_with("DeepSeek-")
+            && name.len() <= 80
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+    }) {
+        facts["name"] = json!(name);
+    }
+    // Protocol-specific update restrictions are not a declaration of tool support.
+    for key in ["system_prompt_update", "tool_update"] {
+        let value = &row["api_capabilities"]["anthropic_messages"][key];
+        if matches!(
+            value.as_str(),
+            Some("leading-only" | "addition-only" | "in-history")
+        ) {
+            facts["api_capabilities"]["anthropic_messages"][key] = value.clone();
+        }
     }
     let vision = row["supports_vision"].as_bool().or_else(|| {
         let modes = row["input_modalities"].as_array()?;
-        (!modes.is_empty() && modes.iter().all(Value::is_string))
-            .then(|| modes.iter().any(|m| m == "image"))
+        if modes.iter().any(|m| m == "image") {
+            Some(true)
+        } else {
+            (!modes.is_empty()
+                && modes
+                    .iter()
+                    .all(|m| matches!(m.as_str(), Some("text" | "audio" | "video" | "file"))))
+            .then_some(false)
+        }
     });
     if let Some(v) = vision {
         facts["supports_vision"] = json!(v);
@@ -26,6 +60,7 @@ fn facts(row: &Value) -> Value {
     if let Some(list) = row["supported_reasoning_efforts"]
         .as_array()
         .or_else(|| row["supported_reasoning_levels"].as_array())
+        .or_else(|| row["effort"]["supported_levels"].as_array())
     {
         let ids: Option<Vec<_>> = list
             .iter()
@@ -40,79 +75,66 @@ fn facts(row: &Value) -> Value {
         if let Some(ids) = ids
             && (1..=16).contains(&ids.len())
         {
+            if let Some(default) = row["default_reasoning_effort"]
+                .as_str()
+                .or_else(|| row["effort"]["default_level"].as_str())
+                .filter(|default| ids.contains(default))
+            {
+                facts["default_reasoning_effort"] = json!(default);
+            }
             facts["supported_reasoning_efforts"] = json!(ids);
         }
     }
     facts
 }
 
-pub(crate) fn remember(paths: &AppPaths, id: &str, data: &Value) -> Result<()> {
-    ensure!(matches!(id, "chatgpt" | "claude"), "unsupported catalog");
-    let mut entries = json!({});
-    for row in data["models"]
-        .as_array()
-        .or_else(|| data["data"].as_array())
-        .into_iter()
-        .flatten()
-        .take(100)
-    {
-        if let Some(model) = row["id"]
-            .as_str()
-            .or_else(|| row["slug"].as_str())
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-        {
-            let selected = facts(row);
-            if selected != json!({}) {
-                entries[model] = selected;
-            }
-        }
-    }
-    let path = paths.cache_dir.join(format!("model-facts-{id}.json"));
-    if entries == json!({}) && !path.exists() {
-        return Ok(());
-    }
-    fs::create_dir_all(&paths.cache_dir)?;
-    state::atomic(&path, &entries)
-}
-
-fn cached(scope: &str) -> Option<Value> {
-    let id = scope.strip_prefix("managed:")?;
-    if !matches!(id, "chatgpt" | "claude") {
-        return None;
-    }
-    let path = AppPaths::desktop()
-        .ok()?
-        .cache_dir
-        .join(format!("model-facts-{id}.json"));
-    if fs::symlink_metadata(&path)
-        .ok()?
-        .modified()
-        .ok()?
-        .elapsed()
-        .ok()?
-        .as_secs()
-        > 86400
-    {
-        return None;
-    }
-    serde_json::from_slice(&state::read_bounded(&path, 256 * 1024).ok()?).ok()
-}
-
-fn merge(budget: &mut Value, scope: &str, model: &str, metadata: &Value) -> Result<Value> {
+fn merge(
+    budget: &mut Value,
+    scope: &str,
+    model: &str,
+    metadata: &Value,
+    evidence_scope: Option<(&str, &str)>,
+) -> Result<Value> {
     let policy =
         crate::budget::policy(&json!({"policy":budget,"budget_connection":scope,"model":model}))?;
     let mut result = facts(metadata);
+    let window = result["context_window"].as_u64();
+    let output = result["max_output_tokens"].as_u64();
+    let configured = facts(&policy);
     result
         .as_object_mut()
         .unwrap()
-        .extend(facts(&policy).as_object().unwrap().clone());
-    if let Some(cap) = metadata["context_window"]
-        .as_u64()
-        .filter(|n| (1..=1_000_000_000_000).contains(n))
+        .extend(configured.as_object().unwrap().clone());
+    if !configured["supports_vision"].is_boolean()
+        && metadata["generation"].is_string()
+        && let Some((cache_scope, effort)) = evidence_scope
+        && super::model_evaluation::hide_image_tool(cache_scope, model, metadata, effort)
     {
+        result["offer_image_tool"] = json!(false);
+    }
+    // The DeepSeek directory lists levels while thinking is enabled. Turning
+    // thinking off is a separate choice, not a missing reasoning level.
+    if metadata["supported_reasoning_efforts"].is_array()
+        && configured["supported_reasoning_efforts"].is_null()
+        && scope
+            .split_once(':')
+            .is_some_and(|(protocol, url)| discovery::official_chat(protocol, url))
+    {
+        result["can_disable_thinking"] = json!(true);
+    }
+    if let Some(cap) = output {
+        result["max_output_tokens"] =
+            json!(cap.min(result["max_output_tokens"].as_u64().unwrap_or(cap)));
+    }
+    if let Some(cap) = window.or_else(|| {
+        result["context_window"]
+            .as_u64()
+            .filter(|_| result["supports_vision"] == true)
+    }) {
         let window = cap.min(policy["context_window"].as_u64().unwrap_or(cap));
         result["context_window"] = json!(window);
-        if budget["connections"].is_object() && policy["enabled"] != false {
+        if (budget.is_object() || budget.is_null()) && policy["enabled"] != false {
+            crate::model_settings::bind_legacy_budget(budget, scope, model);
             let entries = &mut budget["connections"][scope];
             ensure!(
                 entries.is_null() || entries.is_object(),
@@ -121,35 +143,49 @@ fn merge(budget: &mut Value, scope: &str, model: &str, metadata: &Value) -> Resu
             let entry = &mut entries[model];
             ensure!(entry.is_null() || entry.is_object(), "invalid model policy");
             entry["context_window"] = json!(window);
+            // Catalog windows do not include a per-image estimate. Use the
+            // same planning allowance as the Lean summary, never a billing rate.
+            if policy.get("image_tokens").is_none() && result["supports_vision"] != false {
+                entry["image_tokens"] = json!(8192);
+            }
         }
     }
     Ok(result)
 }
 
-pub(crate) fn for_config(config: &Value, models: &[String]) -> Result<Value> {
+pub(crate) fn for_config(config: &Value, backend: &[String], models: &[String]) -> Result<Value> {
     let mut bound = config.clone();
     crate::model_settings::bind_config_budget(&mut bound);
-    let url = bound["base_url"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| std::env::var("API_BASE_URL").ok())
-        .unwrap_or_default();
-    let scope = crate::model_settings::budget_connection(
-        &bound["provider"],
-        bound["protocol"].as_str().unwrap_or("openai"),
-        &url,
-    );
-    let catalog = cached(&scope).unwrap_or_default();
+    let (protocol, url) = discovery::endpoint(config, backend);
+    let scope = crate::model_settings::budget_connection(&bound["provider"], &protocol, &url);
+    let catalog = catalog::cached(config_scope(config, backend).as_deref());
     let mut map = json!({});
     for model in models {
-        map[model] = merge(&mut bound["budget"], &scope, model, &catalog[model])?;
+        map[model] = merge(&mut bound["budget"], &scope, model, &catalog[model], None)?;
     }
     Ok(map)
 }
 
-pub fn resolve(budget: &mut Value, scope: &str, model: &str) -> Result<Value> {
-    let catalog = cached(scope).unwrap_or_default();
-    merge(budget, scope, model, &catalog[model])
+pub fn resolve(
+    budget: &mut Value,
+    scope: &str,
+    model: &str,
+    cache_scope: Option<&str>,
+    effort: &str,
+) -> Result<Value> {
+    let catalog = catalog::cached(cache_scope);
+    let metadata = &catalog[model];
+    let mut resolved = merge(
+        budget,
+        scope,
+        model,
+        metadata,
+        cache_scope.map(|s| (s, effort)),
+    )?;
+    if metadata["generation"].is_string() {
+        resolved["catalog_generation"] = metadata["generation"].clone();
+    }
+    Ok(resolved)
 }
 
 pub fn check(facts: &Value, effort: Option<&str>, images: bool, tools: bool) -> Result<()> {
@@ -165,7 +201,8 @@ pub fn check(facts: &Value, effort: Option<&str>, images: bool, tools: bool) -> 
         && let Some(supported) = facts["supported_reasoning_efforts"].as_array()
     {
         ensure!(
-            supported.iter().any(|v| v == e),
+            (e == "none" && facts["can_disable_thinking"] == true)
+                || supported.iter().any(|v| v == e),
             "selected model does not support this effort; use /model effort auto"
         );
     }
@@ -173,10 +210,81 @@ pub fn check(facts: &Value, effort: Option<&str>, images: bool, tools: bool) -> 
 }
 
 #[test]
+fn deepseek_catalog_separates_endpoint_rules_from_tool_support() {
+    let response = json!({
+        "id":"deepseek-flash","name":"DeepSeek-V4.1-Flash",
+        "context_window":1048576,"max_output_tokens":393216,
+        "input_modalities":["text","image"],
+        "effort":{"supported_levels":["low","high","max"],"default_level":"high"},
+        "api_capabilities":{"anthropic_messages":{"system_prompt_update":"in-history","tool_update":"addition-only"}}
+    });
+    let caps = facts(&response);
+    assert_eq!(facts(&caps), caps);
+    assert_eq!(caps["name"], "DeepSeek-V4.1-Flash");
+    assert_eq!(caps["max_output_tokens"], 393216);
+    assert_eq!(caps["supports_vision"], true);
+    assert!(caps["supports_tools"].is_null());
+    assert_eq!(caps["default_reasoning_effort"], "high");
+    assert_eq!(caps["api_capabilities"], response["api_capabilities"]);
+    let effective = merge(
+        &mut json!({}),
+        "deepseek:https://api.deepseek.com",
+        "deepseek-flash",
+        &caps,
+        None,
+    )
+    .unwrap();
+    assert!(effective.get("generation").is_none());
+    assert!(check(&effective, Some("none"), true, true).is_ok());
+    let explicit = merge(
+        &mut json!({"supported_reasoning_levels":["low"]}),
+        "deepseek:https://api.deepseek.com",
+        "deepseek-flash",
+        &caps,
+        None,
+    )
+    .unwrap();
+    assert!(check(&explicit, Some("none"), true, true).is_err());
+    assert!(check(&caps, Some("none"), true, true).is_err());
+    assert!(check(&caps, Some("low"), true, true).is_ok());
+    assert!(check(&caps, Some("medium"), true, true).is_err());
+    assert!(facts(&json!({"input_modalities":[]}))["supports_vision"].is_null());
+    assert!(facts(&json!({"input_modalities":["unknown"]}))["supports_vision"].is_null());
+}
+
+#[test]
+fn directory_bounds_only_the_active_budget_and_never_raises_limits() {
+    let meta = json!({"context_window":32000,"max_output_tokens":4000,"generation":"cache-only"});
+    for mut budget in [Value::Null, json!({}), json!({"enabled":true})] {
+        let caps = merge(&mut budget, "connection", "small", &meta, None).unwrap();
+        assert_eq!(
+            budget["connections"]["connection"]["small"]["context_window"],
+            32000
+        );
+        assert!(caps.get("generation").is_none());
+        assert_eq!(
+            budget["connections"]["connection"]["small"]["image_tokens"],
+            8192
+        );
+    }
+    let mut disabled = json!({"enabled":false});
+    merge(&mut disabled, "connection", "small", &meta, None).unwrap();
+    assert_eq!(disabled, json!({"enabled":false}));
+    for (limit, expected) in [(2000, 2000), (6000, 4000)] {
+        let mut budget =
+            json!({"context_window":16000, "max_output_tokens":limit, "supports_vision":true});
+        let caps = merge(&mut budget, "connection", "small", &meta, None).unwrap();
+        assert_eq!(caps["context_window"], 16000);
+        assert_eq!(caps["max_output_tokens"], expected);
+        assert_eq!(caps["supports_vision"], true);
+    }
+}
+
+#[test]
 fn scoped_model_checks_keep_unknowns_and_respect_smaller_limits() {
     let mut budget = json!({"connections":{"managed:chatgpt":{"small":{"context_window":50000}}}});
     let meta = json!({"context_window":32000,"input_modalities":["text"],"supported_reasoning_levels":[{"effort":"low"}],"secret":"private"});
-    let caps = merge(&mut budget, "managed:chatgpt", "small", &meta).unwrap();
+    let caps = merge(&mut budget, "managed:chatgpt", "small", &meta, None).unwrap();
     assert_eq!(
         budget["connections"]["managed:chatgpt"]["small"]["context_window"],
         32000
@@ -192,13 +300,14 @@ fn scoped_model_checks_keep_unknowns_and_respect_smaller_limits() {
             &mut budget,
             "managed:chatgpt",
             "small",
-            &json!({"context_window":90000})
+            &json!({"context_window":90000}),
+            None
         )
         .unwrap()["context_window"],
         32000
     );
     assert_eq!(
-        merge(&mut budget, "managed:claude", "small", &Value::Null).unwrap(),
+        merge(&mut budget, "managed:claude", "small", &Value::Null, None).unwrap(),
         json!({})
     );
 }

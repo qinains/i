@@ -451,19 +451,26 @@ fn offline_file_tool_comparison_keeps_read_on_the_first_request() {
 #[test]
 fn deferred_tools_expand_only_after_explicit_discovery() {
     let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("disclosure.json");
     let manifest = dir.path().join("plugins.json");
     fs::write(&manifest, r#"{"tools":[],"defer_file_tools":true}"#).unwrap();
     let (base, worker) = server(vec![
         (
             200,
-            tool_reply("runtime_status", json!({"file_tools":true})),
+            tool_reply("runtime_status", json!({"file_tools":true,"meter":false})),
         ),
         (200, final_reply()),
     ]);
     let output = run(
         dir.path(),
         &base,
-        &["--plugins", manifest.to_str().unwrap(), "enable file tools"],
+        &[
+            "--plugins",
+            manifest.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+            "enable file tools",
+        ],
     );
     assert!(
         output.status.success(),
@@ -494,6 +501,31 @@ fn deferred_tools_expand_only_after_explicit_discovery() {
             .starts_with(requests[0]["tools"].as_array().unwrap())
     );
     assert!(requests[0]["tools"].to_string().len() < requests[1]["tools"].to_string().len());
+    let (base, worker) = server(vec![(200, final_reply())]);
+    let resumed = run(
+        dir.path(),
+        &base,
+        &[
+            "--plugins",
+            manifest.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+            "continue",
+        ],
+    );
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let next = worker.join().unwrap();
+    assert_eq!(next[0]["tools"], requests[1]["tools"]);
+    assert!(
+        next[0]["messages"]
+            .as_array()
+            .unwrap()
+            .starts_with(requests[1]["messages"].as_array().unwrap())
+    );
 }
 
 #[test]
@@ -510,7 +542,7 @@ fn lean_harness_bounds_wire_output_and_reports_environment() {
         format!("{}hidden-tail", "x".repeat(4096)),
     )
     .unwrap();
-    let mut status_reply = tool_reply("runtime_status", json!({}));
+    let mut status_reply = tool_reply("runtime_status", json!({"meter":false}));
     status_reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!("call_status");
     let (base, worker) = server(vec![
         (200, tool_reply("read", json!({"path":"log.txt"}))),
@@ -536,11 +568,91 @@ fn lean_harness_bounds_wire_output_and_reports_environment() {
         assert!(body.contains("retained") && !body.contains("hidden-tail"));
     }
     let messages = requests[2]["messages"].as_array().unwrap();
-    let status: Value =
-        serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
+    let wire = messages.last().unwrap()["content"].as_str().unwrap();
+    let status: Value = serde_json::from_str(wire).unwrap();
+    assert_eq!(status["runtime"], "native");
+    assert_eq!(status["native_processes"], true);
+    assert_eq!(status["shell_output_inputs"], false);
     assert_eq!(status["sandboxed"], false);
     assert_eq!(status["shell_requires_confirmation"], true);
-    assert_eq!(status["task_usage"]["input"]["tokens"], Value::Null);
+    let usage = &status["task_usage"];
+    assert_eq!(
+        usage["input"],
+        json!({"reported_responses":0,"tokens":null})
+    );
+    assert!(usage.to_string().len() < 700);
+    assert_eq!(usage["resources"]["requests"], 2);
+    assert_eq!(usage["resources"]["unpriced_requests"], 2);
+    assert!(usage["resources"].get("prefix").is_none());
+    assert!(usage["resources"].get("model").is_none());
+}
+
+#[test]
+fn lean_wire_exposes_shell_tail_and_references_identical_archived_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("lean.json");
+    let session = dir.path().join("session.json");
+    fs::write(&manifest, r#"{"harness":"lean","tools":[]}"#).unwrap();
+    let text = format!("{}diagnostic-at-end", "0123456789".repeat(600));
+    fs::write(dir.path().join("log.txt"), &text).unwrap();
+    let command = if cfg!(windows) {
+        "type log.txt"
+    } else {
+        "cat log.txt"
+    };
+    let mut replies = Vec::new();
+    for (id, name, args) in [
+        ("cmd", "shell", json!({"command":command})),
+        ("first", "read", json!({"files":[{"path":"log.txt"}]})),
+        ("again", "read", json!({"files":[{"path":"log.txt"}]})),
+    ] {
+        let mut reply = tool_reply(name, args);
+        reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!(id);
+        replies.push((200, reply));
+    }
+    replies.push((200, final_reply()));
+    let (base, worker) = server(replies);
+    let output = run(
+        dir.path(),
+        &base,
+        &[
+            "--plugins",
+            manifest.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+            "--allow-unsandboxed-shell",
+            "inspect log",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = worker.join().unwrap();
+    let outputs: Vec<_> = requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert!(outputs[0].contains("status: ") && outputs[0].contains("diagnostic-at-end"));
+    for value in &outputs {
+        assert!(value.starts_with("[Tool output "), "{:.160}", value);
+    }
+    let id = outputs[1]
+        .strip_prefix("[Tool output ")
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .0;
+    assert!(outputs[2].contains(id) && outputs[2].contains("Same complete result"));
+    assert!(outputs[2].len() * 4 < outputs[1].len());
+    let page = i_session::output_archive::page(&session, id, 0, 8192)
+        .unwrap()
+        .unwrap();
+    assert!(page["text"].as_str().unwrap().contains(&text));
 }
 
 #[test]
@@ -557,11 +669,19 @@ fn lean_can_disable_paging_without_changing_its_prompt_or_context_tools() {
     )
     .unwrap();
     let mut requests = Vec::new();
-    for paging in [false, true] {
+    for (paging, preview) in [
+        (false, None),
+        (true, None),
+        (true, Some(512)),
+        (true, Some(0)),
+    ] {
         let manifest = dir.path().join("manifest.json");
         let mut config = json!({"harness":"lean","tools":[]});
         if !paging {
             config["output_paging"] = json!(false);
+        }
+        if let Some(preview) = preview {
+            config["output_preview_bytes"] = json!(preview);
         }
         fs::write(&manifest, config.to_string()).unwrap();
         let short = tool_reply("read", json!({"files":[{"path":"short.txt"}]}));
@@ -600,6 +720,18 @@ fn lean_can_disable_paging_without_changing_its_prompt_or_context_tools() {
     assert!(unpaged[2].to_string().contains("marker-past-preview"));
     let wire = paged[2].to_string();
     assert!(wire.contains("retained") && !wire.contains("marker-past-preview"));
+    for (run, bytes) in requests[1..].iter().zip([1024, 512, 0]) {
+        assert_eq!(run[0]["tools"], paged[0]["tools"]);
+        assert_eq!(run[1]["messages"], paged[1]["messages"]);
+        let output = run[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(output.starts_with("[Tool output ") && output.contains("read_tool_output"));
+        assert_eq!(
+            output.split_once('\n').map_or(0, |(_, body)| body.len()),
+            bytes
+        );
+    }
 }
 
 #[test]
@@ -1133,6 +1265,162 @@ fn lean_auto_summary_is_bounded_and_preserves_original_history() {
             assert_eq!(saved["messages"], history);
             assert!(saved["context_folds"]["prefix_summary"].is_null());
         }
+    }
+}
+
+#[test]
+fn lean_pressure_ab_preserves_prefix_and_recovers_old_evidence() {
+    // Both arms have a 160k input capacity. Calibrate once so schema changes
+    // cannot accidentally move the fixtures across a pressure boundary.
+    let sample = |padding: usize, legacy: bool, fold_outputs: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.json");
+        let config = dir.path().join("api.json");
+        let report = dir.path().join("report.json");
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":[{"type":"text","text":"x".repeat(padding)},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}),
+        ];
+        for id in ["A", "B", "C"] {
+            history.push(
+                json!({"role":"assistant","tool_calls":[{"id":id,"type":"function",
+                "function":{"name":"read","arguments":"{}"}}]}),
+            );
+            history.push(json!({"role":"tool","tool_call_id":id,"content":format!("PROOF_{id} {}","y".repeat(15000))}));
+        }
+        history.push(json!({"role":"assistant","content":"old result"}));
+        fs::write(&session,json!({"version":1,"workspace":dunce::canonicalize(dir.path()).unwrap(),"messages":history}).to_string()).unwrap();
+        let mut budget = json!({"context_window":200000,"image_tokens":12000,"fold_old_outputs":fold_outputs,"auto_summary":false});
+        if legacy {
+            budget["compact_ratio"] = json!(0.8);
+        }
+        fs::write(&config,json!({"max_tokens":36000,"plugins":profile_manifest(dir.path(),"lean"),"budget":budget}).to_string()).unwrap();
+        let mut replies = vec![(200, final_reply())];
+        if padding > 0 {
+            replies.insert(
+                0,
+                (
+                    200,
+                    tool_reply("context_history", json!({"action":"read","index":3})),
+                ),
+            );
+        }
+        let (base, seen) = server(replies);
+        let result = run(
+            dir.path(),
+            &base,
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--session",
+                session.to_str().unwrap(),
+                "--task-report",
+                report.to_str().unwrap(),
+                "current task",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let sent = seen.join().unwrap();
+        let task: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        let used = task["context_estimate"]["estimated_input_tokens"]
+            .as_u64()
+            .unwrap() as usize;
+        if padding == 0 {
+            return (used, 0, 0);
+        }
+        assert_eq!(sent.len(), 2);
+        let first = sent[0]["messages"].as_array().unwrap();
+        let second = sent[1]["messages"].as_array().unwrap();
+        assert_eq!(first.last().unwrap()["content"], "current task");
+        assert!(second.starts_with(first));
+        assert_eq!(sent[0]["tools"], sent[1]["tools"]);
+        assert!(second[first.len()..].iter().any(|message| {
+            message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("PROOF_A"))
+        }));
+        let saved = i_session::session_log::read(&session).unwrap();
+        for (index, row) in history.iter().enumerate().skip(1) {
+            assert!(
+                saved["messages"][index] == *row,
+                "history changed at {index}"
+            );
+        }
+        let wire = sent[0].to_string();
+        let folded = wire.matches("Archived older tool output").count();
+        assert_eq!(
+            first[1]["content"][1]["type"],
+            if fold_outputs || legacy {
+                "image_url"
+            } else {
+                "text"
+            }
+        );
+        (used, wire.len(), folded)
+    };
+    let baseline = sample(0, false, true).0;
+    for (input, outputs, expected) in [(138000, true, 1), (154000, true, 3), (138000, false, 0)] {
+        let legacy = sample(input - baseline, true, outputs);
+        let adaptive = sample(input - baseline, false, outputs);
+        eprintln!(
+            "input={input} outputs={outputs} (last estimate, first body bytes, folds): legacy={legacy:?} adaptive={adaptive:?}"
+        );
+        assert_eq!(legacy.2, 0);
+        assert_eq!(adaptive.2, expected);
+        assert!(adaptive.0 < legacy.0);
+        if outputs {
+            assert!(adaptive.1 < legacy.1)
+        }
+    }
+}
+
+#[test]
+fn text_only_switch_omits_old_pixels_without_changing_the_saved_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let config = dir.path().join("api.json");
+    let image =
+        json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+    let history = json!([{"role":"system","content":"rules"},{"role":"user","content":[{"type":"text","text":"old caption"},image]},{"role":"assistant","content":"old reply"}]);
+    fs::write(&session,json!({"version":1,"workspace":dunce::canonicalize(dir.path()).unwrap(),"messages":history}).to_string()).unwrap();
+    for vision in [false, true] {
+        fs::write(
+            &config,
+            json!({"budget":{"context_window":64000,"supports_vision":vision}}).to_string(),
+        )
+        .unwrap();
+        let (base, seen) = server(vec![(200, final_reply())]);
+        let output = run(
+            dir.path(),
+            &base,
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--session",
+                session.to_str().unwrap(),
+                "continue",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let payload = seen.join().unwrap();
+        let parts = &payload[0]["messages"][1]["content"];
+        assert_eq!(parts[0]["text"], "old caption");
+        assert_eq!(parts[1] == image, vision);
+        assert_eq!(payload[0].to_string().contains("data:image/"), vision);
+        assert_eq!(
+            i_session::session_log::read(&session).unwrap()["messages"][1],
+            history[1]
+        );
     }
 }
 
@@ -4265,6 +4553,47 @@ fn compaction_keeps_describes_or_omits_images_without_changing_files() {
                 .unwrap()
                 .contains("data:image/png")
         );
+    }
+}
+
+#[test]
+fn fresh_model_catalog_uses_the_budget_worker_even_without_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = "https://api.deepseek.com";
+    let scope =
+        i_services::model_caps::scope(&Value::Null, "deepseek", base, "test-fixture").unwrap();
+    let cache = dir.path().join(".app/cache");
+    fs::create_dir_all(&cache).unwrap();
+    let file = cache.join(format!("model-facts-{scope}.json"));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(
+        file,
+        json!({"checked_at":stamp,"models":{"test-model":{"context_window":16384}}}).to_string(),
+    )
+    .unwrap();
+    let config = dir.path().join("api.json");
+    for (budget, bytes) in [
+        (Value::Null, 18_000),
+        (json!({"context_window":8192}), 9_000),
+    ] {
+        fs::write(
+            &config,
+            json!({"api_key":"test-fixture","protocol":"deepseek","max_tokens":512,
+        "budget":budget,"network_retries":0,"proxy":"http://127.0.0.1:1"})
+            .to_string(),
+        )
+        .unwrap();
+        let result = run(
+            dir.path(),
+            base,
+            &["--config", config.to_str().unwrap(), &"z".repeat(bytes)],
+        );
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(error.contains("context budget exhausted"), "{error}");
     }
 }
 

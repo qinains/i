@@ -101,6 +101,9 @@ test('browser direct connection calibrates restored matching prefixes but reject
         try{
             agent.configure(JSON.stringify({base_url:location.origin+'/budget-prefix',model:'fixture',stream:false,
                 context_budget:{context_window:48000,image_tokens:8192}}));
+            const longHistory=[{role:'system',content:'Fixture'}];
+            for(let i=0;i<70;i++) longHistory.push({role:'user',content:'Q'+i},{role:'assistant',content:'A'+i});
+            agent.import_context(JSON.stringify(longHistory), '{}');
             await agent.run('Original.');
             agent.import_context(JSON.stringify(checkpoint.history),JSON.stringify(checkpoint.context_folds));
             await agent.run('Follow up.');
@@ -227,7 +230,7 @@ test('browser budgets are model scoped and approval is checkpointed before an ef
         const n=counts.get(body.model)??0;counts.set(body.model,n+1);
         let reply;
         if(body.model==='known'&&n===0)reply=tool('write',{path:'denied.txt',content:'no'});
-        else if(n===(body.model==='known'?1:0))reply=tool('runtime_status',{});
+        else if(n===(body.model==='known'?1:0))reply=tool('runtime_status',body.model==='known'?{meter:false}:{});
         else {
             contexts.push(JSON.parse(body.messages.at(-1).content).context);
             reply={choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.'}}]};
@@ -285,10 +288,16 @@ test('browser harness pages task-local output and reports only actual capabiliti
             expect(JSON.parse(last.content).text).toContain('middle marker');
             reply = tool('status', 'runtime_status', {});
         } else if (index === 3) {
-            expect(JSON.parse(last.content)).toMatchObject({
+            const status=JSON.parse(last.content);
+            expect(status).toMatchObject({
                 runtime:'browser-wasm',os:null,shell:null,native_processes:false,context:null,
-                task_usage:{responses:3,input:{tokens:300},cache_hit:{basis_points:2500,paired_responses:3}},
+                task_usage:{responses:3,input:{tokens:300},cached_input:{tokens:75},output:{tokens:30},
+                    cache_hit:{basis_points:2500,paired_responses:3},
+                    resources:{requests:3,request_limit:10,remaining_requests:7,unpriced_requests:3}},
             });
+            expect(status.task_usage.resources).not.toHaveProperty('prefix');
+            expect(status.task_usage.resources).not.toHaveProperty('model');
+            expect(last.content.length).toBeLessThan(1100);
             reply = tool('fold', 'context_history', {action:'fold',batch:2,note:'Read the fixture.'});
         } else if (index === 4) {
             expect(body.messages[3].content).toContain('[Folded tool batch 2;');
@@ -296,8 +305,14 @@ test('browser harness pages task-local output and reports only actual capabiliti
             reply = tool('unfold', 'context_history', {action:'unfold',batch:2});
         } else if (index === 5) {
             expect(body.messages[3].content).toContain('x'.repeat(100));
-            reply = done;
+            reply = tool('search', 'context_history', {action:'search_outputs',id,query:'middle marker'});
         } else if (index === 6) {
+            const found=JSON.parse(last.content);
+            expect(found.matches).toHaveLength(1);
+            expect(found.matches[0].preview).toContain('middle marker');
+            expect(found.next_offset).toBeNull();
+            reply = done;
+        } else if (index === 7) {
             reply = tool('expired', 'read_tool_output', {id});
         } else {
             expect(last.content).toContain('output unavailable in this task');
@@ -305,33 +320,39 @@ test('browser harness pages task-local output and reports only actual capabiliti
         }
         await route.fulfill({json:reply});
     });
-    const {approvals, phases} = await page.evaluate(async () => {
+    const {approvals, phases, folds} = await page.evaluate(async () => {
         const {BrowserAgent} = await import('/pkg/i.js');
         const fs = await import('/platform.js');
         const text = 'x'.repeat(1490) + 'middle marker' + 'x'.repeat(4000);
         await fs.opfsWrite(await fs.opfsOpen(), 'large-output.txt', new TextEncoder().encode(text));
         let approvals = 0;
+        let folds;
         const phases = [];
         const agent = await BrowserAgent.create_workspace('default', event => {
+            if (event.type === 'resources' && event.data?.fold_stats) folds = event.data.fold_stats;
             if (event.type === 'lifecycle') phases.push(event.phase);
         }, () => { approvals++; return false; }, () => {}, async () => {});
         try {
-            agent.configure(JSON.stringify({base_url:`${location.origin}/lean-model`,model:'fixture',stream:false}));
+            agent.configure(JSON.stringify({base_url:`${location.origin}/lean-model`,model:'fixture',stream:false,
+                resources:{max_requests:10}}));
             agent.set_system_prompt('Custom task rules.');
             await agent.run('Read the output.');
             await agent.run('Check expiration from the prior task.');
-            return {approvals, phases};
+            return {approvals, phases, folds};
         } finally {
             await agent.close();
             agent.free();
         }
     });
+    expect(folds).toMatchObject({changes:2, measured:2, paired_cache_reads:2, observed_read_decrease:0});
+    expect(folds.estimated_reduced).toBeGreaterThan(0);
+    expect(folds.estimated_restored).toBe(folds.estimated_reduced);
     expect(approvals).toBe(0);
     expect(phases.slice(-8)).toEqual([
         'turn.started','model.requested','model.completed','tool.started','tool.completed',
         'model.requested','model.completed','turn.completed',
     ]);
-    expect(calls).toHaveLength(8);
+    expect(calls).toHaveLength(9);
     expect(calls[0].messages[0].content).toContain('Custom task rules.\nExecution: browser-wasm.');
     expect(calls[0].tools.map(tool => tool.function.name)).toEqual(expect.arrayContaining(['runtime_status','read_tool_output']));
     expect(calls[0].tools.map(tool => tool.function.name)).not.toContain('shell');

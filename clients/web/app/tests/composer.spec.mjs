@@ -1,4 +1,21 @@
 import {test,expect} from './fixtures.mjs';
+test('large pasted screenshot shrinks once, restoring the blob keeps its dimensions',async({page})=>{
+    await page.goto('/');
+    const sizes=await page.evaluate(async()=>{
+        const {stageImage}=await import('/composer.js');
+        const canvas=document.createElement('canvas');
+        canvas.width=3200;canvas.height=800;
+        const blob=await new Promise(resolve=>canvas.toBlob(resolve));
+        const record={};
+        await stageImage(record,blob,true);
+        await stageImage(record,record.composerBlocks[0].blob);
+        return Promise.all(record.composerBlocks.map(async block=>{
+            const bitmap=await createImageBitmap(block.blob);
+            try{return [bitmap.width,bitmap.height];}finally{bitmap.close();}
+        }));
+    });
+    expect(sizes).toEqual([[2400,600],[2400,600]]);
+});
 test('composer lazily reuses a bounded thumbnail across draft edits',async({page})=>{
     await page.goto('/');
     await expect(page.locator('#status')).toHaveText('Ready');

@@ -19,6 +19,7 @@ pub use accounts::{active_chatgpt_email, budget_identity, check_connection, diag
 mod cli;
 pub use cli::run_cli;
 mod models;
+pub(crate) use models::managed_catalog;
 pub use models::share_models;
 use models::*;
 #[cfg(test)]
@@ -122,11 +123,18 @@ pub struct ConnectionPicker {
 }
 #[derive(Default)]
 pub struct Menu {
+    catalog_scope: Option<(String, Vec<String>)>,
     pending: Option<Pending>,
     job: Option<super::connection_job::Job>,
     installation: Option<super::installation::Job>,
+    evaluation: Option<super::model_evaluation::Job>,
 }
 impl Menu {
+    pub fn maintain(&mut self, paths: &AppPaths, backend: &[String]) {
+        if self.evaluation.is_none() && !self.working() && !self.awaits_choice() {
+            self.evaluation = super::model_evaluation::maintain(paths, backend);
+        }
+    }
     pub fn picker(&self, paths: &AppPaths, backend: &[String]) -> Option<ConnectionPicker> {
         let (models, provider, switching) = match self.pending.as_ref()? {
             Pending::SwitchModel(models, provider) => (models, provider, true),
@@ -157,7 +165,7 @@ impl Menu {
             .and_then(|totals| totals.last_input);
         let caps = current
             .as_ref()
-            .and_then(|cfg| super::model_caps::for_config(cfg, models).ok())
+            .and_then(|cfg| super::model_caps::for_config(cfg, backend, models).ok())
             .unwrap_or_default();
         let selected = active
             .and_then(|id| models.iter().position(|model| model == id))
@@ -202,9 +210,14 @@ impl Menu {
     }
 
     pub fn working(&self) -> bool {
-        self.job.is_some() || self.installation.is_some()
+        self.job.is_some()
+            || self.installation.is_some()
+            || self.evaluation.as_ref().is_some_and(|job| job.manual())
     }
     pub fn poll(&mut self, paths: &AppPaths) -> Result<Option<String>> {
+        if let Some(output) = super::model_evaluation::Job::poll(&mut self.evaluation)? {
+            return Ok(Some(output));
+        }
         if let Some(installation) = &self.installation {
             return match installation.poll() {
                 Some(super::installation::Event::Progress(message)) => Ok(Some(message)),
@@ -244,8 +257,20 @@ impl Menu {
             }
         };
         let mut job = self.job.take().unwrap();
-        if job.phase == "models" {
-            let _ = super::model_caps::remember(paths, &job.id, &value);
+        if job.phase == "models"
+            && let Some((scope, flags)) = self.catalog_scope.take()
+        {
+            let current = if let Some(dir) = &job.directory {
+                login_scope(paths, &job.id, dir.path())
+            } else {
+                let config = super::model_settings::current(paths, &flags)?;
+                super::model_caps::config_scope(&config, &flags)
+            };
+            ensure!(
+                current.as_ref() == Some(&scope),
+                "model account changed; refresh the catalog"
+            );
+            let _ = super::model_caps::remember(paths, &scope, &value);
         }
         if job.phase == "models" && job.directory.is_none() {
             let models = model_ids(&value);
@@ -261,6 +286,8 @@ impl Menu {
                 value["signed_in"] == true,
                 "Plugin did not confirm successful login; current connection preserved"
             );
+            self.catalog_scope =
+                login_scope(paths, &job.id, directory.path()).map(|scope| (scope, Vec::new()));
             self.job = Some(super::connection_job::Job::start(
                 paths,
                 job.id.clone(),
@@ -290,6 +317,18 @@ impl Menu {
             return Ok(Some(message));
         }
         let args: Vec<_> = line.split_whitespace().collect();
+        if self.evaluation.as_ref().is_some_and(|job| job.manual()) {
+            match line.trim() {
+                "/cancel" | "/exit" => {
+                    self.evaluation = None;
+                    return Ok((line.trim() == "/cancel").then(|| {
+                        "[model check cancelled; previously sent requests may complete]".into()
+                    }));
+                }
+                "/help" => return Ok(None),
+                _ => return Ok(Some("[checking model; /cancel stops waiting]".into())),
+            }
+        }
         if self.installation.is_some() {
             match line.trim() {
                 "/cancel" => {
@@ -356,6 +395,17 @@ impl Menu {
             self.pending = None;
         }
         if args.first() == Some(&"/model") {
+            if matches!(
+                args.get(1),
+                Some(&("capabilities" | "check" | "test" | "history"))
+            ) {
+                return super::model_evaluation::command(
+                    &mut self.evaluation,
+                    paths,
+                    backend,
+                    &args[1..],
+                );
+            }
             if matches!(args.as_slice(), [_] | [_, "list"]) {
                 let status = super::model_settings::status(paths, backend)?;
                 let config = super::model_settings::current(paths, backend)?;
@@ -369,6 +419,16 @@ impl Menu {
                             .as_str()
                             .context("Invalid managed credential directory")?,
                     );
+                    self.catalog_scope =
+                        super::model_caps::config_scope(&config, backend).map(|scope| {
+                            let flags = ["--config", "--base-url", "--protocol"]
+                                .into_iter()
+                                .filter_map(|flag| {
+                                    option(backend, flag).map(|v| format!("{flag}={v}"))
+                                })
+                                .collect();
+                            (scope, flags)
+                        });
                     self.job = Some(super::connection_job::Job::catalog(
                         paths,
                         id.to_owned(),

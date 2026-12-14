@@ -21,3 +21,22 @@ test('zero, missing and unsafe integers are distinct',()=>{
     assert.match(meterDetails({data}),/1 after append-only/);
     assert.doesNotMatch(meterDetails({data}),/paired tokens|discount/);
 });
+
+test('body audit coverage, signed deltas and stable-only hit rate are separate',()=>{
+    const data={model:{requests:3,responses:3}};
+    assert.match(meterDetails({data}),/HTTP body audit: not reported\nLast model JSON body: unavailable/);
+    data.prefix_stats={http_body_samples:0,stable:0,system:0,tools:0,history:0,images:0,unknown:0,paired:0,basis_points:null};
+    assert.match(meterDetails({data}),/0\/3 model responses sampled/);
+    assert.doesNotMatch(meterDetails({data}),/stable/);
+    data.prefix={body_bytes:128};
+    data.prefix_stats.http_body_samples=1;
+    assert.match(meterDetails({data}),/128 B \(delta unavailable\)/);
+    Object.assign(data.prefix_stats,{http_body_samples:3,stable:1,history:1});
+    data.prefix.body_bytes_delta=-80;
+    assert.match(meterDetails({data}),/delta -80 B\)\nTurn prefix: 1\/2 stable/);
+    assert.match(meterDetails({data}),/stable prefixes: not reported/);
+    Object.assign(data.prefix_stats,{basis_points:0,paired:1});
+    data.prefix.body_bytes_delta=0;
+    assert.match(meterDetails({data}),/delta \+0 B/);
+    assert.match(meterDetails({data}),/stable prefixes: 0.0% \(1\/1 responses\)/);
+});

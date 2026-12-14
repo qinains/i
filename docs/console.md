@@ -16,6 +16,42 @@ An answer does not prove completion: use `/goal done` to confirm or
 `/goal clear` to clear the objective (not prior chat). Ordinary turns do not
 silently restart the goal. The same approval and per-task limits apply.
 
+To turn an ordinary task into a goal in the local console or standalone
+browser, enter `/goal current` or a direct request such as
+`帮我转成/goal处理` or `把当前任务升级为 /goal`. During an ordinary turn this
+saves the objective without restarting the task or interrupting a tool.
+If another model request is needed, the worker appends the goal once, after
+the current tool batch. If the run ends first, the goal stays saved for
+explicit resume. Promotion alone never adds a request to a running task.
+
+When idle (including after reopening a session), promotion uses the latest
+eligible local task in the same conversation. If it was a question such as
+`还有哪些需要改进？` and the answer includes a proposal, the objective is to
+check, implement and validate that proposal under the original constraints.
+This is a local heuristic, not authorization of assistant-written commands.
+The discussion stays in history; assistant replies and image bytes are not
+copied into the objective. For a particular recommendation, name it explicitly:
+`帮我转成/goal处理：修复登录超时`.
+
+Recognition is local, single-line and requires the literal `/goal`. It
+does not interpret a bare agreement, a quoted example or a question as
+an instruction. It cannot override an open goal or parse commands inside
+an objective. Resolve pending work first. If the latest task is private,
+shared, lacks usable text or has unknown provenance in an older native
+session, specify `/goal TEXT` instead; no older task is selected automatically.
+Promotion is single-turn by default. An explicit completion clause, e.g.
+`帮我转成/goal处理，直到完成`, opts into at most four turns.
+
+`/goal status` shows the objective, progress and latest stop reason when
+available. `/goal edit TEXT` updates an open, unchecked goal without starting
+work. This resets automatic continuation and previous progress, not the
+native budget. Committed local steering during a native goal is retained in
+order on pause or resume (16 constraints, 4096 bytes total). The host checks
+up to 512 recent messages for the matching attempt. Unsent drafts and remote
+steering are not promoted to local constraints. Shared follow-ups take
+precedence over automatic continuation. See [Share controls](local-session-share.md)
+for host confirmation of remote edit and resume proposals.
+
 `/goal auto N TEXT` opts into 1–12 turns including the first. N counts
 turns, not provider requests. An explicit `/goal resume` starts a fresh
 allowance of N turns for an auto goal. Only a successful turn with a matching
@@ -26,9 +62,9 @@ not independent proof of tool success. Saved call arguments, visible results
 and edit diffs are hashed, ignoring call IDs, archive headers and shell duration.
 Repeating a subset of previous observations, even with a new explanation,
 does not advance. Neither do empty edits or status checks. Explicit resume
-starts a new observation set. A question, explicit `report_blocker` call,
-missing marker, changed
-prompt, failed checkpoint, queued work or exhausted allowance stops automatic
+starts a new observation set. An `ask_user` call, explicit `report_blocker` call,
+missing or conflicting markers, changed prompt, failed checkpoint, queued
+work or exhausted allowance stops automatic
 continuation. `GOAL_VERIFIED: evidence` ends the run for human review, never
 marks it done. No automatic dispatch on startup or session selection.
 
@@ -100,8 +136,8 @@ for effects with unknown outcomes before deciding whether to resume.
 
 ## Checked goals
 
-The standalone browser supports `/goal TEXT`, `/goal status`, `pause`,
-`resume`, `done` and `clear` in the same conversation. It uses the browser
+The standalone browser supports `/goal TEXT`, `/goal status`, `current`,
+`auto`, `edit`, `pause`, `resume`, `done` and `clear`. It uses the browser
 workspace rather than host paths. For example, submit these lines together:
 
 ```text
@@ -112,7 +148,9 @@ Create result.json with the final counts.
 Web checks use the same WASM verifier as `/verify` (file existence and JSON
 schema only). The saved plan is reused on explicit resume, with a new attempt
 ID. Reload does not start a request. Temporary workspaces do not persist.
-Auto turns, cumulative budgets and host command checks require native execution.
+Browser auto turns share the execution's configured request and reference
+cost allowance. Manual resume is a new execution. Cumulative `/goal budget`
+limits across resumes and host command checks require native execution.
 
 `/goal verify plan.json TEXT` selects a workspace-relative JSON plan (no
 spaces in the path) for a checked turn. This uses the native `--verify`
@@ -192,8 +230,9 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   discount covers priced responses only; it is already reflected in the
   reference cost, not an extra credit. Local system/tool/history comparisons
   cannot establish a provider cache hit. The agent's temporary pressure
-  reminder refreshes on changes in 5-point bands starting at 70% context,
-  at 80/90/95/100% of the cost limit, and at each of the last two requests.
+  reminder refreshes on upward crossings of [input pressure bands](lean-context.md)
+  (60/75/85/95% of usable capacity by default),
+  at 80/90/95/100% of the cost limit, and when one request remains.
 - `/meter` separates task and summary requests, reference cost, and provider-reported
   cache coverage. The wire-prefix comparison is structural, not proof of a cache hit.
   Both `/meter` and `/usage` show session totals for recorded non-private turns
@@ -260,6 +299,12 @@ already-started actions. See [replaceable approval contract](approval.md).
 offers a model catalog. `/login` picks an enabled provider, then a model after
 sign-in. Use Up/Down and Enter, type a listed number or model ID, or press Esc
 to cancel. Listing models does not send an inference request.
+
+Use `/model capabilities` or `/model history` for local evidence, and
+`/model check` to refresh metadata without inference. On the official DeepSeek
+Chat API, `/model test` runs up to four paid synthetic requests. Automatic
+testing is off unless enabled with `/model test auto on`; turn it off with
+`/model test auto off`. See [model capabilities](model-capabilities.md).
 
 `/resume`, `/memory`, and `/tools` use the same keyboard controls.
 `/tools NUMBER` still jumps directly to a recent call's details; choosing a call

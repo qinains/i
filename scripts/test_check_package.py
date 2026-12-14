@@ -1,13 +1,45 @@
+import hashlib
+import tarfile
 import tempfile
 from pathlib import Path
 import unittest
 import zipfile
 from unittest.mock import Mock, patch
 
-from check_package import extract_package, relocate_bundle
+from check_package import extract_package, relocate_bundle, verify_manifest
 
 
 class PackageExtractionTests(unittest.TestCase):
+    def test_manifest_must_cover_every_file_exactly_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'i').write_bytes(b'fixture')
+            manifest = root / 'SHA256SUMS'
+            digest = hashlib.sha256(b'fixture').hexdigest()
+            line = f'{digest}  i\n'
+            manifest.write_text(line)
+            verify_manifest(root)
+            for bad in ('', line * 2, f'{digest}  ../i\n', f'{digest}  i/\n', '00  i\n'):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    manifest.write_text(bad)
+                    verify_manifest(root)
+
+    def test_tar_rejects_internal_links_and_case_collisions_before_extraction(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / 'bundle.tar'
+            for link in (False, True):
+                with tarfile.open(archive, 'w') as package:
+                    package.addfile(tarfile.TarInfo('bundle/i'))
+                    entry = tarfile.TarInfo('bundle/link' if link else 'bundle/I')
+                    if link:
+                        entry.type = tarfile.SYMTYPE
+                        entry.linkname = 'i'
+                    package.addfile(entry)
+                with self.assertRaises(ValueError):
+                    extract_package(archive, root / 'out')
+                self.assertFalse((root / 'out').exists())
+
     def test_zip_package(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

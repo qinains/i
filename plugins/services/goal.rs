@@ -1,88 +1,8 @@
-//! Bounded continuation policy, independent of terminal UI and session storage.
+//! Persisted native Goal state. Continuation evidence is shared with the browser.
 use anyhow::{Result, ensure};
+pub use i_protocol::goal_progress::{Outcome, Progress, Work, user_boundary};
+#[cfg(test)]
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
-
-/// Read committed messages newest first. Pair results with calls within a batch;
-/// neither call IDs nor volatile archive pointers are evidence of new work.
-#[derive(Default)]
-pub struct Work {
-    pending: HashMap<String, [u8; 32]>,
-    observations: BTreeSet<String>,
-}
-
-impl Work {
-    pub fn observe(&mut self, message: &Value) -> Result<()> {
-        if message["role"] == "tool" {
-            let Some(id) = message["tool_call_id"].as_str() else {
-                return Ok(());
-            };
-            let body = preview(message["content"].as_str().unwrap_or_default());
-            ensure!(
-                !body.starts_with("SKIPPED:")
-                    && !body.starts_with("INTERRUPTED:")
-                    && !(body.starts_with("ERROR:")
-                        && body.to_ascii_lowercase().contains("denied")),
-                "interrupted or denied tool; review before resuming"
-            );
-            let diff = &message[i_context_budget::SAVED_TOOL_DIFF];
-            if !successful_output(body)
-                || (diff["rows"].as_array().is_some_and(Vec::is_empty)
-                    && diff["new_file"] != true
-                    && diff["omitted"] != true)
-            {
-                return Ok(());
-            }
-            let stable = if body.starts_with("status: ") {
-                body.split_once('\n').map_or("", |(_, text)| text)
-            } else {
-                body
-            };
-            let mut hash = Sha256::new();
-            hash.update(Sha256::digest(stable));
-            hash.update(serde_json::to_vec(diff)?);
-            self.pending.insert(id.into(), hash.finalize().into());
-        } else if message["role"] == "assistant" {
-            for call in message["tool_calls"].as_array().into_iter().flatten() {
-                let f = &call["function"];
-                ensure!(
-                    f["name"] != "ask_user",
-                    "user decision; explicitly resume to continue"
-                );
-                ensure!(
-                    f["name"] != "report_blocker",
-                    "model reported a blocker; review before resuming"
-                );
-                let Some(id) = call["id"].as_str() else {
-                    continue;
-                };
-                let Some(result) = self.pending.remove(id) else {
-                    continue;
-                };
-                if matches!(
-                    f["name"].as_str(),
-                    Some("runtime_status" | "background_terminal")
-                ) {
-                    continue;
-                }
-                let args = &f["arguments"];
-                let parsed = args
-                    .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                let mut hash = Sha256::new();
-                hash.update(result);
-                hash.update(serde_json::to_vec(&(
-                    &f["name"],
-                    parsed.as_ref().unwrap_or(args),
-                ))?);
-                self.observations.insert(format!("{:x}", hash.finalize()));
-            }
-            self.pending.clear();
-        }
-        Ok(())
-    }
-}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Goal {
@@ -94,10 +14,12 @@ pub struct Goal {
     pub done: bool,
     #[serde(default)]
     pub turns: u8,
+    #[serde(flatten)]
+    pub progress: Progress,
     #[serde(default)]
-    pub evidence: Vec<String>,
+    pub latest: Option<Outcome>,
     #[serde(default)]
-    pub observations: BTreeSet<String>,
+    pub constraints: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -108,83 +30,36 @@ pub struct Plan {
 }
 
 impl Goal {
+    pub fn turn(&self) -> usize {
+        (self.progress.evidence.len() + 1).min(usize::from(self.turns.max(1)))
+    }
+
     pub fn prompt(&self) -> String {
-        let mut prompt = format!(
-            "Session goal: {}\nCheck progress first. Continue until verified or blocked. Report evidence and any remaining work.",
-            self.objective
-        );
+        let mut prompt =
+            i_protocol::goal_progress::prompt(&self.objective, self.turn(), self.turns);
         if let Some(plan) = &self.verification {
             prompt.push_str(&format!("\nHost verification attempt: {}", plan.attempt));
         }
-        if self.turns > 0 {
-            prompt.push_str(&format!(
-                "\nBounded goal turn {}/{}. End with exactly one line: GOAL_VERIFIED: evidence for all acceptance criteria, GOAL_BLOCKED: question or obstacle, or GOAL_PROGRESS: new concrete evidence after successful tool work. Never repeat side effects.",
-                self.evidence.len() + 1, self.turns
-            ));
+        if !self.constraints.is_empty() {
+            prompt.push_str("\nAdditional user instructions (in order):\n");
+            prompt.push_str(&self.constraints.join("\n"));
         }
         prompt
     }
 
     pub fn advance(&mut self, answer: &str, work: Work) -> Result<Option<String>> {
-        let line = answer.trim().lines().last().unwrap_or_default();
-        let Some((kind, detail)) = line.split_once(':') else {
-            return Ok(None);
-        };
-        let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-        ensure!(
-            !detail.is_empty() && detail.len() <= 384,
-            "missing or excessive goal evidence"
-        );
-        if kind == "GOAL_VERIFIED" {
+        let last = self.turn() == self.turns as usize;
+        let result = self.latest.insert(self.progress.assess(answer, work));
+        if result.status == "review" || self.turns == 0 {
             return Ok(None);
         }
-        ensure!(
-            kind == "GOAL_PROGRESS" && !work.observations.is_empty(),
-            "blocked or no verified progress"
-        );
-        let key = detail.to_ascii_lowercase();
-        ensure!(!self.evidence.contains(&key), "repeated progress");
-        ensure!(
-            self.evidence.len() + 1 < self.turns as usize,
-            "goal turn limit reached"
-        );
-        ensure!(
-            !work.observations.is_subset(&self.observations),
-            "repeated tool work"
-        );
-        self.observations.extend(work.observations);
-        ensure!(
-            self.observations.len() <= 512,
-            "goal evidence limit reached"
-        );
-        self.evidence.push(key);
+        if last && result.status != "blocked" {
+            result.status = "stopped".into();
+            result.detail = format!("goal turn limit reached: {}", result.detail);
+        }
+        ensure!(result.status == "progress", "{}", result.detail);
         Ok(Some(self.prompt()))
     }
-}
-
-fn preview(output: &str) -> &str {
-    let output = output.trim_start();
-    if output.starts_with("[Tool output ") {
-        output
-            .split_once('\n')
-            .map_or("", |(_, body)| body.trim_start())
-    } else {
-        output
-    }
-}
-
-fn successful_output(output: &str) -> bool {
-    let body = preview(output);
-    if body.starts_with("status: ") {
-        return ["exit status: 0", "exit code: 0", "exit code: 0x0"]
-            .iter()
-            .any(|status| {
-                body.starts_with(&format!(
-                    "status: {status}; timed_out: false; cancelled: false;"
-                ))
-            });
-    }
-    !body.is_empty() && !body.starts_with("ERROR:") && !body.starts_with("INTERRUPTED:")
 }
 
 #[test]
@@ -213,8 +88,9 @@ fn committed_work_ignores_call_ids_and_timing_but_tracks_changes() -> Result<()>
         objective: "test".into(),
         done: false,
         turns: 5,
-        evidence: vec![],
-        observations: Default::default(),
+        progress: Progress::default(),
+        constraints: vec![],
+        latest: None,
     };
     goal.advance("GOAL_PROGRESS: started", shell("1", "pwd", "root")?)?;
     assert!(
@@ -224,10 +100,10 @@ fn committed_work_ignores_call_ids_and_timing_but_tracks_changes() -> Result<()>
     goal.advance("GOAL_PROGRESS: new output", shell("3", "pwd", "sub")?)?;
     goal.advance("GOAL_PROGRESS: new command", shell("4", "ls", "sub")?)?;
     let edit = |rows| observe("5", "edit", "{}", "ok", json!({"rows":rows}));
-    assert!(edit(json!([]))?.observations.is_empty());
+    assert!(edit(json!([]))?.observations().is_empty());
     assert_ne!(
-        edit(json!(["a"]))?.observations,
-        edit(json!(["b"]))?.observations
+        edit(json!(["a"]))?.observations(),
+        edit(json!(["b"]))?.observations()
     );
     assert!(observe("6", "ask_user", "{}", "yes", Value::Null).is_err());
     assert!(
@@ -246,24 +122,15 @@ fn committed_work_ignores_call_ids_and_timing_but_tracks_changes() -> Result<()>
 
 #[test]
 fn failed_commands_and_blocked_goals_do_not_advance() {
-    assert!(!successful_output(
-        "[Tool output abc]\nstatus: exit status: 1; timed_out: false; cancelled: false;"
-    ));
-    assert!(!successful_output(
-        "status: exit status: 0; timed_out: true; cancelled: false;"
-    ));
-    assert!(!successful_output("ERROR: approval denied"));
-    assert!(successful_output(
-        "status: exit status: 0; timed_out: false; cancelled: false;"
-    ));
     let mut goal = Goal {
         budget: None,
         verification: None,
         objective: "inspect".into(),
         done: false,
         turns: 3,
-        evidence: vec![],
-        observations: Default::default(),
+        progress: Progress::default(),
+        constraints: vec![],
+        latest: None,
     };
     assert!(
         goal.advance("GOAL_BLOCKED: need input", Work::default())
@@ -273,5 +140,5 @@ fn failed_commands_and_blocked_goals_do_not_advance() {
         goal.advance("GOAL_PROGRESS: attempted", Work::default())
             .is_err()
     );
-    assert!(goal.evidence.is_empty());
+    assert!(goal.progress.evidence.is_empty());
 }

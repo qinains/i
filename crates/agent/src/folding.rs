@@ -363,6 +363,28 @@ impl Batch<'_> {
     }
 }
 
+// Trimming hidden rows saves no request bytes. A span may contain many rows
+// and images, so check its signature only once per pass, and only if visited.
+fn trim_visibility<'a>(
+    attempts: &'a BTreeMap<usize, AttemptFold>,
+    history: &'a [Value],
+    cut: usize,
+) -> impl FnMut(usize) -> bool + 'a {
+    let mut checked = BTreeMap::new();
+    move |index| {
+        if index < cut {
+            return false;
+        }
+        let Some((&start, fold)) = attempts.range(cut..=index).next_back() else {
+            return true;
+        };
+        index >= fold.end
+            || !*checked
+                .entry(start)
+                .or_insert_with(|| fold.valid(history, start))
+    }
+}
+
 impl Folds {
     fn summarized_until(&self, history: &[Value]) -> usize {
         self.summary
@@ -488,20 +510,16 @@ impl Folds {
         }
         let latest = latest_input(history);
         let mut folded = 0;
-        for (index, part, url) in images(history, self.summarized_until(history))
-            .take_while(|(index, _, _)| *index < latest)
-        {
+        let cut = self.summarized_until(history);
+        let mut visible = trim_visibility(&self.attempts, history, cut);
+        for (index, part, url) in images(history, cut).take_while(|(index, _, _)| *index < latest) {
             if folded >= count || self.images.len() >= MAX_FOLDS {
                 break;
             }
             let id = format!("{index}:{part}");
             if self.images.contains_key(&id)
                 || self.reopened_images.contains_key(&(index, part))
-                || self
-                    .attempts
-                    .range(..=index)
-                    .next_back()
-                    .is_some_and(|(&start, fold)| index < fold.end && fold.valid(history, start))
+                || !visible(index)
             {
                 continue;
             }
@@ -515,8 +533,10 @@ impl Folds {
         let Some(latest_user) = history.iter().rposition(|msg| msg["role"] == "user") else {
             return 0;
         };
-        let mut candidates: Vec<_> = (self.summarized_until(history)..latest_user)
-            .filter(|index| !self.inputs.contains_key(index))
+        let cut = self.summarized_until(history);
+        let mut visible = trim_visibility(&self.attempts, history, cut);
+        let mut candidates: Vec<_> = (cut..latest_user)
+            .filter(|index| !self.inputs.contains_key(index) && visible(*index))
             .filter_map(|index| old_input(history, index, latest_user).map(|text| (index, text)))
             .collect();
         candidates.sort_by_key(|(index, text)| (std::cmp::Reverse(text.len()), *index));
@@ -540,23 +560,27 @@ impl Folds {
         else {
             return 0;
         };
-        let recent: BTreeSet<_> = (0..latest_user)
+        let cut = self.summarized_until(history);
+        let mut visible = trim_visibility(&self.attempts, history, cut);
+        let recent: BTreeSet<_> = (cut..latest_user)
             .rev()
             .filter(|&i| {
                 history[i]["role"] == "assistant"
                     && tool_calls(&history[i]).is_ok_and(|calls| calls.is_empty())
+                    && visible(i)
             })
             .take(2)
             .collect();
         let mut saved = 0usize;
         let mut folded = 0;
-        for index in self.summarized_until(history)..latest_user {
+        for index in cut..latest_user {
             if self.replies.len() >= MAX_FOLDS || saved >= target_bytes {
                 break;
             }
             if recent.contains(&index)
                 || self.replies.contains_key(&index)
                 || self.reopened.contains(&index)
+                || !visible(index)
             {
                 continue;
             }
@@ -570,9 +594,11 @@ impl Folds {
     }
 
     pub(super) fn trim(&mut self, history: &[Value], target_bytes: usize) -> usize {
-        let recent: BTreeSet<_> = (0..history.len())
+        let cut = self.summarized_until(history);
+        let mut visible = trim_visibility(&self.attempts, history, cut);
+        let recent: BTreeSet<_> = (cut..history.len())
             .rev()
-            .filter(|&i| batch(history, i).is_some())
+            .filter(|&i| batch(history, i).is_some() && visible(i))
             .take(2)
             .collect();
         let latest_user = history
@@ -582,13 +608,14 @@ impl Folds {
         let note = "Archived older tool output. Use context_history read by message index to retrieve the original.";
         let mut saved = 0usize;
         let mut folded = 0;
-        for index in self.summarized_until(history)..history.len() {
+        for index in cut..history.len() {
             if self.items.len() >= MAX_FOLDS || saved >= target_bytes {
                 break;
             }
             if (index >= latest_user && recent.contains(&index))
                 || self.items.contains_key(&index)
                 || self.unfolded.contains(&index)
+                || !visible(index)
             {
                 continue;
             }
@@ -926,6 +953,41 @@ impl Folds {
         summary: Option<(usize, &str)>,
     ) -> std::borrow::Cow<'a, [Value]> {
         self.plan(history, summary).render(history)
+    }
+
+    // Both plans see the same history and summary. Visit borrowed slices,
+    // not two full transcripts with cloned base64 image strings.
+    pub(super) fn fold_delta(
+        &self,
+        before: &Self,
+        history: &[Value],
+        image: Option<u64>,
+    ) -> Option<Option<i64>> {
+        let summary = self
+            .summary
+            .as_ref()
+            .filter(|s| s.valid(history))
+            .map(|s| (s.cut, s.note.as_str()));
+        let old = before.plan(history, summary);
+        let new = self.plan(history, summary);
+        if old.0 == new.0 {
+            return None;
+        }
+        let estimate = |plan: &ProjectionPlan| {
+            let mut total = Some(0u64);
+            plan.visit(history, |rows| {
+                total = total.and_then(|n| {
+                    rows.iter()
+                        .try_fold(n, |sum, row| sum.checked_add(weight(row, image)?))
+                });
+            });
+            total
+        };
+        Some(
+            estimate(&old)
+                .zip(estimate(&new))
+                .and_then(|(a, b)| i64::try_from(i128::from(a) - i128::from(b)).ok()),
+        )
     }
 
     pub(super) fn visible_images(&self, history: &[Value]) -> usize {
@@ -1421,6 +1483,60 @@ mod tests {
         f.call(&history, &json!({"action":"fold_image","id":"1:0"}))
             .unwrap();
         assert_eq!(image_count(&f.project(&history)), 0);
+    }
+
+    #[test]
+    fn rejection_reduces_the_visible_batch_not_an_already_folded_attempt() {
+        let mut history = vec![json!({"role":"system","content":"rules"})];
+        for id in ["a", "b"] {
+            history.extend([
+                json!({"role":"user","content":"task"}),
+                json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":id,"content":id.repeat(4096)}),
+                json!({"role":"assistant","content":"done"}),
+            ]);
+        }
+        history.push(json!({"role":"user","content":"continue"}));
+        let mut run = crate::harness::Run::new();
+        run.context_history(
+            &history,
+            &json!({"action":"fold_attempt","start":1,"end":5,"note":"done","evidence":[3]}),
+        )
+        .unwrap();
+        let before = serde_json::to_vec(&run.project(&history)).unwrap().len();
+        assert!(run.reduce_rejected(&history, 100, false, true, false));
+        assert!(serde_json::to_vec(&run.project(&history)).unwrap().len() < before);
+        let snapshot = run.fold_snapshot();
+        assert!(snapshot["2"].is_null());
+        assert!(snapshot["6"].is_object());
+        assert!(!run.reduce_rejected(&history, 100, false, true, false));
+        assert_eq!(run.fold_snapshot(), snapshot);
+    }
+
+    #[test]
+    fn automatic_text_folds_skip_hidden_rows_and_keep_two_visible_replies() {
+        let mut history = vec![json!({"role":"system","content":"rules"})];
+        for _ in 0..5 {
+            history.extend([
+                json!({"role":"user","content":"u".repeat(9000)}),
+                json!({"role":"assistant","content":"a".repeat(2000)}),
+            ]);
+        }
+        history.push(json!({"role":"user","content":"continue"}));
+        let mut folds = Folds::default();
+        for start in [1, 7] {
+            folds.call(
+                &history,
+                &json!({"action":"fold_attempt","start":start,"end":start+2,"note":"done","evidence":[start]}),
+            ).unwrap();
+        }
+        assert_eq!(folds.trim_replies(&history, usize::MAX), 1);
+        assert!(folds.replies.contains_key(&4));
+        assert_eq!(folds.trim_inputs(&history, 1), 1);
+        assert!(folds.inputs.contains_key(&3));
+        history[1]["content"] = json!("changed".repeat(2000));
+        assert_eq!(folds.trim_inputs(&history, 1), 1);
+        assert!(folds.inputs.contains_key(&1));
     }
 
     #[test]

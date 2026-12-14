@@ -2,6 +2,39 @@ use super::*;
 mod modules;
 type WorkerSlot = Arc<Mutex<Option<Worker>>>;
 
+pub(super) const FILE_TOOLS_ENABLED: &str =
+    "File tools enabled for this task; normal approval rules apply.";
+
+// Disclosure changes the schema, not the policy. Keep it across turns even
+// if the previous turn stopped after discovery without invoking a file tool.
+pub(super) fn disclosed_file_tools(history: &[Value]) -> bool {
+    history.iter().enumerate().any(|(index, message)| {
+        message["role"] == "assistant"
+            && message["tool_calls"].as_array().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    let f = &call["function"];
+                    extended_file_tool(f)
+                        || (f["name"] == "runtime_status"
+                            && call["id"].is_string()
+                            && f["arguments"]
+                                .as_str()
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                .is_some_and(|args| {
+                                    lean::valid_status_flags(&args, true)
+                                        && args["file_tools"] == true
+                                })
+                            && history[index + 1..]
+                                .iter()
+                                .take_while(|row| row["role"] == "tool")
+                                .any(|row| {
+                                    row["tool_call_id"] == call["id"]
+                                        && row["content"] == FILE_TOOLS_ENABLED
+                                }))
+                })
+            })
+    })
+}
+
 pub(super) fn extended_file_tool(function: &Value) -> bool {
     matches!(
         function["name"].as_str(),
@@ -14,10 +47,13 @@ pub(super) struct Plugins {
     expanded: std::sync::OnceLock<Value>,
     pub(super) read_hints: bool,
     pub(super) defer_file_tools: bool,
+    pub(super) vision: bool,
     file_tools_loaded: std::sync::atomic::AtomicBool,
     pub(super) output_paging: bool,
+    pub(super) output_preview_bytes: usize,
     pub(super) report_blockers: bool,
     pub(super) allow_unsandboxed_shell: bool,
+    pub(super) shell_output_inputs: bool,
     pub(super) allow_all: bool,
     pub(super) tool_policy: i::agent::policy::ToolPolicy,
     pub(super) provider: Value,
@@ -33,6 +69,14 @@ pub(super) struct Plugins {
 }
 
 impl Plugins {
+    pub(super) fn bind_default_budget(&mut self) -> Result<()> {
+        self.hooks.push(json!({
+            "events":["context_budget","before_request"],
+            "exec":[env::current_exe()?,"--runtime","budget"]
+        }));
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn worker_count(&self) -> usize {
         self.workers
@@ -71,6 +115,16 @@ impl Plugins {
         };
         cache.get_or_init(|| {
                 let mut schemas = tools().as_array().unwrap().clone();
+                if !self.vision {
+                    schemas.retain(|schema| schema["function"]["name"] != "view_image");
+                }
+                if self.shell_output_inputs
+                    && let Some(tool) = schemas.iter_mut().find(|t| t["function"]["name"] == "shell") {
+                    tool["function"]["parameters"]["properties"]["output_ids"] = json!({
+                        "type":"array","minItems":1,"maxItems":4,"items":{"type":"string"},
+                        "description":"Pass complete retained tool outputs as stdin JSON {id:text}. Local only, 8 MiB total."
+                    });
+                }
                 schemas.extend(lean::schemas().into_iter().filter(|tool| {
                     self.harness_tool(tool["function"]["name"].as_str().unwrap_or_default())
                 }));
@@ -167,6 +221,23 @@ impl Plugins {
     }
 }
 #[test]
+fn text_only_hides_vision_in_both_stages_without_leaking_to_other_tasks() {
+    let mut text = load_plugins(None).unwrap();
+    text.defer_file_tools = true;
+    text.vision = false;
+    let has_view = |p: &Plugins| {
+        p.builtins()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["function"]["name"] == "view_image")
+    };
+    assert!(!has_view(&text));
+    text.enable_file_tools();
+    assert!(!has_view(&text));
+    assert!(has_view(&load_plugins(None).unwrap()));
+}
+#[test]
 fn disclosure_is_scoped_and_preserves_the_initial_prefix() {
     let mut first = load_plugins(None).unwrap();
     let mut second = load_plugins(None).unwrap();
@@ -178,6 +249,57 @@ fn disclosure_is_scoped_and_preserves_the_initial_prefix() {
     assert!(full.len() > initial.len());
     assert!(full.starts_with(initial));
     assert_eq!(second.builtins().as_array().unwrap(), initial);
+}
+
+#[test]
+fn restricted_tasks_hide_output_bindings_before_disclosing_schemas() {
+    let tool = json!({"name":"query","description":"query","parameters":{"type":"object"},
+        "exec":["fixture"],"archive_inputs":true});
+    let other = json!({"name":"other","description":"test","parameters":{"type":"object"},
+        "exec":["fixture"]});
+    for (private, paging) in [(false, true), (true, true), (false, false)] {
+        let manifest =
+            json!({"tools":[tool,other],"output_paging":paging,"shell_output_inputs":true});
+        let plugins = validate_for_turn(&manifest, None, private).unwrap();
+        let enabled = !private && paging;
+        let shell = plugins
+            .builtins()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|schema| schema["function"]["name"] == "shell")
+            .unwrap();
+        assert_eq!(
+            shell["function"]["parameters"]["properties"]
+                .get("output_ids")
+                .is_some(),
+            enabled
+        );
+        assert_eq!(plugins.tools.len(), if enabled { 2 } else { 1 });
+        assert_eq!(plugins.tools.last().unwrap()["name"], "other");
+        assert_eq!(plugins.tools.len(), plugins.definitions.len());
+        assert_eq!(plugins.tools.len(), plugins.budget_tools.len());
+    }
+}
+
+#[test]
+fn output_preview_limit_is_bounded_and_requires_paging() {
+    for bad in [
+        json!(-1),
+        json!(1025),
+        json!(1.5),
+        json!("512"),
+        Value::Null,
+    ] {
+        assert!(validate(&json!({"tools":[], "output_preview_bytes":bad}), None).is_err());
+    }
+    assert!(
+        validate(
+            &json!({"tools":[], "output_preview_bytes":512, "output_paging":false}),
+            None
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -198,6 +320,7 @@ fn hooks_reject_ambiguous_subscriptions_before_launch() {
     }
 }
 
+#[cfg(test)]
 pub(super) fn load_plugins(path: Option<&Path>) -> Result<Plugins> {
     validate(&resolve(path)?, path)
 }
@@ -233,6 +356,14 @@ fn validate_worker(entry: &Value, kind: &str) -> Result<()> {
 }
 
 pub(super) fn validate(manifest: &Value, path: Option<&Path>) -> Result<Plugins> {
+    validate_for_turn(manifest, path, false)
+}
+
+pub(super) fn validate_for_turn(
+    manifest: &Value,
+    path: Option<&Path>,
+    private: bool,
+) -> Result<Plugins> {
     if let Some(provider) = manifest.get("provider") {
         validate_worker(provider, "provider")?;
     }
@@ -252,11 +383,27 @@ pub(super) fn validate(manifest: &Value, path: Option<&Path>) -> Result<Plugins>
         manifest.get("output_paging").is_none_or(Value::is_boolean),
         "output_paging must be a boolean"
     );
+    let output_preview_bytes = number(manifest, "output_preview_bytes", lean::PREVIEW)?;
+    ensure!(
+        output_preview_bytes <= lean::PREVIEW,
+        "output_preview_bytes must be 0..={}",
+        lean::PREVIEW
+    );
+    ensure!(
+        manifest.get("output_preview_bytes").is_none() || manifest["output_paging"] != false,
+        "output_preview_bytes requires output_paging"
+    );
     ensure!(
         manifest
             .get("defer_file_tools")
             .is_none_or(Value::is_boolean),
         "defer_file_tools must be a boolean"
+    );
+    ensure!(
+        manifest
+            .get("shell_output_inputs")
+            .is_none_or(Value::is_boolean),
+        "shell_output_inputs must be a boolean"
     );
     let plugins = manifest["tools"]
         .as_array()
@@ -303,6 +450,10 @@ pub(super) fn validate(manifest: &Value, path: Option<&Path>) -> Result<Plugins>
         );
         validate_worker(plugin, "tool")?;
         ensure!(
+            plugin.get("archive_inputs").is_none_or(Value::is_boolean),
+            "archive_inputs must be a boolean"
+        );
+        ensure!(
             plugin["parameters"]["type"] == "object",
             "plugin parameters must be an object schema"
         );
@@ -315,6 +466,13 @@ pub(super) fn validate(manifest: &Value, path: Option<&Path>) -> Result<Plugins>
     }
     let executable = env::current_exe()?;
     let exec = json!([executable, "--runtime", "provider"]);
+    // Validate all entries, but never offer an unavailable source to the model.
+    let bindings = manifest["output_paging"] != false && !private && !share_sandbox::shared();
+    let plugins: Vec<_> = plugins
+        .iter()
+        .filter(|plugin| bindings || plugin["archive_inputs"] != true)
+        .cloned()
+        .collect();
     let definitions: Vec<_> = plugins.iter().map(tool_definition).collect();
     let budget_tools = definitions
         .iter()
@@ -327,10 +485,13 @@ pub(super) fn validate(manifest: &Value, path: Option<&Path>) -> Result<Plugins>
         expanded: Default::default(),
         read_hints: manifest["read_hints"] != false,
         defer_file_tools: manifest["defer_file_tools"] == true,
+        vision: true,
         file_tools_loaded: Default::default(),
         output_paging: manifest["output_paging"].as_bool().unwrap_or(true),
+        output_preview_bytes,
         report_blockers: false,
         allow_unsandboxed_shell: false,
+        shell_output_inputs: bindings && manifest["shell_output_inputs"] == true,
         allow_all: false,
         tool_policy: Default::default(),
         provider: manifest
@@ -339,7 +500,7 @@ pub(super) fn validate(manifest: &Value, path: Option<&Path>) -> Result<Plugins>
             .unwrap_or(json!({"exec":exec})),
         workers: Mutex::default(),
         io_limit: 1024 * 1024,
-        tools: plugins.clone(),
+        tools: plugins,
         hooks,
         analyses: analysis_native::entries(manifest)?,
         dir: path

@@ -11,6 +11,7 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 i-agent = { path = "../../crates/agent" }
 i-context-budget = { path = "../../crates/context" }
+i-protocol = { path = "../../crates/protocol" }
 i-tools = { path = "../../plugins/tools" }
 i-wasm-protocol = { path = "../../plugins/wasm-protocol", optional = true }
 url = "2.5.9"

@@ -67,7 +67,7 @@ pub fn current(paths: &AppPaths, backend: &[String]) -> Result<Value> {
     ensure!(value.is_object(), "Invalid model configuration");
     Ok(value)
 }
-fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+pub(super) fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Result<()> {
     if let Some(model) = model {
         ensure!(
             !model.is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
@@ -153,6 +153,10 @@ fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Result
 }
 pub fn selection(paths: &AppPaths, backend: &[String]) -> Result<(String, String, bool)> {
     let value = current(paths, backend)?;
+    Ok(selected(&value, backend))
+}
+
+pub(super) fn selected(value: &Value, backend: &[String]) -> (String, String, bool) {
     let effort = value["extra_body"]["reasoning"]["effort"]
         .as_str()
         .or_else(|| value["extra_body"]["reasoning_effort"].as_str())
@@ -162,16 +166,25 @@ pub fn selection(paths: &AppPaths, backend: &[String]) -> Result<(String, String
         } else {
             "auto"
         });
+    let effort = if super::model_caps::direct_chat(value, backend) {
+        match value["extra_body"]["thinking"]["type"].as_str() {
+            Some("disabled") => "none",
+            Some("enabled") if effort == "none" => "auto",
+            _ => effort,
+        }
+    } else {
+        effort
+    };
     let model = option(backend, "--model")
         .or_else(|| option(backend, "-m"))
         .or_else(|| value["model"].as_str().map(str::to_owned))
         .or_else(|| std::env::var("API_MODEL").ok())
         .unwrap_or_default();
-    Ok((
+    (
         model,
         effort.into(),
         value["provider"]["completion"] == "plugin",
-    ))
+    )
 }
 pub fn status(paths: &AppPaths, backend: &[String]) -> Result<String> {
     let (model, effort, _) = selection(paths, backend)?;
@@ -189,7 +202,14 @@ pub fn status(paths: &AppPaths, backend: &[String]) -> Result<String> {
         .or_else(|| std::env::var("API_BASE_URL").ok())
         .unwrap_or_default();
     let scope = budget_connection(&config["provider"], &protocol, &url);
-    super::model_caps::resolve(&mut config["budget"], &scope, model)?;
+    let cache_scope = super::model_caps::config_scope(&config, backend);
+    let facts = super::model_caps::resolve(
+        &mut config["budget"],
+        &scope,
+        model,
+        cache_scope.as_deref(),
+        &effort,
+    )?;
     let connection = config["provider"]["managed_connection"]
         .as_str()
         .unwrap_or("direct");
@@ -199,7 +219,13 @@ pub fn status(paths: &AppPaths, backend: &[String]) -> Result<String> {
     let window = if policy["enabled"] == false {
         "disabled".to_owned()
     } else if let Some(window) = policy["context_window"].as_u64() {
-        format!("{window} tokens (configured for this connection/model)")
+        if facts["catalog_generation"].is_string() {
+            format!(
+                "{window} tokens (effective for this connection/model, including catalog limits)"
+            )
+        } else {
+            format!("{window} tokens (configured for this connection/model)")
+        }
     } else {
         "unknown (no window configured for this connection/model)".to_owned()
     };
@@ -223,13 +249,20 @@ pub fn change(
     let _guard = state::Lock::acquire(&file.with_extension("lock"))?;
     let mut value = current(paths, backend)?;
     edit(&mut value, model, effort)?;
+    if effort.is_some() && super::model_caps::direct_chat(&value, backend) {
+        value["extra_body"]
+            .as_object_mut()
+            .unwrap()
+            .remove("thinking");
+    }
     let selected = if let Some(id) = model {
         id.to_owned()
     } else {
         selection(paths, backend)?.0
     };
     if !selected.is_empty() {
-        let facts = super::model_caps::for_config(&value, std::slice::from_ref(&selected))?;
+        let facts =
+            super::model_caps::for_config(&value, backend, std::slice::from_ref(&selected))?;
         super::model_caps::check(&facts[&selected], effort, false, true)?;
     }
     if file.try_exists()? {
@@ -260,6 +293,36 @@ pub fn command(args: &[&str], paths: &AppPaths, backend: &mut Vec<String>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deepseek_explicit_effort_replaces_conflicting_thinking_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: root.path().to_owned(),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+            runtime_dir: root.path().join("runtime"),
+        };
+        let url = "https://api.deepseek.com";
+        state::atomic(&paths.config_dir.join("config.json"),&json!({"model":"fixture","protocol":"deepseek","base_url":url,"extra_body":{"thinking":{"type":"disabled"},"reasoning_effort":"high"}})).unwrap();
+        assert_eq!(selection(&paths, &[]).unwrap().1, "none");
+        for (level, mode) in [("high", "enabled"), ("none", "disabled"), ("auto", "")] {
+            change(&paths, &mut vec![], None, Some(level)).unwrap();
+            assert_eq!(selection(&paths, &[]).unwrap().1, level);
+            let mut cfg = current(&paths, &[]).unwrap();
+            crate::model_caps::apply_chat_thinking(
+                &Value::Null,
+                "deepseek",
+                url,
+                cfg["extra_body"].as_object_mut().unwrap(),
+            );
+            assert_eq!(
+                cfg["extra_body"]["thinking"]["type"]
+                    .as_str()
+                    .unwrap_or_default(),
+                mode
+            );
+        }
+    }
     #[test]
     fn status_reports_effective_window_without_echoing_endpoint_or_credentials() {
         let root = tempfile::tempdir().unwrap();

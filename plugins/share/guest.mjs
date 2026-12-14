@@ -3,7 +3,7 @@ import {validInvite, link, project, projectMenu, saveProjects, storedKey} from "
 import {node, renderer} from "./render.mjs";
 import {transcript} from "./history.mjs";
 import {composer,terminalPanel} from "./input.mjs";
-import {words,goalLabel,contextLabel,inspection} from "./labels.mjs";
+import {words,goalLabel,contextLabel,inspection,displayName} from "./labels.mjs";
 const main = document.querySelector("main"),
   label = document.querySelector("small");
 const $ = (s) => document.querySelector(s),
@@ -28,9 +28,64 @@ function pref(key, fallback) {
 }
 lang.value = pref("lang", navigator.language.startsWith("zh") ? "zh" : "en");
 theme.value = pref("theme", "auto");
+const nickname = $("#nickname"), profile = $("#profile"), nameDialog = $("#name-dialog");
+let nameKey, name = "";
+function publishName() {
+  profile.textContent = name;
+  profile.title = tr("nickname") + ": " + name;
+  if (phase === "ready" && name) session.broadcast({profileName:name});
+}
+function editName() {
+  nickname.value = name || displayName(pref("nickname", ""));
+  $("#name-cancel").hidden = !name;
+  $("#name-save").textContent = tr(name ? "nameSave" : "join");
+  nickname.oninput();
+  nameDialog.showModal();
+  nickname.select();
+}
+function joinProfile(id) {
+  if (!/^[a-f0-9]{32}$/.test(id)) return;
+  const key = "nickname." + id;
+  if (key !== nameKey) {
+    nameKey = key;
+    name = displayName(pref(key, ""));
+  }
+  profile.hidden = false;
+  if (name) publishName();
+  else if (!nameDialog.open) editName();
+}
+profile.onclick = editName;
+nickname.oninput = () => { $("#name-save").disabled = !displayName(nickname.value); };
+nickname.onkeydown = e => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();
+    $("#name-save").click();
+  }
+};
+nameDialog.oncancel = e => { if (!name) e.preventDefault(); };
+$("#name-cancel").onclick = () => nameDialog.close();
+$("#name-save").onclick = () => {
+  const next = displayName(nickname.value);
+  if (!next || !nameKey) return;
+  name = next;
+  try {
+    localStorage.setItem("share." + nameKey, name);
+    localStorage.setItem("share.nickname", name);
+  } catch {}
+  nameDialog.close();
+  publishName();
+};
+window.addEventListener("storage", e => {
+  if (nameKey && e.key === "share." + nameKey && displayName(e.newValue)) {
+    name = displayName(e.newValue);
+    if (nameDialog.open) nameDialog.close();
+    publishName();
+  }
+});
 const tr = (k) =>
   Object.hasOwn(words, k) ? words[k][lang.value === "en" ? 1 : 0] : k;
 let phase = new URL(link).hash ? "connecting" : "home",
+  tryingDirect = false, reconnect = 0,
   pairCode = "",
   transport = "",
   permission = "view",
@@ -48,12 +103,13 @@ function displayPhase(next = phase) {
     home = phase === "home" || phase === "closed" || phase === "versionMismatch",
     empty = phase === "pairing" || !main.childNodes.length;
   label.classList.toggle("online", online);
+  label.dataset.detail = online && tryingDirect && transport.startsWith("Relay") ? tr("tryingDirect") : "";
   label.hidden = empty && !online;
   label.textContent = online
     ? transport + " · " + tr(permission)
     : empty
       ? ""
-      : tr(phase);
+      : tr(phase) + (phase === "offline" && reconnect ? " #" + reconnect : "");
   hero.hidden = !empty;
   main.hidden = empty;
   $("#hero .join").hidden = !home;
@@ -68,7 +124,10 @@ function displayPhase(next = phase) {
         ? "start"
         : "watch",
   );
-  input.placeholder = tr(online && permission === "view" ? "view" : "message");
+  input.placeholder = tr(!online ? "waitingConnection" : permission === "view" ? "view" : "message");
+  nickname.placeholder = tr("nickname");
+  nickname.setAttribute("aria-label", tr("nickname"));
+  nickname.title = tr("nicknameHint");
   $("#hint").hidden = !online || permission === "view";
 }
 function appearance() {
@@ -176,6 +235,8 @@ model.onchange = () => {
   }
 };
 function translate() {
+  label.title = tr("network");
+  attach.title = tr("originalSize");
   projectList();
   document.documentElement.lang = lang.value === "en" ? "en" : "zh-CN";
   for (const el of document.querySelectorAll("[data-t]"))
@@ -241,10 +302,27 @@ input.oninput = () => {
 };
 viewport();
 let control = false,
+  goalTicket,
   turn,
   gateId,
   png;
 let heartbeatTimer;
+const revokeTurn = $("#revoke-turn"), allowTurn = $("#allow-turn");
+// Keep the grant in this page only. Each tool still needs a fresh host gate.
+let grantedTurn, pendingGate, leaseTimer, lastState = 0;
+function revokeTools() {
+  clearTimeout(leaseTimer);
+  grantedTurn = pendingGate = null;
+  revokeTurn.hidden = true;
+}
+revokeTurn.onclick = revokeTools;
+function decide(allow, scoped) {
+  if (permission !== "control" || !control || !gateId || (scoped && allowTurn.hidden)) return;
+  for (const x of gate.querySelectorAll("button")) x.disabled = true;
+  if (!scoped) revokeTools();
+  else pendingGate = gateId;
+  session.broadcast({ gate: gateId, allow, ...(scoped ? {allowTurn:turn} : {}) });
+}
 function scheduleHeartbeat() {
   clearTimeout(heartbeatTimer);
   if (!control) return;
@@ -252,12 +330,17 @@ function scheduleHeartbeat() {
   const delay = permission === "control" || turn ? 3500 : 60000;
   heartbeatTimer = setTimeout(refreshControl, delay);
 }
+let revision;
 function refreshControl() {
   if (!control) return;
   scheduleHeartbeat();
-  session.broadcast({ control: true });
+  session.broadcast({ control: true, delta: grantedTurn || pendingGate ? false : revision || true });
 }
 function reset() {
+  goalTicket = null;
+  revision = null;
+  clearImages();
+  revokeTools();
   terminal.reset();
   clearTimeout(heartbeatTimer);
   for (const resolve of imageReads.values()) resolve(null);
@@ -291,7 +374,13 @@ function state(data) {
     return;
   }
   const wasRunning = Boolean(turn);
+  const now = performance.now();
+  if (turn !== data.turn || permission !== "control" || data.localOnly || now - lastState >= 8000)
+    revokeTools();
+  lastState = now;
   turn = data.turn;
+  clearTimeout(leaseTimer);
+  leaseTimer = setTimeout(revokeTools, 8000);
   if (permission === "write" && wasRunning !== Boolean(turn)) scheduleHeartbeat();
   main.dataset.phase = data.phase ?? (turn ? "running" : "idle");
   if (data.queued != null) main.dataset.queued = String(data.queued);
@@ -301,23 +390,27 @@ function state(data) {
     gateId = g?.id;
     if (gateId) signal("gate");
     gate.hidden = !g;
+    allowTurn.hidden = !g?.taskEligible;
     gate.querySelector("pre").textContent = g?.description ?? "";
     for (const b of gate.querySelectorAll("button")) b.disabled = false;
+    if (g && grantedTurn && grantedTurn === turn) {
+      if (g.taskEligible && !pendingGate) decide(true, true);
+      else revokeTools();
+    }
   }
 }
 stop.onclick = () => {
-  if (control && turn && confirm(tr("confirm")))
+  if (control && turn && confirm(tr("confirm"))) {
+    revokeTools();
     session.broadcast({ stopTurn: turn });
+  }
 };
-for (const b of gate.querySelectorAll("button"))
-  b.onclick = () => {
-    if (permission !== "control" || !control || !gateId) return;
-    for (const x of gate.querySelectorAll("button")) x.disabled = true;
-    session.broadcast({ gate: gateId, allow: b.id === "allow" });
-  };
+$("#allow").onclick = () => decide(true, false);
+$("#deny").onclick = () => decide(false, false);
+allowTurn.onclick = () => decide(true, true);
 const canControl=()=>control, send=msg=>session.broadcast(msg);
 const terminal = terminalPanel({$,send,tr});
-const {render, imageReads}=renderer({tr, notice, canControl,send});
+const {render, imageReads, clearImages}=renderer({tr, notice, canControl,send});
 const timeline=transcript({main,older,tr,render,displayPhase,send,canControl,activeTurn:()=>turn});
 const {restorePreview}=composer({$,input,button,image,attach,renderModels,tr,state:{
   get control(){return control;},
@@ -383,6 +476,45 @@ function showQuestion(q) {
   panel.append(detail, submit);
 }
 let session, restored;
+const network = $("#network");
+function size(bytes) {
+  return bytes < 1024 ? bytes + " B" : bytes < 1048576 ?
+    (bytes / 1024).toFixed(1) + " KiB" : (bytes / 1048576).toFixed(2) + " MiB";
+}
+function networkRows() {
+  const s = session?.stats?.();
+  if (!s) return;
+  const rows = [
+    ["netRoute", phase === "ready" ? transport : "—"],
+    ["netSetup", s.setup == null ? "—" : s.setup + " ms"],
+    ["netAttempts", s.attempts + " / " + s.failures],
+    ["netIce", (s.stun ?? 0) + " / " + s.candidates],
+    ["ICE", (s.iceState || "—") + (s.reflexive ? " · srflx" : "")],
+    ["netReconnect", s.reconnects],
+    ["netSent", size(s.up)], ["netReceived", size(s.down)],
+    ["netRelay", size(s.relay)],
+    ["netCodec", s.binary ? (s.gzip ? "Binary + gzip" : "Binary") : "JSON"],
+    ["netSaved", size(s.saved)],
+  ];
+  $("#netRows").replaceChildren(...rows.flatMap(([key,value]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = tr(key);
+    dd.textContent = value;
+    dd.style.cssText = "text-align:end;margin:0";
+    return [dt,dd];
+  }));
+}
+label.onclick = () => {
+  if (!session?.stats || network.open) return;
+  networkRows();
+  network.showModal();
+  const timer = setInterval(networkRows, 1000);
+  network.onclose = () => clearInterval(timer);
+};
+label.onkeydown = e => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); label.click(); }
+};
+$("#netClose").onclick = () => network.close();
 const outbox = new Map();
 const draftKey = url => "share.outbox." + new URL(url).hash.split(".")[0];
 function saveOutbox() {
@@ -446,7 +578,24 @@ function closed(reason = "closed") {
   displayPhase(reason);
   input.disabled = button.disabled = true;
 }
-let pageKey;
+let pageKey, startedIce;
+// This is an expiring optimization hint, not a cached candidate or a grant.
+function recentDirect() {
+  try {
+    const hint = JSON.parse(pref("route", "null"));
+    const age = Date.now() - hint?.at;
+    return age >= 0 && age < 3600000 && hint.path === "P2P" &&
+      hint.network === (navigator.connection?.effectiveType || "");
+  } catch { return false; }
+}
+function rememberRoute(path) {
+  try {
+    localStorage.setItem("share.route", JSON.stringify({
+      at: Date.now(), path, network: navigator.connection?.effectiveType || "",
+      setupMs: Math.round(performance.now() - startedIce),
+    }));
+  } catch {}
+}
 function deviceKey(room) {
   const generate = () => crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
   return pageKey ??= storedKey(room, generate).catch(generate);
@@ -455,34 +604,50 @@ if (new URL(link).hash)
   try {
     session = await connect({
       link,
+      relayAfter: 0,
       deviceKey,
       pairing(code) {
         pairCode = code;
         displayPhase("pairing");
       },
       keepAlive: true,
-      rtc: (iceServers) => new RTCPeerConnection({ iceServers }),
+      rtc(iceServers) {
+        startedIce = performance.now();
+        if (recentDirect()) {
+          try { return new RTCPeerConnection({iceServers, iceCandidatePoolSize:1}); } catch {}
+        }
+        return new RTCPeerConnection({iceServers});
+      },
+      probingDirect(active) {
+        tryingDirect = active;
+        if (phase === "ready") displayPhase();
+      },
       closed,
       incompatible() {
         closed("versionMismatch");
       },
-      offline() {
+      offline(attempt) {
+        reconnect = attempt;
         disconnected();
         reset();
         hideQuestion();
         displayPhase("offline");
         input.disabled = button.disabled = true;
       },
-      quality(ms) {
-        transport = ms == null ? "P2P" : "P2P " + ms + " ms";
+      quality(ms, path = "P2P") {
+        if (ms == null) rememberRoute(path);
+        transport = ms == null ? path : path + " " + ms + " ms";
         displayPhase();
       },
-      status(path, mode) {
+      status(path, mode, profileId) {
+        if (permission !== mode) revokeTools();
         if (permission !== mode || !control) terminal.reset(mode === "control");
         control = mode === "control" || mode === "write";
         transport = path;
+        if (path === "P2P" || !recentDirect()) rememberRoute(path);
         permission = mode;
         displayPhase("ready");
+        joinProfile(profileId);
         input.disabled = button.disabled = !control;
         if (!input.disabled) for (const id of outbox.keys()) {
           offerDraft(id);
@@ -497,7 +662,20 @@ if (new URL(link).hash)
         }
       },
       receive(msg) {
+        if (pendingGate && msg.decisionId === pendingGate) {
+          pendingGate = null;
+          if (control && permission === "control" && turn && msg.grantedTurn === turn) {
+            grantedTurn = turn;
+            revokeTurn.hidden = false;
+          } else revokeTools();
+        }
+        if (Number.isInteger(msg.finished)) revokeTools();
+        if ("goalResult" in msg) {
+          if (permission==="control") timeline.receive({notice:tr(msg.goalResult)});
+          return;
+        }
         if ("goalStatus" in msg || "contextStatus" in msg) {
+          if (permission==="control" && "goalStatus" in msg) goalTicket = msg.goalStatus?.ticket;
           if (permission==="control") timeline.receive({notice:"goalStatus" in msg
             ? goalLabel(msg.goalStatus,tr) : contextLabel(msg.contextStatus,tr)});
           return;
@@ -524,12 +702,17 @@ if (new URL(link).hash)
           renderModels();
           return;
         }
+        if ("unchanged" in msg) return;
         if ("control" in msg) {
+          revision = msg.revision;
           state(msg.control);
           timeline.resume();
           return;
         }
-        if ("turn" in msg) state({ turn: msg.turn });
+        if ("turn" in msg) {
+          revision = null;
+          state({ turn: msg.turn });
+        }
         if (Number.isInteger(msg.finished)) signal(msg.finished === 0 ? "Finished" : "Task stopped");
         if ("imageId" in msg) return imageReads.get(msg.imageId)?.(msg.chunk);
         if ("history" in msg) return timeline.historyPage(msg);
@@ -543,6 +726,11 @@ if (new URL(link).hash)
       const query=inspection(input.value);
       if (query!==null) {
         if (permission==="control" && !png && query) {
+          if (query.goalAction) {
+            if (!goalTicket) return timeline.receive({notice:tr("goalRefresh")});
+            query.ticket = goalTicket;
+            goalTicket = null;
+          }
           session.broadcast(query);
           input.value="";
           input.oninput();
@@ -572,7 +760,7 @@ if (new URL(link).hash)
         outbox.set(id, { payload, dimensions, timer: setTimeout(() => offerDraft(id), 15000) });
         saveOutbox();
         restored = null;
-        session.broadcast(payload);
+        session.broadcast({...payload, nickname: name});
         image.onclick();
         input.value = "";
         input.oninput();

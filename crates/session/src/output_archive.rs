@@ -167,6 +167,13 @@ pub fn valid_pack_name(name: &str) -> bool {
     name.strip_suffix(".out").is_some_and(valid_key)
 }
 
+// Keep ID-based authorization and lookup on the same canonical spelling.
+fn parse_id(id: &str) -> Option<(&str, usize)> {
+    let (key, raw) = id.rsplit_once('-')?;
+    let index = raw.parse::<usize>().ok()?;
+    (valid_key(key) && index < MAX_ITEMS && raw == index.to_string()).then_some((key, index))
+}
+
 pub fn pack_files(session: &Path) -> Result<Vec<PathBuf>> {
     let Some(directory) = directory(session, false)? else {
         return Ok(Vec::new());
@@ -191,11 +198,7 @@ pub fn copy_referenced(source: &Path, destination: &Path, outputs: &[Value]) -> 
     };
     let mut keys = std::collections::BTreeMap::<&str, std::collections::BTreeSet<usize>>::new();
     for id in outputs.iter().filter_map(Value::as_str) {
-        if let Some((key, index)) = id.rsplit_once('-')
-            && valid_key(key)
-            && let Ok(index) = index.parse::<usize>()
-            && index < MAX_ITEMS
-        {
+        if let Some((key, index)) = parse_id(id) {
             keys.entry(key).or_default().insert(index);
         }
     }
@@ -420,6 +423,11 @@ pub fn remove(session: &Path) -> Result<()> {
     }
 }
 
+/// A script must not silently compute over an incomplete archive prefix.
+pub fn complete(session: &Path, id: &str, limit: usize) -> Result<Option<String>> {
+    Ok(read_window(session, id, Some(0), limit, true)?.map(|(text, _)| text))
+}
+
 pub fn page(session: &Path, id: &str, offset: usize, limit: usize) -> Result<Option<Value>> {
     ensure!((4..=8192).contains(&limit), "limit must be 4..8192 bytes");
     Ok(
@@ -440,35 +448,11 @@ pub fn search(session: &Path, id: &str, query: &str, offset: usize) -> Result<Op
         !query.is_empty() && query.len() <= 256,
         "query must be 1..256 UTF-8 bytes"
     );
-    let Some((text, size)) = window(session, id, Some(offset), 64 * 1024)? else {
+    // Search the bounded entry locally; only matches should need another tool call.
+    let Some((text, _)) = window(session, id, Some(offset), BATCH_BYTES)? else {
         return Ok(None);
     };
-    let mut matches = text.match_indices(query).map(|(start, _)| start);
-    let rows: Vec<_> = matches
-        .by_ref()
-        .take(6)
-        .map(|start| {
-            let right = start + query.len();
-            let end = text.floor_char_boundary((right + 192).min(text.len()));
-            let left = text.ceil_char_boundary(start.saturating_sub(192));
-            let left = text[left..start]
-                .rmatch_indices('\n')
-                .nth(1)
-                .map_or(left, |(i, _)| left + i + 1);
-            let end = text[right..end]
-                .match_indices('\n')
-                .nth(1)
-                .map_or(end, |(i, _)| right + i);
-            json!({"offset":offset+start,"preview":&text[left..end]})
-        })
-        .collect();
-    let next_offset = matches.next().map(|start| offset + start).or_else(|| {
-        (offset + text.len() < size)
-            .then(|| offset + text.ceil_char_boundary(text.len().saturating_sub(query.len() - 1)))
-    });
-    Ok(Some(
-        json!({"id":id,"matches":rows,"next_offset":next_offset}),
-    ))
+    Ok(Some(i_protocol::output_matches(id, &text, query, offset)?))
 }
 
 fn window(
@@ -477,11 +461,17 @@ fn window(
     offset: Option<usize>,
     limit: usize,
 ) -> Result<Option<(String, usize)>> {
-    let Some((key, index)) = id
-        .rsplit_once('-')
-        .and_then(|(key, index)| Some((key, index.parse::<usize>().ok()?)))
-        .filter(|(key, index)| valid_key(key) && *index < MAX_ITEMS)
-    else {
+    read_window(session, id, offset, limit, false)
+}
+
+fn read_window(
+    session: &Path,
+    id: &str,
+    offset: Option<usize>,
+    limit: usize,
+    complete: bool,
+) -> Result<Option<(String, usize)>> {
+    let Some((key, index)) = parse_id(id) else {
         return Ok(None);
     };
     let Some(directory) = directory(session, false)? else {
@@ -498,6 +488,12 @@ fn window(
         other => other?,
     };
     let entry = entries.get(index).context("output not found")?;
+    if complete {
+        ensure!(
+            entry.bytes == entry.original_bytes && entry.bytes <= limit,
+            "output incomplete or exceeds input limit"
+        );
+    }
     if entry.bytes == 0 {
         return Ok(None);
     }
@@ -512,19 +508,25 @@ fn window(
     reader.seek(SeekFrom::Start((base + offset) as u64))?;
     let mut raw = vec![0; limit.min(entry.bytes - offset)];
     reader.read_exact(&mut raw)?;
-    let raw = if tail {
-        &raw[raw.iter().take_while(|b| **b & 0xc0 == 0x80).count()..]
-    } else {
-        raw.as_slice()
-    };
-    let text = match std::str::from_utf8(raw) {
+    if tail {
+        let skip = raw.iter().take_while(|b| **b & 0xc0 == 0x80).count();
+        raw.drain(..skip);
+    }
+    let text = match String::from_utf8(raw) {
         Ok(text) => text,
-        Err(error) if error.error_len().is_none() => {
-            std::str::from_utf8(&raw[..error.valid_up_to()])?
+        Err(error) if !complete && error.utf8_error().error_len().is_none() => {
+            let end = error.utf8_error().valid_up_to();
+            let mut raw = error.into_bytes();
+            raw.truncate(end);
+            String::from_utf8(raw)?
         }
         Err(_) => anyhow::bail!("use a valid UTF-8 byte offset from next_offset"),
     };
-    Ok(Some((text.to_owned(), entry.bytes)))
+    if complete && let Some(expected) = entry.fingerprint {
+        let actual: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        ensure!(actual == expected, "output fingerprint mismatch");
+    }
+    Ok(Some((text, entry.bytes)))
 }
 
 #[cfg(test)]
@@ -545,6 +547,25 @@ mod tests {
         assert_eq!(page["offset"], text.len() - 3);
         let rows = search(&file, &id, "needle", 0).unwrap().unwrap();
         assert_eq!(rows["matches"][0]["preview"], "before\nneedle\nafter");
+    }
+
+    #[test]
+    fn complete_inputs_reject_aliases_partial_outputs_and_over_budget_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut batch = Batch::new();
+        let (id, _) = batch.push("read", "hello").unwrap();
+        let (partial, _) = batch.push("read", "partial").unwrap();
+        batch.entries[1].0.original_bytes += 1;
+        batch.commit(&path).unwrap();
+        assert_eq!(complete(&path, &id, 5).unwrap().as_deref(), Some("hello"));
+        assert!(complete(&path, &id, 4).is_err());
+        assert!(complete(&path, &partial, 8).is_err());
+        for alias in ["00", "+0"] {
+            let other = format!("{}{alias}", id.strip_suffix('0').unwrap());
+            assert!(complete(&path, &other, 5).unwrap().is_none());
+            assert!(page(&path, &other, 0, 5).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -585,17 +606,41 @@ mod tests {
         let mut batch = Batch::new();
         let (id, _) = batch.push("shell", &text).unwrap();
         batch.commit(&file).unwrap();
-        let first = search(&file, &id, pattern, 0).unwrap().unwrap();
-        assert_eq!(first["matches"], json!([]));
-        let next = first["next_offset"].as_u64().unwrap() as usize;
-        let found = search(&file, &id, pattern, next).unwrap().unwrap();
+        let found = search(&file, &id, pattern, 0).unwrap().unwrap();
+        assert_eq!(found["next_offset"], Value::Null);
         assert_eq!(found["matches"][0]["offset"], 65534);
+        assert!(search(&file, &id, pattern, 65535).is_err());
         assert!(
             page(&file, &id, 65534, 40).unwrap().unwrap()["text"]
                 .as_str()
                 .unwrap()
                 .starts_with(pattern)
         );
+    }
+
+    #[test]
+    fn search_pages_matches_not_empty_spans() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("session.json");
+        let pattern = "\u{53d1}\u{73b0}";
+        let text = format!("{}{}{pattern}", pattern.repeat(6), "x".repeat(1024 * 1024));
+        let mut batch = Batch::new();
+        let (id, _) = batch.push("shell", &text).unwrap();
+        batch.commit(&file).unwrap();
+        let result = |q, offset| search(&file, &id, q, offset).unwrap().unwrap();
+        let missing = result("absent", 0);
+        assert_eq!(missing["matches"], json!([]));
+        assert!(missing["next_offset"].is_null());
+        let last = text.len() - pattern.len();
+        let first = result(pattern, 0);
+        assert_eq!(first["matches"].as_array().unwrap().len(), 6);
+        assert_eq!(first["next_offset"], last);
+        let next = result(pattern, last);
+        assert_eq!(next["matches"], json!([{"offset":last,"preview":pattern}]));
+        assert!(next["next_offset"].is_null());
+        let tail = result(pattern, pattern.len() * 6);
+        assert_eq!(tail["matches"][0]["offset"], last);
+        assert!(tail["next_offset"].is_null());
     }
 
     #[test]

@@ -1,15 +1,16 @@
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { deviceRoster, monitorInvite, readPrivate } from "./devices.mjs";
+import { deviceRoster, monitorInvite, quickInvite, readPrivate } from "./devices.mjs";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
-import { join as pathJoin } from "node:path";
+import { basename, dirname, join as pathJoin } from "node:path";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline/promises";
 import { connect, iceServers } from "./wire.mjs";
 import { savedDelta, savedSuffix } from "./replay.mjs";
 import { maskEvent, maskText } from "./privacy.mjs";
-import { contextLabel, goalLabel, inspection, words } from "./labels.mjs";
+import { contextLabel, goalLabel, inspection, words, displayName } from "./labels.mjs";
 import { auditLog, audited } from "./audit.mjs";
+import { stunDiscovery } from "./stun.mjs";
 
 const [, , action, dir, mode] = process.argv;
 function discoveryOrigin() {
@@ -35,17 +36,22 @@ function discoveryOrigin() {
     throw Error("Expected a Share origin or /share/ URL without credentials, query or fragment");
   return url.origin + (url.pathname === "/" ? "" : "/share");
 }
-if (process.env.I_SHARE_STUN) {
-  const urls = process.env.I_SHARE_STUN;
-  if (!/^stun:[\w.-]+:\d+$/.test(urls)) throw Error("Expected stun:host:port");
-  iceServers.push({ urls });
+if (process.env.I_SHARE_STUN && process.env.I_SHARE_STUN !== "off") {
+  const entries = [...new Set(process.env.I_SHARE_STUN.split(",").map(s => s.trim()))];
+  if (entries.length > 4) throw Error("Expected at most four STUN servers");
+  for (const urls of entries) {
+    const port = /^stun:[\w.-]+:(\d{1,5})$/.exec(urls)?.[1];
+    if (!port || +port < 1 || +port > 65535) throw Error("Expected stun:host:port");
+    iceServers.push({ urls });
+  }
 }
-async function rtc(servers) {
+async function rtc(servers, trickle) {
   const { RTCPeerConnection } = await import("werift");
   return new RTCPeerConnection({
     iceServers: servers,
+    iceGatheringCompletion: trickle ? "standard" : "blocking",
     iceUseDefaultStunServer: false,
-    iceUseIpv6: false,
+    iceUseIpv6: true,
   });
 }
 function local({ nonce, socket }, request) {
@@ -153,6 +159,9 @@ function approvals(link, persistent, audit) {
   const room = new URL(link).hash.slice(1, 37);
   const file = pathJoin(dir, "trusted-" + mode + "-" + room);
   const trusted = deviceRoster(persistent ? file : null);
+  // Only /share device NAME uses a temporary bridge on the console pipe.
+  const singleDevice = !persistent && process.env.I_SHARE_PIPE === "1";
+  let bound = false;
   const pending = new Map(), connections = new Map();
   function report(list = false) {
     if (process.env.I_SHARE_PIPE === "1" && process.env.I_SHARE_PRESENCE === "1")
@@ -182,7 +191,7 @@ function approvals(link, persistent, audit) {
     const grant = /^\/share trust ([a-f0-9]{20})$/.exec(line.trim());
     if (!grant) return;
     const item = pending.get(grant[1]);
-    if (!item || trusted.size >= 32) return;
+    if (!item || bound || trusted.size >= 32) return;
     let added = false;
     try {
       const event = audit(grant[1], "trust", "requested");
@@ -199,6 +208,11 @@ function approvals(link, persistent, audit) {
       console.error("Device not paired. Check trust and audit storage.");
       return;
     }
+    if (singleDevice) {
+      // Keep the link sealed even after untrust: replacement needs a new URL.
+      bound = true;
+      for (const other of pending.values()) if (other !== item) other.finish(false);
+    }
     report();
     item.finish(true);
   });
@@ -207,6 +221,7 @@ function approvals(link, persistent, audit) {
     connections.set(disconnect, id);
     signal.addEventListener("abort", () => connections.delete(disconnect), { once: true });
     if (trusted.has(id)) return true;
+    if (bound) return false;
     const code = id.slice(0, 20);
     if (pending.has(code) || pending.size >= 8 || trusted.size >= 32) return false;
     return new Promise(resolve => {
@@ -224,6 +239,11 @@ function approvals(link, persistent, audit) {
   };
 }
 async function serve() {
+  const quick = action === "serve-quick";
+  const direct = process.argv[5] === "--link";
+  if (direct && (process.env.I_SHARE_PIPE !== "1" || !["control","view"].includes(mode)))
+    throw Error("Session links require the owning console");
+  if (quick && (mode !== "write" || process.argv[5])) throw Error("Quick links are write only");
   const startup = setTimeout(closed, 15000);
   const endpoint = JSON.parse(readFileSync(dir + "/endpoint.json"));
   if (endpoint.version !== 3) throw Error("Unsupported Share host protocol");
@@ -240,6 +260,9 @@ async function serve() {
     throw Error("Unavailable host or mode");
   let { cursor, question } = await ask({ method: "status" });
   const origin = discoveryOrigin();
+  const discovery = !process.env.I_SHARE_STUN && new URL(origin).origin === "https://i.lninl.com"
+    ? stunDiscovery() : null;
+  discovery?.refresh();
   let link =
     origin +
     "/#" +
@@ -248,28 +271,47 @@ async function serve() {
     Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
       "base64url",
     );
-  const persistent = process.argv[5] === "--persistent";
-  let invitation;
+  const persistent = quick || process.argv[5] === "--persistent";
+  let invitation, expires;
+  if (direct) {
+    const lifetime = 7 * 86400000;
+    expires = Date.now() + lifetime;
+    setTimeout(() => process.exit(0), lifetime);
+  }
   if (persistent) {
-    const file = pathJoin(dir, "invite-" + mode);
-    try {
-      writeFileSync(file, link, { flag: "wx", mode: 0o600 });
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
+    const file = pathJoin(dir, quick ? "invite-quick" : "invite-" + mode);
+    let contents;
+    if (quick) {
+      ({link, contents, expires} = quickInvite(file, link));
+      setTimeout(() => process.exit(0), Math.max(0,expires-Date.now()));
+    } else {
+      try {
+        writeFileSync(file, link, { flag: "wx", mode: 0o600 });
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+      }
+      contents = link = readPrivate(file);
     }
-    link = readPrivate(file);
     if (
       !link.startsWith(origin + "/#") ||
       !/^#[a-f0-9-]{36}\.[\w-]{43}$/.test(link.slice(origin.length + 1))
     )
       throw Error("Unexpected invitation");
-    invitation = monitorInvite(file, link, () => process.exit(0));
+    invitation = monitorInvite(file, contents, () => process.exit(0));
   }
   let catalog,
     catalogTime = 0;
   let announced = false;
   const offered = new WeakMap();
+  const lastControl = new WeakMap();
+  const profiles = new WeakMap(), recent = new Map();
+  const workspace = basename(dirname(dir));
+  // Keep the workspace path and the invitation secret off the profile wire.
+  const profileId = createHash("sha256").update("share-profile:" +
+    (/^[a-f0-9-]{36}$/.test(workspace) ? workspace : new URL(link).hash.slice(1,37))
+  ).digest("hex").slice(0,32);
   const terminalTickets = new WeakMap();
+  const goalTickets = new WeakMap();
   const audit = auditLog(dir, mode);
   let reading = 0;
   function readPage(request) {
@@ -277,15 +319,21 @@ async function serve() {
     reading++;
     return local(endpoint, request).finally(() => reading--);
   }
-  const authorize = approvals(link, persistent, audit);
+  const authorize = quick || direct ? (id, signal) => {
+    if (signal.aborted || Date.now() >= expires) return false;
+    audit(id.slice(0,20), direct ? "link_join" : "quick_join", "accepted");
+    return true;
+  } : approvals(link, persistent, audit);
   const session = await connect({
     link,
     hosting: true,
+    profileId,
+    discovery,
     authorizeDevice(...args) {
       if (invitation && !invitation.check()) return false;
       return authorize(...args);
     },
-    keepAlive: persistent,
+    keepAlive: persistent || direct,
     presence(delta) {
       invitation?.presence(delta);
       if (process.env.I_SHARE_PIPE === "1" && process.env.I_SHARE_PRESENCE === "1")
@@ -299,14 +347,29 @@ async function serve() {
       clearTimeout(startup);
       if (!announced) {
         console.log(link);
-        if (process.env.I_SHARE_PIPE !== "1")
+        if (!quick && process.env.I_SHARE_PIPE !== "1")
           console.error("Verify the fingerprint on the guest, then enter /share trust CODE here.");
       }
       announced = true;
     },
     async receive(msg, send, device, signal) {
-      const change = (request) => audited(audit, device,
-        request.method === "decide" ? (request.allow ? "approve" : "deny") : request.method,
+      if ((expires && Date.now() >= expires) || (quick && !invitation.check())) return process.exit(0);
+      if ("profileName" in msg) {
+        const name = maskText(displayName(msg.profileName));
+        if (!name || signal.aborted || profiles.get(send) === name) return;
+        const previous = recent.get(device);
+        const now = Date.now();
+        profiles.set(send, name);
+        if (previous && now - previous.at < (name === previous.name ? 60000 : 1000)) return;
+        if (recent.size >= 64) recent.delete(recent.keys().next().value);
+        recent.set(device,{name,at:now});
+        const event = previous && previous.name !== name ? "rename" : "join";
+        if (process.env.I_SHARE_PIPE === "1") console.log(event + ":" + name);
+        else console.error("[Share] " + name + (event === "join" ? " joined" : " renamed"));
+        return;
+      }
+      const change = (request, action = request.method) => audited(audit, device,
+        action,
         () => ask(request), signal);
       if (msg.contextStatus === true) {
         const result = mode === "control" ? await readPage({method:"context_status"}).catch(()=>null) : null;
@@ -314,7 +377,22 @@ async function serve() {
       }
       if (msg.goalStatus === true) {
         const result = mode === "control" ? await readPage({method:"goal_status"}).catch(()=>null) : null;
-        return send({goalStatus:result?.type === "goal_status" ? result.goal : false});
+        const goal = result?.type === "goal_status" ? result.goal : false;
+        goalTickets.delete(send);
+        if (goal?.ticket) goalTickets.set(send,goal.ticket);
+        return send({goalStatus:goal});
+      }
+      if ("goalAction" in msg) {
+        const ticket=goalTickets.get(send), action=msg.goalAction;
+        goalTickets.delete(send);
+        const edit=action?.edit;
+        if (mode!=="control" || !ticket || ticket!==msg.ticket ||
+            !(action==="pause" || action==="resume" || (typeof edit==="string" && Buffer.byteLength(edit)<=1024)))
+          return send({goalResult:"goalRejected"});
+        const result = await change({method:"goal_action",ticket,action:typeof edit==="string"?{edit}:action},
+          action==="pause"?"goal_pause":action==="resume"?"goal_resume":"goal_edit").catch(()=>null);
+        return send({goalResult:!result?"goalUnknown":result.type!=="accepted"?"goalRejected":
+          action==="pause"?"goalPausing":"goalPending"});
       }
       if (Number.isSafeInteger(msg.terminalId)) {
         const reply = terminal => send({terminalId:msg.terminalId,terminal});
@@ -362,10 +440,25 @@ async function serve() {
           // A remote operator must never approve an action they cannot see in full.
           if (state.gate && maskText(state.gate.description) !== state.gate.description) {
             state.gate = null;
+            state.localOnly = true;
             send({ notice: "Sensitive command: review on host only" });
           }
-          if (state.gate) offered.set(send, state.gate.id);
-          return send({ control: state.type === "control" ? state : null });
+          if (state.gate) {
+            state.gate.taskEligible = state.gate.description.startsWith("TOOL ") &&
+              Number.isSafeInteger(state.turn) && state.turn > 0;
+            offered.set(send, { id: state.gate.id, turn: state.gate.taskEligible ? state.turn : null });
+          }
+          const value = state.type === "control" ? state : null;
+          if (msg.delta && value && !state.gate && !state.localOnly) {
+            const json = JSON.stringify(value);
+            const last = lastControl.get(send);
+            if (last?.json === json && last.id === msg.delta) return send({unchanged:last.id});
+            const id = crypto.randomUUID();
+            lastControl.set(send,{json,id});
+            return send({control:value, revision:id});
+          }
+          lastControl.delete(send);
+          return send({control:value});
         }
         if (Number.isSafeInteger(msg.imageId) && typeof msg.hash === "string" &&
             /^[a-f0-9]{64}$/.test(msg.hash) && Number.isSafeInteger(msg.offset) && msg.offset >= 0) {
@@ -396,14 +489,19 @@ async function serve() {
           /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(msg.gate) &&
           typeof msg.allow === "boolean"
         ) {
-          if (offered.get(send) !== msg.gate) return send({ notice: "Approval unavailable" });
+          const offer = offered.get(send);
+          const scoped = "allowTurn" in msg;
+          if (offer?.id !== msg.gate || (scoped && (!msg.allow || !offer.turn || msg.allowTurn !== offer.turn)))
+            return send({ decisionId: msg.gate, grantedTurn: null, notice: "Approval unavailable" });
           offered.delete(send);
           const r = await change({
             method: "decide",
             id: msg.gate,
             allow: msg.allow,
-          });
+          }, scoped ? "approve_task_tool" : msg.allow ? "approve" : "deny");
           return send({
+            decisionId: msg.gate,
+            grantedTurn: scoped && r.type === "accepted" ? offer.turn : null,
             notice: r.type === "accepted" ? "审批已提交" : "审批已失效",
           });
         }
@@ -451,6 +549,10 @@ async function serve() {
           model: msg.model,
         },
       });
+      if (result.type === "receipt") {
+        const name = profiles.get(send) || displayName(msg.nickname);
+        if (name) session.broadcast({notice: "Queued #" + result.receipt.sequence, nickname: maskText(name)});
+      }
       send({
         submissionId,
         accepted: result.type === "receipt",
@@ -461,13 +563,35 @@ async function serve() {
       });
     },
   });
-  if (!persistent) setTimeout(() => process.exit(0), 3600000);
+  if (!persistent && !direct) setTimeout(() => process.exit(0), 3600000);
   if (process.env.I_SHARE_PIPE === "1")
     process.stdin.resume().on("end", () => process.exit(0));
   const decoder = new TextDecoder();
-  async function poll() {
-    const { page } = await ask({ method: "wait", cursor });
+  let batch = "", flushTimer;
+  function flush() {
+    clearTimeout(flushTimer);
+    if (batch) session.broadcast(maskEvent({output:batch}));
+    batch = "";
+  }
+  function publish(msg) {
+    if (typeof msg.output !== "string") {
+      flush();
+      return session.broadcast(maskEvent(msg));
+    }
+    if (batch.length + msg.output.length > 4096) flush();
+    if (!batch) flushTimer = setTimeout(flush, 50);
+    batch += msg.output;
+  }
+  async function poll(attempt = 0) {
+    const { page, type, reason } = await ask({ method: "wait", cursor });
+    // Disconnected bridges can hold a wait slot until their long poll ends.
+    if (type === "rejected" && reason === "too many concurrent waits" && attempt < 6) {
+      await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
+      return poll(attempt + 1);
+    }
+    if (!page) throw Error("Host refused event wait");
     if (page.latest) {
+      flush();
       ({ cursor, question } = await ask({ method: "status" }));
       session.broadcast({ question: maskEvent(question) });
       decoder.decode();
@@ -479,7 +603,8 @@ async function serve() {
       cursor = page.cursor;
       for (const { payload: p } of page.events) {
         if (p.kind === "question") question = p.question;
-        projectEvent(p, decoder, (msg) => session.broadcast(maskEvent(msg)));
+        projectEvent(p, decoder, publish);
+        if (p.kind === "output_end") flush();
       }
     }
     setImmediate(() => poll().catch(closed));
@@ -494,6 +619,7 @@ async function join() {
   const link =
     process.env.I_SHARE_INVITE || (await lines.question("Invite URL: "));
   let writable = false;
+  let goalTicket;
   let pending = null;
   let gap = false, historyId = 0, before = null, loading = false;
   let anchor, collect, readingOlder = false, recovering = false;
@@ -525,6 +651,7 @@ async function join() {
       if (writable && loading) recover(false, recovering);
     },
     offline() {
+      goalTicket = null;
       pending = null;
       collect = null;
       historyId++;
@@ -532,7 +659,9 @@ async function join() {
       console.error("Reconnecting…");
     },
     receive(msg) {
+      if ("goalResult" in msg) return console.log(words[msg.goalResult]?.[1]??words.goalUnknown[1]);
       if ("goalStatus" in msg || "contextStatus" in msg) {
+        if ("goalStatus" in msg) goalTicket = msg.goalStatus?.ticket;
         const tr=key=>words[key][1];
         const text="goalStatus" in msg ? goalLabel(msg.goalStatus,tr) : contextLabel(msg.contextStatus,tr);
         return console.log(text.replace(/[\x00-\x1f\x7f-\x9f]/g,""));
@@ -607,6 +736,11 @@ async function join() {
   lines.on("line", (text) => {
     const query=inspection(text);
     if (text === "/leave") process.exit(0);
+    else if (query?.goalAction && writable) {
+      if (!goalTicket) return console.error(words.goalRefresh[1]);
+      session.broadcast({...query,ticket:goalTicket});
+      goalTicket = null;
+    }
     else if (query && writable) session.broadcast(query);
     else if (query!==null) console.error(words.hostCommand[1]);
     else if (text === "/history" || text === "/history older")
@@ -620,7 +754,7 @@ async function join() {
   });
 }
 try {
-  if (action === "serve-paired") await serve();
+  if (action === "serve-paired" || action === "serve-quick") await serve();
   else if (action === "join") await join();
   else throw Error("Expected serve-paired or join");
 } catch {

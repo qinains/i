@@ -40,6 +40,8 @@ impl Host {
     }
 
     pub fn foreground_share(&mut self, access: Option<Access>) {
+        self.goals.reset();
+        self.revoke_control_tasks();
         self.revoke_terminal();
         self.foreground = access.filter(|a| matches!(a, Access::Submit | Access::Control));
         self.controller = None;
@@ -50,6 +52,23 @@ impl Host {
         if self.question.take().is_some() {
             let _ = self.emit(HostEvent::Question { question: None });
         }
+    }
+
+    pub fn revoke_control_tasks(&mut self) {
+        for entry in &mut self.journal.entries {
+            entry.control = false;
+        }
+    }
+
+    pub fn take_control_task(&mut self, id: uuid::Uuid) -> bool {
+        self.foreground == Some(Access::Control)
+            && !self.background
+            && self
+                .journal
+                .entries
+                .iter_mut()
+                .find(|e| e.input.id == id)
+                .is_some_and(|e| std::mem::take(&mut e.control))
     }
 
     pub fn shared_input(&self) -> bool {
@@ -246,6 +265,7 @@ impl Host {
             }
             Request::Models
             | Request::GoalStatus
+            | Request::GoalAction { .. }
             | Request::ContextStatus
             | Request::TerminalTail
             | Request::TerminalInput { .. }
@@ -338,12 +358,13 @@ impl Host {
                         || ((self.background || self.foreground == Some(access))
                             && input.intent == super::Intent::FollowUp)) =>
             {
-                self.submit(input).map_or_else(
-                    |error| Response::Rejected {
-                        reason: error.to_string(),
-                    },
-                    |receipt| Response::Receipt { receipt },
-                )
+                self.submit_from(input, access == Access::Control && !self.background)
+                    .map_or_else(
+                        |error| Response::Rejected {
+                            reason: error.to_string(),
+                        },
+                        |receipt| Response::Receipt { receipt },
+                    )
             }
             Request::Submit { .. } => Response::Rejected {
                 reason: "read-only attachment".into(),

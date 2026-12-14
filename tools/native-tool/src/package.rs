@@ -114,7 +114,55 @@ pub fn extract(archive: &Path, out: &Path) -> Result<PathBuf> {
     );
     Ok(entries[0].path())
 }
+fn verify_manifest(bundle: &Path) -> Result<()> {
+    let mut remaining = HashSet::new();
+    let mut directories = vec![bundle.to_owned()];
+    while let Some(dir) = directories.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else {
+                ensure!(kind.is_file(), "Unexpected non-file package entry");
+                remaining.insert(entry.path().strip_prefix(bundle)?.to_owned());
+            }
+        }
+    }
+    ensure!(
+        remaining.remove(Path::new("SHA256SUMS")),
+        "Missing SHA256SUMS"
+    );
+    let mut seen = HashSet::new();
+    for line in fs::read_to_string(bundle.join("SHA256SUMS"))?.lines() {
+        let (digest, name) = line
+            .split_once("  ")
+            .ok_or_else(|| anyhow::anyhow!("Invalid checksum line"))?;
+        let path = member(name, &mut seen)?;
+        ensure!(
+            !name.ends_with('/') && remaining.remove(&path),
+            "Unexpected checksum: {name}"
+        );
+        ensure!(
+            format!("{:x}", Sha256::digest(fs::read(bundle.join(path))?)) == digest,
+            "Package checksum mismatch: {name}"
+        );
+    }
+    ensure!(
+        remaining.is_empty(),
+        "Files missing from SHA256SUMS: {remaining:?}"
+    );
+    Ok(())
+}
+
 pub fn check(archive: &Path) -> Result<()> {
+    ensure!(
+        fs::read_to_string(PathBuf::from(format!("{}.sha256", archive.display())))?
+            .split_whitespace()
+            .next()
+            == Some(format!("{:x}", Sha256::digest(fs::read(archive)?)).as_str()),
+        "Archive checksum mismatch"
+    );
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let extract_root = root.join("unpack");
@@ -129,23 +177,7 @@ pub fn check(archive: &Path) -> Result<()> {
             == fs::read(crate::root().join("THIRD_PARTY_LICENSES.txt"))?,
         "Stale package notices"
     );
-    for line in fs::read_to_string(bundle.join("SHA256SUMS"))?.lines() {
-        let (digest, name) = line
-            .split_once("  ")
-            .ok_or_else(|| anyhow::anyhow!("Invalid checksum line"))?;
-        let path = member(name, &mut HashSet::new())?;
-        ensure!(
-            format!("{:x}", Sha256::digest(fs::read(bundle.join(path))?)) == digest,
-            "Package checksum mismatch"
-        );
-    }
-    ensure!(
-        fs::read_to_string(PathBuf::from(format!("{}.sha256", archive.display())))?
-            .split_whitespace()
-            .next()
-            == Some(format!("{:x}", Sha256::digest(fs::read(archive)?)).as_str()),
-        "Archive checksum mismatch"
-    );
+    verify_manifest(&bundle)?;
     let metadata: Value = serde_json::from_slice(&fs::read(bundle.join("BUILD.json"))?)?;
     ensure!(metadata["layout"] == "bundled", "Expected bundled package");
     let executable = if cfg!(windows) { "i.exe" } else { "i" };
@@ -424,6 +456,26 @@ impl Drop for Mock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manifest_requires_exact_coverage() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("SHA256SUMS");
+        std::fs::write(dir.path().join("i"), b"fixture")?;
+        let hash = format!("{:x}", sha2::Sha256::digest(b"fixture"));
+        let entry = format!("{hash}  i\n");
+        std::fs::write(&path, &entry)?;
+        super::verify_manifest(dir.path())?;
+        for bad in [
+            String::new(),
+            entry.repeat(2),
+            format!("{hash}  ../i\n"),
+            format!("{hash}  i/\n"),
+        ] {
+            std::fs::write(&path, bad)?;
+            assert!(super::verify_manifest(dir.path()).is_err());
+        }
+        Ok(())
+    }
     use super::*;
     fn archive(root: &Path, extension: &str, names: &[&str], link: bool) -> PathBuf {
         let path = root.join(format!("fixture.{extension}"));

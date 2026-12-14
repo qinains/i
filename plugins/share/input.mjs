@@ -1,3 +1,7 @@
+export function imageScale(width, height, original = false) {
+  const side = Math.max(width,height);
+  return original || side <= 1024 ? 1 : .75;
+}
 export function composer({ $, input, button, image, attach, renderModels, tr, state }) {
   const preview = $("#preview");
   function drawPreview(source) {
@@ -24,7 +28,7 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
     image.hidden = true;
     renderModels();
   };
-  async function prepare(file) {
+  async function prepare(file, original = false) {
     if (!file || !state.control || button.disabled) return;
     button.disabled = true;
     try {
@@ -32,17 +36,18 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
         throw Error();
       const bitmap = await createImageBitmap(file);
       try {
+        if (bitmap.width * bitmap.height > 32000000) throw Error();
         const canvas = document.createElement("canvas");
         for (
-          let scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+          let scale = imageScale(bitmap.width, bitmap.height, original);
           scale > 0;
           scale *= 0.75
         ) {
           canvas.width = Math.max(1, Math.round(bitmap.width * scale));
           canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-          canvas
-            .getContext("2d")
-            .drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          const ctx = canvas.getContext("2d");
+          ctx.imageSmoothingQuality = "high";
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
           const data = canvas.toDataURL("image/png").split(",")[1];
           if (data?.length <= 360000) {
             state.png = data;
@@ -54,7 +59,7 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
               tr("image") + " " + state.dimensions + " × " + tr("remove");
             return;
           }
-          if (Math.max(canvas.width, canvas.height) < 200) break;
+          if (original || Math.max(canvas.width, canvas.height) < 200) break;
         }
         throw Error();
       } finally {
@@ -66,11 +71,11 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
       button.disabled = input.disabled;
     }
   }
-  attach.onclick = () => {
+  attach.onclick = (event) => {
     const f = document.createElement("input");
     f.type = "file";
     f.accept = "image/png,image/jpeg,image/webp";
-    f.onchange = () => prepare(f.files[0]);
+    f.onchange = () => prepare(f.files[0], event.shiftKey);
     f.click();
   };
   input.onpaste = (e) => {

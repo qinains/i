@@ -35,6 +35,8 @@ fn plugin() -> Result<Command> {
 }
 
 fn serve(dir: &Path, mode: &str, interactive: bool) -> Result<Command> {
+    let quick = mode == "quick";
+    let mode = if quick { "write" } else { mode };
     let client = LocalClient::discover(dir)?;
     let info = client.request(Request::HostInfo)?;
     ensure!(
@@ -59,13 +61,17 @@ fn serve(dir: &Path, mode: &str, interactive: bool) -> Result<Command> {
         );
     }
     let mut command = plugin()?;
-    command.arg("serve-paired").arg(dir).arg(mode);
+    command
+        .arg(if quick { "serve-quick" } else { "serve-paired" })
+        .arg(dir)
+        .arg(mode);
     Ok(command)
 }
 
 #[derive(Default)]
 struct Presence {
     online: usize,
+    notices: VecDeque<String>,
     trusted: Vec<String>,
     recent: VecDeque<(Instant, usize)>,
 }
@@ -83,10 +89,7 @@ impl Drop for Link {
 }
 
 impl Link {
-    fn open(mut command: Command, persistent: bool) -> Result<(Self, String)> {
-        if persistent {
-            command.arg("--persistent");
-        }
+    fn open(mut command: Command) -> Result<(Self, String)> {
         let child = command
             .env("I_SHARE_PIPE", "1")
             .env("I_SHARE_PRESENCE", "1")
@@ -115,6 +118,22 @@ impl Link {
                 let Ok(mut state) = presence.lock() else {
                     break;
                 };
+                if let Some((kind @ ("join" | "rename"), name)) = event.split_once(':') {
+                    if !name.trim().is_empty()
+                        && name.chars().count() <= 24
+                        && !name.contains(char::is_control)
+                    {
+                        if state.notices.len() >= 16 {
+                            state.notices.pop_front();
+                        }
+                        state.notices.push_back(if kind == "join" {
+                            format!("[Share] {name} joined")
+                        } else {
+                            format!("[Share] Display name changed to {name}")
+                        });
+                    }
+                    continue;
+                }
                 if let Some(keys) = event.strip_prefix("trusted:") {
                     state.trusted = keys
                         .split(',')
@@ -146,6 +165,11 @@ pub(crate) struct Bridge {
     access: Option<super::Access>,
 }
 impl Bridge {
+    pub fn next_notice(&self) -> Option<String> {
+        self.links
+            .values()
+            .find_map(|link| link.presence.lock().ok()?.notices.pop_front())
+    }
     pub fn access(&self) -> Option<super::Access> {
         self.access
     }
@@ -238,7 +262,7 @@ impl Bridge {
                 Some(super::Access::Submit) => "write",
                 _ => "view",
             };
-            let (link, url) = Link::open(serve(&dir, mode, true)?, false)?;
+            let (link, url) = Link::open(serve(&dir, mode, true)?)?;
             self.links.insert(name.to_string(), link);
             return Ok(format!(
                 "[Share {mode} · {name} · 1h · /share revoke {name}]\n{url}\n[Compare the device fingerprint, then /share trust CODE]"
@@ -246,7 +270,7 @@ impl Bridge {
         }
         if args == ["revoke"] {
             self.stop();
-            for mode in ["write", "view", "control"] {
+            for mode in ["write", "view", "control", "quick"] {
                 match std::fs::remove_file(dir.join(format!("invite-{mode}"))) {
                     Ok(()) => (),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -256,29 +280,24 @@ impl Bridge {
             return Ok("[sharing stopped; all saved invitations for this session revoked]".into());
         }
         let (mode, access, warning) = match args {
-            ["write"] => (
-                "write",
-                Some(super::Access::Submit),
-                "history, images, tools, tasks and interruption; no remote approvals",
-            ),
             ["view"] => ("view", None, "read-only"),
-            [] | ["control"] => (
+            [] => (
                 "control",
                 Some(super::Access::Control),
-                "trusted operators only: history, command approvals and interruption",
+                "any link holder can read history, submit tasks and approve actions",
             ),
             _ => bail!(
-                "usage: /share [write|view|control|stop|devices|device NAME|trust CODE|untrust CODE|revoke [NAME]]"
+                "usage: /share [view|stop|devices|device NAME|trust CODE|untrust CODE|revoke [NAME]]"
             ),
         };
-        let command = serve(&dir, mode, true)?;
+        let mut command = serve(&dir, mode, true)?;
+        command.arg("--link");
         self.stop();
-        let (link, line) = Link::open(command, true)?;
+        let (link, line) = Link::open(command)?;
         self.links.insert("primary".into(), link);
         self.access = access;
         Ok(format!(
-            "[Share {mode} · {warning} · persistent · /share stop | /share revoke]\n{}\n[Compare the device fingerprint, then /share trust CODE]",
-            line.trim()
+            "[Share {mode} · {warning} · no pairing · up to 7 days · /share stop invalidates this link]\n{line}"
         ))
     }
 }
@@ -318,7 +337,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         let mode = action.unwrap_or("view");
         if args.get(3).is_some_and(|s| s == "--revoke") {
             ensure!(
-                matches!(mode, "view" | "write" | "control"),
+                matches!(mode, "view" | "write" | "control" | "quick"),
                 "invalid permission"
             );
             std::fs::remove_file(dir.join(format!("invite-{mode}")))
@@ -327,6 +346,15 @@ pub fn run(args: &[String]) -> Result<i32> {
             return Ok(0);
         }
         let mut cmd = serve(&dir, mode, false)?;
+        if mode == "quick" {
+            ensure!(
+                args.len() == 3,
+                "quick links expire after 7 days; do not use --persistent"
+            );
+            eprintln!(
+                "Quick link: anyone with this link can read history and submit tasks for 7 days from creation. No device pairing or approvals."
+            );
+        }
         if args.len() == 4 {
             cmd.arg("--persistent");
         }
@@ -436,7 +464,7 @@ pub fn run(args: &[String]) -> Result<i32> {
 fn failed_device_change_warns_before_restarting_share() {
     let mut cmd = Command::new("sh");
     cmd.args(["-c", "echo http://localhost/; read line; exit 74"]);
-    let mut link = Link::open(cmd, false).unwrap().0;
+    let mut link = Link::open(cmd).unwrap().0;
     link.child.wait().unwrap();
     let mut bridge = Bridge::default();
     bridge.links.insert("primary".into(), link);
@@ -449,7 +477,7 @@ fn secondary_link_stops_without_stopping_primary() {
     fn fixture() -> Link {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo http://localhost/; echo +; exec cat"]);
-        Link::open(cmd, false).unwrap().0
+        Link::open(cmd).unwrap().0
     }
     let mut bridge = Bridge::default();
     bridge.links.insert("primary".into(), fixture());

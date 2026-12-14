@@ -1,5 +1,38 @@
 use super::*;
 
+// Use the same bounded, verified helper as the interactive selector.
+pub(crate) fn managed_catalog(paths: &AppPaths, provider: &Value) -> Result<Value> {
+    check_connection(paths, provider)?;
+    let id = provider["managed_connection"]
+        .as_str()
+        .context("missing managed model provider")?;
+    let data = provider["exec"][2]
+        .as_str()
+        .context("missing managed login directory")?;
+    let mut job =
+        super::super::connection_job::Job::catalog(paths, id.to_owned(), PathBuf::from(data))?;
+    loop {
+        if let Some(data) = job
+            .poll()
+            .map_err(|_| anyhow::anyhow!("managed model catalog unavailable"))?
+        {
+            return Ok(data);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(super) fn login_scope(paths: &AppPaths, id: &str, directory: &Path) -> Option<String> {
+    let (protocol, url) = match id {
+        "chatgpt" => ("responses", "https://api.openai.com/v1"),
+        "claude" => ("anthropic", "https://api.anthropic.com/v1"),
+        _ => return None,
+    };
+    let exe = checked_exe(paths, id, true).ok()?;
+    let provider = json!({"managed_connection":id,"exec":[exe,"--data-dir",directory,"worker"]});
+    super::super::model_caps::scope(&provider, protocol, url, "")
+}
+
 pub fn share_models() -> Result<(String, Vec<String>, Value)> {
     let paths = AppPaths::desktop()?;
     let config = super::super::model_settings::current(&paths, &[])?;
@@ -15,9 +48,17 @@ pub fn share_models() -> Result<(String, Vec<String>, Value)> {
         .as_str()
         .filter(|id| IDS.contains(id))
     {
-        check_connection(&paths, &config["provider"])?;
-        let data = helper(&paths, &[], id, "models")?;
-        let _ = super::super::model_caps::remember(&paths, id, &data);
+        let scope = super::super::model_caps::config_scope(&config, &[]);
+        let data = managed_catalog(&paths, &config["provider"])?;
+        let latest = super::super::model_settings::current(&paths, &[])?;
+        ensure!(
+            latest["provider"]["managed_connection"] == id
+                && super::super::model_caps::config_scope(&latest, &[]) == scope,
+            "model account changed; refresh the catalog"
+        );
+        if let Some(scope) = scope {
+            let _ = super::super::model_caps::remember(&paths, &scope, &data);
+        }
         model_ids(&data)
     } else {
         Vec::new()
@@ -32,7 +73,7 @@ pub fn share_models() -> Result<(String, Vec<String>, Value)> {
     if !current.is_empty() {
         offered.push(current.clone());
     }
-    let mut caps = super::super::model_caps::for_config(&config, &offered)?;
+    let mut caps = super::super::model_caps::for_config(&config, &[], &offered)?;
     let effort = super::super::model_settings::selection(&paths, &[])?.1;
     for id in offered {
         if super::super::model_caps::check(&caps[&id], Some(&effort), false, true).is_err() {

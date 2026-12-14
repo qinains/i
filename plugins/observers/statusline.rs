@@ -259,7 +259,20 @@ pub struct Resources {
     model: Option<Lane>,
     summary: Option<Lane>,
     prefix: Option<Prefix>,
+    prefix_stats: Option<PrefixStats>,
     reported_image_input: Option<ImageUsage>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+struct PrefixStats {
+    http_body_samples: Option<u64>,
+    stable: u64,
+    system: u64,
+    tools: u64,
+    history: u64,
+    images: u64,
+    unknown: u64,
+    paired: u64,
+    basis_points: Option<u16>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 struct ImageUsage {
@@ -283,6 +296,8 @@ struct Lane {
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 struct Prefix {
+    body_bytes: Option<u64>,
+    body_bytes_delta: Option<i64>,
     system_unchanged: Option<bool>,
     tool_schema_unchanged: Option<bool>,
     compared_prefix_items: Option<u64>,
@@ -381,6 +396,19 @@ pub fn detail(context: Option<ContextMeter>, resources: Option<Resources>) -> St
     let mut lines =
         vec![context.map_or_else(|| "Context estimate: unknown".into(), ContextMeter::details)];
     if let Some(resources) = resources {
+        if let Some(LastUsage {
+            input: Some(input),
+            cached: Some(cached),
+            ..
+        }) = resources.last_usage
+            && input > 0
+            && cached <= input
+        {
+            lines.push(format!(
+                "Last request: provider cache {:.1}% ({cached}/{input} input tokens)",
+                cached as f64 * 100.0 / input as f64
+            ));
+        }
         if let Some(image) = resources.reported_image_input.and_then(|value| {
             value
                 .tokens
@@ -424,7 +452,17 @@ pub fn detail(context: Option<ContextMeter>, resources: Option<Resources>) -> St
                     lines.push(format!("{label} paired tokens: {cached} cached / {input} input; {} not read from cache", input - cached));
                 }
                 if lane.cache_zero_reads > 0 {
-                    lines.push(format!("{label}: {} responses with zero cached tokens; {} after append-only changes",lane.cache_zero_reads,lane.cache_zero_after_append));
+                    let mut line = format!(
+                        "{label}: {} responses with zero cached tokens",
+                        lane.cache_zero_reads
+                    );
+                    if lane.cache_zero_after_append > 0 {
+                        line.push_str(&format!(
+                            "; {} after append-only changes",
+                            lane.cache_zero_after_append
+                        ));
+                    }
+                    lines.push(line);
                 }
             }
         }
@@ -436,6 +474,47 @@ pub fn detail(context: Option<ContextMeter>, resources: Option<Resources>) -> St
                 "Cache read discount: ${delta:.8} (already included; priced {}/{})",
                 resources.priced_responses, resources.requests
             ));
+        }
+        if let Some(model) = resources.model.filter(|m| m.responses > 0) {
+            let coverage = match resources.prefix_stats.and_then(|s| s.http_body_samples) {
+                Some(n) if n <= model.responses => {
+                    format!("{n}/{} model responses sampled", model.responses)
+                }
+                _ => "not reported".into(),
+            };
+            lines.push(format!("HTTP body audit: {coverage}"));
+        }
+        if let Some(prefix) = resources.prefix
+            && let Some(size) = prefix.body_bytes
+        {
+            let delta = prefix.body_bytes_delta.map_or_else(
+                || "delta unavailable".to_string(),
+                |d| format!("delta {d:+} B"),
+            );
+            lines.push(format!("Last model JSON body: {size} B ({delta})"));
+        } else if resources.model.is_some_and(|m| m.responses > 0) {
+            lines.push("Last model JSON body: unavailable".into());
+        }
+        if let Some(s) = resources.prefix_stats {
+            let compared = [s.stable, s.system, s.tools, s.history, s.images]
+                .into_iter()
+                .fold(0u64, u64::saturating_add);
+            if compared > 0 {
+                lines.push(format!("Turn prefix: {}/{} stable; first changes: system {}, tools {}, history {}, images {}; unknown {}",
+                    s.stable,compared,s.system,s.tools,s.history,s.images,s.unknown));
+                if let Some(bps) = s.basis_points {
+                    lines.push(format!(
+                        "Provider cache on stable prefixes: {:.1}% ({}/{} responses)",
+                        f64::from(bps) / 100.,
+                        s.paired,
+                        s.stable
+                    ));
+                } else if s.stable > 0 {
+                    lines.push("Provider cache on stable prefixes: not reported".into());
+                }
+            } else if s.unknown > 0 {
+                lines.push(format!("Turn prefix: {} unknown comparisons", s.unknown));
+            }
         }
         if let Some(prefix) = resources.prefix
             && let Some(shared) = prefix.compared_prefix_items
@@ -722,12 +801,31 @@ mod tests {
     }
 
     #[test]
+    fn http_body_delta_distinguishes_unavailable_and_zero() {
+        let mut report = json!({"requests":2,"priced_responses":0,
+            "model":{"requests":2,"responses":2,"cache_paired_responses":0},
+            "prefix_stats":{"http_body_samples":0,"stable":0,"system":0,"tools":0,"history":0,"images":0,"unknown":0,"paired":0}});
+        let render =
+            |data: &serde_json::Value| detail(None, Resources::parse(data.to_string().as_bytes()));
+        let missing = render(&report);
+        assert!(missing.contains("0/2 model responses sampled"));
+        assert!(missing.contains("JSON body: unavailable"));
+        assert!(!missing.contains("0/0 stable"));
+        report["prefix"] = json!({"body_bytes":2048,"input_items":2,"prefix_scan_capped":false});
+        report["prefix_stats"]["http_body_samples"] = json!(1);
+        assert!(render(&report).contains("2048 B (delta unavailable)"));
+        report["prefix"]["body_bytes_delta"] = json!(0);
+        assert!(render(&report).contains("2048 B (delta +0 B)"));
+    }
+
+    #[test]
     fn meter_separates_reported_zero_from_unknown_and_tags_image_budget() {
         let context: ContextMeter = serde_json::from_value(json!({"used":370000,"capacity":424464,
             "source":"usage+estimate","image_count":2,"image_tokens_per_part":8192}))
         .unwrap();
         let resources: Resources =
             serde_json::from_value(json!({"requests":1,"priced_responses":0,
+            "prefix_stats":{"stable":3,"system":0,"tools":1,"history":1,"images":1,"unknown":1,"paired":2,"basis_points":7500},
             "last_usage":{"input":1520,"cached":0,"output":null}}))
             .unwrap();
         let text = detail(Some(context), Some(resources));
@@ -735,5 +833,8 @@ mod tests {
         assert!(text.contains("provider usage + estimated new content"));
         assert!(text.contains("Images in request history: 2; uncalibrated budget 8192 each"));
         assert!(text.contains("input 1520; cached input 0; output not reported"));
+        assert!(text.contains("provider cache 0.0%"));
+        assert!(text.contains("3/6 stable"));
+        assert!(text.contains("stable prefixes: 75.0% (2/3 responses)"));
     }
 }

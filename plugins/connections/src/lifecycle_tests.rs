@@ -19,6 +19,7 @@ struct Exchange {
     nonce: String,
     challenge: String,
     requests: Vec<(String, String, String)>,
+    affinity: Vec<Option<String>>,
     inference_peers: Vec<std::net::SocketAddr>,
     refreshes: usize,
     reject_refresh: bool,
@@ -211,6 +212,14 @@ impl Fixture {
                         let jwks = jwks.clone();
                         async move {
                             let path = request.uri().path().to_owned();
+                            if path == "/v1/responses" {
+                                shared.lock().unwrap().affinity.push(
+                                    request
+                                        .headers()
+                                        .get("session_id")
+                                        .map(|v| v.to_str().unwrap().to_owned()),
+                                );
+                            }
                             let auth = request
                                 .headers()
                                 .get("authorization")
@@ -508,6 +517,64 @@ async fn inference_http_failure_reaches_worker_diagnostics_without_leaks_replay_
         4
     );
 }
+#[tokio::test]
+async fn managed_affinity_reaches_only_selected_http_fields() {
+    let fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let auth = fixture.auth(root.path().to_path_buf());
+    fixture.login(&auth).await.unwrap();
+    let mut store = auth.read().unwrap();
+    store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+    auth.write(&store).unwrap();
+    auth.access_token().await.unwrap();
+    fixture.exchange.lock().unwrap().json_response = true;
+    let backend = backend::Backend::Chatgpt(auth);
+    let mut prefix = backend::InputPrefix::default();
+    let mut previous = None;
+    let mut lengths = vec![];
+    for mode in ["off", "key", "header", "both"] {
+        let data = json!({"model":"fixture","history":[{"role":"user","content":"offline test"}],
+            "cache_scope":"a".repeat(64),"cache_mode":mode,"request_audit":true});
+        let (_, audit) = backend.complete(data, &mut prefix).await.unwrap();
+        let shape = i_context_budget::request_audit::Shape::from_worker(json!(audit)).unwrap();
+        let stats = shape.compare(previous.as_ref());
+        assert!(!stats.to_string().contains("offline test"));
+        assert!(!stats.to_string().contains("prompt_cache_key"));
+        if let Some(last) = lengths.last() {
+            assert_eq!(
+                stats["body_bytes_delta"],
+                stats["body_bytes"].as_i64().unwrap() - *last
+            );
+        }
+        lengths.push(stats["body_bytes"].as_i64().unwrap());
+        previous = Some(shape);
+    }
+    let state = fixture.exchange.lock().unwrap();
+    assert_eq!(
+        lengths,
+        state
+            .requests
+            .iter()
+            .filter(|(path, _, _)| path == "/v1/responses")
+            .map(|(_, _, body)| body.len() as i64)
+            .collect::<Vec<_>>()
+    );
+    let keys: Vec<_> = state
+        .requests
+        .iter()
+        .filter(|(path, _, _)| path == "/v1/responses")
+        .map(|(_, _, body)| {
+            serde_json::from_str::<Value>(body).unwrap()["prompt_cache_key"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    let id = keys[1].clone().unwrap();
+    assert!(Uuid::parse_str(&id).is_ok());
+    assert_eq!(keys, [None, Some(id.clone()), None, Some(id.clone())]);
+    assert_eq!(state.affinity, [None, None, Some(id.clone()), Some(id)]);
+}
+
 #[tokio::test]
 async fn nonstream_completed_json_uses_the_same_request_without_replay_and_html_is_rejected() {
     let fixture = Fixture::start().await;

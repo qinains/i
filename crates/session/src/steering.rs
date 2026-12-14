@@ -51,6 +51,16 @@ pub fn enqueue(path: &Path, text: &str) -> Result<(String, usize)> {
     Ok((id.simple().to_string(), count))
 }
 
+/// Only host-typed directions may become constraints on a local goal.
+pub fn enqueue_local(path: &Path, text: &str) -> Result<(String, usize)> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    update(path, |items| {
+        ensure!(!text.trim().is_empty(), "empty steering input");
+        items.push(json!({"id":id,"text":text,"local":true}));
+        Ok(((id, items.len()), true))
+    })
+}
+
 pub fn enqueue_batch<'a>(
     path: &Path,
     inputs: impl IntoIterator<Item = (uuid::Uuid, &'a str)>,
@@ -90,8 +100,12 @@ pub fn handle(event: &str, mut data: Value, path: &Path) -> Result<Value> {
     if event == "before_turn" {
         for item in pending(path)? {
             if !seen.contains(i_protocol::field(&item, "id")?) {
-                messages
-                    .push(json!({"role":"user","content":item["text"],"_steering_id":item["id"]}));
+                let mut row =
+                    json!({"role":"user","content":item["text"],"_steering_id":item["id"]});
+                if item["local"] == true {
+                    row["_i_local_input"] = json!(true);
+                }
+                messages.push(row);
             }
         }
     } else if !seen.is_empty() {

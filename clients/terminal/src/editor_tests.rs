@@ -147,7 +147,7 @@ fn share_submits_immediately_but_tab_shows_permissions() {
     editor.insert("/share");
     assert!(!editor.completion_key(&Key::Enter));
     assert!(editor.completion_key(&Key::Tab));
-    assert_eq!(editor.suggestions()[0].0, "/share control");
+    assert_eq!(editor.suggestions()[0].0, "/share view");
     assert!(
         editor
             .suggestions()

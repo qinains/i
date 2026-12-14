@@ -34,6 +34,29 @@ async function mockPlugin(page,{pendingLogin=false,badManifest=false,protocol='r
     });
     return requests;
 }
+test('meter never treats the browser request to a local helper as its upstream body',async({page})=>{
+    await mockPlugin(page,{protocol:'anthropic'});
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const result=await page.evaluate(async({helper,token})=>{
+        const {BrowserAgent}=await import('/pkg/i.js'),events=[];
+        const agent=await BrowserAgent.create_workspace('default',e=>events.push(e),()=>false,()=>{},async()=>{});
+        try {
+            agent.configure(JSON.stringify({base_url:helper+'/v1/messages',model:'fixture',protocol:'anthropic',
+                api_key:token,transport:'plugin',stream:true}));
+            agent.set_request_audit(true);
+            await agent.run('Private task');
+            return {audit:events.find(e=>e.type==='request_audit'),
+                meter:events.filter(e=>e.type==='resources').at(-1).data};
+        } finally {await agent.close();agent.free();}
+    },{helper,token});
+    expect(result.audit.stage).toBe('host_before_plugin');
+    expect(result.meter.prefix).toBeNull();
+    expect(result.meter.model.responses).toBe(1);
+    expect(result.meter.prefix_stats.http_body_samples).toBe(0);
+    expect(JSON.stringify(result)).not.toContain('Private task');
+    expect(JSON.stringify(result)).not.toContain(token);
+});
 test('pairing is an unsaved new plugin connection and inference uses only local capability',async({page})=>{
     await page.addInitScript(config=>{if(!localStorage.getItem('i_harness_profiles'))localStorage.setItem('i_harness_profiles',JSON.stringify({profiles:{original:config},current:'original'}));},existing);
     const requests=await mockPlugin(page);

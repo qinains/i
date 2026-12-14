@@ -907,6 +907,34 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_append_at_every_byte_preserves_the_committed_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let rows = [
+            json!({"role":"user","content":"first"}),
+            json!({"role":"assistant","content":"second"}),
+            json!({"role":"user","content":"third \u{1f642}"}),
+        ];
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.commit(&rows[..1], &Value::Null)?;
+        writer.commit(&rows[..2], &Value::Null)?;
+        let log = writer.loaded.log.clone().unwrap();
+        let start = fs::metadata(&log)?.len() as usize;
+        writer.commit(&rows, &Value::Null)?;
+        drop(writer);
+        let complete = fs::read(&log)?;
+        assert!(complete.len() > start);
+        for end in start..complete.len() {
+            fs::write(&log, &complete[..end])?;
+            assert_eq!(read(&path)?["messages"], json!(&rows[..2]), "cut at {end}");
+        }
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.commit(&rows, &Value::Null)?;
+        assert_eq!(read(&path)?["messages"], json!(rows));
+        Ok(())
+    }
+
+    #[test]
     fn full_disk_mid_frame_does_not_acknowledge_uncommitted_state() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.json");

@@ -118,7 +118,23 @@ export function attemptCheckpoint(task, messages) {
     return {attempt_folds:{[start]:{...attempt,signature}}};
 }
 
+const ledgerCase = {
+    key:'runtime-audit',answer:{runtime:'native',sandboxed:false,net_cents:3127,accepted:3},
+    text:'Check the actual runtime and sandboxed flag via runtime_status with no arguments. Reconcile ledger.csv: keep the latest revision per id, exclude void records and non-USD, and subtract refunds. Return only JSON with runtime, sandboxed (boolean), net_cents and accepted (included record count).',
+    files:{'ledger.csv':'id,revision,currency,kind,cents\nA,2,USD,sale,2530\nB,1,USD,sale,1300\nC,1,USD,sale,1000\nD,1,EUR,sale,6100\nE,1,USD,refund,403\nA,1,USD,sale,1340\nB,2,USD,void,1300\n'},
+};
+
 export const suites = {
+    'exact-sum':[ledgerCase],
+    'ledger-sql':[ledgerCase],
+    'runtime-ab':[
+        {key:'archive-incident',files:{},answer:{region:'east-7',code:'E239',retry_ms:4200},
+            text:'A prior build left one archived tool output in this session, not a file. Find the final disposition for job J-8742 in that archive. Use the archive search, not guesses. Return only JSON with region, code, retry_ms (number).',
+            archive:'heartbeat phase=compile status=ok\n'.repeat(4500)+
+                'job J-8742 FINAL region=east-7 code=E239 retry_ms=4200\n'+
+                'heartbeat phase=publish status=ok\n'.repeat(1800)},
+        ledgerCase,
+    ],
     'attempt-recovery':[attemptTask],
     'skill-required':[skillTask,effectiveSkillTask,referencedSkillTask],
     'toolset-smoke': [
@@ -208,16 +224,30 @@ function stable(value) {
 }
 
 export function grade(answer, stdout) {
+    return answerError(answer,stdout)===null;
+}
+
+// Keep strict pass/fail separate from the explanation: finding the right
+// values somewhere in a reply never earns credit for a malformed result.
+export function answerError(answer, stdout) {
     const text=stdout.trim();
-    if (typeof answer === 'string') return text === answer;
+    if (typeof answer === 'string') return text === answer ? null : 'wrong_value';
+    const matches=value=>JSON.stringify(stable(value))===JSON.stringify(stable(answer));
     try {
         const fenced=text.match(/(?:^|\n)```(?:json)?[ \t]*\n([\s\S]*?)\n```\s*$/iu);
         const lastLine=text.split('\n').at(-1);
         let value;
         try { value=JSON.parse(fenced?.[1] ?? text); }
         catch { value=JSON.parse(lastLine); }
-        return JSON.stringify(stable(value)) === JSON.stringify(stable(answer));
-    } catch { return false; }
+        return matches(value) ? null : 'wrong_value';
+    } catch {
+        const blocks=[...text.matchAll(/^```(?:json)?[ \t]*\n([\s\S]*?)\n```[ \t]*$/gimu)];
+        if(blocks.length===1) {
+            try { if(matches(JSON.parse(blocks[0][1])))return 'format_only'; }
+            catch { /* No independently parseable result. */ }
+        }
+        return 'invalid_format';
+    }
 }
 
 export function makeSchedule(models,tasks,repeats,steps,arms=['lean-no-paging','lean']) {

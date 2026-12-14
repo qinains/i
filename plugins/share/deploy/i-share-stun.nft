@@ -1,0 +1,6 @@
+table inet i_share_stun {
+    chain input {
+        type filter hook input priority -5; policy accept;
+        udp dport 3478 limit rate over 100/second burst 200 packets counter drop
+    }
+}

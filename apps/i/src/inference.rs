@@ -258,7 +258,7 @@ impl Api {
         }
         self.observe_request_shape(
             "native_http_body",
-            i_context_budget::request_audit::Shape::from_body(&body),
+            i_context_budget::request_audit::Shape::from_encoded_body(&body, payload.len()),
             bounded_summary,
         );
         let ticket = self.turn.share_budget.reserve()?;
@@ -517,6 +517,7 @@ impl Api {
             "reuse_budget_prefix":!self.turn.private_turn && self.turn.private_context.is_none(),
             "max_tokens":self.max_tokens,"tools":self.plugins.builtins(),
             "plugin_tools":self.plugins.budget_tools,
+            "summary_policy":self.plugins.handles("compact_plan"),
             "policy":self.config.budget,"pending_tools":pending,"compact":compact}),
         )?;
         let reported = data["estimated_input_tokens"].is_u64() && data["fits"].is_boolean();
@@ -533,6 +534,9 @@ pub(super) fn provider_history(history: &[Value]) -> Value {
     for message in history.as_array_mut().into_iter().flatten() {
         if let Some(record) = message.as_object_mut() {
             record.remove(i_session::session_log::SAVED_TOOL_DIFF);
+            record.remove("_i_local_input");
+            record.remove("_i_shared_input");
+            record.remove("_i_private_context_used");
         }
     }
     history

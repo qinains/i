@@ -66,7 +66,14 @@ async fn wait_until(
 ) -> Result<()> {
     let mut attempt: u32 = 0;
     loop {
-        let Some(volume) = check()? else {
+        let state = check();
+        if attempt > 0 && (state.is_err() || cancel.is_some_and(Path::exists)) {
+            super::console_frame(":retry-done");
+            if state.is_ok() {
+                bail!(i::agent::blockers::Kind::Cancelled);
+            }
+        }
+        let Some(volume) = state? else {
             if attempt > 0 {
                 super::console_frame(":retry-done");
             }
@@ -110,6 +117,28 @@ mod tests {
             volume(&root.path().join("not-created/session.json")).unwrap(),
             root.path()
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_when_space_returns_during_a_recheck() {
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = temp.path().join("cancel");
+        let mut probes = 0;
+        let result = wait_until(
+            || {
+                probes += 1;
+                if probes <= 100 {
+                    return Ok(Some("session volume"));
+                }
+                std::fs::write(&cancel, [])?;
+                Ok(None)
+            },
+            Some(&cancel),
+            |_| Duration::ZERO,
+        )
+        .await;
+        assert_eq!(probes, 101);
+        assert!(result.unwrap_err().is::<i::agent::blockers::Kind>());
     }
 
     #[tokio::test]

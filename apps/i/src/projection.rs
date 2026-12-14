@@ -98,6 +98,37 @@ impl Api {
         Ok(false)
     }
 
+    fn apply_fold(
+        &self,
+        history: &[Value],
+        budget: &mut Value,
+        apply: impl FnOnce(&mut lean::Run) -> usize,
+    ) -> Result<usize> {
+        let (count, backup) = {
+            let mut run = self.turn.lean_run.lock().unwrap();
+            let backup = (budget["fits"] == true).then(|| run.projection_checkpoint());
+            (apply(&mut run), backup)
+        };
+        if count == 0 {
+            return Ok(0);
+        }
+        let next = self.budget(&self.lean_context(history), 0, false);
+        // A fold can invalidate a measured prefix. Do not trade a fitting
+        // request for a larger byte estimate or an unnecessary summary.
+        if let Some(backup) = backup
+            && !next.as_ref().is_ok_and(|n| {
+                n["fits"] == true
+                    && n["estimated_input_tokens"].as_u64()
+                        < budget["estimated_input_tokens"].as_u64()
+            })
+        {
+            self.turn.lean_run.lock().unwrap().rollback(backup);
+            return next.map(|_| 0);
+        }
+        *budget = next?;
+        Ok(count)
+    }
+
     pub(super) fn fit_context(&self, history: &[Value]) -> Result<(bool, bool)> {
         if self.model_facts["supports_vision"] == false {
             i_services::model_caps::check(
@@ -110,13 +141,12 @@ impl Api {
         let mut budget = self.budget(&self.lean_context(history), 0, false)?;
         let mut folded = 0;
         let allow_folds = !self.plugins.handles("compact_plan");
-        let allow_inputs = allow_folds
-            && budget["fold_old_inputs"] == true
-            && self.plugins.harness_tool("context_history")
+        let can_read = self.plugins.harness_tool("context_history")
             && !self
                 .plugins
                 .tool_policy
                 .denies("context_history", &json!({"action":"read"}));
+        let allow_inputs = allow_folds && budget["fold_old_inputs"] == true && can_read;
         if self
             .turn
             .lean_run
@@ -141,22 +171,20 @@ impl Api {
                 lean::TextFold::Reply => budget["fold_old_replies"] == true,
                 lean::TextFold::Input => allow_inputs,
             };
-            if !enabled {
+            if !enabled || (!can_read && budget["fits"] == true) {
                 continue;
             }
             let (Some(used), Some(trigger)) = (
                 budget["estimated_input_tokens"].as_u64(),
-                budget["input_trigger"].as_u64(),
+                budget["fold_target"]
+                    .as_u64()
+                    .or_else(|| budget["input_trigger"].as_u64()),
             ) else {
                 break;
             };
             for target in [lean::TextFold::target(used, trigger), usize::MAX] {
-                let more = kind.apply(&mut self.turn.lean_run.lock().unwrap(), history, target);
-
-                if more > 0 {
-                    *count += more;
-                    budget = self.budget(&self.lean_context(history), 0, false)?;
-                }
+                *count +=
+                    self.apply_fold(history, &mut budget, |run| kind.apply(run, history, target))?;
                 if budget["fits"] != false {
                     break;
                 }
@@ -180,25 +208,20 @@ impl Api {
             )
         {
             let capacity = window.saturating_sub(reserved).saturating_sub(safety);
-            let count = lean::Run::image_folds_needed(used, capacity, cost);
+            let target = budget["image_target"]
+                .as_u64()
+                .filter(|_| cost > 256)
+                .unwrap_or(capacity);
+            let count = lean::Run::image_folds_needed(used, target, cost);
             if count > 0 {
-                images = self
-                    .turn
-                    .lean_run
-                    .lock()
-                    .unwrap()
-                    .trim_old_images(history, count);
+                images = self.apply_fold(history, &mut budget, |run| {
+                    run.trim_old_images(history, count)
+                })?;
+                if images > 0 && budget["fits"] == false {
+                    images += self
+                        .apply_fold(history, &mut budget, |run| run.trim_old_images(history, 1))?;
+                }
                 if images > 0 {
-                    budget = self.budget(&self.lean_context(history), 0, false)?;
-                    if budget["fits"] == false {
-                        images += self
-                            .turn
-                            .lean_run
-                            .lock()
-                            .unwrap()
-                            .trim_old_images(history, 1);
-                        budget = self.budget(&self.lean_context(history), 0, false)?;
-                    }
                     eprintln!(
                         "[context: folded {images} earlier image(s); originals remain available]"
                     );
@@ -272,6 +295,7 @@ impl Api {
             "measured_image_tokens":budget["measured_image_tokens"],
             "over_budget_by":estimated.zip(capacity).map(|(used, capacity)| used.saturating_sub(capacity.saturating_sub(1))),
             "window_source":budget["window_source"], "input_trigger":budget["input_trigger"],
+            "pressure_percent":budget["pressure_percent"],
         });
         if let (Some(used), Some(window), Some(reserved), Some(safety)) = (
             estimated,
@@ -341,7 +365,12 @@ impl Api {
     }
 
     pub(super) fn lean_context<'a>(&self, history: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
-        let mut view = self.turn.lean_run.lock().unwrap().request_view(history);
+        let mut view = self
+            .turn
+            .lean_run
+            .lock()
+            .unwrap()
+            .request_view_for(history, self.model_facts["supports_vision"] != false);
         if let Some(notes) = &self.turn.private_context
             && view
                 .first()
@@ -372,25 +401,37 @@ impl Api {
                 "model blocker reporting is disabled"
             );
             run.blockers.model_report(args)?
-        } else if name == "runtime_status" && args == &json!({"meter":true}) {
-            run.meter(history, &self.turn.task_usage.lock().unwrap())
         } else if name == "runtime_status" {
             ensure!(
-                args.as_object().unwrap().is_empty()
-                    || (args == &json!({"file_tools":true}) && self.plugins.defer_file_tools),
+                lean::valid_status_flags(args, self.plugins.defer_file_tools),
                 "expected no arguments, meter:true or file_tools:true in a deferred console"
             );
             if args["file_tools"] == true {
                 self.plugins.enable_file_tools();
-                return Ok(
-                    json!({"output":"File tools enabled for this task; normal approval rules apply."}),
+                return Ok(json!({"output":FILE_TOOLS_ENABLED}));
+            }
+            let usage = self.turn.task_usage.lock().unwrap();
+            if args["meter"] == true {
+                run.meter(history, &usage)
+            } else {
+                run.runtime_status(
+                &usage,
+                json!({"runtime":"native","os":env::consts::OS,"workspace":self.plugins.root,"shell":shell_program(),"sandboxed":share_sandbox::shared(),
+                    "native_processes":true,"shell_output_inputs":self.plugins.shell_output_inputs,
+                    "shell_requires_confirmation":share_sandbox::shared() || !self.plugins.allow_unsandboxed_shell,
+                    "shell_approval_policy_may_require_confirmation":true}),
+                )
+            }
+        } else if name == "context_history" {
+            if self.model_facts["supports_vision"] == false {
+                ensure!(
+                    args["action"] != "unfold_image"
+                        && !lean::changes(args)?
+                            .iter()
+                            .any(|op| op["action"] == "unfold_image"),
+                    "switch to a vision model to reopen images"
                 );
             }
-            json!({"runtime":"native","os":env::consts::OS,"workspace":self.plugins.root,"shell":shell_program(),"sandboxed":share_sandbox::shared(),
-                "shell_requires_confirmation":share_sandbox::shared() || !self.plugins.allow_unsandboxed_shell,
-                "shell_approval_policy_may_require_confirmation":true,"task_elapsed_seconds":run.elapsed(),"context":run.context,
-                "task_usage":self.turn.task_usage.lock().unwrap().snapshot()})
-        } else if name == "context_history" {
             if args["action"] == "outputs" {
                 ensure!(
                     args.as_object()
@@ -403,21 +444,16 @@ impl Api {
                 let session = session.context("no saved session output archive")?;
                 i_session::output_archive::list(session, start)?
             } else if args["action"] == "search_outputs" {
-                ensure!(
-                    args.as_object()
-                        .unwrap()
-                        .keys()
-                        .all(|key| matches!(key.as_str(), "action" | "id" | "query" | "offset")),
-                    "expected action, id, query and optional offset"
-                );
-                let session = session.context("no saved session output archive")?;
-                i_session::output_archive::search(
-                    session,
-                    field(args, "id")?,
-                    field(args, "query")?,
-                    number(args, "offset", 0)?,
-                )?
-                .context("output archive entry not found")?
+                match run.search_output(args)? {
+                    Some(found) => found,
+                    None => i_session::output_archive::search(
+                        session.context("output unavailable in this task")?,
+                        field(args, "id")?,
+                        field(args, "query")?,
+                        number(args, "offset", 0)?,
+                    )?
+                    .context("output archive entry not found")?,
+                }
             } else {
                 let backup = run.projection_backup(args);
                 let mut page = run.context_history(history, args)?;

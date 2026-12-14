@@ -51,9 +51,14 @@ impl BrowserHost {
             }
             self.emit(json!({"type":"tool_result","text":"Summarizing older history once; original records are kept."}))?;
             let event = Closure::<dyn FnMut(JsValue)>::new(|_| {});
+            let encoded = body.to_string();
+            if self.audit {
+                let shape = Shape::from_encoded_body(&body, encoded.len());
+                self.emit_request_audit(&shape.compare(None), "summary")?;
+            }
             let result = fetch_config(
                 &config,
-                &body,
+                &encoded,
                 &self.controller,
                 event.as_ref().unchecked_ref(),
                 true,

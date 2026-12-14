@@ -16,6 +16,7 @@ background = ["dep:portable-pty", "dep:nix"]
 nix = { version = "0.31", features = ["signal"], optional = true }
 
 [dependencies]
+i-protocol = { path = "../crates/protocol" }
 i-session = { path = "../crates/session" }
 image = { version = "0.25.10", default-features = false, features = ["png","jpeg","webp","gif"] }
 i-context-budget = { path = "../crates/context" }

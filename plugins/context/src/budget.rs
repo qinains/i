@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use i_context_budget::{FOLD_RATIO, Limits, SAFETY_RATIO, TOOL_RATIO};
+use i_context_budget::{Limits, PressureThresholds, SAFETY_RATIO, TOOL_RATIO};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -267,11 +267,27 @@ pub(crate) fn budget(mut data: Value) -> Result<Value> {
         "context_window is implausibly large"
     );
     let output = positive(&data["max_tokens"], "max_tokens")?;
+    let pressure: PressureThresholds = policy
+        .get("pressure_percent")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .context("invalid pressure_percent")?
+        .unwrap_or_default();
+    ensure!(
+        pressure.valid(),
+        "pressure_percent requires 0 < notice < advise < fold < urgent < 100"
+    );
+    // A compact_plan plugin may make a paid summary request; the new
+    // reversible fold threshold must not move that boundary.
+    let compact_ratio = (policy.get("compact_ratio").is_some() || data["summary_policy"] == true)
+        .then(|| ratio(&policy, "compact_ratio", 0.8, false))
+        .transpose()?;
     let limits = Limits::new(
         window,
         output,
-        ratio(&policy, "compact_ratio", FOLD_RATIO, false)?,
+        compact_ratio,
         ratio(&policy, "safety_ratio", SAFETY_RATIO, true)?,
+        pressure,
     )
     .context("output reservation + safety margin exhaust the context window")?;
     let trigger = limits.trigger;
@@ -422,6 +438,7 @@ pub(crate) fn budget(mut data: Value) -> Result<Value> {
     );
     data.as_object_mut().unwrap().extend(json!({"estimated_input_tokens":estimate,"content_estimate_tokens":content_estimate,"context_window":window,
         "input_trigger":trigger,"reserved_output_tokens":output,"safety_tokens":limits.safety,"source":source,
+        "pressure_percent":limits.pressure,"fold_target":limits.fold_target(estimate),"image_target":limits.image_target(estimate),
         "capacity":limits.capacity,"state":limits.state(estimate),"window_source":"configured",
         "image_count":images,"image_tokens_per_part":counter.image,
         "image_count_estimated":estimated_image_count,"usage_prefix_messages":usage_prefix_messages,

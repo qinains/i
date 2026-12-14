@@ -122,6 +122,8 @@ struct State {
 
 #[wasm_bindgen]
 pub struct BrowserAgent {
+    goal_notice: Rc<RefCell<Option<String>>>,
+    goal_allowance: Cell<(Option<u32>, Option<f64>)>,
     workspace: Rc<Workspace<OpfsFileSystem>>,
     state: RefCell<State>,
     busy: Rc<Cell<bool>>,
@@ -150,6 +152,8 @@ impl BrowserAgent {
     ) -> std::result::Result<BrowserAgent, JsValue> {
         let fs = OpfsFileSystem::open_workspace(id).await.map_err(failure)?;
         Ok(Self {
+            goal_notice: Rc::default(),
+            goal_allowance: Cell::default(),
             workspace: Rc::new(Workspace::new(fs, Limits::browser())),
             state: RefCell::new(State {
                 config: BrowserConfig::default(),
@@ -276,6 +280,57 @@ impl BrowserAgent {
         let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
         self.state.borrow_mut().question = Some(callback);
         Ok(())
+    }
+    pub fn goal_promotion(text: &str) -> Option<String> {
+        i_protocol::goal_input::promotion(text).map(str::to_owned)
+    }
+    pub fn goal_from_message(message: &str, reply: Option<String>) -> Option<String> {
+        let reply = reply.as_deref().and_then(|r| serde_json::from_str(r).ok());
+        i_protocol::goal_input::from_discussion(
+            &serde_json::from_str(message).ok()?,
+            reply.as_ref(),
+        )
+    }
+    pub fn goal_until_done(input: &str) -> bool {
+        i_protocol::goal_input::until_done(input)
+    }
+    pub fn goal_prompt(objective: &str, turn: u32, turns: u8) -> String {
+        i_protocol::goal_progress::prompt(objective, turn as usize, turns)
+    }
+    pub fn goal_limits(&self, requests: Option<u32>, usd: Option<f64>) {
+        self.goal_allowance.set((requests, usd));
+    }
+    pub fn notify_goal(&self, prompt: &str) -> bool {
+        if !self.busy.get()
+            || self.controller.borrow().is_none()
+            || self.cancelled.get()
+            || !prompt.starts_with("Session goal: ")
+            || prompt.len() > 16384
+            || self.goal_notice.borrow().is_some()
+        {
+            return false;
+        }
+        self.goal_notice.replace(Some(prompt.to_owned()));
+        true
+    }
+    pub fn goal_review(
+        &self,
+        expected: &str,
+        progress: &str,
+    ) -> std::result::Result<String, JsValue> {
+        let run = || -> Result<String> {
+            ensure!(
+                !self.busy.get() && progress.len() <= 65536,
+                "goal report unavailable"
+            );
+            let mut progress: i_protocol::goal_progress::Progress = serde_json::from_str(progress)?;
+            let result = progress.review(expected, &self.state.borrow().history);
+            let mut fields = json!(progress);
+            fields["status"] = json!(result.status);
+            fields["detail"] = json!(result.detail);
+            Ok(fields.to_string())
+        };
+        run().map_err(failure)
     }
     pub fn session_export(history: &str, evidence: &str) -> std::result::Result<String, JsValue> {
         let run = || -> Result<String> {
@@ -429,7 +484,7 @@ impl BrowserAgent {
             usage.begin_request()?;
             let response = fetch_config(
                 &config,
-                &body,
+                &body.to_string(),
                 &controller,
                 ignore.as_ref().unchecked_ref(),
                 false,
@@ -610,6 +665,7 @@ fn archive_value(archive: &Archive) -> Result<JsValue> {
     Ok(value.into())
 }
 struct BrowserHost {
+    goal_notice: Rc<RefCell<Option<String>>>,
     config: BrowserConfig,
     read_versions: crate::workspace::ReadVersions,
     workspace: Rc<Workspace<OpfsFileSystem>>,
@@ -643,6 +699,9 @@ struct BrowserHost {
 }
 impl AgentHost for BrowserHost {
     async fn before_turn(&mut self, history: &mut Vec<Value>) -> Result<()> {
+        if let Some(prompt) = self.goal_notice.take() {
+            history.push(json!({"role":"user","content":prompt}));
+        }
         if self.usage.resources()["requests"] == 0 {
             Ok(())
         } else {
@@ -678,6 +737,7 @@ impl AgentHost for BrowserHost {
             self.persist(history, None).await?;
             self.saved = history.to_vec();
         }
+        self.run.measure_folds(history, &mut self.usage);
         let result = self.fetch_attempt(&body).await;
         let response = if result.as_ref().is_err_and(|error| {
             error.downcast_ref::<blockers::Kind>() == Some(&blockers::Kind::ContextLimit)
@@ -696,6 +756,7 @@ impl AgentHost for BrowserHost {
             if let Some(shorter) = shorter {
                 self.persist(history, None).await?;
                 self.emit(json!({"type":"tool_result","text":"Provider rejected the context; retrying once with less history."}))?;
+                self.run.measure_folds(history, &mut self.usage);
                 self.fetch_attempt(&shorter).await?
             } else {
                 result?
@@ -722,7 +783,6 @@ impl AgentHost for BrowserHost {
         Ok(normalized)
     }
     async fn before_tools(&mut self, history: &[Value], pending: usize) -> Result<usize> {
-        self.run.begin_batch(&self.usage);
         self.output_limit = self.workspace.limits.output_bytes;
         if let (Some(policy), Some(limits)) =
             (&self.config.context_budget, self.config.context_limits())
@@ -735,10 +795,18 @@ impl AgentHost for BrowserHost {
             if self.config.report_blockers {
                 definitions.push(blockers::schema());
             }
-            let used = request_weight(
-                &self.request_body(history, &definitions)?,
-                policy.image_tokens,
-            )?;
+            let body = self.request_body(history, &definitions)?;
+            let estimate = request_weight(&body, policy.image_tokens)?;
+            let (used, source) =
+                self.calibrated_weight(history, &body, policy.image_tokens, estimate);
+            self.run.context["estimated_input_tokens"] = json!(used);
+            self.run.context["source"] = json!(source);
+            self.run.context["state"] = json!(limits.state(used));
+            self.run.context["fits"] = json!(used < limits.capacity);
+            self.run.context["remaining_estimated_input_tokens"] =
+                json!(limits.capacity.saturating_sub(used));
+            self.run.context["over_budget_by"] =
+                json!(used.saturating_sub(limits.capacity.saturating_sub(1)));
             self.output_limit = self.output_limit.min(
                 limits.tool_bytes(
                     used,
@@ -749,6 +817,7 @@ impl AgentHost for BrowserHost {
                 ) as usize,
             );
         }
+        self.run.begin_batch(&self.usage);
         let assistant = history
             .last()
             .context("missing assistant tool batch")?
@@ -978,12 +1047,14 @@ impl BrowserHost {
                 self.run.meter(&self.saved, &self.usage)
             } else if name == "runtime_status" {
                 ensure!(
-                    args.as_object().unwrap().is_empty(),
+                    harness::valid_status_flags(args, false),
                     "runtime_status expects no arguments or meter:true"
                 );
-                json!({"runtime":"browser-wasm","os":null,"shell":null,"file_scope":"browser workspace",
-                    "native_processes":false,"task_elapsed_seconds":self.run.elapsed(),
-                    "context":self.run.context,"task_usage":self.usage.snapshot()})
+                self.run.runtime_status(
+                    &self.usage,
+                    json!({"runtime":"browser-wasm","os":null,"shell":null,"file_scope":"browser workspace",
+                        "native_processes":false}),
+                )
             } else if name == "context_history" {
                 if args["action"] == "outputs" {
                     ensure!(
@@ -995,19 +1066,21 @@ impl BrowserHost {
                     );
                     self.archive_call(args).await?
                 } else if args["action"] == "search_outputs" {
-                    ensure!(
-                        args.as_object().unwrap().keys().all(|key| matches!(
-                            key.as_str(),
-                            "action" | "id" | "query" | "offset"
-                        )),
-                        "expected action, id, query and optional offset"
-                    );
-                    let found = self.archive_call(args).await?;
+                    let found = match self.run.search_output(args)? {
+                        Some(found) => found,
+                        None => self.archive_call(args).await?,
+                    };
                     ensure!(!found.is_null(), "output archive entry not found");
                     found
                 } else {
                     let backup = self.run.projection_backup(args);
                     let mut result = self.run.context_history(&self.saved, args)?;
+                    if args["action"] == "read" {
+                        let offset = usize::try_from(args["offset"].as_u64().unwrap_or(0))?;
+                        let output =
+                            harness::Run::page_within_budget(result, offset, self.output_limit)?;
+                        return Ok(json!({"output":output}));
+                    }
                     if let Some(backup) = backup
                         && let (Some(policy), Some(limits)) =
                             (&self.config.context_budget, self.config.context_limits())
@@ -1020,9 +1093,19 @@ impl BrowserHost {
                         if self.config.report_blockers {
                             definitions.push(blockers::schema());
                         }
-                        let weight = self
-                            .request_body(&self.saved, &definitions)
-                            .and_then(|body| request_weight(&body, policy.image_tokens));
+                        let weight =
+                            self.request_body(&self.saved, &definitions)
+                                .and_then(|body| {
+                                    let raw = request_weight(&body, policy.image_tokens)?;
+                                    Ok(self
+                                        .calibrated_weight(
+                                            &self.saved,
+                                            &body,
+                                            policy.image_tokens,
+                                            raw,
+                                        )
+                                        .0)
+                                });
                         if !weight.as_ref().is_ok_and(|used| *used < limits.capacity) {
                             self.run.rollback(backup);
                             anyhow::bail!(

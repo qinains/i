@@ -16,17 +16,43 @@ fn budget_data(used: u64) -> Value {
     json!({"history":history,"model":"fixture","max_tokens":100,"policy":{"context_window":1000},"tools":[],"plugin_tools":[],"pending_tools":1})
 }
 #[test]
-fn budget_eighty_percent_and_output_reservation() {
-    let result = budget::budget(budget_data(790)).unwrap();
+fn budget_uses_input_capacity_unless_the_model_has_an_explicit_ratio() {
+    let result = budget::budget(budget_data(747)).unwrap();
     assert_eq!(result["compact"], false);
-    assert_eq!(result["input_trigger"], 800);
+    assert_eq!(result["input_trigger"], 748);
     assert_eq!(result["source"], "usage+estimate");
-    assert_eq!(budget::budget(budget_data(800)).unwrap()["compact"], true);
+    assert_eq!(budget::budget(budget_data(748)).unwrap()["compact"], true);
+    let mut legacy = budget_data(790);
+    legacy["policy"]["compact_ratio"] = json!(0.8);
+    let result = budget::budget(legacy).unwrap();
+    assert_eq!(result["input_trigger"], 800);
+    assert_eq!(result["compact"], false);
+    assert_eq!(result["image_target"], 880);
+    let mut custom = budget_data(800);
+    custom["policy"] = json!({"models":{"fixture":{"context_window":1000,
+        "pressure_percent":{"notice":50,"advise":65,"fold":80,"urgent":90}}}});
+    let result = budget::budget(custom).unwrap();
+    assert_eq!(result["input_trigger"], 704);
+    assert_eq!(result["pressure_percent"]["notice"], 50);
+    assert_eq!(result["fold_target"], 572);
+    assert_eq!(result["image_target"], 572);
     let mut data = budget_data(550);
     data["max_tokens"] = json!(450);
     let result = budget::budget(data).unwrap();
-    assert_eq!(result["input_trigger"], 530);
+    assert_eq!(result["input_trigger"], 451);
     assert_eq!(result["fits"], false);
+}
+#[test]
+fn reversible_pressure_does_not_accelerate_a_paid_summary_plugin() {
+    let mut data = budget_data(790);
+    data["summary_policy"] = json!(true);
+    let result = budget::budget(data.clone()).unwrap();
+    assert_eq!(result["input_trigger"], 800);
+    assert_eq!(result["compact"], false);
+    data["policy"]["compact_ratio"] = json!(0.7);
+    let result = budget::budget(data).unwrap();
+    assert_eq!(result["input_trigger"], 700);
+    assert_eq!(result["compact"], true);
 }
 #[test]
 fn budget_tail_and_anchor_validation() {
@@ -87,6 +113,9 @@ fn dynamic_tool_budget_and_validation() {
         json!({}),
         json!({"context_window":100}),
         json!({"context_window":1000,"compact_ratio":1}),
+        json!({"context_window":1000,"pressure_percent":{"fold":75}}),
+        json!({"context_window":1000,"pressure_percent":{"urgent":100}}),
+        json!({"context_window":1000,"pressure_percent":{"typo":10}}),
         json!({"context_window":1000,"safety_ratio":-1}),
     ] {
         let mut data = budget_data(0);

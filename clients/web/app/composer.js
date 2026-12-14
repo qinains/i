@@ -10,7 +10,28 @@ export function stageText(record,text){
     const token=`[Pasted Content #${index} ${[...text].length} chars]`;
     blocks(record).push({kind:'text',token,text});return token;
 }
-export async function stageImage(record,blob){
+async function shrinkPaste(blob){
+    if(blob.type==='image/gif'||typeof createImageBitmap!=='function')return blob;
+    if(blob.type==='image/png'&&blob.size>=24){
+        const dimensions=new DataView(await blob.slice(16,24).arrayBuffer());
+        if(Math.max(dimensions.getUint32(0),dimensions.getUint32(4))<=1024)return blob;
+    }
+    const bitmap=await createImageBitmap(blob);
+    try{
+        const side=Math.max(bitmap.width,bitmap.height);
+        if(side<=1024)return blob;
+        const scale=.75;
+        const canvas=document.createElement('canvas');
+        canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+        canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+        const ctx=canvas.getContext('2d');
+        ctx.imageSmoothingQuality='high';
+        ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
+        const reduced=await new Promise(resolve=>canvas.toBlob(resolve,blob.type==='image/png'?'image/png':'image/webp',.75));
+        return reduced&&reduced.size<blob.size?reduced:blob;
+    }finally{bitmap.close();}
+}
+export async function stageImage(record,blob,shrink=false){
     const images=blocks(record).filter(b=>b.kind==='image');
     if(images.length>=8)throw new Error('At most 8 images per message.');
     if(blob.size>IMAGE_LIMIT||images.reduce((n,b)=>n+b.blob.size,blob.size)>TOTAL_IMAGES)throw new Error('Images exceed the size limit (8 MiB each, 16 MiB total).');
@@ -20,6 +41,7 @@ export async function stageImage(record,blob){
         new TextDecoder().decode(header.slice(0,6)).match(/^GIF8[79]a$/u)?'image/gif':
         new TextDecoder().decode(header.slice(0,4))==='RIFF'&&new TextDecoder().decode(header.slice(8,12))==='WEBP'?'image/webp':null;
     if(!mime||mime!==blob.type)throw new Error('Unsupported image or MIME does not match bytes.');
+    if(shrink)blob=await shrinkPaste(blob);
     // Recheck after the asynchronous header read: another paste may have completed.
     const current=blocks(record).filter(b=>b.kind==='image');
     if(current.length>=8||current.reduce((n,b)=>n+b.blob.size,blob.size)>TOTAL_IMAGES)throw new Error('Too many or oversized images.');
@@ -118,7 +140,7 @@ export function mountComposer({input,list,getRecord,isDisabled,onChange,onError}
         const run=async()=>{
             const previous=new Set(record.composerBlocks??[]),staging={composerBlocks:[...previous]},tokens=[];
             try{
-                if(images.length){for(const image of images)tokens.push(await stageImage(staging,image));}
+                if(images.length){for(const image of images)tokens.push(await stageImage(staging,image,true));}
                 else tokens.push(stageText(staging,text));
                 insert(record,tokens.join(' '),staging.composerBlocks.filter(block=>!previous.has(block)));
             }catch(error){onError(error);}

@@ -705,6 +705,62 @@ fn shell_runs_on_native_platform() {
     );
 }
 
+#[tokio::test]
+async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let (_dir, mut ws) = workspace();
+    ws.timeout = Duration::from_secs(5);
+    let args = json!({"command":"python3 -I -S -B -c \"import json,sys; print(sum(map(int,json.load(sys.stdin).values())))\"","output_ids":["left","right","left"]});
+    let mut plugins = validate(&json!({"tools":[],"shell_output_inputs":true}), None).unwrap();
+    let loads = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let cancel_after_read = AtomicBool::new(false);
+    let load = |id: &str, _limit: usize| {
+        loads.fetch_add(1, Ordering::Relaxed);
+        cancelled.store(cancel_after_read.load(Ordering::Relaxed), Ordering::Relaxed);
+        Ok(if id == "left" { "23" } else { "19" }.to_owned())
+    };
+    let check = || cancelled.load(Ordering::Relaxed);
+    let lifecycle = || ToolLifecycle {
+        waiting: &|| Ok(()),
+        executing: &|| Ok(()),
+        cancelled: &check,
+        record: None,
+        load_output: &load,
+    };
+    let disabled = load_plugins(None).unwrap();
+    assert!(
+        ws.dispatch_tool("shell", &args, &disabled, 8, lifecycle())
+            .await
+            .is_err()
+    );
+    plugins.allow_all = true;
+    plugins.tool_policy=serde_json::from_value(json!({"deny":[{"tool":"read_tool_output","when":{"complete":true,"destination":"shell"}}]})).unwrap();
+    assert!(
+        ws.dispatch_tool("shell", &args, &plugins, 8, lifecycle())
+            .await
+            .is_err()
+    );
+    assert_eq!(loads.load(Ordering::Relaxed), 0);
+    plugins.tool_policy = Default::default();
+    let result = ws
+        .dispatch_tool("shell", &args, &plugins, 8, lifecycle())
+        .await
+        .unwrap();
+    assert!(
+        result["output"].as_str().unwrap().contains("42"),
+        "{result}"
+    );
+    assert_eq!(loads.load(Ordering::Relaxed), 2);
+    cancel_after_read.store(true, Ordering::Relaxed);
+    let error = ws
+        .dispatch_tool("shell", &args, &plugins, 8, lifecycle())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    assert_eq!(loads.load(Ordering::Relaxed), 3);
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_shell_times_out_process_tree() {

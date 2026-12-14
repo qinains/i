@@ -52,13 +52,22 @@ impl Api {
         } else {
             None
         };
-        let request = json!({"event":"provider_complete","workspace":self.plugins.root,
+        let mut request = json!({"event":"provider_complete","workspace":self.plugins.root,
                 "data":{"version":1,"protocol":self.protocol,"history":provider_history(history),"model":self.model,
                     "tools":builtins,"plugin_tools":additional,"compact":compact,
                     "max_tokens":max_tokens,"extra_body":extra_body,
                     "reuse_input_prefix": reuse.is_some() && !compact && !self.turn.private_turn && self.turn.private_context.is_none(),
                     "request_audit":!bounded_summary || self.turn.meter.audits_requests(),
                     "host_retries_signing_keys":host_retries_signing_keys}});
+        if reuse.is_some()
+            && !compact
+            && !bounded_summary
+            && let Some(scope) = &self.turn.cache_scope
+        {
+            request["data"]["cache_scope"] = json!(scope);
+            request["data"]["cache_mode"] =
+                json!(std::env::var("I_CHATGPT_CACHE").unwrap_or_else(|_| "both".into()));
+        }
         let ticket = self.turn.share_budget.reserve()?;
         let send = async {
             use std::hash::BuildHasher;
@@ -128,7 +137,7 @@ impl Api {
                 console_frame(":retry-done");
             }
         };
-        let reply = tokio::select! {
+        let mut reply = tokio::select! {
             biased;
             _ = wait_for_console_cancel(self.turn.cancel_file.as_deref()) => bail!(blockers::Kind::Cancelled),
             result = send => result.map_err(|error| {
@@ -137,18 +146,27 @@ impl Api {
             })?,
         };
         ensure!(reply["version"] == 1, "unsupported provider contract");
-        if let Ok(shape) = serde_json::from_value(reply["request_audit"].clone()) {
+        if let Some(shape) = i_context_budget::request_audit::Shape::from_worker(
+            reply
+                .get_mut("request_audit")
+                .map(Value::take)
+                .unwrap_or_default(),
+        ) {
             self.observe_request_shape("chatgpt_worker_http_body", shape, bounded_summary);
-        } else if self.turn.meter.audits_requests() {
-            // Older plugins may not return a wire audit. Never label the host view as HTTP.
-            let data = &request["data"];
-            let body =
-                json!({"messages":data["history"],"tools":[data["tools"],data["plugin_tools"]]});
-            self.turn.meter.wire_request(
-                "host_before_plugin",
-                i_context_budget::request_audit::Shape::from_body(&body),
-                bounded_summary,
-            );
+        } else {
+            if !bounded_summary {
+                self.turn.last_request_shape.lock().unwrap().take();
+            }
+            if self.turn.meter.audits_requests() {
+                // Older plugins may not return a wire audit. Never label the host view as HTTP.
+                let data = &request["data"];
+                let body = json!({"messages":data["history"],"tools":[data["tools"],data["plugin_tools"]]});
+                self.turn.meter.wire_request(
+                    "host_before_plugin",
+                    i_context_budget::request_audit::Shape::from_body(&body),
+                    bounded_summary,
+                );
+            }
         }
         let allowed = |name: &Value| {
             builtins

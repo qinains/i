@@ -85,6 +85,15 @@ pub struct Shape {
     input_items: usize,
 }
 
+const SECTIONS: [&str; 6] = [
+    "system",
+    "tool_schema",
+    "current_input",
+    "history",
+    "tool_output",
+    "image",
+];
+
 #[derive(Default)]
 struct Measure {
     size: usize,
@@ -112,6 +121,18 @@ fn measure(value: &Value, hash: bool) -> (usize, u64) {
 }
 
 impl Shape {
+    // A worker is outside the host trust boundary. Never relay arbitrary
+    // section names to a task report, the UI or the model.
+    pub fn from_worker(data: Value) -> Option<Self> {
+        let shape: Self = serde_json::from_value(data).ok()?;
+        (shape.body_bytes > 0
+            && shape.items.len() <= shape.input_items
+            && shape.sections.iter().all(|(name, bytes)| {
+                SECTIONS.contains(&name.as_str()) && *bytes <= shape.body_bytes
+            }))
+        .then_some(shape)
+    }
+
     pub fn complete_prefix(&self) -> Option<(usize, String)> {
         self.prefix_key(self.input_items)
             .map(|hash| (self.input_items, hash))
@@ -126,6 +147,10 @@ impl Shape {
     }
 
     pub fn from_body(body: &Value) -> Self {
+        Self::from_encoded_body(body, measure(body, false).0)
+    }
+
+    pub fn from_encoded_body(body: &Value, body_bytes: usize) -> Self {
         let items: &[Value] = body["input"]
             .as_array()
             .or_else(|| body["messages"].as_array())
@@ -192,6 +217,13 @@ impl Shape {
         }
         let (tools_size, tools) = measure(&body["tools"], true);
         let tool_items = body["tools"].as_array().map(|list| {
+            // The ChatGPT worker wraps all local tools in one namespace.
+            let list = match list.as_slice() {
+                [wrapper] if wrapper["type"] == "namespace" => {
+                    wrapper["tools"].as_array().unwrap_or(list)
+                }
+                _ => list,
+            };
             list.iter()
                 .map(|tool| {
                     let name = tool.pointer("/function/name").unwrap_or(&tool["name"]);
@@ -205,7 +237,7 @@ impl Shape {
         let mut system_hash = DefaultHasher::new();
         system.hash(&mut system_hash);
         Self {
-            body_bytes: measure(body, false).0,
+            body_bytes,
             sections,
             system: system_hash.finish(),
             tools,
@@ -217,6 +249,26 @@ impl Shape {
     }
 
     pub fn compare(&self, previous: Option<&Self>) -> Value {
+        let delta = |now, before| {
+            i64::try_from(now)
+                .ok()?
+                .checked_sub(i64::try_from(before).ok()?)
+        };
+        let body_delta = previous.and_then(|p| delta(self.body_bytes, p.body_bytes));
+        let section_deltas = previous.map(|p| {
+            let mut deltas = BTreeMap::new();
+            for name in SECTIONS {
+                let now = self.sections.get(name).copied();
+                let before = p.sections.get(name).copied();
+                if now.is_some() || before.is_some() {
+                    deltas.insert(
+                        name,
+                        delta(now.unwrap_or_default(), before.unwrap_or_default()),
+                    );
+                }
+            }
+            deltas
+        });
         let prefix = previous.map(|p| {
             let n = self.items.len().min(p.items.len());
             let mut start = 0;
@@ -278,6 +330,7 @@ impl Shape {
             Some(json!({"index":n,"kind":reason}))
         });
         json!({"body_bytes":self.body_bytes,"first_changed_item":first,"first_changed_tool":tool_change,"image_changed":image_changed,"section_json_bytes":self.sections,
+            "body_bytes_delta":body_delta,"section_json_bytes_delta":section_deltas,
             "input_items":self.input_items,"compared_prefix_items":prefix,
             "prefix_scan_capped":self.items.len()<self.input_items || previous.is_some_and(|p|p.items.len()<p.input_items),
             "system_unchanged":previous.map(|p|p.system==self.system),
@@ -289,6 +342,37 @@ impl Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn body_deltas_are_signed_and_namespace_changes_use_the_inner_tool_index() {
+        let first = Shape::from_body(&json!({"input":[{"role":"user","content":"private"}],
+            "tools":[{"type":"namespace","tools":[{"name":"read"}]}]}));
+        let next = Shape::from_body(&json!({"input":[{"role":"user","content":"private"},
+            {"type":"function_call_output","output":"ok"}],
+            "tools":[{"type":"namespace","tools":[{"name":"read"},{"name":"private_tool"}]}]}));
+        let initial = first.compare(None);
+        assert!(
+            initial["body_bytes_delta"].is_null() && initial["section_json_bytes_delta"].is_null()
+        );
+        let same = first.compare(Some(&first));
+        assert_eq!(same["body_bytes_delta"], 0);
+        let inc = next.compare(Some(&first));
+        assert_eq!(inc["first_changed_tool"], json!({"index":1,"kind":"added"}));
+        let delta = inc["body_bytes_delta"].as_i64().unwrap();
+        assert!(delta > 0);
+        let dec = first.compare(Some(&next));
+        assert_eq!(dec["body_bytes_delta"], -delta);
+        assert_eq!(dec["section_json_bytes_delta"]["current_input"], 0);
+        assert_eq!(
+            dec["section_json_bytes_delta"]["tool_output"],
+            -inc["section_json_bytes"]["tool_output"].as_i64().unwrap()
+        );
+        assert!(!inc.to_string().contains("private"));
+        let mut wire = serde_json::to_value(&next).unwrap();
+        assert!(Shape::from_worker(wire.clone()).is_some());
+        wire["sections"]["private"] = json!(1);
+        assert!(Shape::from_worker(wire).is_none());
+    }
+
     #[test]
     fn long_prefix_is_exact_and_legacy_truncation_stays_unknown() {
         let mut rows = vec![json!({"role":"user","content":"row"}); 400];

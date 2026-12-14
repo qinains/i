@@ -1,5 +1,56 @@
 # Cross-platform verification
 
+## Upgrade and rollback gate
+
+Use two **trusted** bundled executables for the same OS/architecture. A
+checksum beside a package detects corruption, not publisher identity. Never
+run the integration checks on an untrusted download. The Python and Rust
+package checks require one checksum per extracted file except SHA256SUMS,
+including the executable. Verify the archive sidecar before extraction.
+
+```sh
+python3 scripts/test_check_package.py
+cargo test --locked --manifest-path tools/native-tool/Cargo.toml
+python3 scripts/check_package.py "dist/*-min-size.tar.gz" "dist/*-min-size.tar.xz"
+python3 scripts/check_upgrade.py /absolute/path/to/previous/i /absolute/path/to/candidate/i
+```
+
+CI builds the previous release from its pinned commit, not a moving tag.
+The rehearsal uses an isolated installation, temporary home and four
+loopback inference requests. It verifies a refused bad checksum leaves the
+old binary intact, the replacement keeps an exact backup, and the new
+binary reads both the old conversation and its own subsequent turn. It
+then moves the upgraded state aside and restores the old state and binary
+together. The last request must contain only the original history and the
+new rollback prompt. The executable hashes, not the version strings,
+distinguish builds. This does not test live credentials or imply that an
+old release can safely read new data.
+
+For an actual rollback stop all writers first (including Share hosts).
+Before replacing the binary, back up configuration, session data and
+associated journals, image blobs and tool archives together, keeping
+their permissions. Record the previous executable hash. On failure,
+quarantine the post-upgrade state, restore the matching snapshot and
+verified executable, check `i doctor` and inspect the last session
+before resuming. Do not replay actions with unknown outcomes.
+
+## Failure injection and session measurements
+
+```sh
+cargo test --locked -p i-session --lib session_log
+cargo test --locked -p i --features bundled --bin i storage_wait
+cargo test --locked -p i --features bundled --bin i net::tests
+cargo test --locked -p i --features bundled --test agent native_kill
+cargo test --locked -p i --features bundled --bin i measure_session_checkpoints_and_recovery -- --ignored --nocapture
+```
+
+The log tests cut a final record at each byte and separately inject
+storage exhaustion. They do not fill the user's disk. The transport tests
+contrast connection refusal before submission with a truncated response
+after a POST. The checkpoint benchmark uses synthetic 1/8/32 MiB histories
+and reports 12 samples per size. Compare like profiles and filesystems;
+resume time here excludes process startup and network activity.
+
 ## Fast checks before native CI
 
 With the corresponding Rust targets installed, the following checks exercise
@@ -111,7 +162,15 @@ manifest after an invalid reload. To repeat on a bundled debug build:
 cargo test --locked --offline --features bundled -p i -p i-session --lib --bins -- storage_wait orphan_collection concurrent recovery
 I_EVAL_TEST_BINARY=target/debug/i node --test scripts/test_console_reload.mjs
 I_BENCH_MESSAGES=1000000 CARGO_NET_OFFLINE=true node scripts/measure_runtime.mjs
+I_BENCH_TURNS=50000 python3 scripts/check_console.py target/debug/i --measure-startup
 ```
+
+The optional POSIX PTY benchmark starts three fresh CLI processes over one
+synthetic snapshot, waits for an editable prompt and verifies Up recalls the
+last user message. It measures wall time with 30 ms polling, not a cold disk
+or the first model response. On macOS arm64 (debug, 50,000 turns, 3,739,041
+bytes), observed prompt times were 268, 201 and 206 ms; maximum child RSS
+was 25,427,968 bytes. No model or real session is used.
 
 In a macOS arm64 debug comparison with one million synthetic messages,
 building spans during decoding instead of retaining a separate array of

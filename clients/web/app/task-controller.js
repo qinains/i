@@ -4,6 +4,7 @@ import {composeDraft,imageDataUrls} from './composer.js';
 import {enqueueMessage,removeMessage} from './pending.js';
 import {runPluginTask} from './plugins/agent.js';
 import {interruptToolViews} from './state/records.js';
+import {reviewGoal} from './goal.js';
 
 export class TaskController {
     #current;
@@ -16,13 +17,25 @@ export class TaskController {
 
     constructor(view,lock=withWorkspaceLock){this.#view=view;this.#lock=lock;}
     get runningId(){return this.#current?.record.id;}
-    goalRunning(id){return this.runningId===id&&this.#current?.goal===true;}
+    goalRunning(id){return this.runningId===id&&this.#current?.goal===true&&!this.#current.signal.aborted;}
+    goalCandidate(record){
+        const task=this.#current;
+        if(task?.record!==record||task.phase!=='running'||!task.requestStarted||!task.goalText||task.goal||
+            task.signal.aborted||!task.pluginAbort||task.pluginAbort.signal.aborted||task.unsentContext||this.#queueSending)return;
+        // A checkpoint can outlive this run. Never mark a later task in the same session.
+        return {text:task.goalText,commit:prompt=>{
+            if(this.#current!==task||task.signal.aborted||!task.pluginAbort||task.pluginAbort.signal.aborted)return;
+            task.goal=true;
+            if(task.agent.notify_goal(prompt))task.goalPrompt=prompt;
+        }};
+    }
     get pendingApproval(){const {id,description}=this.#approval??{};return this.#approval&&{id,description};}
     get pendingQuestion(){const {id,spec}=this.#question??{};return this.#question&&{id,spec};}
     get queueSending(){return this.#queueSending;}
     composerBlocked(id){const task=this.#current;return !!task&&task.record.id===id&&(task.phase==='preparing'||task.phase==='admitting'||!task.message);}
     activity(id,event){
         const task=this.#current;if(task?.record.id!==id)return;
+        if(event.type==='resources'&&!event.internal)task.resources=event.data;
         if(event.type==='tool')task.activity=`Tool running: ${event.name}`;
         if(event.type==='tool_result')task.activity=null;
         if(event.type==='stream_start')task.activity='Waiting for model';
@@ -93,6 +106,7 @@ export class TaskController {
         const task=this.#current;
         if(!task||task.record.id!==id||task.signal.aborted)return;
         task.abort.abort();
+        if(task.goal&&task.record.goal)task.record.goal.halt='Goal paused. Use /goal resume to continue.';
         task.agent?.cancel();
         if(pause){task.record.queuePaused=true;this.#view.sessions().later(task.record);}
         this.settleApproval(false,id);this.settleQuestion(id);this.#view.changed();
@@ -115,7 +129,10 @@ export class TaskController {
                 await fn(task.agent,task.signal);
             });
             succeeded=!task.signal.aborted;
-        }catch(error){record.queuePaused=true;abort.abort();view.append(record,`Error: ${error.message??error}`,'error');}
+        }catch(error){
+            if(task.goal&&record.goal&&!task.signal.aborted)record.goal.halt='Task failed. Review the error before /goal resume.';
+            record.queuePaused=true;abort.abort();view.append(record,`Error: ${error.message??error}`,'error');
+        }
         finally{
             this.settleApproval(false,record.id);this.settleQuestion(record.id);task.phase='finishing';record.status='idle';
             interruptToolViews(record);view.transcriptChanged?.(record);
@@ -203,8 +220,20 @@ export class TaskController {
             this.#current.phase='admitting';
             if(!entry)view.draftCleared(record);
             view.transcriptChanged(record);if(entry)view.title(record,composed.text||'Image');view.changed();signal.throwIfAborted();
-            const task=this.#current,pluginAbort=new AbortController();task.pluginAbort=pluginAbort;
-            try{await runPluginTask({agent,manager,store,record,text:composed.text,images,memory,completionPlan,signal:AbortSignal.any([signal,pluginAbort.signal]),approve:(description,options)=>this.approve(record.id,description,options),beforeEffect:()=>sessions.flush(record.id),onUnavailable:id=>view.append(record,`Plugin unavailable: ${id}`,'error')});}
+            const task=this.#current;
+            if(goal)task.goalPrompt=composed.text;
+            else if(!entry&&!memoryAttachment&&completionPlan===null)task.goalText=composed.text;
+            const invoke=async(text,attachments=[],notes=[])=>{
+                // Adapter disposal cancels its own plugins even after a successful turn.
+                const controller=new AbortController();task.pluginAbort=controller;
+                try{
+                    await runPluginTask({agent,manager,store,record,text,images:attachments,memory:notes,completionPlan,
+                        signal:AbortSignal.any([signal,controller.signal]),
+                        approve:(description,options)=>this.approve(record.id,description,options),
+                        beforeEffect:()=>sessions.flush(record.id),onUnavailable:id=>view.append(record,`Plugin unavailable: ${id}`,'error')});
+                }finally{controller.abort();task.pluginAbort=null;}
+            };
+            try{await invoke(composed.text,images,memory);}
             catch(error){
                 if(task.unsentContext){
                     record.transcript=record.transcript.filter(item=>item!==line);
@@ -215,7 +244,14 @@ export class TaskController {
                 }
                 throw error;
             }
-            finally{pluginAbort.abort();task.pluginAbort=null;}
+            if(task.goalPrompt)await reviewGoal({record,task,sessions,config,signal,
+                canContinue:()=>this.#current===task&&task.phase==='running'&&!record.journal&&!record.queuePaused&&
+                    !record.pendingMessages?.length&&!view.blocked()&&view.online()&&view.connection().id===id,
+                run:(text,next)=>{
+                    view.append(record,`Goal turn ${next.turn}/${next.turns}`,'system');
+                    return invoke(text);
+                },
+            });
         },{runQueue:true,message:true,preparing:true});
     }
 
@@ -224,6 +260,7 @@ export class TaskController {
     }
     requestStarted(id){
         if(this.#current?.record.id===id&&this.#current.phase==='admitting'){
+            this.#current.requestStarted=true;
             this.#current.phase='running';this.#view.changed();
         }
     }

@@ -48,7 +48,8 @@ class AdapterService extends Service {
         this._state.model.config=null;this._state.scope.configuration=null;
     }
 }
-for(const method of ['import_history','import_context','validate_projection','new_session','set_plugin_tools','set_system_prompt','set_request_audit']){
+for(const method of ['import_history','import_context','validate_projection','new_session','set_plugin_tools','set_system_prompt','set_request_audit',
+    'notify_goal','goal_review','goal_limits']){
     Object.defineProperty(AdapterService.prototype,method,{value(...args){return this._invoke(method,args);}});
 }
 for(const method of ['upload','list_files','export_zip','rewind_file']){

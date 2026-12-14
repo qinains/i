@@ -313,6 +313,7 @@ impl Drop for Running {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = fs::remove_file(self.cancel_file.with_extension("goal"));
         let deadline =
             self.exited.map_or_else(Instant::now, |(_, time)| time) + Duration::from_secs(2);
         while self.readers.iter().any(|reader| !reader.is_finished()) && Instant::now() < deadline {
@@ -372,9 +373,9 @@ pub(super) fn start(
         command.env(i_services::terminal::ENV, "1");
     }
     #[cfg(unix)]
-    if task.submission.is_some() {
+    if let Some(id) = task.submission.filter(|_| task.requires_share_gate()) {
         command
-            .env("I_CONSOLE_SHARED_TASK", "1")
+            .env("I_CONSOLE_SHARED_TASK", id.to_string())
             .env("I_CONSOLE_GATE", "1");
     }
     command.env(

@@ -1,4 +1,6 @@
 const state=value=>value===true?'unchanged':value===false?'changed':'unknown';
+const count=value=>Number.isSafeInteger(value)&&value>=0;
+const signed=value=>Number.isSafeInteger(value)?(value>=0?'+':'')+value+' B':'unavailable';
 
 export function meterDetails(meter){
     const {data,context}=meter??{},lines=[];
@@ -10,7 +12,10 @@ export function meterDetails(meter){
         const coverage=lane.priced_responses!=null && lane.priced_responses<lane.requests?` (priced ${lane.priced_responses}/${lane.requests})`:'';
         const cost=lane.estimated_usd==null?'':`; reference cost $${lane.estimated_usd.toFixed(6)}${coverage}`;
         lines.push(`${name}: ${lane.requests} requests; provider cache ${cache}${cost}`);
-        if(lane.cache_zero_reads>0)lines.push(`${name}: ${lane.cache_zero_reads} responses with zero cached tokens; ${lane.cache_zero_after_append} after append-only changes`);
+        if(lane.cache_zero_reads>0){
+            const append=lane.cache_zero_after_append>0?`; ${lane.cache_zero_after_append} after append-only changes`:'';
+            lines.push(`${name}: ${lane.cache_zero_reads} responses with zero cached tokens${append}`);
+        }
         const {paired_input:input,paired_cached:cached}=lane;
         if(lane.cache_paired_responses>0 && Number.isSafeInteger(input) && Number.isSafeInteger(cached) && input>0 && cached>=0 && cached<=input){
             lines.push(`${name} paired tokens: ${cached} cached / ${input} input; ${input-cached} not read from cache`);
@@ -19,7 +24,26 @@ export function meterDetails(meter){
     if(data?.priced_responses>0 && Number.isFinite(data.cache_read_discount_usd)){
         lines.push(`Cache read discount: $${data.cache_read_discount_usd.toFixed(8)} (already included; priced ${data.priced_responses}/${data.requests})`);
     }
-    const prefix=data?.prefix;
+    const prefix=data?.prefix,stats=data?.prefix_stats,responses=data?.model?.responses;
+    if(count(responses)&&responses>0){
+        const n=stats?.http_body_samples;
+        const coverage=count(n)&&n<=responses?`${n}/${responses} model responses sampled`:'not reported';
+        lines.push(`HTTP body audit: ${coverage}`);
+    }
+    if(count(prefix?.body_bytes)){
+        lines.push(`Last model JSON body: ${prefix.body_bytes} B (delta ${signed(prefix.body_bytes_delta)})`);
+    }else if(count(responses)&&responses>0)lines.push('Last model JSON body: unavailable');
+    if(stats&&[stats.stable,stats.system,stats.tools,stats.history,stats.images,stats.unknown].every(count)){
+        const total=stats.stable+stats.system+stats.tools+stats.history+stats.images;
+        if(total>0){
+            lines.push(`Turn prefix: ${stats.stable}/${total} stable; first changes: system ${stats.system}, tools ${stats.tools}, history ${stats.history}, images ${stats.images}; unknown ${stats.unknown}`);
+            if(stats.stable>0){
+                const measured=stats.paired>0&&stats.paired<=stats.stable&&count(stats.basis_points)&&stats.basis_points<=10000;
+                const hit=measured?`${(stats.basis_points/100).toFixed(1)}% (${stats.paired}/${stats.stable} responses)`:'not reported';
+                lines.push(`Provider cache on stable prefixes: ${hit}`);
+            }
+        }else if(stats.unknown>0)lines.push(`Turn prefix: ${stats.unknown} unknown comparisons`);
+    }
     if(prefix?.compared_prefix_items!=null){
         lines.push(`Local comparison (not a cache hit): system ${state(prefix.system_unchanged)}; tools ${state(prefix.tool_schema_unchanged)}`);
         const reasons=[prefix.first_change?.replaceAll('_',' ')??'no change'];

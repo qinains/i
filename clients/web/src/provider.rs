@@ -14,6 +14,8 @@ pub struct ContextBudget {
     pub fold_old_replies: Option<bool>,
     pub auto_summary: Option<bool>,
     pub compact_ratio: Option<f64>,
+    #[serde(default)]
+    pub pressure_percent: i_context_budget::PressureThresholds,
     pub safety_ratio: Option<f64>,
     pub tool_output_ratio: Option<f64>,
 }
@@ -99,10 +101,11 @@ impl BrowserConfig {
         i_context_budget::Limits::new(
             self.context_window()?,
             self.max_tokens as u64,
-            budget.compact_ratio.unwrap_or(i_context_budget::FOLD_RATIO),
+            budget.compact_ratio,
             budget
                 .safety_ratio
                 .unwrap_or(i_context_budget::SAFETY_RATIO),
+            budget.pressure_percent,
         )
     }
     pub fn context_window(&self) -> Option<u64> {
@@ -127,6 +130,7 @@ impl BrowserConfig {
                         .image_tokens
                         .is_none_or(|value| (1..=1_000_000).contains(&value))
                     && budget.compact_ratio.is_none_or(|v| v > 0.0 && v < 1.0)
+                    && budget.pressure_percent.valid()
                     && budget.safety_ratio.is_none_or(|v| (0.0..1.0).contains(&v))
                     && budget.tool_output_ratio.is_none_or(|v| v > 0.0 && v < 1.0)
                     && self
@@ -436,4 +440,29 @@ fn strip_private_metadata(mut message: Value) -> Value {
         fields.retain(|key, _| !key.starts_with('_'));
     }
     message
+}
+
+#[test]
+fn browser_pressure_uses_scoped_capacity_and_does_not_change_provider_identity() {
+    let mut config: BrowserConfig = serde_json::from_value(json!({
+        "base_url":"https://example.com/v1","model":"test","max_tokens":36000,
+        "context_budget":{"connections":{"direct:openai:https://example.com/v1":{"test":200000}},
+            "pressure_percent":{"fold":80}}
+    }))
+    .unwrap();
+    config.validate().unwrap();
+    let identity = config.budget_identity().unwrap();
+    assert_eq!(config.context_limits().unwrap().trigger, 128000);
+    config.context_budget.as_mut().unwrap().compact_ratio = Some(0.8);
+    assert_eq!(config.context_limits().unwrap().trigger, 160000);
+    assert_eq!(config.budget_identity().unwrap(), identity);
+    config.model = "unconfigured".into();
+    assert!(config.context_limits().is_none());
+    config
+        .context_budget
+        .as_mut()
+        .unwrap()
+        .pressure_percent
+        .fold = 75;
+    assert!(config.validate().is_err());
 }

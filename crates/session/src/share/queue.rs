@@ -2,6 +2,10 @@ use super::*;
 
 impl Host {
     pub fn submit(&mut self, input: Input) -> Result<Receipt> {
+        self.submit_from(input, false)
+    }
+
+    pub(super) fn submit_from(&mut self, input: Input, control: bool) -> Result<Receipt> {
         if let Some(id) = &input.model {
             ensure!(
                 self.shared_input() && input.intent == Intent::FollowUp && self.models.contains(id),
@@ -95,10 +99,18 @@ impl Host {
                 input: input.into(),
                 receipt,
                 completion_key: None,
+                control,
                 background,
             });
             Ok(receipt)
         })
+    }
+
+    pub fn has_queued(&self, intent: Intent) -> bool {
+        self.journal
+            .entries
+            .iter()
+            .any(|entry| entry.input.intent == intent && entry.receipt.delivery == Delivery::Queued)
     }
 
     pub fn claim(&mut self, intent: Intent, limit: usize) -> Result<Vec<Input>> {
@@ -106,11 +118,7 @@ impl Host {
             Intent::Steer { turn } => ensure!(self.active_turn() == Some(turn), "stale turn"),
             Intent::FollowUp => ensure!(self.active_turn().is_none(), "a turn is already active"),
         }
-        if limit == 0
-            || !self.journal.entries.iter().any(|entry| {
-                entry.input.intent == intent && entry.receipt.delivery == Delivery::Queued
-            })
-        {
+        if limit == 0 || !self.has_queued(intent) {
             return Ok(Vec::new());
         }
         let key = self.active_key();

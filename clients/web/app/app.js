@@ -274,7 +274,11 @@ function renderPending(){
             const editor=node('textarea');editor.value=entry.editDraft;editor.setAttribute('aria-label',uiText('Edit queued message'));
             editor.disabled=blocked||sending;
             editor.addEventListener('input',()=>{entry.editDraft=editor.value;controller.later(record);});row.append(editor);
-            actions.append(button('Save',()=>editMessage(record,entry.id,entry.editDraft)),button('Discard edits',()=>{delete entry.editDraft;}));
+            actions.append(button('Save',()=>{
+                if(goalPromotion(entry.editDraft)!==undefined)
+                    throw appError('Commands cannot be queued. Send a message instead.');
+                editMessage(record,entry.id,entry.editDraft);
+            }),button('Discard edits',()=>{delete entry.editDraft;}));
         }else{
             row.append(node('p',redact(entry.visible).slice(0,500)));
             actions.append(button('Edit',()=>{record.queuePaused=true;entry.editDraft=entry.visible;}));
@@ -411,11 +415,17 @@ function onEvent(id,event){
     }
     append(record,event.text ?? '',event.type==='assistant'?'assistant':'tool');
 }
+function goalPromotion(text){
+    return text.includes('/goal')?controller.Agent.goal_promotion(text):undefined;
+}
 async function submit(text){
     const record=active();if(!record||!text.trim())return;
-    if(/^\/goal(?:\s|$)/u.test(text.trim())){
-        if(record.composerBlocks?.length)throw appError('Remove attachments before using /goal.');
-        const message=await goalCommand(record,text.trim().slice(5).trim(),{
+    const promotion=goalPromotion(text);
+    if(promotion!==undefined||/^\/goal(?:\s|$)/u.test(text.trim())){
+        if(record.composerBlocks?.length||promotion!==undefined&&privateMemory?.attachment(record))
+            throw appError('Remove attachments before using /goal.');
+        const message=await goalCommand(record,promotion??text.trim().slice(5).trim(),{
+            promote:promotion!==undefined,untilDone:promotion!==undefined&&controller.Agent.goal_until_done(text),
             tasks,sessions:controller,blocked:updateLocked||testController||localPluginController||pluginBusy,
         });
         if(message){

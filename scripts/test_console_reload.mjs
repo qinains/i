@@ -1,11 +1,63 @@
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
+import {createServer} from 'node:http';
 import {mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
+
+test('active goal notification waits for a safe boundary, preserves the HTTP prefix and is consumed once', async t=>{
+    const root=await mkdtemp(join(tmpdir(),'i-goal-notice-'));
+    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    for (const key of ['CONFIG','DATA','CACHE','RUNTIME']) env['I_'+key+'_DIR']=join(root,key);
+    const requests=[];
+    let child, release;
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req)body+=chunk;
+        requests.push(JSON.parse(body).messages);
+        const n=requests.length;
+        const message=n<=2?{role:'assistant',tool_calls:[{id:'ls-'+n,type:'function',
+            function:{name:'list',arguments:'{"path":"."}'}}]}:{role:'assistant',content:'GOAL_BLOCKED: need user decision'};
+        const reply=()=>res.writeHead(200,{'content-type':'application/json'}).end(
+            JSON.stringify({choices:[{message,finish_reason:n<=2?'tool_calls':'stop'}]}));
+        if(n===1){
+            release=reply;
+            child.stdin.write('帮我转成/goal处理，直到完成\n');
+        }else reply();
+    });
+    await new Promise(done=>server.listen(0,'127.0.0.1',done));
+    child=spawn(resolve(process.env.I_EVAL_TEST_BINARY||'target/release/i'),
+        ['start','--no-logo','--session-name','notice','--protocol','openai','--model','offline-fixture',
+        '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--max-steps','4'],{cwd:root,env,timeout:20000});
+    t.after(async()=>{
+        server.closeAllConnections();
+        server.close();
+        await rm(root,{force:true,recursive:true});
+    });
+    let text='';
+    for(const stream of [child.stdout,child.stderr])stream.setEncoding('utf8').on('data',chunk=>{
+        text+=chunk;
+        if(release&&text.includes('current task continues without restarting')){
+            release();
+            release=null;
+        }
+        if(text.includes('[goal saved;')&&!child.stdin.writableEnded)child.stdin.end('/goal\n/exit\n');
+    });
+    child.stdin.write('Inspect this folder\n');
+    assert.equal((await once(child,'close'))[0],0,text);
+    assert.equal(requests.length,3,text);
+    for(const [index,rows] of requests.entries()){
+        if(index)assert.deepEqual(rows.slice(0,requests[index-1].length),requests[index-1]);
+        const goals=rows.filter(m=>m.role==='user'&&m.content.startsWith('Session goal:'));
+        assert.equal(goals.length,index===0?0:1);
+        if(index)assert.match(goals[0].content,/Bounded goal turn 1\/4/);
+    }
+    assert.equal(requests[1].at(-2).role,'tool');
+    assert.match(text,/blocked: need user decision/);
+});
 
 test('startup checks external manifests without invoking the task runner', async t => {
     const root = await mkdtemp(join(tmpdir(), 'i-start-'));

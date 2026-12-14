@@ -441,17 +441,26 @@ async fn unexpected_content_type(response: reqwest::Response) -> SafeDiagnostic 
         Some("response_decode"),
     )
 }
-async fn send_response(
+async fn send_prepared(
     auth: &Auth,
-    body: Value,
+    body: &Value,
     host_retries_signing_keys: bool,
-) -> Result<reqwest::Response> {
-    let body = prepare(body).map_err(|_| {
+    session_id: Option<uuid::Uuid>,
+) -> Result<(reqwest::Response, usize)> {
+    // Namespace wrapping can increase the size after prepare's input check.
+    // Bound and measure the same bytes sent, without cloning and re-preparing.
+    let bytes = serde_json::to_vec(body).map_err(|_| {
         SafeDiagnostic::stage(
             "request preparation",
             "unsupported input/history or tool schema",
         )
     })?;
+    let size = bytes.len();
+    if size > MAX_REQUEST {
+        return Err(
+            SafeDiagnostic::stage("request preparation", "ChatGPT request is too large").into(),
+        );
+    }
     let token = auth.access_token_with_host_retry(host_retries_signing_keys).await.map_err(|error| {
         if error.is::<SafeDiagnostic>() || error.is::<RetryableSigningKeys>() || error.is::<RetryableRefresh>() {
             return error;
@@ -462,12 +471,18 @@ async fn send_response(
         )
         .into()
     })?;
+    let mut request = auth
+        .inference_http
+        .post("https://api.openai.com/v1/responses")
+        .bearer_auth(token);
+    if let Some(id) = session_id {
+        request = request.header("session_id", id.to_string());
+    }
     let response = tokio::time::timeout(
         DEADLINE,
-        auth.inference_http
-            .post("https://api.openai.com/v1/responses")
-            .bearer_auth(token)
-            .json(&body)
+        request
+            .header("content-type", "application/json")
+            .body(bytes)
             .send(),
     )
     .await
@@ -481,7 +496,7 @@ async fn send_response(
     if !response.status().is_success() {
         return Err(rejected_response(response).await.into());
     }
-    Ok(response)
+    Ok((response, size))
 }
 fn classify_connect(error: &reqwest::Error) -> Option<ConnectFailure> {
     // Only connector failures establish that the HTTP request was never sent.
@@ -536,7 +551,7 @@ pub async fn response(auth: &Auth, body: Value) -> Result<reqwest::Response> {
             "unsupported input/history or tool schema",
         )
     })?;
-    let mut response = send_response(auth, body.clone(), false).await?;
+    let (mut response, _) = send_prepared(auth, &body, false, None).await?;
     let mime = content_type(&response);
     if mime == "text/event-stream" {
         response
@@ -645,7 +660,7 @@ pub async fn complete_with_host_retry(
     host_retries_signing_keys: bool,
 ) -> Result<Value> {
     Ok(
-        complete_audited(auth, body, host_retries_signing_keys, false)
+        complete_audited(auth, body, host_retries_signing_keys, false, None)
             .await?
             .0,
     )
@@ -656,6 +671,7 @@ pub async fn complete_audited(
     body: Value,
     host_retries_signing_keys: bool,
     audit: bool,
+    session_id: Option<uuid::Uuid>,
 ) -> Result<(Value, Option<i_context_budget::request_audit::Shape>)> {
     let body = prepare(body).map_err(|_| {
         SafeDiagnostic::stage(
@@ -663,7 +679,8 @@ pub async fn complete_audited(
             "unsupported input/history or tool schema",
         )
     })?;
-    let response = send_response(auth, body.clone(), host_retries_signing_keys).await?;
+    let (response, size) =
+        send_prepared(auth, &body, host_retries_signing_keys, session_id).await?;
     let mime = content_type(&response);
     if !matches!(mime, "text/event-stream" | "application/json" | "missing") {
         return Err(unexpected_content_type(response).await.into());
@@ -671,7 +688,7 @@ pub async fn complete_audited(
     let response = read_complete(response, &body, mime).await?.0;
     Ok((
         response,
-        audit.then(|| i_context_budget::request_audit::Shape::from_body(&body)),
+        audit.then(|| i_context_budget::request_audit::Shape::from_encoded_body(&body, size)),
     ))
 }
 

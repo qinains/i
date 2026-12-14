@@ -1,23 +1,31 @@
 use super::*;
 
-// A writable share can switch the console to ask while a tool hook is running.
-fn console_requires_ask() -> bool {
-    if env::var_os("I_CONSOLE_SHARED_TASK").is_some() {
+// Re-read at dispatch: the owner can revoke a Control grant during a hook.
+fn console_requires_ask(allow_all: bool) -> bool {
+    let shared = env::var_os("I_CONSOLE_SHARED_TASK");
+    if shared.is_some() && !allow_all {
         return true;
     }
     let Some(path) = env::var_os("I_CONSOLE_APPROVAL_MODE_FILE") else {
-        return false;
+        return shared.is_some();
     };
     i_session::state::read_bounded(Path::new(&path), 4096)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_none_or(|state| state["mode"] != "auto")
+        .is_none_or(|state| {
+            state["mode"] != "auto"
+                || shared.is_some_and(|id| {
+                    id.to_str()
+                        .is_none_or(|id| state["control_task"].as_str() != Some(id))
+                })
+        })
 }
 
 pub(super) fn shell_program() -> &'static str {
     if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }
 }
 pub(super) struct ToolLifecycle<'a> {
+    pub(super) load_output: &'a (dyn Fn(&str, usize) -> Result<String> + Sync),
     pub(super) waiting: &'a (dyn Fn() -> Result<()> + Sync),
     pub(super) executing: &'a (dyn Fn() -> Result<()> + Sync),
     pub(super) cancelled: &'a (dyn Fn() -> bool + Sync),
@@ -123,7 +131,7 @@ impl Workspace {
             format!("TOOL {name} ({boundary})\nArguments: {args}\nPlugin: {plugin:?}");
         // A newly generated call may repeat an effect lost between execution
         // and journal commit, even if its ID or arguments have changed.
-        let ask = if self.recovering_effects || console_requires_ask() {
+        let ask = if self.recovering_effects || console_requires_ask(plugins.allow_all) {
             !read_only || plugin.is_some() || mandatory || decision == "ask"
         } else {
             (decision == "ask" || mandatory) && !plugins.allow_all
@@ -148,6 +156,7 @@ impl Workspace {
             plugins,
             slots,
             ToolLifecycle {
+                load_output: &|_, _| bail!("no retained outputs"),
                 waiting: &|| Ok(()),
                 executing: &|| Ok(()),
                 cancelled,
@@ -156,6 +165,89 @@ impl Workspace {
         )
         .await
     }
+    // The destination and each source are separately subject to host policy.
+    fn bind_inputs(
+        &self,
+        name: &str,
+        args: &Value,
+        plugins: &Plugins,
+        plugin: Option<&Value>,
+        lifecycle: &ToolLifecycle<'_>,
+    ) -> Result<serde_json::Map<String, Value>> {
+        let ToolLifecycle {
+            load_output,
+            waiting,
+            cancelled,
+            ..
+        } = *lifecycle;
+        let inputs = if name == "shell" && args.get("output_ids").is_some() {
+            ensure!(
+                plugins.shell_output_inputs,
+                "shell output inputs are disabled"
+            );
+            let ids = args["output_ids"]
+                .as_array()
+                .filter(|ids| !ids.is_empty())
+                .context("expected output_ids array")?;
+            Some(ids.iter().collect::<Vec<_>>())
+        } else if plugin.is_some_and(|p| p["archive_inputs"] == true) {
+            let mut ids = Vec::new();
+            if let Some(files) = args["files"].as_array() {
+                ensure!(
+                    files.len() <= 8 && !share_sandbox::shared(),
+                    "input binding unavailable"
+                );
+                for file in files {
+                    if let Some(path) = file.get("path") {
+                        ensure!(!cancelled(), "cancelled");
+                        let read = json!({"path":path,"files":[{"path":path}],"destination":name});
+                        self.authorize_tool("read", &read, plugins, None, true, waiting)?;
+                    }
+                    if let Some(id) = file.get("output_id") {
+                        ids.push(id);
+                    }
+                }
+            }
+            Some(ids)
+        } else {
+            None
+        };
+        let mut bound = serde_json::Map::new();
+        if let Some(ids) = inputs.filter(|ids| !ids.is_empty()) {
+            ensure!(
+                ids.len() <= 4 && plugins.output_paging && !share_sandbox::shared(),
+                "output inputs unavailable or too many IDs"
+            );
+            let mut remaining = 8 * 1024 * 1024;
+            for value in ids {
+                let id = value
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .context("invalid output ID")?;
+                if bound.contains_key(id) {
+                    continue;
+                }
+                ensure!(!cancelled(), "cancelled");
+                self.authorize_tool(
+                    lean::OUTPUT_PAGE_TOOL,
+                    &json!({"id":id,"complete":true,"destination":name}),
+                    plugins,
+                    None,
+                    true,
+                    waiting,
+                )?;
+                ensure!(!cancelled(), "cancelled");
+                let text = load_output(id, remaining)?;
+                ensure!(!cancelled(), "cancelled");
+                remaining = remaining
+                    .checked_sub(text.len())
+                    .context("output inputs exceed 8 MiB")?;
+                bound.insert(id.to_owned(), Value::String(text));
+            }
+        }
+        Ok(bound)
+    }
+
     pub(super) async fn dispatch_tool(
         &self,
         name: &str,
@@ -169,6 +261,7 @@ impl Workspace {
             executing,
             cancelled,
             record,
+            ..
         } = lifecycle;
         ensure!(!cancelled(), "cancelled");
         ensure!(args.is_object(), "tool arguments must be an object");
@@ -206,9 +299,16 @@ impl Workspace {
         ensure!(!cancelled(), "cancelled");
         console_frame(&format!(":tool-name:{name}"));
         let _timing = ConsoleToolTiming(Instant::now());
+        let bound = self.bind_inputs(name, args, plugins, plugin, &lifecycle)?;
+        ensure!(!cancelled(), "cancelled");
         if let Some(plugin) = plugin {
             executing()?;
-            return plugins.call(plugin, "tool", json!({"name":name,"arguments":args}));
+            let mut data = json!({"name":name,"arguments":args});
+            if !bound.is_empty() {
+                data["inputs"] = Value::Object(bound);
+            }
+            ensure!(!cancelled(), "cancelled");
+            return plugins.call(plugin, "tool", data);
         }
         let mut shared = i::workspace::Workspace::new(
             files,
@@ -237,7 +337,8 @@ impl Workspace {
             // Only the host-generated ZIP destination can use the private output directory.
             let output = i::platform::native::NativeFs::new(self.root.clone())?;
             let target = output.archive_target(Path::new(&relative))?;
-            let overwrite = target.exists() && (!plugins.allow_all || console_requires_ask());
+            let overwrite =
+                target.exists() && (!plugins.allow_all || console_requires_ask(plugins.allow_all));
             if overwrite {
                 waiting()?;
             }
@@ -254,6 +355,10 @@ impl Workspace {
             "read" | "write" | "edit" | "view_image" | "list" | "glob" | "search"
         ) {
             if name == "view_image" {
+                ensure!(
+                    plugins.vision,
+                    "image tool unavailable for this model; check /model capabilities"
+                );
                 ensure!(slots > 0, "at most 8 images per tool batch");
                 shared.limits.file_bytes = 8 * 1024 * 1024;
             }
@@ -277,19 +382,42 @@ impl Workspace {
             };
         }
         ensure!(name == "shell", "unknown tool: {name}");
+        let stdin = if bound.is_empty() {
+            Stdio::null()
+        } else {
+            // An anonymous file cannot block a command that never drains stdin.
+            use std::io::Seek;
+            let mut file = tempfile::tempfile()?;
+            serde_json::to_writer(&mut file, &bound)?;
+            file.rewind()?;
+            Stdio::from(file)
+        };
+        ensure!(!cancelled(), "cancelled");
         executing()?;
-        let (output, timed_out) = self.shell(
+        let (output, timed_out) = self.shell_with_stdin(
             field(args, "command")?,
             shell_limit.context("missing shell timeout policy")?,
             cancelled,
+            stdin,
         )?;
         Ok(json!({"output":output,"_i_shell_timed_out":timed_out}))
     }
+    #[cfg(test)]
     pub(super) fn shell(
         &self,
         command: &str,
         limit: Duration,
         cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(String, bool)> {
+        self.shell_with_stdin(command, limit, cancelled, Stdio::null())
+    }
+
+    fn shell_with_stdin(
+        &self,
+        command: &str,
+        limit: Duration,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        stdin: Stdio,
     ) -> Result<(String, bool)> {
         let (mut cmd, _snapshot) = share_sandbox::command(&self.root, shell_program())?;
         cmd.args(if cfg!(windows) {
@@ -301,9 +429,10 @@ impl Workspace {
         .env_remove("I_APPROVAL_TOKEN")
         .env_remove("I_CONSOLE_CANCEL_FILE")
         .env_remove(i_session::steering::INBOX_ENV)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+        ensure!(!cancelled(), "cancelled");
         let mut child = cmd.group_spawn().context("start shell")?;
         let stdout = drain(
             child.inner().stdout.take().context("missing stdout")?,

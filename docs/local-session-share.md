@@ -1,19 +1,39 @@
 # Share: one executor, multiple clients
 
-Attached local clients and paired control clients (browser or CLI) can
+Attached local clients and control clients (browser or CLI) can
 inspect a saved checkpoint with `/goal status` and `/context show`.
 These queries do not submit a task or claim the approval lease. The host
 checks access before and after the read. Private turns, view and write
 links cannot inspect this metadata. Goal state includes open/done,
-whether checks are configured, auto turn and budget totals, **not** the
-objective or plan. Context statistics count saved messages, summary cut
+running/blocked, progress count, whether checks are configured, auto turn
+and budget totals, **not** the objective, evidence, blocker text, goal
+revision digest or plan. Context statistics count saved messages, summary cut
 and folded records, not tokens. No message bodies or summaries are returned
 by these queries. Counts refer to the committed checkpoint, not a pending
-model request. Start, resume, clear, context undo and grant changes remain
-host actions; unsupported commands aren't submitted as chat by these clients.
+model request. Start, clear, context undo and grant changes remain host actions;
+unsupported commands aren't submitted as chat by these clients.
+
+Use `/goal` first. Where available, it offers one of these actions for
+the inspected checkpoint (single use, two-minute expiry):
+
+- `/goal pause` interrupts only the inspected active goal turn.
+- `/goal edit TEXT` (one line, up to 1024 UTF-8 bytes) or `/goal resume`
+  proposes a change to an **idle foreground** host. The request itself cannot
+  run the model or alter the saved objective. Read the entire quoted proposal
+  on the host: `/goal accept ID` authorizes that operation **as a local action**
+  under local permissions, not as a restricted remote task. Use `/goal reject ID`
+  to discard it. Only the host console can decide; unattended hosts do not
+  accept proposals.
+
+Up to eight proposals are held in memory in arrival order, separate from
+the durable task queue. Each expires after two minutes. Rejecting one reveals
+the next. Accepting one invalidates competing proposals. Changes to the goal
+are checked again at acceptance. Starting another turn, changing foreground
+sharing or restarting the host clears the pending requests. Delivery is not
+automatically retried; check the host if the result is unknown.
 
 Unix hosts can explicitly expose **one** local background job
-to paired control browsers. After starting a control bridge, use
+to control browsers. After starting a control bridge, use
 `/bg share 1 read` for the last 16 KiB, or `/bg share 1 input` for a running
 PTY. Input can execute commands as the host user, without another prompt.
 Only grant it for a trusted job and trusted controllers. Use `/bg share off`
@@ -32,7 +52,7 @@ or `i host demo bg stop 1` from separate CLI processes. Local attached clients
 can also use `/bg`. A running job prevents idle host expiry. Explicit host
 shutdown stops tracked jobs; a host crash does not relaunch them.
 Only the local owner can manage jobs. A detached grant (`i host demo bg share 1 input`
-or `read`) applies to all paired control browsers, including subsequent bridges
+or `read`) applies to all control browsers, including subsequent bridges
 until `i host demo bg share off` or host exit. Closing a tab is not revocation.
 
 Use a bundled Unix build. In a workspace, run `i host demo` to start an independent
@@ -122,7 +142,10 @@ against long polls. The index is never used for execution or crash recovery.
 The first original image read verifies the full blob and records digests of
 192 KiB chunks. Later reads seek and verify individual chunks. Image I/O and
 thumbnail decoding run outside the history lock. Serve the full Share asset
-set: guest, projects, history, render, input, labels and wire modules.
+set listed in `plugins/share/viewer.json`, including transport and replay.
+The viewer revalidates static files by content ETag. This does not cache
+conversation data. Image reads are coalesced by hash and resolution in a
+page-local LRU (32 blobs, 8 MiB total), cleared when the guest resets.
 
 Each page contains up to 32 events with a 128 KiB target. A call and result
 stay together even if the pair alone exceeds the byte target. Entries are
@@ -214,6 +237,28 @@ i host demo
 i share demo view
 ```
 
+With the official HTTPS origin, the bridge probes UDP 3478 once at startup
+without delaying the link. A matching STUN binding response enables that
+server for subsequent handshakes. While on relay, heartbeats refresh this
+shared hint after 15, 30, 60 and then 120 seconds on failure or five minutes
+on success. A changed hint triggers fresh negotiation without reconnecting
+the relay. No periodic UDP checks run with no guests or only direct guests.
+Set `I_SHARE_STUN=off` to skip discovery or supply an explicit
+list of up to four comma-separated URLs to override the probe, e.g.
+`I_SHARE_STUN=stun:a.example.org:3478,stun:b.example.org:3478`.
+The preferred server rotates on ICE retries. Only configure trusted servers:
+both peers may contact them. Custom origins do not contact the official STUN host by default.
+
+For self-hosted discovery, install both `plugins/share/deploy/i-share-stun*.service`
+units under /etc/systemd/system and i-share-stun.nft under /etc. These units
+are separate from the HTTPS relay and target coturn 4.19.2 (CLI and DTLS off
+by default). Verify flags and UDP 3478 from outside the host. The dedicated
+nftables table limits incoming discovery traffic to 100 packets/s, burst 200.
+To roll back, run `systemctl disable --now i-share-stun` and remove the
+corresponding cloud UDP rule.
+Use an address reachable directly over UDP, not an HTTP-only proxy. The
+host passes the configured STUN URL to guests. No TURN relay is required.
+
 To remember the HTTPS viewer base, store the origin or its `/share/` URL
 (e.g. `https://i.lninl.com/share/`) in `~/.i/config/share-origin` or
 `$I_CONFIG_DIR/share-origin`. `I_SHARE_URL` overrides this file. Without
@@ -221,21 +266,55 @@ either setting the host uses the loopback relay. Guests use the origin of
 the invitation. The domain hosts the viewer and signaling, not a public
 session directory. Only share the complete link with intended participants.
 
-In the owning Unix console, `/share` or `/share control` gives trusted operators full session access including one-shot approvals. `/share write` allows history, tool details, image upload/download, model selection, queued input and interruption without approvals. No detached host is needed. Ordinary
-local text joins the same FIFO while sharing; use `/steer TEXT` explicitly
-for an in-turn change. `/share view` is read-only. Revoke older persistent write links before reuse if the expanded permissions are not intended. Interactive invitations persist per mode.
-Write and control force ask even with `--allow-all` or `--allow-unsandboxed-shell`.
-The shared queue keeps this restriction for each claimed task after stopping or
-restarting. A control operator can still approve their own commands.
-Stopping does not undo queued tasks or restore auto.
-Review queued work before switching back to `/approval auto`.
+In the owning Unix console, use `/share` for full Control or `/share view` for
+read-only live output. Both issue a fresh random link without a pairing prompt.
+Anyone with the Control URL can see history and tools, submit and interrupt
+tasks, and approve actions. Web guests including viewers confirm a display
+name the first time they enter a workspace. The last confirmed name is the
+default for new projects; edit the current project's name in the header.
+Names are stored in this browser under an opaque workspace identifier,
+independent of rotating invitation URLs. Without browser storage they last
+only for the current page. The terminal prints `[Share] Ada joined` on
+announcement and suppresses rapid duplicate announcements. Names are
+self-reported labels, not authentication or model input. The link lasts up to seven
+days, only while this bridge runs. Restarting, replacing or stopping it
+(`/share stop`) disconnects guests and invalidates the URL. No old invitation
+is upgraded. Stopping does not undo queued tasks or restore auto.
+
+Local text joins the FIFO; use `/steer TEXT` for in-turn changes. Control
+normally forces ask. With `--allow-all` the local mode is retained. In auto,
+local submissions and new foreground Control submissions skip tool prompts.
+Share sandbox, denials, budgets and recovery checks still apply. Detached
+hosts and recovered submissions never inherit this grant. Switching to ask,
+revoking or replacing the bridge clears it. Review queued work before
+switching back to `/approval auto`.
+
+
+In the Control browser, **Allow once** approves one gate. **Allow tools for
+this task** also lets this page approve subsequent visible tool gates for
+the same turn after the host accepts the first decision. This includes
+commands and file changes; it is not limited to the first tool or path.
+Each decision still requires a new host gate and an audit record. Hidden
+sensitive commands, other confirmation types and questions are not approved
+by this option. Use **Revoke** to stop future automatic approvals; this does
+not cancel decisions already sent. The choice is kept only in the page,
+never in storage or an invitation. Losing contact for eight seconds,
+disconnecting, or changing turns clears it. Write and View cannot approve.
+
+The standalone command `i share NAME quick` remains a separate seven-day
+Write invitation with no pairing or approvals. Revoke it with
+`i share NAME quick --revoke`. It is not the interactive Control link.
+
 
 Use `/share device NAME` for up to two separate one-hour links with the same
-rights as the primary. `/share devices` shows connection counts per link and
+rights as the primary. Each link binds to the first browser profile or CLI
+key the owner explicitly approves, not the first visitor. That key can
+reconnect until expiry. Other keys cannot join even after untrust; revoke
+and recreate the link to change devices. `/share devices` shows connection counts per link and
 the last eight count changes in memory, plus trusted fingerprints on active links.
 `/share revoke NAME` stops just that secondary.
 Stopping, restarting or switching the primary also invalidates secondaries.
-All links require device pairing, including standalone one-hour links.
+Device-specific links and standalone non-quick links require pairing.
 Compare the 20 hex characters displayed on the intended guest device over a
 trusted channel, then type `/share trust CODE` into the owning console (or
 standalone bridge stdin) within 90 seconds. Never trust a code from chat or
@@ -250,7 +329,7 @@ if revocation cannot be confirmed the bridge stops. In that case revoke the
 invitation before restarting. A disconnected peer's pending request cannot
 dispatch after waiting for the model catalog. Work already submitted is
 not cancelled by disconnecting a peer.
-Each invitation remembers up to 32 public key fingerprints. Browser keys are
+Each paired invitation remembers up to 32 public key fingerprints. Browser keys are
 non-exportable P-256 keys in IndexedDB; CLI keys live in the private
 `$I_CONFIG_DIR/share-keys` directory. The host generates a fresh ECDH key per
 connection and uses HKDF with the invitation secret before sending the
@@ -385,17 +464,28 @@ issue new ones. Never forward invitation fragments to another origin.
   shared requests are refused while `priced < requests`. Review the ledger
   and provider usage locally before continuing in a new session. A missing
   ledger starts at zero; protect the state directory from modification.
-- WebRTC data channel first; after 12 seconds or negotiation failure
-  use encrypted WebSocket forwarding. Both paths use AES-GCM. The relay
-  is still needed for signaling and lifetime control. Direct peers measure
-  encrypted round-trip time every 15 seconds. A stalled probe triggers
-  reconnect after 35 seconds at the next check. While on relay, the guest
-  retries direct negotiation after one minute, doubling up to five minutes.
+- The browser starts encrypted relay forwarding in parallel with WebRTC.
+  CLI guests give WebRTC up to 12 seconds first. A working direct channel
+  takes priority. Both paths use AES-GCM; the relay is still needed for
+  signaling and lifetime control. Direct peers and compatible relay peers
+  measure encrypted round-trip time every 15 seconds (at least 45 seconds
+  between healthy probes on a hidden page, subject to browser throttling). A stalled probe
+  triggers reconnect after 35 seconds at the next check. On relay, retry
+  direct negotiation after 5, 15, 30, 60, 120 and 240 seconds, then every
+  five minutes. Skip overlapping gathers. Browser online and network change
+  events wake retries or check the current direct path before reconnecting.
+  Trickle-capable peers exchange encrypted candidates while gathering.
+  Candidates are scoped to a negotiation round and queued until the remote
+  description is installed. Older peers keep the gathered SDP path.
+  A one-hour browser hint (share.route) records the route, coarse network
+  type when available, timestamp and setup duration. A recent direct path
+  requests one pooled ICE candidate set. Keys, IP addresses, SDP and ports
+  are not part of this hint. ICE runs again on every new connection.
   Ordered relay markers fence the switch; no submission is retried.
   Peers may learn network addresses. The relay operator serves the browser
   code and must be trusted. This is not authenticated per-person access.
 - For a trusted browser operator, run `i share demo control` against a
-  detached host or use `/share control` in the owning console. This separate link grants access to the saved conversation
+  detached host or use `/share` in the owning console. This separate link grants access to the saved conversation
   (paged previews), tool arguments/results and recorded diffs. For visible
   saved user attachments, click once to fetch a bounded 160 px PNG preview,
   again to fetch the original in chunks. No image bytes are fetched when
@@ -439,6 +529,64 @@ issue new ones. Never forward invitation fragments to another origin.
   web Playwright and Chromium, then run `npm test --prefix plugins/share`.
   Uses a temporary workspace, loopback relay and a fake model endpoint.
 
+
+## Network diagnostics and release checks
+
+New pasted images over 1024 px on their longest edge target 75% of each
+dimension without a fixed long-edge cap. Share sends PNG and may shrink further to
+fit 360,000 base64 characters. Shift-click Attach to request original
+dimensions instead (oversize attachments fail). Terminal Ctrl-V can opt
+out with `I_CLIPBOARD_ORIGINAL=1`. Existing history is not recompressed.
+
+Click the connection label for route, RTT when available, ICE diagnostics,
+reconnects and cumulative message bytes. Relay includes signaling, even
+on direct connections. Counts exclude WebSocket/TLS/IP headers and network
+retransmissions. Savings measure plaintext codec reduction, not billing.
+Seeing `srflx` indicates a mapped candidate, **not** a working direct path.
+UDP 3478 alone cannot guarantee connectivity between arbitrary NATs.
+
+The host batches adjacent live output for up to 50 ms or 4096 JS code units;
+non-output events flush the batch. Approved state changes still trigger
+refreshes. Unchanged ordinary control snapshots can acknowledge a revision;
+gates and scoped approval renewals use full checks, not cached approvals.
+Saved-history anchors and live cursors resume independently. Neither resends
+guest commands. Past the bounded replay window clients can see a gap.
+
+Version 2 negotiates relay binary frames only when both peers and the relay
+support them. The 52-byte routing header carries peer ID, sequence and IV.
+AES-GCM still binds the room, peer, direction, path and sequence. Compression
+is **before** encryption, not WebSocket deflate. Each eligible host output or
+history frame of at least 1 KiB gets an independent gzip stream only if it
+saves over 32 bytes. Never combine approval, challenge or input with that
+dictionary. Compressed sizes can still reveal information about content.
+Images use reversible base64 packing. Decoding is bounded to 45,000 bytes
+per frame. Old peers use JSON; a failed binary startup can retry in text
+mode. Neither the relay nor the traffic panel needs access to plaintext.
+
+Run `npm test --prefix plugins/share` with `I_SHARE_TEST_BINARY` set and
+repeat with `I_SHARE_TEST_BROWSER=webkit`. Run
+`bash plugins/share/deploy/test.sh` for activation and rollback faults.
+For independent loopback or SSH-forwarded test relays only, pipe
+`node plugins/share/deploy/network-test.mjs host PORT binary` into
+`node plugins/share/deploy/network-test.mjs guest PORT binary` (use each
+endpoint's local port). Do not log the pipe. Repeat with `json`, `slow`
+and `ice`; only the last uses RTC and optionally a host-provided
+`I_SHARE_TEST_STUN`. The fixture has no workspace or command dispatcher.
+It checks 96 ordered synthetic outputs; slow mode delays consumption and
+forces two disconnects. Check the reported route separately from delivery.
+
+2026-12-13 release check (Mac guest, Linux host, separate forwarded relay,
+synthetic data only): all four modes delivered 96 ordered messages each.
+The final ICE run upgraded in 2.316 s with 4,860 relay payload bytes;
+earlier trials stayed on relay despite both endpoints obtaining srflx.
+One forced reconnect with repetitive text used 550,206 bytes in JSON
+mode vs 24,611 with binary + gzip. This is not a typical savings estimate.
+Two disconnects and a 20–60 ms receiver delay used 35,897 relay bytes.
+Chromium passed 27 tests and WebKit 26. The release probe checks exact
+asset bytes plus text and binary round trips and peer closure. For manual
+rollback restore the previous release symlink under the deployment lock,
+restart the relay and run that release's health probe. Restore the saved
+local plugin directory with the bridge stopped, then restart Share.
 
 ## Automated Share releases
 

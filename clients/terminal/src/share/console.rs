@@ -1,5 +1,5 @@
 use super::{
-    Events, Input, Intent, Request, Response,
+    Events, GoalAction, GoalStatus, Input, Intent, Request, Response,
     local::{LocalClient, LocalHost},
 };
 use crate::console_ui::{Input as Key, Ui};
@@ -68,6 +68,37 @@ fn submit_once(
     }
 }
 
+fn goal_label(goal: GoalStatus) -> String {
+    let phase = if goal.done {
+        "done"
+    } else if goal.running {
+        "running"
+    } else if goal.blocked {
+        "blocked"
+    } else {
+        "open"
+    };
+    let mut parts = vec![
+        phase.to_owned(),
+        format!("{} progress records", goal.progress),
+    ];
+    if goal.checked {
+        parts.push("verification required".into());
+    }
+    if goal.max_turns > 0 {
+        parts.push(format!("turn {}/{}", goal.turn, goal.max_turns));
+    }
+    parts.extend(goal.budget);
+    if goal.ticket.is_some() {
+        parts.push(if goal.running {
+            "/goal pause".into()
+        } else {
+            "/goal edit TEXT or /goal resume (host confirmation required)".into()
+        });
+    }
+    format!("[goal: {}]", parts.join(" · "))
+}
+
 pub(crate) fn attach(
     client: LocalClient,
     ui: &mut Ui,
@@ -87,6 +118,7 @@ pub(crate) fn attach(
     ui.restore_transcript(session, workspace)?;
     ui.note("[Local · shared session · text or /queue TEXT · Esc or /leave detaches]")?;
     let mut question = show_question(prompt, ui)?;
+    let mut goal_ticket = None;
     let (resume, requests) = std::sync::mpsc::channel();
     let (reply, pages) = std::sync::mpsc::channel();
     let wake = ui.waker();
@@ -206,26 +238,41 @@ pub(crate) fn attach(
                     continue;
                 }
                 if command == Some("/goal") {
-                    if !matches!(line.trim(), "/goal" | "/goal status") {
-                        ui.note("[manage goals on the host console; nothing sent]")?;
+                    let arg = line.trim_start()["/goal".len()..].trim();
+                    if !matches!(arg, "" | "status") {
+                        let action = match arg {
+                            "pause" => GoalAction::Pause,
+                            "resume" => GoalAction::Resume,
+                            text if text.starts_with("edit ") => {
+                                GoalAction::Edit(text[5..].trim().into())
+                            }
+                            _ => {
+                                ui.note("[manage goals on the host console; nothing sent]")?;
+                                continue;
+                            }
+                        };
+                        let Some(ticket) = goal_ticket.take() else {
+                            ui.note("[inspect /goal first; nothing sent]")?;
+                            continue;
+                        };
+                        match client.request(Request::GoalAction { ticket, action }) {
+                            Ok(Response::Accepted) if arg == "pause" => {
+                                ui.note("[goal pause requested]")?
+                            }
+                            Ok(Response::Accepted) => {
+                                ui.note("[goal request awaiting host confirmation; not executed]")?
+                            }
+                            Ok(_) => ui.note("[stale or unavailable action; check /goal]")?,
+                            Err(_) => ui.note("[unknown delivery; check the host, not retried]")?,
+                        }
                         continue;
                     }
+                    goal_ticket = None;
                     match client.request(Request::GoalStatus) {
-                        Ok(Response::GoalStatus { goal: Some(goal) }) => ui.note(&format!(
-                            "[goal: {}{}{}{}]",
-                            if goal.done { "done" } else { "open" },
-                            if goal.checked {
-                                " · verification required"
-                            } else {
-                                ""
-                            },
-                            if goal.max_turns > 0 {
-                                format!(" · turn {}/{}", goal.turn, goal.max_turns)
-                            } else {
-                                String::new()
-                            },
-                            goal.budget.map(|s| format!(" · {s}")).unwrap_or_default()
-                        ))?,
+                        Ok(Response::GoalStatus { goal: Some(goal) }) => {
+                            goal_ticket = goal.ticket;
+                            ui.note(&goal_label(goal))?
+                        }
                         Ok(Response::GoalStatus { goal: None }) => ui.note("[no saved goal]")?,
                         _ => ui.note("[goal unavailable]")?,
                     }

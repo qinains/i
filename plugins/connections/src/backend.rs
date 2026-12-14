@@ -10,6 +10,27 @@ pub enum Backend {
     Claude(ClaudeAuth),
 }
 
+// A domain-separated digest from the host, never a path or a raw header.
+fn affinity(data: &Value) -> (Option<uuid::Uuid>, Option<uuid::Uuid>) {
+    let Some(scope) = data["cache_scope"].as_str().filter(|s| {
+        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) && data["compact"] != true
+    }) else {
+        return (None, None);
+    };
+    let mut bytes = u128::from_str_radix(&scope[..32], 16)
+        .unwrap()
+        .to_be_bytes();
+    bytes[6] = (bytes[6] & 15) | 0x80;
+    bytes[8] = (bytes[8] & 63) | 0x80;
+    let id = Some(uuid::Uuid::from_bytes(bytes));
+    match data["cache_mode"].as_str() {
+        Some("key") => (id, None),
+        Some("header") => (None, id),
+        Some("both") => (id, id),
+        _ => (None, None),
+    }
+}
+
 impl Backend {
     pub fn at(claude: bool, root: std::path::PathBuf) -> Result<Self> {
         if claude {
@@ -84,18 +105,18 @@ impl Backend {
             Self::Chatgpt(a) => {
                 let host_retries_signing_keys = data["host_retries_signing_keys"] == true;
                 let audit = data["request_audit"] == true;
-                inference::complete_audited(
-                    a,
-                    prefix.body(data).map_err(|_| {
-                        inference::SafeDiagnostic::stage(
-                            "request preparation",
-                            "unsupported input/history or tool schema",
-                        )
-                    })?,
-                    host_retries_signing_keys,
-                    audit,
-                )
-                .await
+                let (cache_key, session_id) = affinity(&data);
+                let mut body = prefix.body(data).map_err(|_| {
+                    inference::SafeDiagnostic::stage(
+                        "request preparation",
+                        "unsupported input/history or tool schema",
+                    )
+                })?;
+                if let Some(key) = cache_key {
+                    body["prompt_cache_key"] = json!(key.to_string());
+                }
+                inference::complete_audited(a, body, host_retries_signing_keys, audit, session_id)
+                    .await
             }
             Self::Claude(a) => {
                 let body = claude::messages_body(data)?;
@@ -325,6 +346,27 @@ impl InputPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affinity_is_stable_isolated_and_optional() {
+        let mut data = json!({"cache_scope":"a".repeat(64),"cache_mode":"both"});
+        let (key, header) = affinity(&data);
+        assert!(key.is_some());
+        assert_eq!(key, header);
+        assert_eq!(affinity(&data), (key, header));
+        data["cache_mode"] = json!("key");
+        assert_eq!(affinity(&data), (key, None));
+        data["cache_mode"] = json!("header");
+        assert_eq!(affinity(&data), (None, header));
+        data["cache_scope"] = json!("b".repeat(64));
+        assert_ne!(affinity(&data).1, header);
+        data["compact"] = json!(true);
+        assert_eq!(affinity(&data), (None, None));
+        assert_eq!(
+            affinity(&json!({"cache_scope":"invalid","cache_mode":"both"})),
+            (None, None)
+        );
+    }
 
     #[test]
     fn discovery_preserves_the_full_tool_prefix() {

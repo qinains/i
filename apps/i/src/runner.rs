@@ -40,7 +40,8 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     let plugin_path = args
         .plugins
         .or_else(|| config.plugins.as_ref().map(|p| parent.join(p)));
-    let mut plugins = load_plugins(plugin_path.as_deref())?;
+    let path = plugin_path.as_deref();
+    let mut plugins = validate_for_turn(&capabilities::resolve(path)?, path, args.private_turn)?;
     plugins.report_blockers = args.report_blockers;
     plugins.allow_all = args.allow_all;
     plugins.allow_unsandboxed_shell = args.allow_unsandboxed_shell || args.allow_all;
@@ -103,25 +104,6 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         &configured_connection,
         configured_model.as_deref().unwrap_or(&model),
     );
-    let model_facts = if args.provider_action.is_none() {
-        let facts =
-            i_services::model_caps::resolve(&mut config.budget, &budget_connection, &model)?;
-        let extra = &config.extra_body;
-        let effort = extra
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-            .or_else(|| extra.get("reasoning")?["effort"].as_str())
-            .or_else(|| extra.get("output_config")?["effort"].as_str());
-        i_services::model_caps::check(
-            &facts,
-            effort,
-            !args.images.is_empty(),
-            args.analyze.is_none(),
-        )?;
-        facts
-    } else {
-        Value::Null
-    };
     let key_env = args
         .api_key_env
         .or(config.api_key_env.clone())
@@ -135,6 +117,62 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     } else {
         native_bundle::deployment_key(&key_env, key)?
     };
+    let catalog_scope = i_services::model_caps::scope(&plugins.provider, &protocol, &url, &key);
+    let discover_budget = config.budget.is_null();
+    let (model_facts, profile_effort) = if args.provider_action.is_none() {
+        i_services::model_caps::apply_chat_thinking(
+            &plugins.provider,
+            &protocol,
+            &url,
+            &mut config.extra_body,
+        );
+        let extra = &config.extra_body;
+        let effort = extra
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .or_else(|| extra.get("reasoning")?["effort"].as_str())
+            .or_else(|| extra.get("output_config")?["effort"].as_str());
+        let mode = if extra
+            .get("thinking")
+            .is_some_and(|t| t["type"] == "disabled")
+        {
+            "none"
+        } else {
+            effort
+                .filter(|e| !matches!(*e, "" | "default"))
+                .unwrap_or("auto")
+        };
+        let facts = i_services::model_caps::resolve(
+            &mut config.budget,
+            &budget_connection,
+            &model,
+            catalog_scope.as_deref(),
+            mode,
+        )?;
+        i_services::model_caps::check(
+            &facts,
+            effort,
+            !args.images.is_empty(),
+            args.analyze.is_none(),
+        )?;
+        (facts, mode.to_owned())
+    } else {
+        (Value::Null, "auto".into())
+    };
+    if !config.budget.is_null() && !plugins.handles("context_budget") {
+        if path.is_none() {
+            plugins.bind_default_budget()?;
+        } else if discover_budget {
+            // A custom manifest may intentionally omit the budget worker.
+            config.budget = Value::Null;
+        }
+    }
+    plugins.vision =
+        model_facts["supports_vision"] != false && model_facts["offer_image_tool"] != false;
+    let max_tokens = model_facts["max_output_tokens"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(max_tokens, |limit| limit.min(max_tokens));
     let proxy = if config.proxy.is_none() && plugins.provider["completion"] != "plugin" {
         i_services::model_proxy()?
     } else {
@@ -250,24 +288,15 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
             (messages, folds, None)
         };
     let session_path = session_path.filter(|_| !args.private_turn);
-    api.turn
-        .lean_run
-        .lock()
-        .unwrap()
-        .restore_folds(&messages, folds);
-    if !api.plugins.read_hints {
-        api.turn.lean_run.lock().unwrap().set_advisor(None);
-    }
-    if api.plugins.defer_file_tools
-        && messages.iter().any(|message| {
-            message["role"] == "assistant"
-                && message["tool_calls"].as_array().is_some_and(|calls| {
-                    calls
-                        .iter()
-                        .any(|call| extended_file_tool(&call["function"]))
-                })
-        })
     {
+        let mut run = api.turn.lean_run.lock().unwrap();
+        run.restore_folds(&messages, folds);
+        run.output_preview_bytes = api.plugins.output_preview_bytes;
+        if !api.plugins.read_hints {
+            run.set_advisor(None);
+        }
+    }
+    if api.plugins.defer_file_tools && disclosed_file_tools(&messages) {
         api.plugins.enable_file_tools();
     }
     if let Some(name) = args.analyze {
@@ -307,7 +336,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         );
     }
     let shell_approval = if share_sandbox::shared() {
-        "Shared task: Shell and external tools require approval and run offline in read-only snapshots, empty by default. Use native file tools for workspace access."
+        "Shared task: the host applies approval policy. Shell and external tools run offline in read-only snapshots, empty by default. Use native file tools for workspace access."
     } else if workspace.recovering_effects {
         "Shell is not sandboxed. Interrupted batch: inspect outcomes first. Changes, shell and external tools require fresh approval."
     } else if args.allow_all {
@@ -375,6 +404,15 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     };
     let markers = console_image_markers(&task, &images, &content);
     let mut message = json!({"role": "user", "content": content});
+    // A later local /goal current must not replay a restricted turn as a normal task.
+    if share_sandbox::shared() {
+        message["_i_shared_input"] = json!(true);
+    }
+    if api.turn.private_context.is_some() {
+        message["_i_private_context_used"] = json!(true);
+    } else if !share_sandbox::shared() && !args.private_turn {
+        message["_i_local_input"] = json!(true);
+    }
     if let Some(markers) = markers {
         message[i_session::image_markers::FIELD] = markers;
     }
@@ -391,6 +429,8 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     }
     let disk_workspace = workspace.root.clone();
     let application = i::application::AgentApplication::new(api.clone(), Arc::new(workspace))?;
+    let start = messages.len();
+    let started = std::time::Instant::now();
     let mut conversation = application.attach_conversation(messages)?;
     let mut host = NativeHost {
         disk_workspace,
@@ -412,12 +452,36 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         .await;
     let timing = args.task_report.as_ref().map(|_| meter.snapshot());
     let report = application.shutdown().await;
-    api.finish_turn(
+    let result = api.finish_turn(
         result,
         report,
         session_path,
         args.completion_key.as_deref(),
         args.task_report.as_deref(),
         timing,
-    )
+    );
+    if let Some(scope) = catalog_scope
+        && !args.private_turn
+        && api.turn.private_context.is_none()
+        && !share_sandbox::shared()
+        && args.task_report.is_none()
+        && i_services::model_caps::scope(&api.plugins.provider, &api.protocol, &api.url, &api.key)
+            .as_ref()
+            == Some(&scope)
+    {
+        let usage = api.turn.task_usage.lock().unwrap().snapshot();
+        let _ = i_services::model_evaluation::observe(
+            &scope,
+            &model,
+            (
+                api.model_facts["catalog_generation"].as_str(),
+                &profile_effort,
+            ),
+            conversation.history().get(start..).unwrap_or_default(),
+            &usage,
+            result.is_ok(),
+            started.elapsed().as_millis() as u64,
+        );
+    }
+    result
 }

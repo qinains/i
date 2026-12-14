@@ -10,6 +10,8 @@ import {test} from 'node:test';
 import {attemptCheckpoint, suites} from './eval_lean_cases.mjs';
 import {rates,samples,verifyMeter} from '../tests/fixtures/provider-meter.mjs';
 import {readTaskUsage,reportSummary} from './eval_lean_summary.mjs';
+import {checkSqlFixture,sqlTool} from './eval_lean_sql.mjs';
+import * as abc from './eval_lean_abc.mjs';
 
 const native=process.env.I_EVAL_TEST_BINARY;
 const exec=promisify(execFile);
@@ -119,6 +121,106 @@ test('concurrent goal writers elect one objective; only explicit resume submits 
     assert.match(await run('/goal done'),/Goal marked done/);
     assert.match(await run('/goal resume'),/no open goal/);
     assert.equal(requests.length,2);
+});
+
+async function goalFixture(t,respond) {
+    const root=await realpath(await mkdtemp(join(tmpdir(),'i-goal-')));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    for(const key of ['CONFIG','DATA','CACHE','RUNTIME'])env['I_'+key+'_DIR']=join(root,key);
+    const requests=[];
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req)body+=chunk;
+        requests.push(JSON.parse(body).messages);
+        respond(requests.length,reply=>res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(reply)));
+    });
+    await new Promise(done=>server.listen(0,'127.0.0.1',done));
+    t.after(()=>{server.closeAllConnections();return new Promise(done=>server.close(done));});
+    const start=(session,steps=1,...flags)=>exec(resolve(native),['start','--no-logo','--session-name',session,
+        '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--protocol','openai',
+        '--model','offline-fixture','--max-steps',String(steps),...flags],{cwd:root,env,timeout:15000});
+    return {start,requests,root};
+}
+
+test('natural goal promotion adopts a running task or continues the last task exactly once',{skip:!native},async t=>{
+    let active,release;
+    const {start,requests}=await goalFixture(t,(n,send)=>{
+        const reply=()=>send(finish('prior checkpoint'));
+        if(n===1){
+            release=reply;
+            active.child.stdin.write('帮我转成/goal处理\n');
+        }else reply();
+    });
+    active=start('active');
+    let output='';
+    const listen=chunk=>{
+        output+=chunk;
+        if(release&&output.includes('current task continues without restarting')){
+            release();
+            release=null;
+        }
+        if(output.includes('[goal saved;')&&!active.child.stdin.writableEnded)active.child.stdin.end('/goal\n/exit\n');
+    };
+    active.child.stdout.on('data',listen);
+    active.child.stderr.on('data',listen);
+    active.child.stdin.write('检查构建\n');
+    await active;
+    assert.match(output,/Goal \(open\): 检查构建/);
+    assert.equal(requests.length,1);
+
+    const run=async line=>{
+        const child=start('recent');
+        child.child.stdin.end(line+'\n');
+        const {stdout,stderr}=await child;
+        return stdout+stderr;
+    };
+    assert.match(await run('帮我转成/goal处理'),/no eligible recent task/);
+    await run('auto 12 inspect');
+    await run('好，帮我转化成 /goal 进行处理');
+    assert.match(await run('/goal'),/Goal \(open\): auto 12 inspect/);
+    assert.match(await run('/goal current'),/open goal exists/);
+    assert.equal(requests.length,3);
+    assert.ok(requests[2].some(m=>m.role==='assistant'&&m.content.includes('prior checkpoint')));
+    assert.match(requests[2].at(-1).content,/^Session goal: auto 12 inspect\n/);
+    assert.doesNotMatch(JSON.stringify(requests),/转化?成|Bounded goal turn/);
+});
+
+test('long goal survives two pauses and process restarts without replaying committed tools',{skip:!native},async t=>{
+    let active;
+    const {start,root,requests}=await goalFixture(t,(n,send)=>{
+        if(n===1 || n===3)return send(call('shell',{command:`echo checkpoint-${n} >> proof.txt`},'save-'+n));
+        // The next HTTP request proves the previous tool result has reached the model.
+        // Hold the response open until the console cancels it, without a timing race.
+        if(n===2 || n===4)return active.child.stdin.end('/goal pause\n');
+        send(finish('done'));
+    });
+    const run=async(line,pause=false)=>{
+        active=start('restart',6,'--allow-all');
+        if(pause)active.child.stdin.write(line+'\n');
+        else active.child.stdin.end(line+'\n');
+        const {stdout,stderr}=await active.catch(error=>{if(pause&&error.code===130)return error;throw error;});
+        return stdout+stderr;
+    };
+    const session=(await run('/goal')).match(/\[session: (.+?)\]/u)?.[1];
+    assert.ok(session?.startsWith(root));
+    const {seed,answer}=suites['long-session'][0];
+    await mkdir(dirname(session),{recursive:true});
+    await writeFile(session,JSON.stringify({version:1,workspace:root,messages:[{role:'system',content:'fixture'},...seed]}));
+    for(const n of [2,4]){
+        assert.match(await run(n===2?'/goal export inventory':'/goal resume',true),/goal paused/);
+        assert.match(await run('/goal'),/Goal \(open\): export inventory/);
+        assert.equal(requests.length,n);
+    }
+    await run('/goal resume');
+    assert.equal(requests.length,5);
+    assert.equal(requests[0][1].content,seed[0].content);
+    assert.ok(JSON.stringify(requests[0]).includes(answer.code));
+    for(const [i,previous] of requests.slice(0,-1).entries())
+        assert.deepEqual(requests[i+1].slice(0,previous.length),previous);
+    assert.deepEqual(requests.at(-1).filter(m=>m.role==='tool').map(m=>m.tool_call_id),['save-1','save-3']);
+    const writes=(await readFile(join(root,'proof.txt'),'utf8')).trim().split(/\r?\n/u);
+    assert.deepEqual(writes.map(line=>line.trim()),['checkpoint-1','checkpoint-3']);
 });
 
 test('bounded goal continues only after a committed tool turn, then awaits acceptance',{skip:!native},async t=>{
@@ -267,8 +369,8 @@ async function runFixture(t, task, reply, configure=async()=>{}, starts=1, selec
     for(let start=0;start<starts;start++){
         const report=join(root,`case-${start}.task-report.json`);
         const result=await exec(binary,['-C',root,'--base-url',`http://127.0.0.1:${server.address().port}/v1`,'--protocol','openai',
-            '--plugins',manifestPath,'--model','offline-fixture','--max-steps','5','--task-report',report,
-            '--session',join(root,'session.json'),'--no-project-instructions','--yolo',
+            '--plugins',manifestPath,'--model','offline-fixture','--max-steps',String(task.steps??5),'--task-report',report,
+            '--session',join(root,'session.json'),'--no-project-instructions',...(task.ask?[]:['--yolo']),
             ...(task.config?['--config',join(root,task.config)]:[]),
             ...(start===0 && task.image ? ['--image',task.image] : []),task.text],{env,timeout:20000}).catch(error=>error);
         if(errors.length)throw errors[0];
@@ -277,6 +379,103 @@ async function runFixture(t, task, reply, configure=async()=>{}, starts=1, selec
     }
     return {requests,reports};
 }
+
+test('last request warning preserves the previous HTTP prefix under a six-request cap',{skip:!native},async t=>{
+    const config=JSON.stringify({resources:{max_requests:6}});
+    const task={files:{'limit.json':config,'test.txt':'a\nb\nc\nd\ne\n'},config:'limit.json',steps:6,text:'Inspect five independent ranges'};
+    const {requests,reports}=await runFixture(t,task,(_,i)=>i===5?finish('done'):
+        call('read',{files:[{path:'test.txt',start_line:i+1,end_line:i+1}]},'read-'+i));
+    assert.equal(requests.length,6);
+    const results=requests.at(-1).messages.filter(m=>m.role==='tool');
+    assert.equal(results.length,5);
+    assert.ok(results.every(m=>!m.content.startsWith('ERROR:')));
+    for(let i=1;i<requests.length;i++){
+        const previous=requests[i-1].messages;
+        assert.deepEqual(requests[i].messages.slice(0,previous.length),previous);
+    }
+    assert.match(requests.at(-1).messages.at(-1).content,/requests left: 1/);
+    const samples=reports[0].timing.request_composition.http_body_samples;
+    assert.equal(samples.length,6);
+    assert.ok(samples.slice(1).every(row=>row.data.first_change==='append_only'));
+});
+
+test('integer sum fixture runs without automatic approval and denies shell', {skip:!native},async t=>{
+    const {requests}=await runFixture(t,{text:'compute',files:{},ask:true},(_,i)=>[
+        call('sum_ints',{values:[2530,1000,-403]},'sum'),
+        call('shell',{command:'echo forbidden'},'denied'),finish('done'),
+    ][i],async (_,manifest)=>{
+        const exec=[process.execPath,resolve('scripts/eval_lean.mjs'),'--sum-policy'];
+        manifest.tools.push({name:'sum_ints',description:'sum',parameters:{type:'object'},exec});
+        manifest.hooks.push({events:['tool_approval'],exec});
+    });
+    assert.equal(requests[1].messages.at(-1).content,'3127');
+    assert.match(requests[2].messages.at(-1).content,/ERROR:.*denied/u);
+});
+
+test('model can query the in-memory CSV but not write or run shell', {skip:!native},async t=>{
+    checkSqlFixture();
+    const [task]=suites['ledger-sql'];
+    const sql="WITH ranked AS (SELECT *, row_number() OVER (PARTITION BY id ORDER BY revision DESC) AS r FROM ledger) "+
+        "SELECT sum(CASE WHEN kind='refund' THEN -cents ELSE cents END) AS net_cents, count(*) AS accepted "+
+        "FROM ranked WHERE r=1 AND currency='USD' AND kind!='void'";
+    const {requests}=await runFixture(t,{...task,ask:true},(_,i)=>[
+        call('query_sql',{sql:'DELETE FROM ledger'},'write'),
+        call('query_sql',{sql},'aggregate'),
+        call('shell',{command:'echo forbidden'},'denied'),finish(task.answer),
+    ][i],async (_,manifest)=>{
+        const exec=[process.execPath,resolve('scripts/eval_lean.mjs'),'--sql-policy'];
+        manifest.tools.push(sqlTool(exec));
+        manifest.hooks.push({events:['tool_approval'],exec});
+    });
+    assert.match(requests[1].messages.at(-1).content,/^ERROR:/u);
+    assert.deepEqual(JSON.parse(requests[2].messages.at(-1).content),{columns:['net_cents','accepted'],rows:[[3127,3]]});
+    assert.match(requests[3].messages.at(-1).content,/ERROR:.*denied/u);
+});
+
+test('ABC: real script manifest executes synthetic CSV and only allows the test artifact', {skip:!native||process.platform==='win32'},async t=>{
+    const tasks=abc.cases();
+    const task=tasks.find(t=>t.key==='csv-large');
+    const setup=task=>async(root,manifest)=>Object.assign(manifest,abc.makeManifest(manifest,'script-preview',task,root));
+    const sql="SELECT COUNT(*), SUM(CASE kind WHEN 'refund' THEN -cents ELSE cents END) FROM charges WHERE region='west' AND state='posted'";
+    const {requests}=await runFixture(t,{...task,ask:true},(_,i)=>[
+        call('query_sql',{sql,files:[{path:'charges.csv',table:'charges'}]},'csv'),
+        call('write',{path:'report.sql',content:'x'},'denied'),finish(task.answer),
+    ][i],setup(task));
+    assert.deepEqual(JSON.parse(requests[1].messages.at(-1).content).rows,[[8,35]]);
+    assert.match(requests[2].messages.at(-1).content,/ERROR:.*denied/u);
+    const repair=tasks.find(t=>t.key==='repair-sql');
+    const patch=await runFixture(t,{...repair,ask:true},(_,i)=>[
+        call('write',{path:'report.sql',content:'SELECT 1'},'save'),finish('saved'),
+    ][i],setup(repair));
+    assert.match(patch.requests[1].messages.at(-1).content,/Wrote/u);
+});
+
+test('ABC: the original output feeds a SQL worker, not a path or a preview', {skip:!native},async t=>{
+    const text='long synthetic row\n'.repeat(500)+'LAST-ROW';
+    const task={key:'archive-incident',text:'count',ask:true,files:{}};
+    const {requests}=await runFixture(t,task,(body,i)=>{
+        if(i===0)return call('fixture_text',{},'text');
+        if(i===1){
+            const preview=body.messages.at(-1).content;
+            const id=preview.match(/Tool output ([\w-]+):/u)?.[1];
+            assert.ok(id,preview.slice(0,200));
+            const sql="SELECT count(*) FROM lines WHERE line LIKE '%synthetic%'";
+            return call('query_sql',{sql,files:[{output_id:id,table:'lines'}]},'sum');
+        }
+        return finish('done');
+    },async(root,manifest)=>{
+        Object.assign(manifest,abc.makeManifest(manifest,'script-preview',task,root));
+        manifest.hooks.pop();
+        const worker=join(root,'fake.mjs');
+        await writeFile(worker,'import {createInterface} from "node:readline";for await(const s of createInterface({input:process.stdin}))console.log(JSON.stringify({id:JSON.parse(s).id,data:{output:'+JSON.stringify(text)+'}}));');
+        manifest.tools.push({name:'fixture_text',description:'fixture',parameters:{type:'object'},exec:[process.execPath,worker]});
+        const approve=join(root,'gate.mjs');
+        await writeFile(approve,'import {createInterface} from "node:readline";for await(const s of createInterface({input:process.stdin})){const {id,data}=JSON.parse(s);data.decision=["fixture_text","query_sql","read_tool_output"].includes(data.name)?"allow":"deny";console.log(JSON.stringify({id,data}))}');
+        manifest.hooks.push({events:['tool_approval'],exec:[process.execPath,approve]});
+    });
+    assert.deepEqual(JSON.parse(requests[2].messages.at(-1).content).rows,[[500]]);
+    assert.ok(!JSON.stringify(requests).includes('synthetic row\\n'.repeat(60)));
+});
 
 test('native task report and browser meter use the same pricing basis', {skip:!native},async t=>{
     const config=JSON.stringify({resources:{rates:{'offline-fixture':rates}}});

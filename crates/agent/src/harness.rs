@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-const PREVIEW: usize = 1024;
+pub const PREVIEW: usize = 1024;
 const INLINE_BYTES: usize = 4096;
 const PAGE_BYTES: usize = 3072;
 const MAX_PAGE_BYTES: usize = 8192;
@@ -94,8 +94,10 @@ pub struct Run {
     bytes: usize,
     entries: VecDeque<(String, String, bool)>,
     folds: super::folding::Folds,
+    before_folds: Option<Box<super::folding::Folds>>,
     summary_attempted: bool,
     pub context: Value,
+    pub output_preview_bytes: usize,
     pressure_note: Option<String>,
     pressure: super::usage::Pressure,
     advisor: Option<Box<dyn advice::Advisor>>,
@@ -169,8 +171,10 @@ impl Run {
             bytes: 0,
             entries: VecDeque::new(),
             folds: super::folding::Folds::default(),
+            before_folds: None,
             summary_attempted: false,
             context: Value::Null,
+            output_preview_bytes: PREVIEW,
             pressure_note: None,
             pressure: Default::default(),
             advisor: Some(Box::new(advice::RepeatedRead::default())),
@@ -207,7 +211,36 @@ impl Run {
 
     // Keep JSON tool results intact. Only the next projected request sees this note.
     pub fn request_view<'a>(&self, history: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
+        self.request_view_for(history, true)
+    }
+
+    pub fn request_view_for<'a>(
+        &self,
+        history: &'a [Value],
+        vision: bool,
+    ) -> std::borrow::Cow<'a, [Value]> {
         let mut view = self.project(history);
+        // A model switch must not persist new folds or remove this turn's attachments.
+        if !vision
+            && let Some(end) = view.iter().rposition(super::compression::user_input)
+            && Self::has_images(&view[..end])
+        {
+            for row in &mut view.to_mut()[..end] {
+                if row["role"] != "user" {
+                    continue;
+                }
+                if let Some(parts) = row["content"].as_array_mut() {
+                    for part in parts {
+                        if matches!(
+                            part["type"].as_str(),
+                            Some("image_url" | "input_image" | "image")
+                        ) {
+                            *part = json!({"type":"text","text":"[Earlier image omitted for this text-only model; switch to a vision model to inspect it.]"});
+                        }
+                    }
+                }
+            }
+        }
         if history
             .last()
             .is_some_and(|row| row["role"] == "tool" || row["_i_tool_images"] == true)
@@ -244,14 +277,12 @@ impl Run {
             }
             return Ok(false);
         }
-        let force = text.len() > limit;
-        let archive = if force || Self::needs_paging(text) {
-            store(self, text)
-        } else {
-            None
-        };
+        if text.len() <= limit && !Self::needs_paging(text) {
+            return Ok(false);
+        }
+        let archive = store(self, text);
         let stored = archive.is_some();
-        self.externalize_bounded(result, archive, force, limit);
+        self.externalize_bounded(result, archive, name, limit);
         Ok(stored)
     }
 
@@ -259,16 +290,13 @@ impl Run {
         &mut self,
         result: &mut Value,
         archived: Option<(String, usize)>,
-        force: bool,
+        name: &str,
         limit: usize,
     ) {
         let Some(output) = result.get_mut("output") else {
             return;
         };
         let Some(text) = output.as_str() else { return };
-        if text.is_empty() || (!force && !Self::needs_paging(text)) {
-            return;
-        }
         let original = text.len();
         let error = if text.starts_with("ERROR:") {
             "ERROR: "
@@ -278,33 +306,46 @@ impl Run {
         let retained = text.floor_char_boundary(
             original.min(archived.as_ref().map_or(MAX_BYTES, |(_, bytes)| *bytes)),
         );
-        let text = text[..retained].to_owned();
+        let text = &text[..retained];
         let prior = self.entries.iter().position(|(id, prior, complete)| {
             *complete
                 && retained == original
-                && prior == &text
+                && prior == text
                 && archived.as_ref().is_none_or(|(key, _)| id == key)
         });
-        let reused = prior
-            .and_then(|index| self.entries.remove(index))
-            .map(|(id, previous, _)| {
-                self.bytes -= previous.len();
-                id
-            });
+        let scope = if archived.is_some() {
+            "for session archive"
+        } else {
+            "for this task"
+        };
+        // Compare actual results, never commands. Refresh the entry without
+        // resending the same preview or allocating another copy of the output.
+        if let Some(entry) = prior.and_then(|index| self.entries.remove(index)) {
+            let id = &entry.0;
+            let status = text
+                .lines()
+                .next()
+                .filter(|s| name == "shell" && s.starts_with("status: ") && s.len() <= 160)
+                .map_or_else(String::new, |s| format!("; {s}"));
+            let reference = format!(
+                "{error}[Tool output {id}: {retained} bytes {scope}; Same complete result{status}; use read_tool_output]"
+            );
+            *output = if reference.len() <= limit {
+                Value::String(reference)
+            } else {
+                json!(format!("{error}[Tool output {id}: use read_tool_output]"))
+            };
+            self.entries.push_back(entry);
+            return;
+        }
+        let text = text.to_owned();
         while self.bytes + retained > MAX_BYTES || self.entries.len() >= MAX_ENTRIES {
             if let Some((_, previous, _)) = self.entries.pop_front() {
                 self.bytes -= previous.len();
             }
         }
-        let durable = archived.is_some();
-        let hint = if reused.is_some() {
-            " Same complete result as before;"
-        } else {
-            ""
-        };
         let id = archived
             .map(|(id, _)| id)
-            .or(reused)
             .unwrap_or_else(|| self.output_id());
         let preview = match (
             self.context["estimated_input_tokens"].as_u64(),
@@ -313,28 +354,36 @@ impl Run {
             (Some(used), Some(cap)) if cap > 0 && used >= cap - cap / 10 => PREVIEW / 4,
             (Some(used), Some(cap)) if cap > 0 && used >= cap - cap / 4 => PREVIEW / 2,
             _ => PREVIEW,
-        };
-        let boundary = text.floor_char_boundary(preview);
-        let scope = if durable {
-            "for session archive"
-        } else {
-            "for this task"
-        };
+        }
+        .min(self.output_preview_bytes);
         let header = |offset| {
             format!(
-                "{error}[Tool output {id}: retained {retained}/{original} bytes {scope};{hint} the preview below covers bytes 0..{offset}. Use read_tool_output with offset {offset} to continue.]"
+                "{error}[Tool output {id}: retained {retained}/{original} bytes {scope}; read_tool_output offset {offset} to continue.]"
             )
         };
-        let size = header(boundary).len() + 1;
-        let boundary = text.floor_char_boundary(boundary.min(limit.saturating_sub(size)));
+        let size = header(preview).len() + 1;
+        let available = limit.saturating_sub(size).min(preview);
+        // Keep the status and final diagnostic together, but don't present
+        // the end of a partial archive as the end of a command's output.
+        let suffix = if name == "shell"
+            && retained == original
+            && retained > available
+            && available >= 256
+        {
+            let tail = text.ceil_char_boundary(retained - available / 2);
+            format!("\n[... tail from byte {tail}]\n{}", &text[tail..])
+        } else {
+            String::new()
+        };
+        let boundary = text.floor_char_boundary(available - suffix.len());
         let preview = if boundary > 0 {
-            format!("{}\n{}", header(boundary), &text[..boundary])
+            format!("{}\n{}{suffix}", header(boundary), &text[..boundary])
         } else {
             // Keep the address usable even at a zero preview budget. The host
             // still checks the full context before sending the next request.
             format!("{error}[Tool output {id}: use read_tool_output]")
         };
-        *output = json!(preview);
+        *output = Value::String(preview);
         self.bytes += retained;
         self.entries.push_back((id, text, retained == original));
     }
@@ -381,6 +430,42 @@ impl Run {
         Ok((id, offset, limit))
     }
 
+    pub fn complete_output(&self, id: &str, limit: usize) -> Result<String> {
+        let (_, text, complete) = self
+            .entries
+            .iter()
+            .find(|(key, _, _)| key == id)
+            .context("output unavailable in this task")?;
+        ensure!(
+            *complete && text.len() <= limit,
+            "output incomplete or exceeds input limit"
+        );
+        Ok(text.clone())
+    }
+
+    // Resolve live task references without requiring a session or a committed archive.
+    pub fn search_output(&self, args: &Value) -> Result<Option<Value>> {
+        ensure!(
+            args.as_object().is_some_and(|fields| fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "action" | "id" | "query" | "offset"))),
+            "expected action, id, query and optional offset"
+        );
+        let id = i_protocol::field(args, "id")?;
+        let query = i_protocol::field(args, "query")?;
+        let offset = match args.get("offset") {
+            Some(value) => usize::try_from(value.as_u64().context("invalid output offset")?)?,
+            None => 0,
+        };
+        let Some((_, text, _)) = self.entries.iter().find(|(key, _, _)| key == id) else {
+            return Ok(None);
+        };
+        let suffix = text
+            .get(offset..)
+            .context("use a valid UTF-8 byte offset from next_offset")?;
+        Ok(Some(i_protocol::output_matches(id, suffix, query, offset)?))
+    }
+
     pub fn page(&self, args: &Value) -> Result<Value> {
         let (id, offset, limit) = Self::page_parameters(args)?;
         let (_, text, _) = self
@@ -406,28 +491,60 @@ impl Run {
             return Ok(full);
         }
         let text = page["text"].as_str().context("missing page text")?;
+        // Tail pages carry an absolute offset. Shrink from the front so the
+        // final diagnostic is still visible under a tight encoded-byte limit.
+        let tail = page.get("offset").is_some();
         let bound = |bytes| {
+            if tail {
+                return json!({"offset":offset.saturating_add(bytes),"text":&text[bytes..],"next_offset":null}).to_string();
+            }
             let mut limited =
                 json!({"text": &text[..bytes], "next_offset": offset.saturating_add(bytes)});
             if let Some(index) = page.get("index") {
                 limited["index"] = index.clone();
             }
-            if page.get("offset").is_some() {
-                limited["offset"] = json!(offset);
-            }
             limited.to_string()
         };
-        let ends: Vec<_> = text
+        let mut ends: Vec<_> = text
             .char_indices()
             .skip(1)
             .map(|(index, _)| index)
             .collect();
+        if tail {
+            ends.reverse();
+        }
         let fits = ends.partition_point(|&end| bound(end).len() <= limit);
         ensure!(
             fits > 0,
             "too little context space to return an output page"
         );
         Ok(bound(ends[fits - 1]))
+    }
+
+    // Tool results stay in subsequent requests. Keep the full diagnostic
+    // snapshot local and expose only task totals and limits by default.
+    pub fn runtime_status(&self, usage: &super::usage::TaskUsage, mut environment: Value) -> Value {
+        let report = usage.snapshot();
+        let resources = &report["resources"];
+        environment["task_elapsed_seconds"] = json!(self.elapsed());
+        environment["context"] = if self.context.is_null() {
+            Value::Null
+        } else {
+            let ctx = &self.context;
+            json!({"window":ctx["window"],"window_source":ctx["window_source"],
+                "capacity":ctx["capacity"],"estimated_input_tokens":ctx["estimated_input_tokens"],
+                "remaining_estimated_input_tokens":ctx["remaining_estimated_input_tokens"],
+                "fits":ctx["fits"],"state":ctx["state"],"source":ctx["source"]})
+        };
+        environment["task_usage"] = json!({
+            "responses":report["responses"],"input":report["input"],
+            "cached_input":report["cached_input"],"output":report["output"],
+            "cache_hit":report["cache_hit"],
+            "resources":{"requests":resources["requests"],"request_limit":resources["request_limit"],
+                "remaining_requests":resources["remaining_requests"],"estimated_usd":resources["estimated_usd"],
+                "unpriced_requests":resources["unpriced_requests"],"price_limit_usd":resources["price_limit_usd"]}
+        });
+        environment
     }
 
     pub fn meter(&self, history: &[Value], usage: &super::usage::TaskUsage) -> Value {
@@ -450,6 +567,9 @@ impl Run {
             "prefix_change":stats["prefix"]["first_change"],"first_changed_item":stats["prefix"]["first_changed_item"],
             "first_changed_tool":stats["prefix"]["first_changed_tool"],
             "image_changed":stats["prefix"]["image_changed"],
+            "http_body_bytes":stats["prefix"]["body_bytes"],"http_body_bytes_delta":stats["prefix"]["body_bytes_delta"],
+            "prefix_stats":stats["prefix_stats"],"fold_stats":stats["fold_stats"],"model_responses":stats["model"]["responses"],
+            "section_json_bytes_delta":stats["prefix"]["section_json_bytes_delta"],
             "section_json_bytes":stats["prefix"]["section_json_bytes"],
             "shared_items":stats["prefix"]["compared_prefix_items"]})
     }
@@ -460,6 +580,14 @@ impl Run {
             return super::folding::sizes(history, args, cost);
         }
         let ops = changes(args)?;
+        if args["preview"] != true
+            && (!ops.is_empty()
+                || args["action"]
+                    .as_str()
+                    .is_some_and(|a| CHANGES.contains(&a)))
+        {
+            self.before_change();
+        }
         if ops.is_empty() {
             return self.folds.call(history, args);
         }
@@ -506,7 +634,11 @@ impl Run {
     pub fn projection_backup(&self, args: &Value) -> Option<Projection> {
         (args["preview"] != true
             && matches!(args["action"].as_str(), Some("batch" | "unfold_image")))
-        .then(|| Projection(self.folds.clone()))
+        .then(|| self.projection_checkpoint())
+    }
+
+    pub fn projection_checkpoint(&self) -> Projection {
+        Projection(self.folds.clone())
     }
 
     pub fn rollback(&mut self, backup: Projection) {
@@ -514,7 +646,25 @@ impl Run {
     }
 
     pub fn restore_folds(&mut self, history: &[Value], snapshot: Value) {
+        self.before_folds = None;
         self.folds = super::folding::Folds::restore(history, snapshot);
+    }
+
+    fn before_change(&mut self) {
+        self.before_folds
+            .get_or_insert_with(|| Box::new(self.folds.clone()));
+    }
+
+    pub fn measure_folds(&mut self, history: &[Value], usage: &mut super::usage::TaskUsage) {
+        if let Some(before) = self.before_folds.take()
+            && let Some(delta) = self.folds.fold_delta(
+                &before,
+                history,
+                self.context["image_tokens_per_part"].as_u64(),
+            )
+        {
+            usage.observe_fold(delta);
+        }
     }
 
     pub fn fold_snapshot(&self) -> Value {
@@ -522,15 +672,19 @@ impl Run {
     }
 
     pub fn trim_old_output(&mut self, history: &[Value], target_bytes: usize) -> usize {
+        self.before_change();
         self.folds.trim(history, target_bytes)
     }
     pub fn trim_old_replies(&mut self, history: &[Value], target_bytes: usize) -> usize {
+        self.before_change();
         self.folds.trim_replies(history, target_bytes)
     }
     pub fn trim_old_inputs(&mut self, history: &[Value], target_bytes: usize) -> usize {
+        self.before_change();
         self.folds.trim_inputs(history, target_bytes)
     }
     pub fn trim_old_images(&mut self, history: &[Value], count: usize) -> usize {
+        self.before_change();
         self.folds.trim_images(history, count)
     }
     pub fn has_images(history: &[Value]) -> bool {
@@ -618,6 +772,15 @@ pub fn is_query(name: &str) -> bool {
 
 pub const OUTPUT_PAGE_TOOL: &str = "read_tool_output";
 
+// An explicit false is equivalent to omitting an optional boolean flag.
+pub fn valid_status_flags(args: &Value, deferred: bool) -> bool {
+    args.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            value.is_boolean() && (key == "meter" || (deferred && key == "file_tools"))
+        }) && !(args["meter"] == true && args["file_tools"] == true)
+    })
+}
+
 pub fn output_page_schema() -> Value {
     let mut fields = json!({"id":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":MAX_PAGE_BYTES},"tail":{"type":"boolean"}});
     fields["ranges"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":fields,"required":["id"],"additionalProperties":false}});
@@ -629,7 +792,7 @@ pub fn output_page_schema() -> Value {
 pub fn schemas() -> [Value; 3] {
     [
         json!({"type":"function","function":{"name":"runtime_status",
-            "description":"Inspect environment, usage and context. meter:true returns compact budget, cache, image and prefix stats. No model request.",
+            "description":"Inspect environment, task totals and context. meter:true for budget, cache, image and prefix diagnostics. No model request.",
             "parameters":{"type":"object","properties":{"meter":{"type":"boolean"}},"additionalProperties":false}}}),
         output_page_schema(),
         json!({"type":"function","function":{"name":"context_history",
@@ -650,6 +813,28 @@ pub fn schemas() -> [Value; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_flags_accept_explicit_defaults_but_not_unsupported_modes() {
+        for args in [json!({}), json!({"meter":false}), json!({"meter":true})] {
+            assert!(valid_status_flags(&args, false));
+        }
+        for args in [
+            json!({"file_tools":false,"meter":true}),
+            json!({"file_tools":true,"meter":false}),
+        ] {
+            assert!(valid_status_flags(&args, true));
+            assert!(!valid_status_flags(&args, false));
+        }
+        for args in [
+            json!({"meter":null}),
+            json!({"meter":"false"}),
+            json!({"other":false}),
+            json!({"meter":true,"file_tools":true}),
+        ] {
+            assert!(!valid_status_flags(&args, true));
+        }
+    }
 
     #[test]
     fn batch_rolls_back_invalid_changes_and_can_restore_after_budget_rejection() {
@@ -735,6 +920,39 @@ mod tests {
     }
 
     #[test]
+    fn custom_pressure_notes_leave_the_session_and_stable_prefix_untouched() {
+        let mut run = Run::new();
+        let rows = [
+            json!({"role":"user","content":"keep"}),
+            json!({"role":"tool","content":"{}"}),
+        ];
+        for (used, hint, advise) in [
+            (49, false, false),
+            (50, true, false),
+            (65, true, true),
+            (70, false, false),
+            (80, true, false),
+            (91, true, false),
+            (70, false, false),
+        ] {
+            run.context = json!({"estimated_input_tokens":used,"capacity":100,
+                "pressure_percent":{"notice":50,"advise":65,"fold":80,"urgent":90}});
+            run.begin_batch(&Default::default());
+            let view = run.request_view(&rows);
+            assert_eq!(view.len(), rows.len() + usize::from(hint));
+            assert_eq!(&view[..rows.len()], &rows);
+            assert_eq!(
+                view.last()
+                    .unwrap()
+                    .to_string()
+                    .contains("folding recoverable"),
+                advise
+            );
+            assert_eq!(run.project(&rows).as_ref(), rows.as_slice());
+        }
+    }
+
+    #[test]
     fn meter_preserves_json_budget_and_unknown_cost() {
         let mut run = Run::new();
         run.context = json!({"estimated_input_tokens":80,"window":100});
@@ -769,7 +987,7 @@ mod tests {
             let mut run = Run::new();
             run.context = json!({"capacity":100,"estimated_input_tokens":used});
             let mut result = json!({"output":"a".repeat(9000)});
-            run.externalize_bounded(&mut result, None, true, usize::MAX);
+            run.externalize_bounded(&mut result, None, "read", usize::MAX);
             assert!(
                 result["output"]
                     .as_str()
@@ -781,11 +999,71 @@ mod tests {
     }
 
     #[test]
+    fn shell_preview_keeps_status_and_tail_but_does_not_repeat_the_log() {
+        let text = format!(
+            "status: exit status: 1; timed_out: false; cancelled: false;\nstdout:\n{}\nstderr:\nfailed: missing file",
+            "日志".repeat(2000)
+        );
+        let id = "durable-1";
+        for used in [50, 75, 90] {
+            let mut run = Run::new();
+            run.context = json!({"capacity":100,"estimated_input_tokens":used});
+            let mut preview = |text: &str, bytes: usize| {
+                let mut result = json!({"output":text});
+                run.finish_output("shell", "{}", &mut result, 1200, |_, _| {
+                    Some((id.into(), bytes))
+                })
+                .unwrap();
+                result["output"].as_str().unwrap().to_owned()
+            };
+            let first = preview(&text, text.len());
+            assert!(first.len() <= 1200 && first.contains("status: exit status: 1"));
+            assert!(first.ends_with("failed: missing file"));
+            let offset = first
+                .split_once("offset ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            assert_eq!(
+                first
+                    .split_once('\n')
+                    .unwrap()
+                    .1
+                    .split_once("\n[... tail")
+                    .unwrap()
+                    .0,
+                &text[..offset]
+            );
+            let duplicate = preview(&text, text.len());
+            assert!(
+                duplicate.contains("Same complete result")
+                    && duplicate.contains("status: exit status: 1")
+            );
+            assert!(duplicate.len() < first.len());
+            assert_eq!(run.bytes, text.len());
+            let middle = run.page(&json!({"id":id,"offset":offset})).unwrap();
+            assert!(text[offset..].starts_with(middle["text"].as_str().unwrap()));
+        }
+        let mut partial = json!({"output":text});
+        Run::new().externalize_bounded(&mut partial, Some((id.into(), 5000)), "shell", 1200);
+        assert!(!partial["output"].as_str().unwrap().contains("tail from"));
+    }
+
+    #[test]
     fn compact_archive_reference_survives_zero_preview_and_page_fits_encoded_budget() {
         let mut run = Run::new();
         let text = "你\"\n".repeat(50);
         let mut result = json!({"output":text});
-        run.externalize_bounded(&mut result, Some(("durable-1".into(), text.len())), true, 0);
+        run.externalize_bounded(
+            &mut result,
+            Some(("durable-1".into(), text.len())),
+            "read",
+            0,
+        );
         assert_eq!(
             result["output"],
             "[Tool output durable-1: use read_tool_output]"
@@ -801,12 +1079,45 @@ mod tests {
     }
 
     #[test]
+    fn task_references_are_searchable_without_a_session_and_tails_keep_the_last_bytes() {
+        let text = format!("{}诊断: fail", "你\"\n".repeat(16000));
+        let mut run = Run::new();
+        run.output_preview_bytes = 0;
+        let mut result = json!({"output":text});
+        run.finish_output("read", "{}", &mut result, 4096, |_, _| None)
+            .unwrap();
+        let id = &run.entries[0].0;
+        let args = json!({"action":"search_outputs","id":id,"query":"诊断","offset":5});
+        let found = run.search_output(&args).unwrap().unwrap();
+        assert_eq!(
+            found["matches"][0]["offset"],
+            text.len() - "诊断: fail".len()
+        );
+        assert!(found["next_offset"].is_null());
+        assert!(Run::new().search_output(&args).unwrap().is_none());
+        assert!(
+            run.search_output(&json!({"id":id,"query":"fail","offset":1}))
+                .is_err()
+        );
+        assert!(run.search_output(&json!({"id":id,"query":""})).is_err());
+        let args = json!({"id":id,"tail":true,"limit":1000});
+        let result = pages(vec![run.page(&args).unwrap()], &args, 79).unwrap();
+        let body = result["output"].as_str().unwrap();
+        assert!(body.len() <= 79);
+        let page: Value = serde_json::from_str(body).unwrap();
+        let offset = page["offset"].as_u64().unwrap() as usize;
+        assert_eq!(page["text"], &text[offset..]);
+        assert!(page["text"].as_str().unwrap().ends_with("诊断: fail"));
+        assert!(page["next_offset"].is_null());
+    }
+
+    #[test]
     fn output_is_paged_without_splitting_utf8_or_crossing_tasks() {
         assert!(pages(vec![], &json!({"ranges":[{"id":"test"}]}), 256).is_err());
         let text = "你;".repeat(1800);
         let mut result = json!({"output":text});
         let mut run = Run::new();
-        run.externalize_bounded(&mut result, None, false, usize::MAX);
+        run.externalize_bounded(&mut result, None, "read", usize::MAX);
         let id = &run.entries[0].0;
         assert!(result["output"].as_str().unwrap().contains(id));
         assert!(result["output"].as_str().unwrap().len() < text.len());
@@ -836,11 +1147,13 @@ mod tests {
         let input = "x".repeat(INLINE_BYTES);
         let mut result = json!({"output":input});
         let mut run = Run::new();
-        run.externalize_bounded(&mut result, None, false, usize::MAX);
+        run.finish_output("read", "{}", &mut result, usize::MAX, |_, _| unreachable!())
+            .unwrap();
         assert_eq!(result, json!({"output":input}));
         assert!(run.entries.is_empty());
         let mut result = json!({"output":input + "x"});
-        run.externalize_bounded(&mut result, None, false, usize::MAX);
+        run.finish_output("read", "{}", &mut result, usize::MAX, |_, _| None)
+            .unwrap();
         assert!(result["output"].as_str().unwrap().contains("offset 1024"));
         assert_eq!(run.entries.len(), 1);
     }
@@ -849,10 +1162,10 @@ mod tests {
     fn output_store_evicts_old_references_at_its_bound() {
         let mut run = Run::new();
         let text = "x".repeat(INLINE_BYTES + 1);
-        run.externalize_bounded(&mut json!({"output":text}), None, false, usize::MAX);
+        run.externalize_bounded(&mut json!({"output":text}), None, "read", usize::MAX);
         let oldest = run.entries.front().unwrap().0.clone();
         let mut repeat = json!({"output":text});
-        run.externalize_bounded(&mut repeat, None, false, usize::MAX);
+        run.externalize_bounded(&mut repeat, None, "read", usize::MAX);
         assert!(
             repeat["output"]
                 .as_str()
@@ -865,7 +1178,7 @@ mod tests {
             run.externalize_bounded(
                 &mut json!({"output":format!("{text}{n}")}),
                 None,
-                false,
+                "read",
                 usize::MAX,
             );
         }

@@ -42,13 +42,17 @@ bundled 的 `i --runtime init` 创建 `config/plugins.json`（可移植选择）
 
 ### 默认 lean Harness
 
+参见[上下文、图片与输出引用](lean-context.md)、[Meter 和请求体审计](lean-meter.md)
+及[三组对照与默认值依据](lean-abc.md)。
+
 动态内置安装默认使用 `lean`。旧安装若显式选择了已移除的清单，需要把 `config/plugins.json`
 的 `profile` 改为 `lean`；若 `config.json` 仍指向静态 `desktop.json`，先备份并切到
 动态 `builtin.json`，保留原模型、连接和会话。也可以用 `i --runtime manifest lean` 生成独立清单。
 
-- 不主动注入 Memory / Skills，不启用自动摘要或额外反思。原生端已配置上下文预算时，接近上限先折叠
-  旧工具批次，再折叠较早的长助手独立回复；用户原话、最近两个回复和工具失败结果不会自动丢弃。
-  仍超限就保留检查点并停止，不隐式发起摘要请求。状态栏 `Ctx ~%` 表示估算输入占
+- 不主动注入 Memory / Skills，不按周期生成摘要或额外反思。原生端已配置上下文预算时，接近上限先折叠
+  旧工具批次，再折叠较早的长助手独立回复。自动折叠跳过已被整段折叠覆盖的消息，
+  不重复计算节省量；保留最近两个可见回复和工具失败结果。
+  仍超限时执行[硬预算与摘要兜底](compaction.md)，可用 `budget.auto_summary: false` 关闭。状态栏 `Ctx ~%` 表示估算输入占
   可用输入预算的比例（已扣除输出预留和安全余量）。`budget.fold_old_outputs: false` 可禁用
   旧工具输出自动折叠，`budget.fold_old_replies: false` 单独关闭旧回复折叠；显式挂载的摘要插件
   继续走自身策略。未配置时不猜测窗口大小。
@@ -63,12 +67,19 @@ bundled 的 `i --runtime init` 创建 `config/plugins.json`（可移植选择）
   `{"action":"batch","operations":[{"action":"fold_image","id":"1:0"},{"action":"unfold_reply","index":3}]}`。
   按顺序在临时视图中处理；单项被拒绝、参数无效或最终视图超过已配置的硬预算都不会提交更改。
   返回的估算不包含本次工具结果本身，下一次模型请求仍需通过预算检查。
-- `runtime_status` 提供本地执行环境、最近一次上下文估算和本任务用量。未报告的数字为
+- `runtime_status` 默认只提供执行环境、上下文概况和本任务用量与限额，不重复发送完整诊断。
+  CLI 和 Web 都将 `{"meter":false}` 视为默认查询。可用的布尔参数传 `false` 等同省略；
+  `file_tools` 只在启用文件工具延迟加载时可用，不能和 `meter` 同时设为 `true`。
+  需要图片计数、前缀变化等信息时用 `runtime_status({"meter":true})`。未报告的数字为
   `null`。短工具输出直接进入会话；长输出或受预算裁剪的文本只给预览，并在有持久会话时按工具批次
   归档。归档不是模型历史，不会自动重新发送。`read_tool_output` 默认每页 3 KiB，可指定字节偏移和页长（4–8192 字节）。
   空间不足时，原生端保留完整的归档引用并缩短预览；读取分页也按实际 JSON 大小缩短，
   仍返回可继续读取的字节偏移。若连引用都无法放入上下文，发请求前的硬上限检查仍会阻止提交。
   持久归档 ID 在恢复该会话后仍有效；未保存会话和临时网页工作区仍使用任务内分页。
+  Shell 长输出在已完整保留且预览预算足够时同时展示状态和末尾诊断，省略处标有字节偏移。
+  同一任务内再次执行得到完全相同的长结果且可复用同一 ID 时，只返回引用，不重复发送预览；
+  工具仍执行并遵守审批。持久归档可用 `context_history({"action":"search_outputs","id":"…","query":"…"})`
+  从给定字节偏移搜索到已保留内容末尾，每次最多返回 6 个匹配，有更多匹配才返回非空 `next_offset`。
 - `context_history` 可搜索当前会话的用户文本、按消息索引分段读取原始入档文本，也可列出、折叠和展开
   已完成工具批次。折叠只改变请求视图，不删除用户消息、不改写入档文本，也不重放工具；折叠决定随
   会话保存，恢复会话时沿用。`context_history outputs` 查找当前会话的归档 ID。
@@ -99,8 +110,9 @@ bundled 的 `i --runtime init` 创建 `config/plugins.json`（可移植选择）
   不沿用旧值。也可直接写 `{"connections":{"direct:openai:https://example.com/v1":{"my-model":500000}}}`。
   计量为保守字节估算，不是服务商精确 tokenizer。未配置时窗口余量未知。Web 不直接扫描原生 Skills 目录。
   原生与 Web 共用折叠触发线、硬预算及工具输出分配规则；Web 同样支持
-  `fold_old_outputs`、`fold_old_replies`、`compact_ratio`、`safety_ratio` 和 `tool_output_ratio`。
+  `fold_old_outputs`、`fold_old_replies`、`pressure_percent`、`compact_ratio`、`safety_ratio` 和 `tool_output_ratio`。
   原生可用 `/model status` 看当前连接及配置窗口，运行时区分正常、触发折叠、硬上限和未知。
+  `/model capabilities` 查看[声明、行为评测和本地统计](model-capabilities.md)；`/model check` 仅刷新目录，不调用推理。
 
 ### 原生会话维护
 
@@ -282,8 +294,8 @@ schema、系统指令、当前输入、历史及工具结果的 JSON 字节数�
 按输入项逐项比较，旧样本缺失的部分视为未知。这不等于服务商的 token 或缓存命中。浏览器记录客户端 HTTP 请求，
 不假定中继未转换；旧版或不支持该能力的原生 worker、未完成的 ChatGPT 请求可能没有请求体样本。
 配置了真正的步数、请求或参考费用上限时，模型会看到稳定的一行限额说明；未配置则不人为加上步数限制。
-模型可按需调用 `runtime_status({"meter":true})`。只有上下文达到可用容量的 70%、
-请求剩余不超过 2 次或参考费用达到限额的 80% 时，下一次工具后请求才附加临时 Meter。
+模型可按需调用 `runtime_status({"meter":true})`。只有上下文进入更高压力档（默认 60/75/85/95% 可用容量）、
+请求只剩最后 1 次或参考费用达到限额的 80% 时，下一次工具后请求才附加临时 Meter。
 它不写进工具结果、历史或系统提示。连续三次相同的只读参数和输出会触发一次提示；
 原生插件清单或 BrowserConfig 设置 `"read_hints": false` 可关闭。
 宿主可以通过 `Run::set_advisor` 替换提示器，提示器不参与审批、执行或结果改写。
@@ -383,7 +395,83 @@ node scripts/eval_lean.mjs --run target/debug/i gpt-5.6-luna --suite hard --only
 
 `lean-no-paging` 保留 `lean` 的精简提示、状态查询和历史折叠，但不分页，也不暴露
 `read_tool_output`。同一题的两组用相同文件和工作目录，但各自从新会话开始。
-比较时先看正确率，再看相同题目都答对时的总成本；耗时只作参考，不用更快的失败抵消正确率。
+
+报告中的 `decision` 是这批样本的比较结果，不用于自动切换配置或推断统计显著性：
+
+1. 先按模型、题目和重复轮次逐对比较验收结果。`improvements` 和 `regressions` 都非空时，
+   标为 `quality_tradeoff`，不给出优胜方。步数耗尽算未完成；计划未跑完、配对不全、
+   运行异常或两组均未答对任何题时，不推荐优胜方。
+2. 验收结果一致时，比较包含错误和步数耗尽在内的全部请求参考总成本。缓存折扣只计一次，
+   计价不全就停止比较。它不是订阅账单；`paired.candidate_savings_ratio` 仅解释双方均正确的子集。
+3. 总成本相同时比较请求总数，再比较执行耗时（不含评测脚本读取会话和判分）。
+   缓存命中率只用于诊断，不打破平局。
+
+`--suite runtime-ab --baseline-binary OLD` 对比两个构建版本而不是切换分页策略。
+两边共用新版的 Lean 清单和只读审批钩子，按题交替先后顺序，用独立的合成会话。
+归档题要求检索到指定事件；对账题要求实际调用无参 `runtime_status` 并返回正确的环境和净额。
+报告记录两个二进制的 SHA-256。如下只生成计划；换成 `--run` 才会发出真实请求。
+
+```sh
+node scripts/eval_lean.mjs --plan NEW gpt-5.6-luna --suite runtime-ab --baseline-binary OLD --steps 6 --max-requests 48 --rates scripts/eval_lean_rates.json
+node scripts/eval_lean.mjs --plan NEW deepseek-flash --suite runtime-ab --baseline-binary OLD --deepseek --single-model --steps 6 --max-requests 24 --rates scripts/eval_lean_rates.json
+```
+
+DeepSeek 仅使用环境变量 `DEEPSEEK_API_KEY`，固定官方 API、关闭 thinking。
+示例费率为 Flash 低峰期美元参考价，高峰时请用相应的 `--rates` 文件。
+
+`--suite exact-sum` 固定同一个构建和同一道合成对账题，比较普通只读组 `plain` 与
+`optional-sum`。后者额外提供一个仅限评测的 `sum_ints`，由模型决定是否调用。
+它只接受 1–128 个安全整数，用 BigInt 求和，不允许执行任意表达式，也不会放开 Shell 或写权限。
+两组使用相同题面、独立会话，交替先后顺序，关闭网络重试。下面只生成计划，不发请求：
+
+```sh
+node scripts/eval_lean.mjs --plan target/debug/i gpt-5.6-luna --suite exact-sum --repeats 3 --steps 6 --max-requests 72 --rates scripts/eval_lean_rates.json
+node scripts/eval_lean.mjs --plan target/debug/i deepseek-flash --single-model --deepseek --suite exact-sum --repeats 3 --steps 6 --max-requests 36 --rates scripts/eval_lean_rates.json
+```
+
+按整题验收，不因调用工具加分。`evidence` 单列 JSON 格式、金额、环境查询证据和求和次数。
+只有一次可验证的求和时，`sum_arithmetic_correct` 对照实参复算工具结果，
+`sum_inputs_match_net` 对照正确净额；净额相同不保证每条记录都选对。
+多次求和可能是分组小计，这两项不作推断。未调用工具时，不把成本变化归功于计算能力。
+ChatGPT 使用已绑定的插件，报告记录可获取的 worker 摘要。审计按阶段统计前缀变化；
+`http_body_coverage.samples` 为 0 时，主机侧的追加记录不能证明最终 HTTP 请求前缀稳定。
+
+#### 可选脚本和输出输入
+
+原生 CLI 不新增 Python、Node 两套执行器。使用现有 `shell` 和本机已安装的解释器。
+清单显式启用 `"shell_output_inputs":true` 时，`shell` 才暴露 `output_ids`，一次可将
+1–4 个归档或任务内输出按 `{id:text}` 作为标准输入传给脚本。没有此参数则不提供这些数据。
+这不是沙箱；脚本仍使用原有 Shell 执行、取消及授权流程。不要拼接原文到命令行。
+
+外部工具也可显式声明 `"archive_inputs":true`，通过 `files[].output_id` 获取
+`data.inputs`。宿主分别检查目标工具、各个文件的 `read` 及各 ID 的
+`read_tool_output` 权限。重复 ID 只加载一次，合计不超过 8 MiB，不接受不完整的留存条目。
+采集时截断的 Shell 输出不是原始文件。私密轮次、分享任务和关闭分页时隐藏这两种绑定。
+独立 Web WASM 不启动本机进程。可选[只读 SQLite 插件和脚本示例](../plugins/script/README.md)
+在插件侧限制文件白名单和查询资源，默认不挂载。
+
+#### 可选只读 SQL 对照
+
+`--suite ledger-sql` 使用同一份合成 CSV 和同一题面。普通组 `plain` 可以读取文件，
+`optional-sql` 额外提供 `query_sql({sql})`，由模型决定是查明细还是写一条聚合查询。
+没有预置对账 SQL，也不要求调用工具才能得分。此组不安装到默认 Lean，不接触用户数据库。
+
+```sh
+node scripts/eval_lean.mjs --plan target/debug/i gpt-5.6-luna --suite ledger-sql --repeats 3 --steps 6 --max-requests 72 --rates scripts/eval_lean_rates.json
+node scripts/eval_lean.mjs --plan target/debug/i deepseek-flash --single-model --deepseek --suite ledger-sql --repeats 3 --steps 6 --max-requests 36 --rates scripts/eval_lean_rates.json
+```
+
+- `--run` 在发模型请求前用本机 Python 3.11+ 和 SQLite 做预检；缺少限额支持时两组都不跑。
+  每次查询启动独立进程，只加载内置样例；模型只提交 SQL，不能指定文件路径或数据库连接。
+  仅允许单条只读 SELECT（含 WITH）、受限函数和表访问。限制为 4096 字节 SQL、约 25 万条
+  SQLite VM 指令、16 MiB SQLite 堆、3 秒进程时间，结果至多 64 行、32 列、16 KiB。
+  这是合成数据评测器，不是执行通用脚本或处理生产数据库的沙箱。
+- 两组都必须有成功的默认环境查询，且按题意只交付正确的 JSON。附带解释或 Markdown 围栏
+  不算完成，用 `fields_correct` 区分字段正确但格式不合格的情况；与 `exact-sum` 的宽松格式
+  判分不同，不跨轮直接比较通过率。
+- `sql_calls` 和 `sql_successes` 分别统计尝试次数和得到合法结构化结果的次数。
+  `sql_named_totals_correct` 只检查最后一次同时返回 `net_cents` 和 `accepted` 的单行查询；
+  查明细或使用其他别名时可能为 `null`，不表示 SQL 失败。单次查询成功也不代表对账正确。
 
 `--suite artifact` 对比文件存在验收开关，两边都以实际产物内容评分，只允许写各自合成工作区里的
 `artifact.json`。 `--suite toolset-smoke` 对比可选 Skills schema 的暴露开销；它没有技能任务，
@@ -574,9 +662,9 @@ node scripts/eval_lean.mjs --plan target/debug/i gpt-5.6-luna --single-model \
 
 ## 7. 预算与压缩
 
-`budget` 与 `compact` 是两个独立 worker，可分别替换。没有压缩插件时核心不自行选裁剪点或回退默认摘要；预算仍会在超限时阻止模型 HTTP。核心保留完整工具批次校验、模型调用、预算及事务提交职责。默认压缩器跟随预算建议，并至少保留最近4条消息，可通过独立配置调整。自定义插件可直接返回摘要，不必调用摘要模型。
+`budget` 与 `compact` 是两个独立 worker，可分别替换。未显式挂载压缩插件时，Lean 采用可逆折叠和硬上限兜底。核心保留完整工具批次校验、模型调用、预算及事务提交职责。默认压缩器跟随预算建议，并至少保留最近4条消息，可通过独立配置调整。自定义插件可直接返回摘要，不必调用摘要模型。
 
-预算策略通过配置提供容量、输出预留、阈值、安全比例、工具输出比例与图片规划值；核心不含模型容量表。默认触发 `min(window × .8, window − max_tokens − safety)`，默认 safety=.02、工具分配比例=.02。工具预算再按待执行调用数与剩余容量分配。
+预算策略通过配置提供容量、输出预留、阈值、安全比例、工具输出比例与图片规划值；核心不含模型容量表。默认在可用容量的 85% 触发折叠，详见[压力档与显式覆盖](lean-context.md)。默认 safety=.02、工具分配比例=.02。工具预算再按待执行调用数与剩余容量分配。
 
 预算优先采用有效的输入＋输出 usage；锚点必须匹配模型和历史前缀，然后对新增内容和工具 schema 预留保守开销。本地消息顶层 `_` 元数据不参与指纹，但会影响 wire 重放的 `_responses_output` / `_anthropic_content` 参与。首次请求、模型/前缀改变、usage 缺失/不完整/非法/溢出时使用 UTF-8 字节估计，不把未知消耗当0。图片仍需显式 `image_tokens` 规划，因为上一轮 usage 不能预测新图片。
 
@@ -587,6 +675,40 @@ node scripts/eval_lean.mjs --plan target/debug/i gpt-5.6-luna --single-model \
 `context.rs` 为 memory/skills 维护不可信 full snapshot 和 upsert/remove delta。仅追加，不改 system/历史前缀；内容不变不追加。压缩删除 baseline 时，`before_compact_commit` 先恢复最新 full snapshot，再由核心验证/预算/保存。
 
 ## 8. 缓存统计
+
+内置 ChatGPT 连接的普通持久会话独立于通用缓存钩子。默认
+`I_CHATGPT_CACHE=both`，使用同一个会话路径摘要派生的 UUID 作为
+`prompt_cache_key` 和 `session_id` 请求头；不会把路径发给服务商。
+`key`、`header` 可分别单独测试，`off` 关闭。相同路径恢复后复用，
+不同会话路径分离；私密轮次、携带私密上下文和压缩请求不附加。
+路由提示不保证命中，服务端拒绝时不会重放原请求。终端 `/cache`
+显示当前已保存的会话累计值、本轮用量、最近一次响应及本地前缀比较。
+会话累计只含已记录轮次；本地前缀相同不等于服务商已命中。
+
+`/cache` 和 `/meter` 也统计本轮相邻主模型请求的首个变化：
+系统指令、工具定义、历史、旧图片，或无法判定。首个请求无对照，不计入。
+完整相同或只追加（包括追加新图片、工具结果）计为稳定；扫描不完整不推定稳定。
+稳定组命中率为同时报告输入和缓存的有效样本的缓存 token 总数除以输入 token 总数。
+它不是会话累计值，也不包括跨轮首个请求。按需文件工具成功启用后，
+后续从保留该调用及成功结果的会话恢复时继续展示相同工具，审批规则不变。
+
+`node scripts/eval_chatgpt_cache.mjs` 默认不发送请求。显式传
+`--live-16 PLUGIN DATA_DIR MODEL` 用指定连接插件及其数据目录发起
+最多 16 次真实合成请求，按四种模式交错执行，每组首轮用独立随机开头，
+后续只追加。费用使用 eval_lean_rates.json 参考价，不代表账单。
+
+将上述选项改为 `--live-24` 可对照 `header` 和 `both`。各 12 次，约
+32K 合成前缀，按轮交错。模型调用 sample_row 时只回传合成数据，
+不访问工作区或执行外部工具。warmRatio 排除每组第一次请求。
+一次 gpt-6.2-sol 实测中，两组均命中 357376 / 393782 输入 token
+（90.75%，排除首轮为 98.66%），各 11/12 次有缓存读取。保留
+`both` 默认值。该实验没有无标识对照组，不证明字段的独立效果，
+也不能将合成前缀的命中率外推到改写历史或工具列表的真实会话。
+
+`--deepseek-12` 从标准输入读取 API 密钥，最多调用 deepseek-flash 12 次，
+不重试。使用同类追加任务、独立随机前缀和服务商自动缓存。一次实测命中
+371328 / 406764 输入 token（91.29%，排除首轮为 99.22%），11/12 次
+有缓存读取。不同服务商分词、模型设置和计价方式不同，这不是模型质量对比。
 
 ```json
 {"mode":"observe","namespace":"my-workload","stats":"metrics/cache-stats.json","target_hit_ratio":0.99}

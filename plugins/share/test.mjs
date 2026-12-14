@@ -7,11 +7,115 @@ import { createInterface } from "node:readline";
 import { EventEmitter, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { connect, negotiateVersion } from "./wire.mjs";
+import { pack, unpack, frame, parseFrame } from "./transport.mjs";
+import { gzipSync } from "node:zlib";
+import { imageScale } from "./input.mjs";
+import { goalLabel, inspection, words } from "./labels.mjs";
+
+test("goal commands are explicit controls and the public label omits private state", () => {
+  assert.deepEqual(inspection("/goal"),{goalStatus:true});
+  assert.deepEqual(inspection("/goal status"),{goalStatus:true});
+  assert.deepEqual(inspection("/goal edit Keep A"),{goalAction:{edit:"Keep A"}});
+  assert.deepEqual(inspection("/goal pause"),{goalAction:"pause"});
+  assert.deepEqual(inspection("/goal resume"),{goalAction:"resume"});
+  for(const unsafe of ["/goal edit","/goal edit A\n/goal resume","/goal accept x","/goal clear","/goal auto 12 launch"])
+    assert.equal(inspection(unsafe),false);
+  const info={progress:2,blocked:true,ticket:"private",revision:"private",objective:"private"};
+  const tr=k=>words[k][1];
+  assert.match(goalLabel(info,tr),/blocked.*Progress records 2.*\/goal edit/);
+  assert.doesNotMatch(goalLabel(info,tr),/private/);
+  assert.match(goalLabel({...info,running:true},tr),/running.*\/goal pause/);
+  assert.doesNotMatch(goalLabel({...info,ticket:null},tr),/\/goal/);
+});
+
+test("attachment sizing preserves small images without a fixed long-edge cap", () => {
+  assert.equal(imageScale(800,600),1);
+  assert.equal(imageScale(900,1600),.75);
+  assert.equal(imageScale(3200,1800),.75);
+  assert.equal(imageScale(1600,900,true),1);
+});
+
+test("binary frames isolate challenge, bound expansion and reject unknown compression", async () => {
+  const challenge = crypto.randomUUID();
+  const bytes = Buffer.from(JSON.stringify({output:"abc".repeat(9000), challenge}));
+  const packed = await pack(bytes,true,challenge);
+  assert.equal(packed[0],2);
+  assert.equal(Buffer.compare(await unpack(packed,true),bytes),0);
+  await assert.rejects(unpack(packed,false));
+  assert.equal(await pack(bytes,false),bytes);
+  const small = bytes.subarray(0,100);
+  assert.equal(await pack(small,true),small);
+  const png = Buffer.from(JSON.stringify({text:"文件",png:Buffer.alloc(5971,202).toString("base64"),challenge}));
+  const image = await pack(png,false,challenge,true);
+  assert.equal(image[0],3);
+  assert.ok(image.length < png.length * .8);
+  assert.equal(Buffer.compare(await unpack(image,false),png),0);
+  await assert.rejects(unpack(image.subarray(0,200),false));
+  await assert.rejects(unpack(Buffer.concat([Buffer.of(1),gzipSync(Buffer.alloc(45001))]),true));
+  const raw = frame(challenge,21,new Uint8Array(12),new Uint8Array(42));
+  const parsed = parseFrame(raw.buffer);
+  assert.equal(parsed.seq,21);
+  assert.equal(parsed.peer,challenge);
+  assert.throws(()=>parseFrame(new ArrayBuffer(68)));
+});
 import { incoming, outgoing, savedDelta, savedSuffix } from "./replay.mjs";
 import { maskEvent } from "./privacy.mjs";
 import { auditLog, audited } from "./audit.mjs";
-import { deviceRoster, monitorInvite, readPrivate } from "./devices.mjs";
+import { bindingAvailable, stunDiscovery } from "./stun.mjs";
+import { createSocket } from "node:dgram";
+import { deviceRoster, monitorInvite, quickInvite, readPrivate } from "./devices.mjs";
 import { linkSync, readFileSync, statSync, symlinkSync, unlinkSync, readdirSync } from "node:fs";
+
+test("STUN discovery shares probes, recovers on demand and tolerates one lost response", async () => {
+  let time = 0, calls = 0;
+  const state = stunDiscovery(() => ++calls === 2, () => time);
+  await Promise.all([state.refresh(),state.refresh()]);
+  assert.equal(calls,1);
+  assert.deepEqual(state.servers,[]);
+  time = 14999;
+  await state.refresh();
+  assert.equal(calls,1);
+  time++;
+  await state.refresh();
+  assert.equal(state.servers.length,1);
+  time += 300000;
+  await state.refresh();
+  assert.equal(state.servers.length,1);
+  time += 15000;
+  await state.refresh();
+  assert.deepEqual(state.servers,[]);
+});
+
+test("STUN probe only accepts a matching binding response and times out on an unrelated one", async t => {
+  const server = createSocket("udp4");
+  t.after(() => server.close());
+  server.bind(0,"127.0.0.1");
+  await once(server,"listening");
+  let valid = false;
+  server.on("message",(request,peer)=>{
+    assert.equal(request.length,20);
+    const response = Buffer.concat([request,Buffer.from("0020000800012112a4420000","hex")]);
+    response.writeUInt16BE(0x101);
+    response.writeUInt16BE(12,2);
+    if (!valid) response[8] ^= 1;
+    server.send(response,peer.port,peer.address);
+  });
+  assert.equal(await bindingAvailable("127.0.0.1",server.address().port,100),false);
+  valid = true;
+  assert.equal(await bindingAvailable("127.0.0.1",server.address().port),true);
+});
+
+test("quick invite keeps the original week across restarts and rotates on expiry", t => {
+  const dir = mkdtempSync(tmpdir() + "/i-share-quick-");
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const file = resolve(dir, "invite-quick");
+  const a = quickInvite(file, "first", 100);
+  assert.equal(a.expires, 604800100);
+  assert.deepEqual(quickInvite(file, "not-used", a.expires-1), a);
+  assert.equal(quickInvite(file, "second", a.expires).link, "second");
+  assert.throws(() => quickInvite(file, "ignored", 99));
+  assert.equal(statSync(file).mode & 0o077,0);
+});
 
 test("idle invitation checks slow down only with a working watcher and no guests", t => {
   const dir = mkdtempSync(tmpdir() + "/i-share-watch-");
@@ -229,7 +333,7 @@ test("saved suffix rebuilds a missing anchor from the full snapshot", () => {
 test("join recovers a gap across pages without mixing interrupted reads or replaying input", t => {
   const cwd = mkdtempSync(tmpdir() + "/i-share-history-");
   t.after(() => rmSync(cwd, {recursive:true,force:true}));
-  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs", "labels.mjs"])
+  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs", "labels.mjs", "stun.mjs"])
     copyFileSync(new URL(name,import.meta.url),resolve(cwd,name));
   writeFileSync(resolve(cwd,"wire.mjs"), `
     export const iceServers=[];
@@ -261,6 +365,36 @@ test("join recovers a gap across pages without mixing interrupted reads or repla
     ["> anchor","> older","> middle","> newest","> final"]);
 });
 
+test("CLI consumes a goal control ticket exactly once; disconnect invalidates it",t=>{
+  const cwd = mkdtempSync(tmpdir() + "/i-share-goal-");
+  t.after(() => rmSync(cwd, {recursive:true,force:true}));
+  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs", "labels.mjs", "stun.mjs"])
+    copyFileSync(new URL(name,import.meta.url),resolve(cwd,name));
+  writeFileSync(resolve(cwd,"wire.mjs"), `
+    export const iceServers=[];
+    export async function connect({status,receive,offline}) {
+      status("relay","control");
+      let n=0;
+      return {broadcast(msg) {
+        if(msg.goalStatus){
+          receive({goalStatus:{ticket:"fixture-"+(++n),progress:1}});
+          if(n===2){offline();status("relay","control");}
+          return;
+        }
+        if(msg.ticket!=="fixture-1"||msg.goalAction?.edit!=="Task"||msg.text)
+          throw Error("unexpected command or duplicate");
+        receive({goalResult:"goalPending"});
+      }};
+    }`);
+  const output=execFileSync(process.execPath,["main.mjs","join"],{
+    cwd,env:{...process.env,I_SHARE_INVITE:"fixture"},timeout:5000,encoding:"utf8",
+    input:"/goal\n/goal edit Task\n/goal resume\n/goal status\n/goal resume\n/leave\n",
+    stdio:["pipe","pipe","pipe"],
+  });
+  assert.equal(output.split("Awaiting host confirmation").length,2);
+  assert.doesNotMatch(output,/fixture-/);
+});
+
 test(
   `one isolated host, ${engine.name()} + CLI, fallback, read-only and FIFO`,
   { timeout: 75000 },
@@ -276,6 +410,8 @@ test(
       }
     });
     const requests = [];
+    let resumeAfterRevoke;
+    const revokedByUser = new Promise(done => { resumeAfterRevoke = done; });
     const model = createServer(async (req, res) => {
       let body = "";
       for await (const data of req) body += data;
@@ -283,6 +419,13 @@ test(
       requests.push(JSON.parse(body));
       res.writeHead(200, { "content-type": "application/json" });
       if (count === 7) return;
+      if (count === 14) await revokedByUser;
+      if ([8,9,11,13,14].includes(count)) {
+        const args = {path:"scope-"+count+".txt",content:"test"};
+        const tool = {id:"write-"+count,type:"function",function:{name:"write",arguments:JSON.stringify(args)}};
+        return res.end(JSON.stringify({choices:[{finish_reason:"tool_calls",
+          message:{role:"assistant",tool_calls:[tool]}}]}));
+      }
       if (count === 5)
         return res.end(
           JSON.stringify({
@@ -375,6 +518,11 @@ test(
       const request = tab.getByText(/^\/share trust [a-f0-9]{20}$/);
       await request.waitFor({timeout:5000});
       trust(url, (await request.textContent()).split(" ").at(-1));
+      await tab.locator("#profile:not([hidden])").waitFor({state:"attached",timeout:6000});
+      if (await tab.locator("#name-dialog").isVisible()) {
+        await tab.fill("#nickname","Visitor");
+        await tab.click("#name-save");
+      }
     }
     const testDevice = url => ({
       deviceKey: () => crypto.subtle.generateKey({ name:"ECDH", namedCurve:"P-256" }, false, ["deriveBits"]),
@@ -453,6 +601,10 @@ test(
         assert.deepEqual(received,[["after"],["after"]]);
         assert.deepEqual(seen,["interrupt"]);
       });
+    const asset = env.I_SHARE_URL + "/share/transport.mjs";
+    const tag = (await fetch(asset)).headers.get("etag");
+    assert.ok(tag);
+    assert.equal((await fetch(asset,{headers:{"if-none-match":tag}})).status,304);
     delete env.I_SHARE_URL;
     const host = (...args) =>
       execFileSync(exe, ["host", "demo", ...args], {
@@ -480,6 +632,39 @@ test(
     assert.equal(saved.line, temporary.line);
     const view = (await launch(exe, "share", "demo", "view")).line;
     browser = await engine.launch();
+    await t.test("an active relay learns newly available STUN without a new link", {timeout:8000}, async () => {
+      const tab = await browser.newPage({locale:"en-US"});
+      const url = new URL(view);
+      url.hash = crypto.randomUUID()+"."+Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+      const discovery = {servers:[],refresh(){}};
+      const ready = Promise.withResolvers();
+      await connect({link:url.href, hosting:true, mode:"view", reconnect:false,
+        discovery, authorizeDevice:()=>true, status:ready.resolve, closed(){}, receive(){}});
+      await ready.promise;
+      try {
+        await tab.addInitScript(()=>{
+          const interval = window.setInterval;
+          window.setInterval = (fn, delay, ...args) => {
+            if (delay === 15000) window.ping = fn;
+            return interval(fn,delay,...args);
+          };
+          window.attempts = [];
+          window.RTCPeerConnection = class {
+            constructor({iceServers}) {
+              window.attempts.push(iceServers);
+              throw Error("offline ICE fixture");
+            }
+          };
+        });
+        await tab.goto(url.href);
+        await tab.getByText("Relay · Read only").waitFor({timeout:4000});
+        discovery.servers = [{urls:"stun:127.0.0.1:3478"}];
+        await tab.evaluate(()=>window.ping());
+        await tab.waitForFunction(()=>window.attempts.length > 1,null,{timeout:2000});
+        assert.deepEqual(await tab.evaluate(()=>window.attempts),[[],discovery.servers]);
+        assert.ok(await tab.locator("#message").isDisabled());
+      } finally { await tab.close(); }
+    });
     // Exercise the encrypted hello with a future guest, not just the range helper.
     const future = await browser.newPage({ locale: "en-US" });
     let dials = 0;
@@ -507,6 +692,9 @@ test(
     const transport = engine === webkit ? /^(P2P|Relay) · 可读写/ : /^P2P · 可读写/;
     await page.getByText(transport).waitFor({ timeout: 18000 });
     t.diagnostic(await page.locator("small").innerText());
+    await page.locator("small").click();
+    assert.match(await page.locator("#netRows").innerText(),/Binary/);
+    await page.click("#netClose");
     assert.equal(page.url(), new URL("/share/", link).href);
     assert.deepEqual(await page.evaluate(() => Object.keys(history.state)), ["projectId"]);
     const reader = await browser.newPage({ locale: "zh-CN" });
@@ -519,6 +707,38 @@ test(
         }
       };
     };
+    await t.test("device link binds only the selected browser even with competing trust requests", async () => {
+      env.I_SHARE_PIPE = "1";
+      const device = await launch(exe, "share", "demo", "view")
+        .finally(() => { delete env.I_SHARE_PIPE; });
+      const tabs = [];
+      try {
+        const codes = [];
+        for (let i = 0; i < 2; i++) {
+          const tab = await browser.newPage({locale:"en-US"});
+          tabs.push(tab);
+          await tab.addInitScript(relayOnly);
+          await tab.goto(device.line);
+          const prompt = tab.getByText(/^\/share trust [a-f0-9]{20}$/);
+          codes.push(await prompt.textContent({timeout:5000}));
+        }
+        assert.notEqual(codes[0], codes[1]);
+        device.child.stdin.write(codes[1] + "\n" + codes[0] + "\n");
+        const connected = tab => tab.getByText("Relay · Read only");
+        await connected(tabs[1]).waitFor({timeout:5000});
+        await tabs[1].reload();
+        await connected(tabs[1]).waitFor({timeout:5000});
+        assert.equal(await connected(tabs[0]).isVisible(), false);
+        device.child.stdin.write(codes[1].replace("trust","untrust") + "\n");
+        await connected(tabs[1]).waitFor({state:"hidden",timeout:5000});
+        device.child.stdin.write(codes[0] + "\n");
+        await delay(250);
+        assert.equal(await connected(tabs[0]).isVisible(), false);
+      } finally {
+        device.child.kill();
+        await Promise.all(tabs.map(tab => tab.close()));
+      }
+    });
     await t.test("persistent links require device approval and remember only the paired browser", async () => {
       async function restartBridge() {
         const stopped = once(saved.child, "exit");
@@ -587,7 +807,8 @@ test(
     await reader.getByText("Relay · 只读").waitFor({ timeout: 4000 });
     assert.ok(await reader.locator("#message").isDisabled());
     if (engine !== webkit) await t.test("relay upgrades to a live direct channel",async()=>{
-      const recovery = await browser.newPage({locale:"en-US"});
+      const context = await browser.newContext({locale:"en-US"});
+      const recovery = await context.newPage();
       await recovery.addInitScript(() => {
         const rtc = window.RTCPeerConnection;
         window.RTCPeerConnection = undefined;
@@ -598,20 +819,36 @@ test(
         };
         window.recover = () => {
           window.RTCPeerConnection = rtc;
-          const now = performance.now.bind(performance);
-          performance.now = () => now() + 70000;
-          window.monitor();
+          window.dispatchEvent(new Event("online"));
         };
       });
       await recovery.goto(view);
       await pair(recovery, view);
       await recovery.getByText("Relay · Read only").waitFor({timeout:4000});
+      await recovery.evaluate(() => window.monitor());
+      await recovery.getByText(/Relay \d+ ms/).waitFor({timeout:4000});
       await recovery.evaluate(() => window.recover());
       await recovery.getByText("P2P · Read only").waitFor({timeout:8000});
       await recovery.evaluate(() => window.monitor());
       await recovery.getByText(/P2P \d+ ms/).waitFor({timeout:4000});
+      const hint = await recovery.evaluate(()=>JSON.parse(localStorage["share.route"]));
+      assert.equal(hint.path,"P2P");
+      assert.deepEqual(Object.keys(hint).sort(),["at","network","path","setupMs"]);
+      const warm = await recovery.context().newPage();
+      await warm.addInitScript(() => {
+        window.RTCPeerConnection = class extends RTCPeerConnection {
+          constructor(config) {
+            super(config);
+            window.pool = config.iceCandidatePoolSize;
+          }
+        };
+      });
+      await warm.goto(view);
+      await warm.getByText("P2P · Read only").waitFor({timeout:8000});
+      assert.equal(await warm.evaluate(()=>window.pool),1);
+      await warm.close();
       assert.ok(await recovery.locator("#message").isDisabled());
-      await recovery.close();
+      await context.close();
     });
     assert.equal(dials, 1, "an incompatible client must not keep reconnecting");
     await future.close();
@@ -833,7 +1070,7 @@ test(
     }));
     historyView.setDefaultTimeout(5000);
     await historyView.goto(control);
-    await historyView.getByText("› page-0-31", {exact:true}).waitFor();
+    await historyView.getByText("page-0-31", {exact:true}).waitFor();
     await historyView.click("#terminal-toggle");
     await historyView.evaluate(()=>{
       const {terminalId}=window.sent.findLast(m=>m.terminal==="tail");
@@ -853,11 +1090,11 @@ test(
     await historyView.click("#terminal-toggle");
     assert.match(await historyView.locator("main").textContent(), /page-0-31.*early-live/s);
     await historyView.evaluate(() => window.inject({gap:true}));
-    assert.equal(await historyView.getByText("› early-live", {exact:true}).count(),0);
+    assert.equal(await historyView.getByText("early-live", {exact:true}).count(),0);
     for (let i=0;i<4;i++) await historyView.click("#older");
     await historyView.waitForFunction(() => document.querySelectorAll(".history-page:empty").length>0);
     await historyView.locator("main").evaluate(el => {el.scrollTop=0;});
-    await historyView.getByText("› page-4-0", {exact:true}).waitFor();
+    await historyView.getByText("page-4-0", {exact:true}).waitFor();
     await historyView.evaluate(() => {
       window.newTail = true;
       window.inject({turn:7});
@@ -870,11 +1107,11 @@ test(
       window.inject({historyId:1,history:{items:[{user:"stale"}]}});
     });
     assert.equal(await historyView.locator(".history-page").count(),6);
-    await historyView.getByText("› page-4-0", {exact:true}).waitFor();
+    await historyView.getByText("page-4-0", {exact:true}).waitFor();
     await historyView.locator("main").evaluate(el => {el.scrollTop=el.scrollHeight;});
-    await historyView.getByText("› new-tail", {exact:true}).waitFor();
-    await historyView.getByText("› page-0-31", {exact:true}).waitFor();
-    assert.equal(await historyView.getByText("› stale").count(),0);
+    await historyView.getByText("new-tail", {exact:true}).waitFor();
+    await historyView.getByText("page-0-31", {exact:true}).waitFor();
+    assert.equal(await historyView.getByText("stale").count(),0);
     assert.equal(await historyView.evaluate(() => window.sent.some(m=>m.submissionId)),false);
     await historyView.evaluate(() => {
       for (const bps of [0,null]) window.inject({meter:{
@@ -888,18 +1125,18 @@ test(
       for (let i=0;i<80;i++) window.inject({user:"live-"+i});
     });
     assert.equal(await historyView.locator(".history-page").count(),9);
-    await historyView.getByText("› live-79", {exact:true}).waitFor();
+    await historyView.getByText("live-79", {exact:true}).waitFor();
     await historyView.evaluate(() => {
       window.committed = true;
       window.inject({turn:null,finished:0,notice:"Finished"});
       window.inject({gap:true});
     });
-    await historyView.getByText("› live-79", {exact:true}).waitFor();
-    assert.equal(await historyView.getByText("› live-79", {exact:true}).count(),1);
-    assert.equal(await historyView.getByText("› live-78", {exact:true}).count(),0);
+    await historyView.getByText("live-79", {exact:true}).waitFor();
+    assert.equal(await historyView.getByText("live-79", {exact:true}).count(),1);
+    assert.equal(await historyView.getByText("live-78", {exact:true}).count(),0);
     // The previous tail may still be virtualized until IntersectionObserver runs.
-    await historyView.getByText("› new-tail", {exact:true}).waitFor();
-    assert.equal(await historyView.getByText("› new-tail", {exact:true}).count(),1);
+    await historyView.getByText("new-tail", {exact:true}).waitFor();
+    assert.equal(await historyView.getByText("new-tail", {exact:true}).count(),1);
     await historyView.evaluate(() => {
       window.holdHistory = true;
       window.inject({gap:true});
@@ -918,6 +1155,24 @@ test(
     const restored = await historyView.locator("main").textContent();
     assert.match(restored, /live-79.*middle.*latest/s);
     assert.doesNotMatch(restored, /old-suffix|stale-page/);
+    await historyView.evaluate(() => {
+      const ask = text => {
+        const input = document.querySelector("#message");
+        input.value = text;
+        input.oninput();
+        input.form.requestSubmit();
+      };
+      ask("/goal");
+      window.inject({goalStatus:{blocked:true,progress:3,ticket:"single",objective:"must-not-show"}});
+      ask("/goal edit legal proposal");
+      ask("/goal resume");
+      window.inject({goalStatus:{running:true,ticket:"expired"}});
+      window.reconnect();
+      ask("/goal pause");
+    });
+    assert.deepEqual(await historyView.evaluate(()=>window.sent.filter(m=>m.goalStatus || m.goalAction || m.submissionId)),
+      [{goalStatus:true},{goalAction:{edit:"legal proposal"},ticket:"single"}]);
+    assert.doesNotMatch(await historyView.locator("main").textContent(),/must-not-show/);
     await historyView.close();
     const owner = await browser.newPage({ locale: "zh-CN" });
     owner.on("pageerror", console.error);
@@ -976,6 +1231,12 @@ test(
       await owner.getByText(/answer-6/).waitFor();
       assert.match(JSON.stringify(requests[4]), /image_url/);
       const restored = await browser.newPage({locale:"en-US"});
+      await restored.route("**/render.mjs",async route => {
+        const response = await route.fetch();
+        const body = (await response.text()).replace("send({ imageId: id,", "window.imageRequests++; send({ imageId: id,");
+        await route.fulfill({response,body});
+      });
+      await restored.addInitScript(()=>{window.imageRequests=0;});
       await restored.addInitScript(relayOnly);
       restored.setDefaultTimeout(7500);
       await restored.goto(link);
@@ -984,6 +1245,13 @@ test(
       await restored.getByText("View original #1").first().click();
       await restored.getByText("Hide image #1").first().waitFor();
       assert.ok(await restored.locator("main canvas").first().evaluate(c=>c.width>160));
+      const reads = await restored.evaluate(()=>window.imageRequests);
+      assert.ok(reads >= 2);
+      await restored.getByText("Hide image #1").first().click();
+      await restored.getByText("Preview image #1").first().click();
+      await restored.getByText("View original #1").first().click();
+      await restored.getByText("Hide image #1").first().waitFor();
+      assert.equal(await restored.evaluate(()=>window.imageRequests),reads);
       await restored.close();
       await page.locator("details summary").last().click();
       assert.match(
@@ -993,10 +1261,73 @@ test(
       await owner.fill("#message", "wait");
       await owner.press("#message", "Enter");
       await owner.getByText(/#5 运行中/).waitFor();
-      await owner.getByText("› wait", { exact: true }).waitFor();
+      await owner.getByText("wait", { exact: true }).waitFor();
+      // The running event precedes dispatch. Stop only once the mock has
+      // received its deliberately stalled request, not the next task's.
+      for (let n = 0; count < 7 && n < 300; n++) await delay(25);
+      assert.equal(count, 7);
       page.once("dialog", (d) => d.accept());
       await page.click("#stop");
       await owner.getByText(/#5 已停止/).waitFor();
+      await owner.fill("#message", "two writes");
+      await owner.press("#message", "Enter");
+      await owner.waitForSelector("#allow-turn");
+      assert.equal(await page.locator("#allow-turn").isVisible(),false);
+      await owner.click("#allow-turn");
+      await owner.getByText(/answer-10/).waitFor();
+      for (const n of [8,9])
+        assert.equal(readFileSync(resolve(cwd,"scope-"+n+".txt"),"utf8"),"test");
+      await owner.waitForSelector("#revoke-turn",{state:"hidden"});
+      await owner.fill("#message", "new turn");
+      await owner.press("#message", "Enter");
+      await owner.waitForSelector("#gate");
+      assert.match(await owner.locator("#gate pre").innerText(),/scope-11/);
+      await owner.click("#deny");
+      await owner.getByText(/answer-12/).waitFor();
+      assert.throws(()=>readFileSync(resolve(cwd,"scope-11.txt")),{code:"ENOENT"});
+      await owner.fill("#message", "revoke before second write");
+      await owner.press("#message", "Enter");
+      await owner.click("#allow-turn");
+      await owner.click("#revoke-turn");
+      resumeAfterRevoke();
+      await owner.waitForSelector("#gate");
+      assert.match(await owner.locator("#gate pre").innerText(),/scope-14/);
+      await owner.click("#deny");
+      await owner.getByText(/answer-15/).waitFor();
+      assert.equal(readFileSync(resolve(cwd,"scope-13.txt"),"utf8"),"test");
+      assert.throws(()=>readFileSync(resolve(cwd,"scope-14.txt")),{code:"ENOENT"});
+      await t.test("quick: two fresh guests join without trust, submit and lose access on revocation", async () => {
+        let quick = await launch(exe,"share","demo","quick");
+        const url = quick.line;
+        assert.notEqual(url,link);
+        const exited = once(quick.child,"exit");
+        quick.child.kill();
+        await exited;
+        quick = await launch(exe,"share","demo","quick");
+        assert.equal(quick.line,url);
+        const tabs = [];
+        for (const text of ["quick first","quick second"]) {
+          const tab = await browser.newPage({locale:"en-US"});
+          tabs.push(tab);
+          await tab.addInitScript(relayOnly);
+          tab.setDefaultTimeout(7500);
+          await tab.goto(url);
+          await tab.getByText("Relay · Read/write").waitFor();
+          await tab.fill("#nickname","Visitor");
+          await tab.click("#name-save");
+          assert.equal(await tab.locator("#gate").isVisible(),false);
+          await tab.fill("#message",text);
+          await tab.press("#message","Enter");
+          await tab.getByText(text,{exact:true}).waitFor();
+        }
+        await tabs[0].getByText("quick second",{exact:true}).waitFor();
+        await tabs[1].getByText("quick first",{exact:true}).waitFor();
+        await tabs[0].getByText(/answer-17/).waitFor();
+        const revoked = once(quick.child,"exit",{signal:AbortSignal.timeout(5000)});
+        execFileSync(exe,["share","demo","quick","--revoke"],{env,cwd});
+        assert.deepEqual(await revoked,[0,null]);
+        for(const tab of tabs) await tab.close();
+      });
       const mobile = await browser.newPage({
         locale: "en-US",
         isMobile: engine !== firefox,
@@ -1054,12 +1385,75 @@ test(
       const revoked = once(saved.child, "exit", {signal: AbortSignal.timeout(5000)});
       execFileSync(exe, ["share", "demo", "view", "--revoke"], { env, cwd });
       assert.deepEqual(await revoked, [0, null]);
+      await t.test("console links skip pairing, preserve browser name and rotate on stop", async () => {
+        const endpoint = readdirSync(cwd,{recursive:true}).find(p=>p.endsWith(".share-demo/endpoint.json"));
+        assert.ok(endpoint);
+        const dir = resolve(cwd,endpoint,"..");
+        const tab = await browser.newPage({locale:"en-US"});
+        tab.setDefaultTimeout(6000);
+        await tab.addInitScript(relayOnly);
+        let previous;
+        for (const mode of ["control","view","control"]) {
+          env.I_SHARE_PIPE = "1";
+          const bridge = await launch(process.execPath, env.I_SHARE_PLUGIN, "serve-paired", dir, mode, "--link")
+            .finally(()=>{delete env.I_SHARE_PIPE;});
+          try {
+            const joined = [];
+            bridge.lines.on("line",line=>joined.push(line));
+            assert.notEqual(bridge.line, previous);
+            await tab.goto(bridge.line);
+            await tab.getByText(mode==="view" ? "Relay · Read only" : "Relay · Operator").waitFor();
+            assert.equal(await tab.locator("#message").isDisabled(),mode==="view");
+            if (!previous) {
+              assert.ok(await tab.locator("#name-save").isDisabled());
+              await tab.fill("#nickname","Ada");
+              await tab.press("#nickname","Enter");
+              await tab.waitForFunction(()=>document.querySelector("#profile").textContent==="Ada");
+              await tab.fill("#message","named message");
+              await tab.press("#message","Enter");
+              await tab.locator(".sender").filter({hasText:"Ada"}).first().waitFor();
+              previous = bridge.line;
+            } else {
+              assert.equal(await tab.locator("#name-dialog").isVisible(),false);
+              await tab.click("#profile");
+              assert.equal(await tab.inputValue("#nickname"),"Ada");
+              await tab.fill("#nickname","新名字");
+              await tab.click(mode==="view" ? "#name-cancel" : "#name-save");
+              assert.equal(await tab.textContent("#profile"), mode==="view" ? "Ada" : "新名字");
+            }
+            for(let n=0;!joined.length && n<60;n++) await delay(50);
+            assert.equal(joined[0],"join:Ada");
+            if (mode==="view") {
+              const other = new URL(view);
+              other.hash = crypto.randomUUID()+"."+Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+              const ready = Promise.withResolvers();
+              await connect({link:other.href, hosting:true, mode:"view", profileId:"b".repeat(32),
+                reconnect:false, authorizeDevice:()=>true,status:ready.resolve,closed(){},receive(){}});
+              await ready.promise;
+              await tab.goto(other.href);
+              await tab.waitForSelector("#name-dialog[open]");
+              assert.equal(await tab.inputValue("#nickname"),"Ada");
+              await tab.fill("#nickname","Bob");
+              await tab.click("#name-save");
+              assert.equal(await tab.textContent("#profile"),"Bob");
+              await tab.goto(bridge.line);
+              await tab.getByText("Relay · Read only").waitFor();
+              assert.equal(await tab.textContent("#profile"),"Ada");
+            }
+          } finally {
+            bridge.child.stdin.end();
+            await once(bridge.child,"exit",{signal:AbortSignal.timeout(5000)});
+          }
+          await tab.locator('#message[placeholder="Waiting for connection…"]').waitFor({state:"attached"});
+        }
+        await tab.close();
+      });
       const log = readdirSync(cwd, {recursive:true}).find(p => p.endsWith("share-audit.jsonl"));
       assert.ok(log);
       const raw = readFileSync(resolve(cwd, log), "utf8");
       assert.doesNotMatch(raw, /demo\.txt|create a file|Scenic|answer-1|https?:|base64/);
       const records = raw.trim().split("\n").map(line => JSON.parse(line));
-      for (const action of ["trust","untrust","submit","approve","answer","interrupt"])
+      for (const action of ["trust","untrust","submit","approve","approve_task_tool","deny","answer","interrupt"])
         assert.ok(records.some(row => row.action === action &&
           ["accepted","revoked"].includes(row.result) && /^[a-f0-9]{20}$/.test(row.device)), action);
     } catch (error) {

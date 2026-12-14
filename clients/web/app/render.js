@@ -80,6 +80,8 @@ export function renderModelBalanceError(text){
     return container;
 }
 export function renderMessage(record,{onChange=()=>{},onConfigure}={}) {
+    // Hide the transcript prefix, preserving any '>' the user typed themselves.
+    if(record.type==='user'&&record.text.startsWith('> '))record={...record,text:record.text.slice(2)};
     if(record.type==='tool'&&record.calls?.length)return renderToolGroup(record,onChange);
     if(record.type==='error'){
         const summary=renderModelBalanceError(record.text);

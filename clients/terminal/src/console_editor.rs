@@ -570,6 +570,7 @@ impl Editor {
                         | "/usage"
                         | "/task"
                         | "/meter"
+                        | "/cache"
                         | "/resume"
                         | "/new"
                         | "/rename"

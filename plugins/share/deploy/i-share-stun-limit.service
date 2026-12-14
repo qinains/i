@@ -1,0 +1,14 @@
+[Unit]
+Description=Rate limit Share STUN discovery
+After=nftables.service
+PartOf=i-share-stun.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/i-share-stun.nft
+ExecStop=/usr/sbin/nft delete table inet i_share_stun
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes

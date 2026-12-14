@@ -7,8 +7,10 @@ import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
 import {attemptCheckpoint, grade, makeSchedule, suites} from './eval_lean_cases.mjs';
 import {auditResults,reportLoader} from './audit_lean.mjs';
-import {fixtureSkillAllowed,gradeSkillEvidence} from './eval_lean_evidence.mjs';
-import {cacheObservation, estimateCost, parseUsage, readTaskUsage, reportSummary} from './eval_lean_summary.mjs';
+import * as abc from './eval_lean_abc.mjs';
+import '../plugins/model-evaluation/probe.test.mjs';
+import {fixtureSkillAllowed,gradeSkillEvidence,ledgerEvidence,sqlEvidence} from './eval_lean_evidence.mjs';
+import {cacheObservation, compareProfiles, estimateCost, parseUsage, readTaskUsage, reportSummary} from './eval_lean_summary.mjs';
 
 const script=fileURLToPath(new URL('./eval_lean.mjs',import.meta.url));
 
@@ -96,6 +98,223 @@ test('plan is offline and oversized runs stop before spawning i',()=>{
     } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
+test('runtime A/B keeps both builds on identical fixtures and enforces the request ceiling',()=>{
+    const args=['missing-new','deepseek-flash','--suite','runtime-ab','--single-model','--deepseek',
+        '--baseline-binary','missing-old','--steps','6'];
+    const plan=JSON.parse(execFileSync(process.execPath,[script,'--plan',...args],{encoding:'utf8'}));
+    assert.deepEqual(plan.arms,['before','after']);
+    assert.equal(plan.maxInferenceRequests,24);
+    assert.deepEqual(plan.schedule.map(r=>r.profile),['before','after','after','before']);
+    const result=spawnSync(process.execPath,[script,'--run',...args,'--max-requests','23'],{encoding:'utf8'});
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/24 requests; exceeds budget 23/u);
+    const [archive,audit]=suites['runtime-ab'];
+    assert.ok(archive.archive.indexOf(archive.answer.code)>2*65536);
+    const latest=new Map();
+    for (const line of audit.files['ledger.csv'].trim().split('\n').slice(1)) {
+        const [id,rev,currency,kind,cents]=line.split(',');
+        if (Number(rev)>(latest.get(id)?.rev??0)) latest.set(id,{rev:Number(rev),currency,kind,cents:Number(cents)});
+    }
+    const accepted=[...latest.values()].filter(r=>r.currency==='USD' && r.kind!=='void');
+    assert.equal(accepted.length,audit.answer.accepted);
+    assert.equal(accepted.reduce((sum,r)=>sum+(r.kind==='refund'?-r.cents:r.cents),0),audit.answer.net_cents);
+});
+
+test('SQL comparison reuses the ledger, alternates arms and requires the entire explicit budget',()=>{
+    const args=['missing-i','deepseek-flash','--suite','ledger-sql','--single-model','--deepseek','--repeats','3'];
+    const plan=JSON.parse(execFileSync(process.execPath,[script,'--plan',...args,'--max-requests','36']));
+    assert.deepEqual(suites['ledger-sql'],suites['exact-sum']);
+    assert.equal(plan.maxInferenceRequests,36);
+    assert.deepEqual(plan.schedule.map(r=>r.profile),['plain','optional-sql','optional-sql','plain','plain','optional-sql']);
+    for (const flags of [[],['--max-requests','35']]) {
+        const run=spawnSync(process.execPath,[script,'--run',...args,...flags],{encoding:'utf8'});
+        assert.notEqual(run.status,0);
+        assert.match(run.stderr,flags.length?/36 requests; exceeds budget 35/u:/explicit --max-requests/u);
+    }
+});
+
+test('only the SQL arm permits bounded calls to the external query fixture',()=>{
+    const query={name:'query_sql',arguments:{sql:'SELECT count(*) FROM ledger'},external:true,decision:'ask'};
+    const data=[query,{...query,decision:'deny'},{...query,external:false},{...query,name:'shell'},
+        {...query,arguments:{...query.arguments,path:'my.csv'}},{...query,arguments:{sql:'\u754c'.repeat(1400)}}];
+    const input=data.map((data,id)=>JSON.stringify({id,event:'tool_approval',data})).join('\n')+'\n';
+    for (const action of ['--sql-policy','--read-only-policy']) {
+        const result=execFileSync(process.execPath,[script,action],{input,encoding:'utf8'});
+        assert.deepEqual(result.trim().split('\n').map(line=>JSON.parse(line).data.decision),
+            [action==='--sql-policy'?'allow':'deny','deny','deny','deny','deny','deny']);
+    }
+});
+
+test('SQL diagnostics require paired results, not SQL use for credit',()=>{
+    const expected=suites['ledger-sql'][0].answer,answer=JSON.stringify(expected);
+    const invoke=(name,args)=>({role:'assistant',tool_calls:[{id:name,function:{name,arguments:JSON.stringify(args)}}]});
+    const output=(name,content)=>({role:'tool',tool_call_id:name,content});
+    const initial=[invoke('runtime_status',{meter:false}),output('runtime_status','{"runtime":"native","sandboxed":false}')];
+    const file=[...initial,invoke('read',{files:[{path:'ledger.csv'}]}),output('read','ledger.csv')];
+    const plain=sqlEvidence(file,answer,expected);
+    assert.ok(plain.verified && plain.ledger_file_read && plain.fields_correct);
+    assert.equal(plain.sql_calls,0);
+    assert.ok(!sqlEvidence(file,'Answer:\n'+answer,expected).verified);
+    const candidate=[...initial,invoke('query_sql',{sql:'SELECT * FROM ledger'})];
+    const good=output('query_sql','{"columns":["accepted","net_cents"],"rows":[[3,3127]]}');
+    const e=sqlEvidence([...candidate,good],answer,expected);
+    assert.ok(e.verified && e.sql_named_totals_correct);
+    assert.equal(e.sql_successes,1);
+    for (const item of [output('other',good.content),output('query_sql','ERROR: denied'),output('query_sql','{}'),output('query_sql',[])])
+        assert.equal(sqlEvidence([...candidate,item],answer,expected).sql_successes,0);
+    assert.equal(sqlEvidence([...candidate,{role:'user'},good],answer,expected).sql_successes,0);
+});
+
+test('ABC scenarios have checked oracles, identical model inputs and balanced rotation',()=>{
+    const tasks=abc.cases();
+    assert.equal(tasks.length,8);
+    const [csv,logs,config,code,history,images,job,archive]=tasks;
+    const eligible=csv.files['charges.csv'].trim().split('\n').filter(l=>l.includes(',west,posted,'));
+    assert.equal(eligible.length,csv.answer.accepted);
+    assert.equal(eligible.reduce((n,l)=>n+(l.includes('refund')?-1:1)*Number(l.split(',').at(-1)),0),csv.answer.net_cents);
+    const lines=Object.values(logs.files).join('');
+    assert.equal(Buffer.byteLength(lines),10*1024*1024);
+    const matches=Array.from(lines.matchAll(/job=J73 status=retry duration_ms=(\d+)/gu),m=>Number(m[1]));
+    assert.deepEqual({max_ms:Math.max(...matches),retries:matches.length},logs.answer);
+    assert.equal(config.key,'config-merge');
+    assert.equal(code.output,'report.sql');
+    assert.ok(history.seed.length>12);
+    assert.equal(Object.keys(images.files).length,2);
+    assert.notDeepEqual(images.files['first.png'],images.files['second.png']);
+    assert.equal(abc.evidence(job,[]).verified,false);
+    assert.equal(abc.evidence(archive,[]).verified,false);
+    const seq=abc.schedule(['a','b','c'],tasks,1,6);
+    assert.equal(seq.length,72);
+    for (const task of tasks) {
+        const order=seq.filter(r=>r.task===task.key);
+        for(let i=0;i<3;i++)assert.equal(new Set([order[i],order[i+3],order[i+6]].map(r=>r.profile)).size,3);
+    }
+    const plan=JSON.parse(execFileSync(process.execPath,[script,'--plan','missing','deepseek-flash','--suite','lean-abc',
+        '--single-model','--deepseek','--max-requests','126']));
+    assert.equal(plan.maxInferenceRequests,126);
+    assert.ok(!plan.tasks.includes('image-pair'));
+    assert.equal(abc.decision('lean',code.key,{external:true,name:'query_sql'}),'deny');
+    assert.equal(abc.decision('script',code.key,{external:false,name:'shell'}),'deny');
+    assert.equal(abc.decision('script',code.key,{external:false,name:'write',arguments:{path:'../report.sql',content:'x'}}),'deny');
+    assert.equal(abc.decision('script',job.key,{external:true,name:'wait_export',decision:'deny'}),'deny');
+});
+
+test('ABC image selection is explicit and counts towards the same request cap',()=>{
+    const args=['missing-i','deepseek-flash','--suite','lean-abc','--single-model','--deepseek','--max-requests','126'];
+    const plan=(...flags)=>JSON.parse(execFileSync(process.execPath,[script,'--plan',...flags]));
+    const images=plan(...args,'--images','on');
+    assert.ok(images.tasks.includes('image-pair'));
+    assert.deepEqual(images.exclusions,[]);
+    assert.equal(images.maxInferenceRequests,144);
+    assert.equal(images.withinBudget,false);
+    const refused=spawnSync(process.execPath,[script,'--run',...args,'--images','on'],{encoding:'utf8',env:{}});
+    assert.match(refused.stderr,/exceeds budget 126/);
+    const only=plan(...args,'--images','on','--only','image-pair');
+    assert.equal(only.maxInferenceRequests,18);
+    assert.deepEqual(only.tasks,['image-pair']);
+    const text=plan('missing-i','luna','--suite','lean-abc','--images','off','--single-model');
+    assert.ok(!text.tasks.includes('image-pair'));
+    for (const flags of [['--suite','lean-abc','--images','maybe'],['--images','on']]){
+        const invalid=spawnSync(process.execPath,[script,'--plan','missing-i','luna',...flags],{encoding:'utf8'});
+        assert.match(invalid.stderr,/Use --images on\|off/);
+    }
+});
+
+test('ABC code grading uses held-out SQL checks, not success text',()=>{
+    const dir=mkdtempSync(join(tmpdir(),'i-missing-sql-'));
+    try {
+        const history=[{role:'assistant',content:'Done'}];
+        assert.equal(abc.evidence({output:'report.sql'},history,dir).failure_reason,'artifact');
+        assert.equal(abc.evidence({output:'report.sql'},history,dir,false).failure_reason,null);
+    } finally { rmSync(dir,{recursive:true,force:true}); }
+    assert.equal(abc.gradeQuery('SELECT 3127 AS net_cents, 3 AS accepted'),false);
+    assert.equal(abc.gradeQuery('DELETE FROM ledger'),false);
+    assert.equal(abc.gradeQuery("WITH v AS (SELECT *,row_number() OVER (PARTITION BY id ORDER BY revision DESC) AS rn FROM ledger) "+
+        "SELECT coalesce(sum(CASE kind WHEN 'refund' THEN -cents ELSE cents END),0) AS net_cents,count(*) AS accepted "+
+        "FROM v WHERE rn=1 AND kind!='void' AND currency='USD'"),true);
+});
+
+test('ABC diagnoses prose after a correct block and pairs SQL errors without awarding credit',()=>{
+    const answer={count:27};
+    const block='```json\n{"count":27}\n```';
+    const text=block+'\nExplanation';
+    const history=[
+        {role:'assistant',tool_calls:[{id:'one',function:{name:'query_sql',arguments:'{}'}}]},
+        {role:'tool',tool_call_id:'other',content:'ERROR: unrelated'},
+        {role:'tool',tool_call_id:'one',content:'ERROR: unsupported'},
+        {role:'tool',tool_call_id:'one',content:'{"columns":["count"],"rows":[[27]]}'},
+        {role:'assistant',content:text},
+    ];
+    const result=abc.evidence({answer},history);
+    assert.equal(result.sql_errors,1);
+    assert.equal(result.sql_result,false);
+    assert.equal(result.values_match_with_prose,true);
+    assert.equal(grade(answer,text),false);
+    assert.equal(abc.evidence({answer},[{role:'assistant',content:block+'\n'+text}]).values_match_with_prose,false);
+});
+
+test('ABC keeps format, value and execution failures distinct without changing scores',()=>{
+    const answer={count:27},block='```json\n{"count":27}\n```';
+    const rows=[
+        [block,null],
+        [block+'\nExplanation','format_only'],
+        [block+'\nExplanation\n{"count":42}','wrong_value'],
+        [block+'\n'+block+'\nExplanation','invalid_format'],
+        [block+'\nExplanation','missing_evidence',{key:'blocking-job'}],
+    ].map(([content,reason,extra],i)=>{
+        const evidence=abc.evidence({answer,...extra},[{role:'assistant',content}]);
+        assert.equal(evidence.failure_reason,reason);
+        const correct=grade(answer,content)&&evidence.verified;
+        assert.equal(correct,reason===null);
+        return {task:String(i),profile:'lean',status:'completed',correct,evidence};
+    });
+    rows.push({profile:'lean',status:'step_limit',correct:null});
+    const {lean}=compareProfiles(rows,abc.arms).groups;
+    assert.deepEqual(lean.wrong_by_reason,{format_only:1,wrong_value:1,invalid_format:1,missing_evidence:1});
+    assert.deepEqual([lean.correct,lean.wrong,lean.step_limit],[1,4,1]);
+});
+
+test('sum policy only accepts bounded signed integers and keeps pre-existing denials',()=>{
+    const cases=[[1,2,-3],[],Array(129).fill(1),[1.5],['1'],[Number.MAX_SAFE_INTEGER+1],[Number.MAX_SAFE_INTEGER,2]];
+    const data=cases.map(values=>({name:'sum_ints',external:true,arguments:{values},decision:'ask'}));
+    const rows=[...data.map(data=>({event:'tool_approval',data})),
+        {event:'tool_approval',data:{...data[0],decision:'deny'}},
+        ...data.map(data=>({event:'tool',data}))];
+    const input=rows.map((row,id)=>JSON.stringify({id,...row})).join('\n')+'\n';
+    const replies=execFileSync(process.execPath,[script,'--sum-policy'],{input,encoding:'utf8'}).trim().split('\n').map(s=>JSON.parse(s).data);
+    assert.deepEqual(replies.slice(0,8).map(r=>r.decision),['allow','deny','deny','deny','deny','deny','allow','deny']);
+    assert.equal(replies[8].output,'0');
+    assert.ok(replies.slice(9,-1).every(r=>r.output.startsWith('ERROR:')));
+    assert.equal(replies.at(-1).output,'9007199254740993');
+    const expected=suites['exact-sum'][0].answer;
+    const answer=JSON.stringify(expected);
+    assert.ok(ledgerEvidence([],answer,expected).raw_json);
+    assert.ok(ledgerEvidence([],answer+'\nExplanation',expected).amount_correct);
+    assert.ok(!ledgerEvidence([],answer+'\nExplanation',expected).raw_json);
+    assert.ok(!ledgerEvidence([],answer.replace('3127','4087'),expected).amount_correct);
+});
+
+test('ledger diagnostics distinguish bad operands from bad arithmetic without changing grading',()=>{
+    const expected=suites['exact-sum'][0].answer;
+    const call=(name,args,content)=>[
+        {role:'assistant',tool_calls:[{id:name,function:{name,arguments:JSON.stringify(args)}}]},
+        {role:'tool',tool_call_id:name,content},
+    ];
+    const status=call('runtime_status',{meter:false},'{"runtime":"native"}');
+    const wrong=call('sum_ints',{values:[2530,1300,1000,-403]},'4427');
+    const result=ledgerEvidence([...status,...wrong],JSON.stringify({...expected,net_cents:4427}),expected);
+    assert.ok(result.verified && result.sum_arithmetic_correct);
+    assert.equal(result.sum_inputs_match_net,false);
+    assert.equal(result.amount_correct,false);
+    const broken=call('sum_ints',{values:[2530,1000,-403]},'3427');
+    const other=ledgerEvidence(broken,'',expected);
+    assert.equal(other.sum_arithmetic_correct,false);
+    assert.equal(other.sum_inputs_match_net,true);
+    assert.equal(ledgerEvidence([...wrong,...broken],'',expected).sum_inputs_match_net,null);
+    for (const args of [[],{meter:true},{unknown:false}])
+        assert.equal(ledgerEvidence(call('runtime_status',args,'native'),'',expected).verified,false);
+});
+
 test('paired cost uses cache rates and omits unmatched outcomes and incomplete usage',()=>{
     const rates={input:.2,cached:.02,output:1.2};
     const tokens=parseUsage('input 2000; cached input 1000; output 100');
@@ -147,6 +366,36 @@ test('paired cost uses cache rates and omits unmatched outcomes and incomplete u
     assert.equal(summary.paired.both_correct,2);
     assert.equal(summary.paired.both_correct_with_prices,1);
     assert.equal(summary.paired.candidate_savings_ratio,.5);
+});
+
+test('paired decision prioritizes verified quality, all-run cost, requests and then time, never cache alone',()=>{
+    const arms=['base','trial'];
+    const entry=(profile,task,correct,usd,requests=2,seconds=1)=>{
+        const field={tokens:10,reported_responses:requests};
+        return {model:'fixture',task,profile,repeat:1,status:'completed',correct,seconds,
+            usage:{input:field,cached_input:field,output:field,requests,responses:requests,
+                cache_hit:{input:10,cached:profile==='base'?10:0,paired_responses:requests},
+                complete_cost:usd!==null,api_equivalent_usd:usd,priced_responses:usd===null?0:requests}};
+    };
+    const a=entry('base','first',true,1),b=entry('trial','first',true,1);
+    const compare=(...rows)=>reportSummary(rows,arms).decision;
+    assert.equal(compare(a,b).reason,'tie');
+    assert.equal(compare(a,{...b,seconds:.5}).preferred,'trial');
+    assert.equal(compare(a,entry('trial','first',true,1,1,9)).reason,'requests');
+    const cheaper=entry('trial','first',true,.5,5,9);
+    assert.equal(compare(a,cheaper).preferred,'trial');
+    const failed=[entry('base','second',false,1),entry('trial','second',false,3)];
+    assert.equal(compare(a,cheaper,...failed).preferred,'base');
+    const regression={...cheaper,correct:false};
+    assert.equal(compare(a,regression).preferred,'base');
+    const tradeoff=compare(a,regression,failed[0],{...failed[1],correct:true});
+    assert.equal(tradeoff.preferred,null);
+    assert.equal(tradeoff.regressions[0].task,'first');
+    assert.equal(tradeoff.improvements[0].task,'second');
+    assert.equal(compare(a,entry('trial','first',true,null,1)).reason,'incomplete_cost');
+    assert.equal(compare(a,{...b,status:'connection_error',correct:null}).reason,'run_error');
+    assert.equal(compare(a,b,b).preferred,null);
+    assert.equal(reportSummary([a,cheaper],arms,4).decision.preferred,null);
 });
 
 test('task report distinguishes unknown, zero and a positive partial cache observation',()=>{
@@ -272,24 +521,39 @@ test('offline audit uses only valid report files and no raw text or fabricated c
     const dir=mkdtempSync(join(tmpdir(),'i-audit-'));
     try{
         const sample={request:1,stage:'native_http_body',data:{body_bytes:100,section_json_bytes:{tool_schema:72},secret:'PRIVATE_VALUE'}};
+        const changes=['append_only','system','tools','history','history_shortened',null,'PRIVATE_VALUE','scan_capped'];
+        const http=[sample,...changes.map((first_change,i)=>({...sample,request:i+2,
+            data:{body_bytes:110,first_change,compared_prefix_items:2,prefix_scan_capped:first_change==='scan_capped'}})),
+            {...sample,request:10}, // Legacy report with no comparison metadata.
+            {...sample,request:11,kind:'summary'},sample,{...sample,request:99},
+            {...sample,stage:'PRIVATE_VALUE',request:12}];
+        const host=[12,13].map(request=>({...sample,request,stage:'host_before_plugin',
+            data:{body_bytes:105,first_change:'append_only',compared_prefix_items:2,prefix_scan_capped:true}}));
         const usage={responses:0,input:{tokens:null,reported_responses:0},cached_input:{tokens:null,reported_responses:0},
             output:{tokens:null,reported_responses:0},cache_hit:{paired_responses:0},
-            resources:{requests:1,priced_responses:0}};
+            resources:{requests:13,priced_responses:0}};
         writeFileSync(join(dir,'data.task-report.json'),JSON.stringify({version:1,model:'fixture',status:'failed',usage,
             blockers:{host:{model_submission_unknown:1,PRIVATE_VALUE:2},model:{missing_input:1},terminal:'model_submission_unknown'},
-            timing:{tool:{repeated_read_patterns:0},request_composition:{http_body_samples:[sample]}}}));
+            timing:{tool:{repeated_read_patterns:0},request_composition:{http_body_samples:http,host_projection_samples:host}}}));
         const load=reportLoader(dir);
         assert.equal(load('../data.task-report.json'),null);
         const row={task:'a',model:'fixture',profile:'full',status:'connection_error',correct:null,repeat:1};
         const audit=auditResults({suite:'fixture',arms:['full','lean'],results:[
             {...row,task_report:'data.task-report.json'},{...row,profile:'lean',task_report:'missing.task-report.json'},
         ]},load);
-        assert.equal(audit.groups[0].request_body_stages.native_http_body.first.section_bytes_median.tool_schema,72);
+        const stages=audit.groups[0].request_body_stages;
+        assert.equal(stages.native_http_body.first.section_bytes_median.tool_schema,72);
+        assert.deepEqual(stages.native_http_body.first_change_counts,
+            {append_only:1,unchanged:1,system:1,tools:1,history:2,unknown:2,scan_capped:1});
+        assert.equal(stages.host_before_plugin.first_change_counts.scan_capped,1);
+        assert.equal(stages.host_before_plugin.first_change_counts.append_only,0);
+        assert.deepEqual(audit.groups[0].http_body_coverage,{samples:11,requests:13});
+        assert.deepEqual(audit.groups[1].http_body_coverage,{samples:0,requests:null});
         assert.equal(audit.groups[0].repeat_read_count,0);
         assert.equal(audit.groups[1].repeat_read_count,null);
         assert.equal(audit.comparison.groups.full.recorded_api_equivalent_usd,null);
-    assert.equal(audit.by_task.a.paired.observed,1);
-    assert.deepEqual(audit.groups[0].blockers,{observed_reports:1,host:{model_submission_unknown:1},model:{missing_input:1},terminal:{model_submission_unknown:1}});
+        assert.equal(audit.by_task.a.paired.observed,1);
+        assert.deepEqual(audit.groups[0].blockers,{observed_reports:1,host:{model_submission_unknown:1},model:{missing_input:1},terminal:{model_submission_unknown:1}});
         assert.doesNotMatch(JSON.stringify(audit),/PRIVATE_VALUE/u);
     }finally{rmSync(dir,{recursive:true,force:true});}
 });

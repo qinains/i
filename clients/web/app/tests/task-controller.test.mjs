@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {TaskController} from '../task-controller.js';
 import {connectionIdentity} from '../sessions.js';
+import {goalCommand} from '../goal.js';
 
 function fixture(save=async()=>{},view={}){
     const record={id:'one',workspaceId:'default',mode:'ask',status:'idle',draft:'keep draft',composerBlocks:[],transcript:[]};
@@ -123,4 +124,63 @@ test('a typed local context refusal restores the unsent draft without keeping a 
     assert.deepEqual(record.transcript,[]);
     assert.equal(restored,1);
     assert.equal(record.queuePaused,true);
+});
+
+test('only an admitted running task can become a goal; save failure leaves it unmarked and pause cancels it',async()=>{
+    const {tasks,record,sessions}=fixture(undefined,{draftCleared(){},transcriptChanged(){}});
+    const entered=Promise.withResolvers(),finish=Promise.withResolvers();
+    record.history=[{role:'user',content:'Older task'}];
+    sessions.Agent={goal_from_message:json=>JSON.parse(json).content,goal_prompt:objective=>'Session goal: '+objective};
+    const notices=[];
+    sessions.configure=async()=>({set_system_prompt(){},set_plugin_tools(){},cancel(){},
+        notify_goal(prompt){notices.push(prompt);return true;},
+        async run(){entered.resolve();await finish.promise;}});
+    const active=tasks.send(record,'Inspect [paste]',[{kind:'text',token:'[paste]',text:'this sample'}]);
+    await entered.promise;
+    const promote=()=>goalCommand(record,'',{tasks,sessions,promote:true});
+    try{
+        await assert.rejects(promote(),/Finish the task/);
+        tasks.requestStarted(record.id);
+        assert.equal(tasks.goalCandidate({...record}),undefined);
+        const answer=tasks.ask(record.id,{question:'Choose'});
+        await assert.rejects(promote(),/Finish the task/);
+        tasks.settleQuestion(record.id);await answer;
+        const approval=tasks.approve(record.id,'Tool');
+        await assert.rejects(promote(),/Finish the task/);
+        tasks.settleApproval(false,record.id);await approval;
+        const save=sessions.save;
+        sessions.save=async()=>{throw new Error('disk full');};
+        await assert.rejects(promote(),/disk full/);
+        assert.equal(record.goal,undefined);
+        assert.deepEqual(notices,[]);
+        assert.equal(tasks.goalRunning(record.id),false);
+        sessions.save=save;
+        record.journal={calls:[{status:'running'}]};
+        await promote();
+        assert.deepEqual(record.journal,{calls:[{status:'running'}]});
+        assert.equal(record.goal.objective,'Inspect this sample');
+        assert.deepEqual(notices,['Session goal: Inspect this sample']);
+        assert.equal(tasks.goalRunning(record.id),true);
+        await goalCommand(record,'pause',{tasks,sessions});
+        assert.equal(tasks.goalCandidate(record),undefined);
+        assert.equal(tasks.goalRunning(record.id),false);
+        assert.equal(record.queuePaused,true);
+    }finally{finish.resolve();}
+    assert.equal(await active,false);
+    assert.equal(record.goal.done,false);
+});
+
+test('private, verified, goal and non-message runs are not promotion candidates',async()=>{
+    const {tasks,record,sessions}=fixture(undefined,{draftCleared(){},transcriptChanged(){}});
+    const candidates=[];
+    async function run(){
+        tasks.requestStarted(record.id);
+        candidates.push(tasks.goalCandidate(record));
+    }
+    sessions.configure=async()=>({set_system_prompt(){},set_plugin_tools(){},run,run_verified:run,run_with_memory:run});
+    await tasks.send(record,'Private',[],null,{take:()=>['private note']});
+    await tasks.send(record,'Verified',[],null,null,'{}');
+    await tasks.send(record,'Goal',[],null,null,null,{goal:true});
+    await tasks.run(record,run);
+    assert.deepEqual(candidates,[undefined,undefined,undefined,undefined]);
 });

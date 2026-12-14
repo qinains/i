@@ -23,26 +23,32 @@ async function check() {
         const socket = new WebSocket(url + role, { origin: base.origin });
         sockets.push(socket);
         socket.on("error", reject);
-        socket.on("message", data => {
-          try { receive(JSON.parse(data), socket); } catch (error) { reject(error); }
+        socket.on("message", (data, binary) => {
+          try { receive(binary ? data : JSON.parse(data), socket); } catch (error) { reject(error); }
         });
       }
-      let peer, closing = false;
+      let peer, packet, closing = false;
       open("host", (message, host) => {
         if (message.ready) {
           if (message.peerClose !== true) throw Error("Relay lacks peer close support");
+          if (message.binary !== true) throw Error("Relay lacks binary support");
           open("guest", (reply, guest) => {
             if (reply.ready) {
               peer = reply.ready;
               guest.send(JSON.stringify({data: probe}));
             }
             if (reply.data === probe) {
+              packet = Buffer.from(peer + probe);
+              guest.send(packet);
+            }
+            if (Buffer.isBuffer(reply) && reply.equals(packet)) {
               closing = true;
               host.send(JSON.stringify({close: peer}));
             }
           });
         }
         if (closing && message.close === peer) resolve();
+        if (Buffer.isBuffer(message) && message.equals(packet)) host.send(message);
         if (message.data === probe) host.send(JSON.stringify({peer: message.peer, data: probe}));
       });
     });

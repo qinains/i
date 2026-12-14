@@ -62,8 +62,40 @@ export function renderer({ tr, notice, canControl, send }) {
     }
   }
   const imageReads = new Map();
+  const cache = new Map(), pending = new Map();
+  let used = 0, epoch = 0;
+  function clearImages() {
+    epoch++;
+    cache.clear();
+    pending.clear();
+    used = 0;
+  }
   let imageId = 0;
   async function readImage(hash, original, el) {
+    const key = hash + ":" + original, current = epoch;
+    if (!canControl()) throw Error("Image unavailable");
+    if (cache.has(key)) {
+      const blob = cache.get(key);
+      cache.delete(key);
+      cache.set(key, blob);
+      return createImageBitmap(blob);
+    }
+    if (!pending.has(key)) pending.set(key, fetchImage(hash, original, el).then(blob => {
+      if (current !== epoch) throw Error("Disconnected");
+      if (blob.size <= 8388608) {
+        while (used + blob.size > 8388608 || cache.size >= 32) {
+          const oldest = cache.keys().next().value;
+          used -= cache.get(oldest).size;
+          cache.delete(oldest);
+        }
+        cache.set(key, blob);
+        used += blob.size;
+      }
+      return blob;
+    }).finally(() => { if (current === epoch) pending.delete(key); }));
+    return createImageBitmap(await pending.get(key));
+  }
+  async function fetchImage(hash, original, el) {
     const parts = [];
     let offset = 0;
     while (canControl() && el.isConnected && offset < 12 * 1024 * 1024) {
@@ -75,7 +107,7 @@ export function renderer({ tr, notice, canControl, send }) {
       });
       if (!chunk?.data) break;
       parts.push(Uint8Array.from(atob(chunk.data), c => c.charCodeAt(0)));
-      if (!chunk.more) return createImageBitmap(new Blob(parts));
+      if (!chunk.more) return new Blob(parts);
       offset += chunk.data.length;
     }
     throw Error("Image unavailable");
@@ -126,10 +158,11 @@ export function renderer({ tr, notice, canControl, send }) {
         " · " + stats + " · " + tr("estimate") + " " + price + coverage, "meter"));
     } else if (msg.tool) tool(target, msg.tool);
     else if (msg.user) {
-      target.append(node("div", "› " + msg.user, "user"));
+      target.append(node("div", msg.user, "user"));
       if (canControl()) msg.images?.forEach((hash, i) => savedImage(target, hash, i));
     }
     else if (msg.notice) {
+      if (msg.nickname) target.append(node("bdi", msg.nickname, "sender"));
       const el = node("div", "· " + notice(msg.notice), "notice");
       el.dataset.notice = msg.notice;
       target.append(el);
@@ -139,5 +172,5 @@ export function renderer({ tr, notice, canControl, send }) {
       else target.append(String(msg.output));
     }
   }
-  return { render, imageReads };
+  return { render, imageReads, clearImages };
 }

@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) async fn fetch_config(
     config: &BrowserConfig,
-    body: &Value,
+    body: &str,
     controller: &JsValue,
     event: &Function,
     defer_answer: bool,
@@ -12,7 +12,7 @@ pub(super) async fn fetch_config(
     )?;
     let response = fetch(
         &config.endpoint()?,
-        &body.to_string(),
+        body,
         &config.api_key,
         controller,
         &options,

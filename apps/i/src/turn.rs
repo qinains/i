@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct TurnState {
+    pub(super) cache_scope: Option<String>,
     pub(super) share_budget: share_budget::Budget,
     pub(super) task_usage: Mutex<task_usage::TaskUsage>,
     pub(super) last_request_shape: Mutex<Option<i_context_budget::request_audit::Shape>>,
@@ -46,6 +47,15 @@ impl TurnState {
             )?;
         }
         Ok(Self {
+            cache_scope: session
+                .filter(|_| !private_turn && private_context.is_none())
+                .map(|path| {
+                    use sha2::{Digest, Sha256};
+                    let mut hash = Sha256::new();
+                    hash.update(b"i/chatgpt/cache/v1\0");
+                    hash.update(path.as_os_str().as_encoded_bytes());
+                    format!("{:x}", hash.finalize())
+                }),
             share_budget,
             lean_run: Mutex::new(lean::Run::new()),
             private_context,

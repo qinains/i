@@ -25,6 +25,30 @@ export function readPrivate(file, limit = 4096) {
   }
 }
 
+const week = 7 * 24 * 60 * 60 * 1000;
+
+// Keep the expiry with the secret: reopening a room must not renew it.
+export function quickInvite(file, candidate, now = Date.now()) {
+  const contents = JSON.stringify({link:candidate, created:now});
+  try {
+    writeFileSync(file, contents, {flag:"wx",mode:0o600});
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  const saved = readPrivate(file);
+  const {link,created} = JSON.parse(saved);
+  if (!Number.isSafeInteger(created) || created < 0 || created > now || typeof link !== "string")
+    throw Error("Invalid quick invitation");
+  if (created + week <= now) {
+    const temp = file + "." + crypto.randomUUID();
+    writeFileSync(temp, contents, {flag:"wx",mode:0o600});
+    try { renameSync(temp,file); }
+    catch (error) { unlinkSync(temp); throw error; }
+    return {link:candidate, contents, expires:now+week};
+  }
+  return {link, contents:saved, expires:created+week};
+}
+
 export function monitorInvite(file, link, revoked, observe = watch) {
   let watcher, timer, stopped = false, peers = 0;
   function close() {

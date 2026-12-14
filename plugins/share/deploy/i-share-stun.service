@@ -1,0 +1,22 @@
+[Unit]
+Description=i Share STUN discovery (UDP only)
+After=network-online.target i-share-stun-limit.service
+Requires=i-share-stun-limit.service
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+RuntimeDirectory=i-share-stun
+WorkingDirectory=/run/i-share-stun
+ExecStart=/usr/bin/turnserver -n --stun-only --listening-port=3478 --no-tcp --no-tls --no-rfc5780 --no-software-attribute --log-file=stdout --pidfile=/run/i-share-stun/stun.pid
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -196,7 +196,6 @@ font-size:12px
 .preview-content[data-mode=split]>#preview-frame,.preview-content[data-mode=split]>#preview-source {width:100%;flex:1 0 180px}
 #execution-mode {max-width:118px;font-size:12px;min-width:0}
 #input-line {flex-wrap:wrap;gap:6px}
-#input-line .prompt {display:none}
 #input {min-width:110px}
 #file-list summary,.tree-file {min-height:44px}
 #preview-panel {
@@ -578,9 +577,6 @@ align-items:center;
 padding:12px 18px;
 border-top:1px solid var(--line);
 margin:0
-}
-.prompt {
-color:var(--accent)
 }
 #input {
 flex:1;

@@ -48,6 +48,17 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
         self.wait_for_disk().await?;
         let first = std::mem::replace(&mut self.first_turn, false);
         let session = self.session;
+        // A promotion is advisory, not steering. Finish the current tool batch;
+        // consume it only if this worker actually needs another model request.
+        if let Some(notice) = self.cancel_file.as_ref().map(|p| p.with_extension("goal"))
+            && notice.try_exists()?
+        {
+            let prompt: String =
+                serde_json::from_slice(&i_session::state::read_bounded(&notice, 65536)?)?;
+            ensure!(prompt.starts_with("Session goal: "), "invalid goal notice");
+            std::fs::remove_file(notice)?;
+            messages.push(json!({"role":"user","content":prompt}));
+        }
         self.preflight_done = services
             .provider()
             .call_async(|api, _| async move {
@@ -110,6 +121,7 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                         return Err(api.describe_local_context_limit());
                     }
                 }
+                api.turn.lean_run.lock().unwrap().measure_folds(history, &mut api.turn.task_usage.lock().unwrap());
                 let context = api.lean_context(history);
                 let _waiting_model = ConsoleModelWait::new();
                 let result = api.complete_fitted(&context, false, None, false).await;
@@ -145,6 +157,7 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                             if rejected_bytes.is_none() {
                                 eprintln!("[context: provider rejected the request; retrying once with less history]");
                             }
+                            api.turn.lean_run.lock().unwrap().measure_folds(history, &mut api.turn.task_usage.lock().unwrap());
                             return api.complete_fitted(&context, false, rejected_bytes, false).await;
                         }
                     }
@@ -299,6 +312,10 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                         services.workspace().call(|workspace, _| {
                             workspace.authorize_tool(name, &args, &api.plugins, None, true, &waiting)?;
                             if name == "context_history" {
+                                if args["action"] == "search_outputs" {
+                                    let read=json!({"id":field(&args,"id")?,"offset":number(&args,"offset",0)?,"destination":name});
+                                    workspace.authorize_tool(lean::OUTPUT_PAGE_TOOL,&read,&api.plugins,None,true,&waiting)?;
+                                }
                                 for op in lean::changes(&args)? {
                                     workspace.authorize_tool(name, op, &api.plugins, None, true, &waiting)?;
                                 }
@@ -319,6 +336,14 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                                 let record=|change|api.with_session_writer(session,|writer|writer.file_change(json!(change)));
                                 workspace
                                     .dispatch_tool(name, &args, &api.plugins, slots, ToolLifecycle {
+                                        load_output: &|key, limit| {
+                                            ensure!(!api.turn.private_turn, "output inputs unavailable in private turns");
+                                            if let Some(path)=session
+                                                && let Some(text)=i_session::output_archive::complete(path,key,limit)? {
+                                                return Ok(text);
+                                            }
+                                            api.turn.lean_run.lock().unwrap().complete_output(key,limit)
+                                        },
                                         waiting: &waiting,
                                         executing: &executing,
                                         cancelled: &|| services.is_cancelled() || cancel_file.is_some_and(Path::exists),

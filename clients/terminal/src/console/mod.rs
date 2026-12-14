@@ -290,8 +290,12 @@ pub fn run(args: &[String]) -> Result<i32> {
     // Declared after TempDir so process cleanup always precedes directory deletion.
     let mut running: Option<Running> = None;
     let mut goal_running = false;
+    let mut goal_label = String::new();
     let mut terminals = background::Terminals::default();
     let mut connections = super::connections::Menu::default();
+    if ui.is_interactive() && followups.is_empty() {
+        connections.maintain(&paths, &backend);
+    }
     let mut resume_choices: Vec<String> = Vec::new();
     let mut memory_choices: Vec<String> = Vec::new();
     let mut memory_draft = MemoryDraft::default();
@@ -305,9 +309,12 @@ pub fn run(args: &[String]) -> Result<i32> {
         "[mode: {initial_mode}; auto may allow actions without asking; shell is NOT sandboxed]"
     ))?;
     let allow_all = backend.iter().any(|arg| arg == "--allow-all");
+    // Never trust a client-supplied origin or persist an approval across restarts.
+    #[cfg(unix)]
+    let mut local_tickets = std::collections::HashSet::new();
     let shell_opt_in = allow_all || backend.iter().any(|arg| arg == "--allow-unsandboxed-shell");
     if allow_all {
-        ui.note("[--allow-all: auto pre-approves tool prompts, including unsandboxed Shell and high-risk tools. Denials and interrupted-batch recovery checks still apply. /approval ask restores prompts.]")?;
+        ui.note("[--allow-all: auto pre-approves local tools (including unsandboxed Shell) and paired Share Control tasks. Denials, shared sandbox and interrupted-batch checks still apply. /approval ask restores prompts.]")?;
     } else if shell_opt_in {
         ui.note("[unsandboxed Shell can run without a prompt in auto mode; explicit policy still applies]")?;
     }
@@ -341,6 +348,17 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
     }
     loop {
+        #[cfg(unix)]
+        if let Some(host) = &shared {
+            let notice = {
+                let mut state = host.state()?;
+                state.set_goal_running(goal_running && running.is_some());
+                state.goal_notice()
+            };
+            if let Some(notice) = notice {
+                ui.note(&notice)?;
+            }
+        }
         for event in terminals.poll()? {
             ui.note(&event)?;
         }
@@ -371,7 +389,12 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         ui.drain()?;
         #[cfg(unix)]
+        if let Some(notice) = bridge.next_notice() {
+            ui.note(&notice)?;
+        }
+        #[cfg(unix)]
         if let Some(notice) = bridge.exit_notice() {
+            approval::set_mode(&mode, &approval::mode(&mode)?)?;
             bridge.stop();
             if let Some(host) = &shared {
                 host.state()?.foreground_share(None);
@@ -391,10 +414,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
             if approval.load(Ordering::Acquire)
                 && let Some(task) = running.as_mut()
-                && task
-                    .draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.submission.is_some())
+                && task.draft.as_ref().is_some_and(Task::requires_share_gate)
             {
                 let description = if state.can_offer_approval() {
                     task.signals.gate.lock().unwrap().take()
@@ -435,6 +455,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                     input.text.into()
                 };
                 task.submission = Some(input.id);
+                task.local_ticket = local_tickets.remove(&input.id);
                 task.model = input.model;
                 followups.push_back(task);
             }
@@ -548,15 +569,36 @@ pub fn run(args: &[String]) -> Result<i32> {
                 ))?;
             }
             if finished_goal {
-                if status == 0 && !exiting && !eof && followups.is_empty() && held.is_empty() {
-                    match goal::next(&store, &current_session, &workspace) {
+                let queued = !followups.is_empty() || !held.is_empty();
+                #[cfg(unix)]
+                let queued = queued
+                    || match &shared {
+                        Some(host) => host.state()?.has_queued(crate::share::Intent::FollowUp),
+                        None => false,
+                    };
+                if status == 0 {
+                    match goal::next(
+                        &store,
+                        &current_session,
+                        &workspace,
+                        !exiting && !eof && !queued,
+                    ) {
                         Ok(Some(next)) => {
                             goal_running = true;
+                            goal_label = goal::label(&store, &current_session)
+                                .unwrap_or_else(|_| "Goal".into());
                             followups.push_back(next);
                         }
                         Ok(None) => {}
                         Err(error) => ui.note(&format!("[goal paused: {error:#}]"))?,
                     }
+                } else if let Err(e) = goal::pause(
+                    &store,
+                    &current_session,
+                    &workspace,
+                    "task failed; review /recover before resuming",
+                ) {
+                    ui.note(&format!("[goal: {e:#}]"))?;
                 }
                 if !goal_running {
                     ui.note("[goal saved; /goal resume to continue or /goal done to finish]")?;
@@ -573,6 +615,13 @@ pub fn run(args: &[String]) -> Result<i32> {
                 break;
             }
             if let Some(mut task) = followups.pop_front() {
+                #[cfg(unix)]
+                let local = task.submission.is_none() && bridge.access().is_none();
+                #[cfg(not(unix))]
+                let local = true;
+                if local && ui.is_interactive() && !eof && task.memory.is_empty() {
+                    connections.maintain(&paths, &backend);
+                }
                 task.terminal = terminals.model_enabled()
                     && ui.is_interactive()
                     && !eof
@@ -582,6 +631,22 @@ pub fn run(args: &[String]) -> Result<i32> {
                     task.terminal = false;
                 }
                 let task_args = backend.clone();
+                #[cfg(unix)]
+                if allow_all && let Some(id) = task.submission {
+                    let selected = approval::mode(&mode)?;
+                    if let Some(host) = &shared
+                        && host.state()?.take_control_task(id)
+                        && bridge.access() == Some(crate::share::Access::Control)
+                        && selected == "auto"
+                    {
+                        state::atomic(
+                            &mode,
+                            &serde_json::json!({"mode":"auto","control_task":id}),
+                        )?;
+                    } else {
+                        approval::set_mode(&mode, &selected)?;
+                    }
+                }
                 #[cfg(unix)]
                 let mut task_args = task_args;
                 #[cfg(unix)]
@@ -610,6 +675,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                 }
                 if reflection_args(&task.text)?.is_some() {
                     ui.note("[reflection makes an additional model request; report only, conversation history is unchanged]")?;
+                } else if task.memory.is_empty() && !current_session.try_exists()? {
+                    // A running task may be adopted before the worker's first checkpoint.
+                    goal::ensure_checkpoint(&current_session, &workspace)?;
                 }
                 running = Some(start(
                     &binary,
@@ -636,6 +704,11 @@ pub fn run(args: &[String]) -> Result<i32> {
         if let Some((spec, true)) = &question {
             #[cfg(unix)]
             if let Some(host) = &shared
+                && (!allow_all
+                    || running
+                        .as_ref()
+                        .and_then(|r| r.draft.as_ref())
+                        .is_some_and(Task::requires_share_gate))
                 && host.state()?.remote_questions()
             {
                 host.state()?.ask(spec)?;
@@ -687,11 +760,12 @@ pub fn run(args: &[String]) -> Result<i32> {
                 let timing = task.timing();
                 let (status, model_wait) = task.status(pending);
                 #[cfg(unix)]
-                let status = if pending && share_requires_ask(bridge.access()) {
-                    format!("{status} · Share requires ask")
-                } else {
-                    status
-                };
+                let status =
+                    if pending && task.draft.as_ref().is_some_and(Task::requires_share_gate) {
+                        format!("{status} · Share requires ask")
+                    } else {
+                        status
+                    };
                 (
                     Some(timing.live_status(status, &layout.top, model_wait)),
                     timing.live_labels(session_elapsed, model_wait),
@@ -702,7 +776,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             let count = terminals.count();
             let mut labels = status.into_iter().collect::<Vec<_>>();
             if goal_running {
-                labels.push("Goal".into());
+                labels.push(goal_label.clone());
             }
             if count > 0 {
                 labels.push(format!(
@@ -918,6 +992,11 @@ pub fn run(args: &[String]) -> Result<i32> {
                     )?;
                     ui.report_program_status(ProgramStatus::Idle)?;
                     if std::mem::take(&mut goal_running) {
+                        if let Err(e) =
+                            goal::pause(&store, &current_session, &workspace, "interrupted by user")
+                        {
+                            ui.note(&format!("[goal: {e:#}]"))?;
+                        }
                         ui.note("[goal paused; /goal resume to continue]")?;
                     } else {
                         ui.note("[task interrupted by Esc]")?;
@@ -1215,11 +1294,12 @@ pub fn run(args: &[String]) -> Result<i32> {
             continue;
         }
         let command_name = command.first().copied();
-        if let Some(name @ ("/goal" | "/bg")) = command_name {
-            let arg = line.trim_start()[name.len()..].trim();
+        let promotion = i_protocol::goal_input::promotion(&line);
+        if promotion.is_some() || matches!(command_name, Some("/goal" | "/bg")) {
             if exiting || approval.load(Ordering::Acquire) {
                 ui.note("[finish approval or exit first]")?;
-            } else if name == "/bg" {
+            } else if command_name == Some("/bg") {
+                let arg = line.trim_start()["/bg".len()..].trim();
                 if !ui.is_interactive() {
                     ui.note("[background commands require a local interactive terminal]")?;
                 } else {
@@ -1259,18 +1339,80 @@ pub fn run(args: &[String]) -> Result<i32> {
                         Err(error) => ui.note(&format!("[background: {error:#}]"))?,
                     }
                 }
+            } else if promotion.is_some()
+                && (!memory_draft.is_empty()
+                    || !followups.is_empty()
+                    || !held.is_empty()
+                    || steering::has_pending(&inbox)?)
+            {
+                ui.note(
+                    "[goal: resolve queued work or private attachments before promoting a task]",
+                )?;
             } else {
+                let bounded = promotion.is_some() && i_protocol::goal_input::until_done(&line);
+                let draft = running
+                    .as_ref()
+                    .and_then(|r| r.draft.as_ref().map(|task| (task, &r.cancel_file)));
+                let request = match (promotion, draft) {
+                    (Some(""), Some((task, cancel))) => goal::Request::Adopt(task, cancel, bounded),
+                    (Some(text), _) => goal::Request::Promote(text, bounded),
+                    (None, _) => goal::Request::Command(line.trim_start()["/goal".len()..].trim()),
+                };
+                #[cfg(unix)]
+                let resolved;
+                #[cfg(unix)]
+                let request = if let ["/goal", action @ ("accept" | "reject"), rest @ ..] =
+                    command.as_slice()
+                {
+                    if running.is_some()
+                        || !followups.is_empty()
+                        || !held.is_empty()
+                        || !memory_draft.is_empty()
+                        || steering::has_pending(&inbox)?
+                    {
+                        ui.note("[goal: resolve active and pending work first]")?;
+                        continue;
+                    }
+                    let result = (|| -> Result<_> {
+                        let [id] = rest else {
+                            anyhow::bail!("usage: /goal accept|reject ID")
+                        };
+                        let host = shared.as_ref().context("no Share host")?;
+                        host.state()?
+                            .resolve_goal_proposal(id.parse()?, *action == "accept")
+                    })();
+                    match result {
+                        Ok(Some(pair)) => {
+                            resolved = pair;
+                            goal::Request::Confirmed(&resolved.0, &resolved.1)
+                        }
+                        Ok(None) => {
+                            ui.note("[goal proposal rejected]")?;
+                            continue;
+                        }
+                        Err(error) => {
+                            ui.note(&format!("[goal: {error:#}]"))?;
+                            continue;
+                        }
+                    }
+                } else {
+                    request
+                };
                 match goal::command(
                     &store,
                     &current_session,
                     &workspace,
-                    arg,
+                    request,
                     running.is_some() || !followups.is_empty(),
                 ) {
                     Ok((message, task)) => {
                         ui.note(&message)?;
-                        if let Some(task) = task {
+                        if promotion.is_some() || task.is_some() {
                             goal_running = true;
+                            goal_label = goal::label(&store, &current_session)
+                                .unwrap_or_else(|_| "Goal".into());
+                        }
+                        if let Some(task) = task {
                             followups.push_back(task);
                         }
                     }
@@ -1287,14 +1429,17 @@ pub fn run(args: &[String]) -> Result<i32> {
             };
             let args = &command[1..];
             let requested = match args {
-                [] | ["control"] => Some(crate::share::Access::Control),
-                ["write"] => Some(crate::share::Access::Submit),
+                [] => Some(crate::share::Access::Control),
                 _ => None,
             };
-            if share_requires_ask(requested) {
+            if share_requires_ask(requested) && !allow_all {
                 approval::set_mode(&mode, "ask")?;
                 ui.note("[Share switched to ask mode. Shell commands require approval.]")?;
                 refresh_footer(&mut ui, &backend, &current_session)?;
+            }
+            if matches!(args, [] | ["view" | "stop"] | ["revoke" | "untrust", ..]) {
+                approval::set_mode(&mode, &approval::mode(&mode)?)?;
+                host.state()?.revoke_control_tasks();
             }
             let previous = bridge.access();
             let result = bridge.control(&store, &current_session, args);
@@ -1303,7 +1448,13 @@ pub fn run(args: &[String]) -> Result<i32> {
                     terminals.disable_model();
                 }
                 host.state()?.foreground_share(bridge.access());
-                if bridge.access().is_none() && approval::mode(&mode)? == "ask" {
+                if allow_all && bridge.access() == Some(crate::share::Access::Control) {
+                    ui.note("[--allow-all: auto pre-approves tools for Control link holders. Shared sandbox and denials still apply. /approval ask restores prompts.]")?;
+                } else if allow_all && share_requires_ask(bridge.access()) {
+                    ui.note(
+                        "[Write tasks still require approval. --allow-all applies to local tasks.]",
+                    )?;
+                } else if bridge.access().is_none() && approval::mode(&mode)? == "ask" {
                     ui.note("[Approval stays in ask mode. Review queued work before using /approval auto.]")?;
                 }
             }
@@ -1320,7 +1471,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             continue;
         }
         if command.len() == 1
-            && matches!(command_name, Some("/meter" | "/usage"))
+            && matches!(command_name, Some("/meter" | "/usage" | "/cache"))
             && let Some(totals) = super::session_meter::Totals::read(&current_session)
         {
             ui.note(&totals.detail())?;
@@ -1827,6 +1978,8 @@ pub fn run(args: &[String]) -> Result<i32> {
                     backend = without(&without(&backend, "--session"), "--session-name");
                     backend.extend(["--session".into(), path.to_string_lossy().into_owned()]);
                     terminals.disable_model();
+                    #[cfg(unix)]
+                    local_tickets.clear();
                     current_session = path;
                     session_elapsed = console_sessions::elapsed(&store, &current_session);
                     last_turn = None;
@@ -1892,11 +2045,17 @@ pub fn run(args: &[String]) -> Result<i32> {
             };
             if let Some(selected) = selected {
                 #[cfg(unix)]
-                if selected == "auto" && share_requires_ask(bridge.access()) {
+                if selected == "auto" && !allow_all && share_requires_ask(bridge.access()) {
                     ui.note("[This Share permission requires ask. Use /share stop, review queued work, then /approval auto.]")?;
                     continue;
                 }
                 approval::set_mode(&mode, selected)?;
+                #[cfg(unix)]
+                if selected == "ask"
+                    && let Some(host) = &shared
+                {
+                    host.state()?.revoke_control_tasks();
+                }
                 refresh_footer(&mut ui, &backend, &current_session)?;
             }
             ui.note(&format!(
@@ -1923,9 +2082,12 @@ pub fn run(args: &[String]) -> Result<i32> {
                 model: None,
                 png: None,
             };
+            let id = input.id;
             let result = host.state()?.submit(input);
             if let Err(e) = result {
                 ui.note(&format!("[not queued: {e}]"))?;
+            } else if allow_all {
+                local_tickets.insert(id);
             }
             continue;
         }
@@ -1964,7 +2126,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             ui.note("[invalid slash command arguments; type /help]")?;
         } else if running.is_some() || line.starts_with("/steer ") {
             let (_, count) =
-                steering::enqueue(&inbox, line.strip_prefix("/steer ").unwrap_or(&line))?;
+                steering::enqueue_local(&inbox, line.strip_prefix("/steer ").unwrap_or(&line))?;
             #[cfg(unix)]
             if let Some(host) = &shared {
                 host.state()?.emit(crate::share::HostEvent::User {

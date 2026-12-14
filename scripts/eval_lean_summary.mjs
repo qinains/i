@@ -121,7 +121,60 @@ export function summarizeRuns(rows) {
     };
 }
 
-export function reportSummary(results,[baseline,candidate]=['lean-no-paging','lean']) {
+// A descriptive comparison, not a significance test. Cache discounts already
+// enter the total price; a higher hit rate is not a second reward.
+function compareRuns(results,expectedRuns,pairs,groups,baseline,candidate) {
+    const changed = winner => pairs.filter(pair=>pair[winner].correct===true &&
+        pair[baseline].correct!==pair[candidate].correct).map(pair=>{
+        const {model,task,repeat}=pair[winner];
+        return {model,task,repeat};
+    });
+    const regressions=changed(baseline), improvements=changed(candidate);
+    const decision=(reason,preferred=null)=>({reason,preferred,regressions,improvements});
+    if (!pairs.length || pairs.length*2!==results.length || results.length!==expectedRuns)
+        return decision('incomplete_or_duplicate_pairs');
+    if (results.some(row=>row.status!=='step_limit' && (row.status!=='completed' || typeof row.correct!=='boolean')))
+        return decision('run_error');
+    if (regressions.length && improvements.length) return decision('quality_tradeoff');
+    if (regressions.length || improvements.length) return decision('quality',regressions.length?baseline:candidate);
+    const a=groups[baseline], b=groups[candidate];
+    if (!a.correct) return decision('no_correct_results');
+    const x=a.total_api_equivalent_usd,y=b.total_api_equivalent_usd;
+    if (x===null || y===null) return decision('incomplete_cost');
+    if (Math.abs(x-y)>1e-10*Math.max(1,x,y)) return decision('total_api_equivalent_usd',x<y?baseline:candidate);
+    if (a.observed_requests!==b.observed_requests)
+        return decision('requests',a.observed_requests<b.observed_requests?baseline:candidate);
+    if (a.timed_runs!==a.runs || b.timed_runs!==b.runs) return decision('incomplete_timing');
+    // The evaluator records tenths of a second.
+    const dt=Math.round(a.total_seconds*10)-Math.round(b.total_seconds*10);
+    return dt ? decision('seconds',dt<0?baseline:candidate) : decision('tie');
+}
+
+export function compareProfiles(results,arms,expectedRuns=results.length) {
+    if(arms.length===2)return reportSummary(results,arms,expectedRuns);
+    if(arms.length!==3||new Set(arms).size!==3)throw Error('Expected two or three distinct profiles');
+    const groups=Object.fromEntries(arms.map(profile=>{
+        const rows=results.filter(row=>row.profile===profile);
+        const failures=Object.groupBy(rows.filter(row=>row.correct===false),
+            row=>row.evidence?.failure_reason??'unclassified');
+        const observed=rows.filter(row=>['completed','step_limit'].includes(row.status) &&
+            count(row.evidence?.sql_calls)!==null && count(row.evidence?.references)!==null);
+        return [profile,{...summarizeRuns(rows),observed_runs:observed.length,
+            wrong_by_reason:Object.fromEntries(Object.entries(failures).map(([reason,rows])=>[reason,rows.length])),
+            values_match_with_prose:observed.filter(row=>row.correct===false && row.evidence.values_match_with_prose).length,
+            sql_runs:observed.filter(row=>row.evidence.sql_calls>0).length,
+            sql_result_runs:observed.filter(row=>row.evidence.sql_result).length,
+            paged_runs:observed.filter(row=>row.evidence.references>0).length}];
+    }));
+    const pairs=Object.fromEntries([[0,1],[1,2],[0,2]].map(([i,j])=>{
+        const pair=[arms[i],arms[j]];
+        const {decision,paired}=reportSummary(results.filter(r=>pair.includes(r.profile)),pair,expectedRuns/3*2);
+        return [pair.join('_vs_'),{decision,paired}];
+    }));
+    return {groups,pairs};
+}
+
+export function reportSummary(results,[baseline,candidate]=['lean-no-paging','lean'],expectedRuns=results.length) {
     const groups = {};
     for (const profile of [baseline,candidate]) {
         groups[profile]=summarizeRuns(results.filter(row=>row.profile===profile));
@@ -138,7 +191,7 @@ export function reportSummary(results,[baseline,candidate]=['lean-no-paging','le
     const pricedPairs=bothCorrect.filter(pair=>pair[baseline].usage?.complete_cost && pair[candidate].usage?.complete_cost);
     const baselineUsd=sum(pricedPairs,pair=>pair[baseline].usage.api_equivalent_usd);
     const candidateUsd=sum(pricedPairs,pair=>pair[candidate].usage.api_equivalent_usd);
-    return {groups,paired:{
+    return {groups,decision:compareRuns(results,expectedRuns,completed,groups,baseline,candidate),paired:{
         observed:completed.length,both_correct:bothCorrect.length,both_correct_with_prices:pricedPairs.length,
         ...(results.some(row=>row.newly_folded_replies!=null)?{observed_with_folding:completed.filter(
             pair=>pair[baseline].newly_folded_replies===0&&pair[candidate].newly_folded_replies>0).length}:{}),

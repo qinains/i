@@ -160,12 +160,17 @@
       }
     }
     small {
+      cursor: pointer;
       display: flex;
       align-items: center;
       gap: 7px;
       font-size: 13px;
       color: var(--muted);
       margin-left: 8px;
+    }
+    small[data-detail]:not([data-detail=""]):after {
+      content: attr(data-detail);
+      color: var(--muted);
     }
     small:before {
       content: "";
@@ -334,6 +339,10 @@
     }
     #gate pre {
       unicode-bidi: plaintext;
+    }
+    #gate button {
+      margin-block: 3px;
+      white-space: normal;
     }
     section button {
       display: block;
@@ -571,11 +580,40 @@
     #terminal input { flex: 1; min-width: 0; }
     #models {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       font-size: 13px;
       color: var(--muted);
       gap: 8px;
       min-width: 0;
+    }
+    .sender { color: var(--accent); font-weight: 600; font-size: 13px; }
+    .sender + .notice { display: inline-block; margin-inline-start: 6px; }
+    #profile {
+      max-width: 7em;
+      padding: 6px 10px;
+      display: block;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      background: var(--tint);
+      color: var(--accent);
+    }
+    @media (max-width:640px) {
+      #profile { max-width: 4.5em; padding: 6px; }
+      nav { gap: 0; }
+      #projects { max-width: 30%; }
+    }
+    #nickname {
+      width: 100%;
+      margin: 14px 0 6px;
+      min-height: 44px;
+      min-width: 0;
+      padding: 6px 9px;
+      background: var(--soft);
+      border-radius: 9px;
+      color: inherit;
+      font-size: 16px;
     }
     #models button,
     #models select {
@@ -612,8 +650,9 @@
   <header>
     <div class="brand"><span class="mark">i</span>Share</div>
     <button id="projects" aria-haspopup="dialog"><span></span></button>
-    <small role="status"></small>
+    <small role="button" tabindex="0" aria-haspopup="dialog"></small>
     <nav>
+      <button id="profile" type="button" aria-haspopup="dialog" hidden></button>
       <label class="pick"
         ><svg
           width="19"
@@ -682,6 +721,16 @@
     </div>
     <p data-t="tab"></p>
   </dialog>
+  <dialog id="name-dialog" aria-labelledby="name-title" aria-describedby="name-hint">
+    <strong id="name-title" data-t="nicknameTitle"></strong>
+    <input id="nickname" type="text" maxlength="24" autocomplete="nickname" dir="auto" autofocus required/>
+    <p id="name-hint" data-t="nicknameHint"></p>
+    <div class="row">
+      <span></span>
+      <button id="name-cancel" data-t="nameCancel"></button>
+      <button id="name-save" class="primary"></button>
+    </div>
+  </dialog>
   <div id="hero">
     <svg
       viewBox="0 0 170 110"
@@ -730,11 +779,13 @@
   <button hidden id="older" data-t="older"></button>
   <main hidden aria-live="polite"></main>
   <section hidden aria-live="polite"></section>
+  <button hidden id="revoke-turn" data-t="revokeTurn"></button>
   <aside id="gate" hidden>
     <strong data-t="gate"></strong>
     <pre></pre>
     <button id="deny" data-t="deny"></button>
     <button class="primary" id="allow" data-t="allow"></button>
+    <button hidden id="allow-turn" data-t="allowTurn"></button>
   </aside>
   <footer hidden>
     <div id="terminal" hidden>
@@ -774,5 +825,11 @@
     </form>
     <p id="hint" data-t="hint"></p>
   </footer>
+  <dialog id="network" aria-labelledby="netTitle">
+    <div class="row"><strong id="netTitle" data-t="network"></strong>
+      <button id="netClose" type="button" data-t="netClose"></button></div>
+    <dl id="netRows" style="display:grid;grid-template-columns:1fr auto;gap:12px;font-variant-numeric:tabular-nums"></dl>
+    <p data-t="netNote"></p>
+  </dialog>
   <script type="module" src="./guest.mjs"></script>
 </html>

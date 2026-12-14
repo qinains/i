@@ -15,9 +15,12 @@ mod tests;
 mod turn;
 
 mod dispatch;
+mod goals;
 mod host;
 mod protocol;
-pub use protocol::{Access, GoalStatus, Phase, Request, Response, read_frame, write_frame};
+pub use protocol::{
+    Access, GoalAction, GoalStatus, Phase, Request, Response, read_frame, write_frame,
+};
 #[cfg(unix)]
 pub mod local;
 mod store;
@@ -70,6 +73,9 @@ struct Entry {
     receipt: Receipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completion_key: Option<uuid::Uuid>,
+    // Permission belongs to this live bridge, never to the durable receipt.
+    #[serde(skip)]
+    control: bool,
     background: bool,
 }
 
@@ -108,6 +114,7 @@ impl Host {
         &mut self,
         read: impl Fn() -> Result<Option<GoalStatus>> + Send + Sync + 'static,
     ) {
+        self.goals.reset();
         self.goal_reader = Some(std::sync::Arc::new(read));
     }
 
@@ -177,6 +184,7 @@ struct TerminalGrant {
 
 /// One owner serializes changes. Durable state and the live event buffer are separate.
 pub struct Host {
+    goals: goals::Controls,
     goal_reader: Option<std::sync::Arc<dyn Fn() -> Result<Option<GoalStatus>> + Send + Sync>>,
     jobs: Option<Box<dyn DetachedJobs>>,
     terminal: Option<TerminalGrant>,
@@ -240,6 +248,7 @@ impl Host {
         let mut host = Self {
             models: vec![],
             history_source: None,
+            goals: Default::default(),
             goal_reader: None,
             controller: None,
             gate: None,

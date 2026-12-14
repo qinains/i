@@ -1,4 +1,5 @@
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { WebSocketServer } from "ws";
 import viewer from "./viewer.json" with { type: "json" };
@@ -9,14 +10,18 @@ const assets = new Map(
     readFileSync(new URL(name, import.meta.url)),
   ]),
 );
+const tags = new Map(Array.from(assets, ([name, data]) =>
+  [name, '"' + createHash("sha256").update(data).digest("hex") + '"']));
 const server = http.createServer((req, res) => {
   const asset = req.url.startsWith("/share/") ? req.url.slice("/share".length) : req.url;
   if (!assets.has(asset)) return res.writeHead(404).end();
+  res.setHeader("Cache-Control", "private, no-cache");
+  res.setHeader("ETag", tags.get(asset));
+  if (req.headers["if-none-match"] === tags.get(asset)) return res.writeHead(304).end();
   res
     .writeHead(200, {
       "Content-Type":
         asset === "/" ? "text/html; charset=utf-8" : "text/javascript",
-      "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       "Cross-Origin-Opener-Policy": "same-origin",
@@ -42,7 +47,7 @@ const sockets = new WebSocketServer({
 function send(socket, value) {
   if (!socket || socket.readyState !== 1) return;
   if (socket.bufferedAmount > 1024 * 1024) return socket.terminate();
-  socket.send(JSON.stringify(value));
+  socket.send(Buffer.isBuffer(value) ? value : JSON.stringify(value));
 }
 sockets.on("connection", (ws, req) => {
   ws.on("error", () => ws.terminate());
@@ -59,9 +64,9 @@ sockets.on("connection", (ws, req) => {
     bytes = 0,
     frames = 0;
   if (!hosting) room.guests.set(peer, ws);
-  send(ws, hosting ? { ready: peer, peerClose: true } : { ready: peer });
+  send(ws, hosting ? { ready: peer, peerClose: true, binary:true } : { ready: peer });
   if (!hosting) send(room.host, { open: peer });
-  ws.on("message", (raw) => {
+  ws.on("message", (raw, binary) => {
     const now = Date.now();
     if (now - windowStart >= 10000) {
       windowStart = now;
@@ -69,6 +74,12 @@ sockets.on("connection", (ws, req) => {
     }
     bytes += raw.length;
     if (++frames > 4096 || bytes > 16 * 1024 * 1024) return ws.terminate();
+    if (binary) {
+      if (raw.length < 69 || raw.length > 60000) return ws.close();
+      const to = raw.toString("latin1", 0, 36);
+      if (!hosting && to !== peer) return ws.close();
+      return send(hosting ? room.guests.get(to) : room.host, raw);
+    }
     try {
       const { peer: to, data, close } = JSON.parse(raw);
       if (hosting && typeof close === "string") return room.guests.get(close)?.close();

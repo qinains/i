@@ -223,6 +223,7 @@ mod tests {
                     delivery: Delivery::Queued,
                 },
                 completion_key: None,
+                control: false,
                 background: true,
             });
         }

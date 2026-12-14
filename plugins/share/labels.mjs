@@ -1,13 +1,41 @@
+export function displayName(value) {
+  if (typeof value !== "string") return "";
+  return value.slice(0,24).replace(/[\p{C}\p{Z}]+/gu," ").trim();
+}
+
 export function goalLabel(goal,tr){
   if(!goal)return tr(goal===null?"goalEmpty":"goalUnavailable");
-  return [tr(goal.done?"goalDone":"goalOpen"),goal.checked&&tr("goalChecks"),
-    goal.max_turns>0&&goal.turn+"/"+goal.max_turns,goal.budget].filter(Boolean).join(" · ");
+  return [tr(goal.done?"goalDone":goal.running?"running":goal.blocked?"goalBlocked":"goalOpen"),
+    goal.checked&&tr("goalChecks"),goal.max_turns>0&&goal.turn+"/"+goal.max_turns,
+    goal.progress>0&&tr("goalProgress")+" "+goal.progress,goal.budget,
+    goal.ticket&&(goal.running?"/goal pause":tr("goalActions"))].filter(Boolean).join(" · ");
 }
 
 export const words = {
+  network: ["连接和流量","Connection & traffic"],
+  netClose: ["关闭","Close"],
+  netRoute: ["当前路径","Path"],
+  netSetup: ["最近一次直连耗时","Last direct setup"],
+  netAttempts: ["直连尝试 / 错误","ICE attempts / errors"],
+  netIce: ["STUN 数 / 增量候选","STUN servers / trickled"],
+  netReconnect: ["断线重连","Reconnects"],
+  netSent: ["上传","Sent"],
+  netReceived: ["下载","Received"],
+  netRelay: ["其中经中继","Via relay"],
+  netCodec: ["中继编码","Relay format"],
+  netSaved: ["压缩节省","Compression savings"],
+  netNote: ["本页累计的加密消息流量，含信令，不含网络协议开销。","Encrypted messages and signaling since page load, excluding network overhead."],
   goalOpen: ["目标未完成","Goal open"],
   goalDone: ["目标已完成","Goal done"],
   goalChecks: ["需主机验收","Host checks required"],
+  goalBlocked: ["目标受阻","Goal blocked"],
+  goalProgress: ["进展记录","Progress records"],
+  goalActions: ["/goal edit 新目标 或 /goal resume（需主机确认）","/goal edit TEXT or /goal resume (host confirmation required)"],
+  goalRefresh: ["请先用 /goal 查看可用操作。未发送给模型。","Check /goal for available actions first. Nothing sent to the model."],
+  goalPending: ["已请求主机确认，尚未执行。","Awaiting host confirmation; not executed."],
+  goalPausing: ["已请求暂停当前目标。","Goal pause requested."],
+  goalRejected: ["目标操作不可用或已过期，请重新查看 /goal。","Goal control unavailable or expired. Check /goal again."],
+  goalUnknown: ["确认结果未知，请核对主机，操作不会自动重试。","Unknown result. Check the host. This action will not be retried."],
   goalEmpty: ["未保存目标","No saved goal"],
   goalUnavailable: ["无法查看目标","Goal unavailable"],
   hostCommand: ["请在主机上操作。未发送给模型。","Use the host console. Nothing sent to the model."],
@@ -78,6 +106,7 @@ export const words = {
     "Share invites only with people you trust · Encrypted transport",
   ],
   connecting: ["正在连接…", "Connecting…"],
+  tryingDirect: ["正在尝试直连", "Trying direct"],
   offline: ["连接中断，正在重连…", "Disconnected. Reconnecting…"],
   closed: ["连接已结束", "Connection closed"],
   versionMismatch: ["Share 版本不兼容", "Incompatible Share version"],
@@ -104,10 +133,12 @@ export const words = {
     "停止当前任务？已执行的操作不会撤销。",
     "Stop this task? Completed actions cannot be undone.",
   ],
-  gate: ["主机请求单次授权", "Host requests one-time approval"],
+  gate: ["主机请求授权", "Host requests approval"],
   needsReply: ["需要回答", "Reply needed"],
   deny: ["拒绝", "Deny"],
   allow: ["仅允许这一次", "Allow once"],
+  allowTurn: ["本次任务始终允许", "Allow tools for this task"],
+  revokeTurn: ["本次任务已自动批准工具 · 撤销", "Auto-approving tools for this task · Revoke"],
   older: ["加载更早记录", "Load earlier messages"],
   requests: ["请求", "Requests"],
   estimate: ["参考费用", "Est."],
@@ -120,6 +151,7 @@ export const words = {
   image: ["图片", "Image"],
   remove: ["移除", "Remove"],
   attach: ["添加图片", "Attach image"],
+  originalSize: ["按住 Shift 点击保留原尺寸（受传输上限限制）", "Shift-click for original dimensions (transfer limit applies)"],
   format: [
     "请使用 16 MB 以内的 PNG、JPEG 或 WebP 图片",
     "Use a PNG, JPEG or WebP up to 16 MB.",
@@ -132,6 +164,12 @@ export const words = {
   ],
   size: ["请输入 1–2048 字节的回答", "Enter an answer of 1–2048 bytes"],
   message: ["输入消息…", "Write a message…"],
+  waitingConnection: ["等待连接…", "Waiting for connection…"],
+  nickname: ["显示名", "Display name"],
+  nicknameHint: ["加入时主机会看到这个名字。此浏览器会为每个项目单独记住你的选择。", "Your host sees this name when you join. This browser remembers a separate name for each project."],
+  nicknameTitle: ["你在这个项目中的名字", "Your name in this project"],
+  nameSave: ["保存", "Save"],
+  nameCancel: ["取消", "Cancel"],
   send: ["发送", "Send"],
   unconfirmed: ["提交未确认，请先核对历史 · 恢复草稿", "Unconfirmed. Check history first · Restore draft"],
   rejectedDraft: ["提交被拒绝 · 恢复草稿", "Rejected · Restore draft"],
@@ -173,6 +211,10 @@ export const words = {
 export function inspection(text){
   const command=text.trim();
   if(/^\/goal(?:\s+status)?$/u.test(command))return {goalStatus:true};
+  const action=/^\/goal\s+(pause|resume)$/u.exec(command);
+  if(action)return {goalAction:action[1]};
+  const edit=/^\/goal[ \t]+edit[ \t]+(.+)$/u.exec(command);
+  if(edit)return {goalAction:{edit:edit[1]}};
   if(/^\/context(?:\s+show)?$/u.test(command))return {contextStatus:true};
   return /^\/(goal|bg|context)(?:\s|$)/u.test(command)?false:null;
 }

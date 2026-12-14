@@ -131,12 +131,21 @@ fn core_dependency_direction_is_enforced() {
         ("i-protocol", &[]),
         ("i-tools", &["i-protocol"]),
         ("i-session", &["i-protocol", "i-context-budget"]),
-        ("i-services", &["i-session", "i-context-budget"]),
-        ("i-terminal", &["i-session", "i-services"]),
+        (
+            "i-services",
+            &["i-session", "i-context-budget", "i-protocol"],
+        ),
+        ("i-terminal", &["i-session", "i-services", "i-protocol"]),
         ("i-plugins", &["i-services", "i-session", "i-terminal"]),
         (
             "i-web",
-            &["i-tools", "i-agent", "i-context-budget", "i-wasm-protocol"],
+            &[
+                "i-tools",
+                "i-agent",
+                "i-context-budget",
+                "i-protocol",
+                "i-wasm-protocol",
+            ],
         ),
         ("i-chatgpt", &["i-context-budget"]),
     ];

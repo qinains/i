@@ -218,6 +218,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_connection_recovers_before_a_single_post() -> Result<()> {
+        // Keep the address reserved, but only listen once the first connect fails.
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse()?)?;
+        let url = format!("http://{}/", socket.local_addr()?);
+        let mut reserved = Some(socket);
+        let mut server = None;
+        let request = http::Request::post(url).body(b"recovery-test".to_vec())?;
+        let client = client(Some(""))?;
+        let meter = crate::task_meter::Meter::default();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(30),
+            send(&client, request, 2, &meter, || {
+                let listener = reserved
+                    .take()
+                    .context("unexpected second retry")?
+                    .listen(1)?;
+                server = Some(tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut received = Vec::new();
+                    while !received.ends_with(b"\r\n\r\nrecovery-test") {
+                        assert!(received.len() < 4096);
+                        assert!(socket.read_buf(&mut received).await.unwrap() > 0);
+                    }
+                    assert!(received.starts_with(b"POST / "));
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .unwrap();
+                }));
+                Ok(())
+            }),
+        )
+        .await??;
+        server.unwrap().await?;
+        assert_eq!(reply.body, b"ok");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn truncated_post_response_must_not_repeat_a_submission() {
         let (url, task) = endpoint(
             "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{",

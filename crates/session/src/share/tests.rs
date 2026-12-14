@@ -115,6 +115,35 @@ fn input(text: &str, intent: Intent) -> Input {
 }
 
 #[test]
+fn finished_goal_sees_shared_followups_without_claiming_or_reordering_them() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = SessionHost::open(dir.path(), None)?;
+    owner.state()?.foreground_share(Some(Access::Control));
+    owner.begin("goal", false, None)?;
+    owner.state()?.set_goal_running(true);
+    for (access, text) in [(Access::Control, "remote"), (Access::Owner, "local")] {
+        let request = Request::Submit {
+            input: input(text, Intent::FollowUp),
+        };
+        assert!(matches!(
+            owner.dispatch(access, request)?,
+            Response::Receipt { .. }
+        ));
+    }
+    let inbox = dir.path().join("inbox");
+    owner.finish(0, &inbox)?;
+    for expected in ["remote", "local"] {
+        assert!(owner.state()?.has_queued(Intent::FollowUp));
+        let next = owner.claim_followup()?.unwrap();
+        assert_eq!(next.text, expected);
+        owner.begin(&next.text, false, Some(next.id))?;
+        owner.finish(0, &inbox)?;
+    }
+    assert!(!owner.state()?.has_queued(Intent::FollowUp));
+    Ok(())
+}
+
+#[test]
 fn concurrent_guests_retry_once_and_claim_in_receipt_order() {
     let dir = tempfile::tempdir().unwrap();
     let host = std::sync::Mutex::new(Host::open(dir.path().join("journal")).unwrap());
@@ -763,6 +792,47 @@ fn two_unix_clients_submit_in_host_order_and_read_the_same_event() {
     );
     drop(server);
     assert!(local::LocalClient::discover(&path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn control_task_grant_is_fresh_single_use_and_never_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut host = Host::open(path.clone()).unwrap();
+    let submit = |host: &mut Host, access, item: &Input| {
+        assert!(matches!(
+            host.request(
+                access,
+                Request::Submit {
+                    input: item.clone()
+                }
+            ),
+            Response::Receipt { .. }
+        ));
+    };
+    let item = || input("task", Intent::FollowUp);
+    let write = item();
+    host.foreground_share(Some(Access::Submit));
+    submit(&mut host, Access::Submit, &write);
+    host.foreground_share(Some(Access::Control));
+    submit(&mut host, Access::Control, &write);
+    assert!(!host.take_control_task(write.id));
+    let control = item();
+    submit(&mut host, Access::Control, &control);
+    assert!(host.take_control_task(control.id));
+    submit(&mut host, Access::Control, &control);
+    assert!(!host.take_control_task(control.id));
+    let revoked = item();
+    submit(&mut host, Access::Control, &revoked);
+    host.revoke_control_tasks();
+    assert!(!host.take_control_task(revoked.id));
+    let pending = item();
+    submit(&mut host, Access::Control, &pending);
+    drop(host);
+    let mut host = Host::open(path).unwrap();
+    host.foreground_share(Some(Access::Control));
+    assert!(!host.take_control_task(pending.id));
 }
 
 #[cfg(unix)]

@@ -89,7 +89,7 @@ class Screen:
         self.x, self.y = x, max(0, y - removed)
 
 class Console:
-    def __init__(self, root, backend, session='pty', extra=()):
+    def __init__(self, root, backend, session='pty', extra=(), share_fixture=False):
         self.root = root; self.screen = Screen(); self.data = bytearray()
         self.master,self.slave = os.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH',10,32,0,0))
@@ -100,7 +100,10 @@ class Console:
         env.update(TERM='xterm-256color', I_FIXED_COMPOSER='0', UI_TEST_ROOT=str(root), PYTHONIOENCODING='utf-8')
         env.update(NO_PROXY='127.0.0.1,localhost', no_proxy='127.0.0.1,localhost')
         for name in ('CONFIG','DATA','CACHE','RUNTIME'): env[f'I_{name}_DIR'] = str(root/name.lower())
-        self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo','--no-statusline','--ask',f'--bin={backend}',
+        if share_fixture:
+            env['I_SHARE_PLUGIN']=str(Path(__file__).resolve().with_name('fixture_share_approval.mjs'))
+        self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo','--no-statusline',
+            '--allow-all' if share_fixture else '--ask',f'--bin={backend}',
             f'--dir={root}',f'--session-name={session}',*extra], stdin=self.slave,stdout=self.slave,stderr=self.slave,
             env=env,start_new_session=True)
         self.wait(lambda: b'\x1b[?2004h' in self.data and self.screen.line() == '>')
@@ -184,7 +187,95 @@ def check_terminal_tool():
             console.close()
             server.shutdown()
 
+def measure_startup():
+    import resource
+    with tempfile.TemporaryDirectory(prefix='i-startup-') as tmp:
+        root = Path(tmp).resolve()
+        path = root / 'history.json'
+        turns = int(os.environ.get('I_BENCH_TURNS', '50000'))
+        if not 1 <= turns <= 500000:
+            raise ValueError('I_BENCH_TURNS must be 1..500000')
+        with path.open('w') as f:
+            f.write('{"version":1,"workspace":' + json.dumps(str(root)) + ',"messages":[{"role":"system","content":"test"}')
+            for n in range(turns):
+                f.write(',{"role":"user","content":"task-%d"},{"role":"assistant","content":"ok"}' % n)
+            f.write(']}')
+        samples = []
+        for _ in range(3):
+            start = time.monotonic()
+            console = Console(root, '/usr/bin/false', extra=[f'--session={path}'])
+            try:
+                samples.append(round((time.monotonic()-start)*1000, 1))
+                console.send(b'\x1b[A')
+                console.wait(lambda: f'task-{turns-1}' in console.screen.line())
+                console.send(b'\x15/exit\r')
+                console.finish(0)
+            finally:
+                console.close()
+        rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        print(json.dumps(dict(turns=turns, bytes=path.stat().st_size, prompt_ms=samples,
+                              peak_child_rss_bytes=rss if sys.platform=='darwin' else rss*1024)))
+
+if sys.argv[2:] == ['--measure-startup']:
+    measure_startup()
+    sys.exit(0)
+
 check_terminal_tool()
+
+def check_share_approval(mode):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    calls=[]
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def do_POST(self):
+            req=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            last=req['messages'][-1]
+            message={'role':'assistant','content':'done'}
+            if last['role']=='user':
+                origin=last['content'].split()[0]
+                calls.append(origin)
+                tool,args=('shell',{'command':'echo ok > local.txt'}) if origin=='local' else ('write',{'path':'remote.txt','content':'ok'})
+                message={'role':'assistant','tool_calls':[{'id':'call_'+origin,'type':'function',
+                    'function':{'name':tool,'arguments':json.dumps(args)}}]}
+            data=json.dumps({'choices':[{'message':message,'finish_reason':'tool_calls' if 'tool_calls' in message else 'stop'}]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.end_headers()
+            self.wfile.write(data)
+    with tempfile.TemporaryDirectory(prefix='i-approval-') as tmp, ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
+        root=Path(tmp)
+        Thread(target=server.serve_forever,daemon=True).start()
+        console=Console(root,BINARY,share_fixture=True,extra=['--base-url',f'http://127.0.0.1:{server.server_port}/v1','--protocol','openai','--model','offline-fixture'])
+        try:
+            console.send('/share view\r' if mode=='view' else '/share\r')
+            console.wait(lambda:b'127.0.0.1/offline' in console.data)
+            console.wait(lambda:b'Ada joined' in console.data)
+            console.send('local task\r')
+            if mode=='view':
+                console.wait(lambda:console.finished(1) and (root/'denied').exists())
+                assert calls==['local'], calls
+            else:
+                console.wait(lambda:console.finished(2))
+                assert calls==['local','remote'], calls
+            assert (root/'local.txt').exists()
+            assert (root/'remote.txt').exists()==(mode=='control')
+            if mode=='control':
+                console.send('/approval ask\r')
+                (root/'local.txt').unlink()
+                console.send('local again\r')
+                console.wait(lambda:'[y/N]' in console.screen.line())
+                console.send('n\r')
+                console.wait(lambda:console.finished(3))
+                assert not (root/'local.txt').exists()
+            console.send('/exit\r')
+            console.finish(0)
+        finally:
+            console.close()
+            server.shutdown()
+
+for share_mode in ('view','control'):
+    check_share_approval(share_mode)
 
 with tempfile.TemporaryDirectory(prefix='i-console-check-') as temporary:
     root=Path(temporary)
@@ -193,6 +284,11 @@ with tempfile.TemporaryDirectory(prefix='i-console-check-') as temporary:
 import json,os,subprocess,sys,time
 from pathlib import Path
 root=Path(os.environ['UI_TEST_ROOT']);task=sys.argv[-1]
+def publish(name, text):
+    # The PTY driver treats existence as the completion signal.
+    pending = root/(name+'.pending')
+    pending.write_text(text)
+    pending.replace(root/name)
 with (root/'calls.jsonl').open('a') as file: file.write(json.dumps(task,ensure_ascii=False)+'\\n')
 if task.startswith('Session goal: slow'):
     print('GOAL_WAITING',flush=True)
@@ -205,7 +301,7 @@ elif task=='慢任务':
     time.sleep(.4);print('后台完成',flush=True)
 elif task=='审批':
     sys.stderr.write('\\x1e'+os.environ['I_APPROVAL_TOKEN']+'\\x1eAllow? [y/N] ');sys.stderr.flush()
-    (root/'approval.txt').write_text(sys.stdin.readline());print('APPROVED',flush=True)
+    publish('approval.txt',sys.stdin.readline());print('APPROVED',flush=True)
 elif task=='超限草稿':
     sys.stderr.write('\x1e'+os.environ['I_APPROVAL_TOKEN']+':draft-context-limit\x1e')
     sys.stderr.flush();sys.exit(1)
@@ -225,7 +321,7 @@ elif task=='模式':
             worker.stdin.write(json.dumps(frame)+'\\n');worker.stdin.flush()
             reply=json.loads(worker.stdout.readline())
             assert reply['id']==ident and 'error' not in reply,reply
-            (root/('mode-'+str(ident)+'.json')).write_text(json.dumps(reply['data']))
+            publish('mode-'+str(ident)+'.json',json.dumps(reply['data']))
     finally:
         worker.stdin.close();worker.wait(timeout=3)
     print('MODE DONE',flush=True)

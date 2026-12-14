@@ -77,7 +77,10 @@ impl SessionHost {
         let mut host = self.state()?;
         ensure!(!self.is_stopping(), "share host stopped");
         host.last_contact = std::time::Instant::now();
-        if matches!(request, Request::GoalStatus | Request::ContextStatus) {
+        if matches!(
+            request,
+            Request::GoalStatus | Request::GoalAction { .. } | Request::ContextStatus
+        ) {
             let allowed = |host: &Host| {
                 access.operator()
                     && !host.private_turn()
@@ -111,17 +114,19 @@ impl SessionHost {
             let Some(read) = host.goal_reader.clone() else {
                 return Ok(rejected);
             };
+            let epoch = host.goals.epoch;
             drop(host);
             let result = read();
-            let host = self.state()?;
+            let mut host = self.state()?;
             if allowed(&host)
+                && host.goals.epoch == epoch
                 && host
                     .goal_reader
                     .as_ref()
                     .is_some_and(|r| Arc::ptr_eq(r, &read))
                 && let Ok(goal) = result
             {
-                return Ok(Response::GoalStatus { goal });
+                return Ok(host.goal_control(access, request, goal));
             }
             return Ok(rejected);
         }
@@ -329,6 +334,11 @@ mod tests {
                 turn: 1,
                 max_turns: 0,
                 budget: Some("requests 2/6".into()),
+                progress: 0,
+                blocked: false,
+                running: false,
+                ticket: None,
+                revision: "never return this digest".into(),
             }))
         });
         for role in [Access::Owner, Access::Control] {

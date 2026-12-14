@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use command_group::{CommandGroup, GroupChild};
 use serde_json::Value;
 use std::{
-    io::Read,
+    io::{Read, Write},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
@@ -30,7 +30,7 @@ impl Job {
         account: Option<&str>,
     ) -> Result<Self> {
         let data = directory.path().to_path_buf();
-        Self::launch(paths, id, phase, data, Some(directory), account)
+        Self::launch(paths, id, phase, data, Some(directory), account, None)
     }
     pub fn catalog(paths: &AppPaths, id: String, data: std::path::PathBuf) -> Result<Self> {
         let root = dunce::canonicalize(&paths.data_dir)?;
@@ -41,7 +41,32 @@ impl Job {
             data.strip_prefix(&root)
                 .context("Credential directory escapes plugin data")?,
         )?;
-        Self::launch(paths, id, "models", data, None, None)
+        Self::launch(paths, id, "models", data, None, None, None)
+    }
+    pub(super) fn probe(paths: &AppPaths, provider: &Value, request: &Value) -> Result<Self> {
+        connections::check_connection(paths, provider)?;
+        let id = provider["managed_connection"]
+            .as_str()
+            .context("missing probe provider")?;
+        ensure!(
+            matches!(id, "chatgpt" | "claude"),
+            "unsupported probe provider"
+        );
+        let data = provider["exec"][2]
+            .as_str()
+            .context("missing login directory")?;
+        let mut line = serde_json::to_vec(request)?;
+        ensure!(line.len() <= 256 * 1024, "probe request exceeds limit");
+        line.push(b'\n');
+        Self::launch(
+            paths,
+            id.into(),
+            "worker",
+            data.into(),
+            None,
+            None,
+            Some(line),
+        )
     }
     fn launch(
         paths: &AppPaths,
@@ -50,6 +75,7 @@ impl Job {
         data: std::path::PathBuf,
         directory: Option<tempfile::TempDir>,
         account: Option<&str>,
+        input: Option<Vec<u8>>,
     ) -> Result<Self> {
         let exe = connections::checked_exe(paths, &id, true)?;
         let mut command = Command::new(exe);
@@ -59,10 +85,22 @@ impl Job {
             command.args(["--account", account]);
         }
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .group_spawn()?;
+        if let Some(line) = input {
+            let mut pipe = child.inner().stdin.take().context("Missing worker stdin")?;
+            // Dropping stdin after one frame makes the worker exit. Do not block
+            // cancellation if the worker has not started reading yet.
+            thread::spawn(move || {
+                let _ = pipe.write_all(&line);
+            });
+        }
         let (tx, output) = mpsc::channel();
         let stdout = child
             .inner()

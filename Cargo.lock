@@ -1143,7 +1143,9 @@ name = "i-protocol"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1175,6 +1177,7 @@ dependencies = [
  "fs2",
  "globset",
  "i-context-budget",
+ "i-protocol",
  "i-session",
  "image",
  "nix 0.31.3",
@@ -1223,8 +1226,10 @@ dependencies = [
  "ctrlc",
  "dirs-next",
  "dunce",
+ "i-protocol",
  "i-services",
  "i-session",
+ "image",
  "rustyline",
  "serde",
  "serde_json",
@@ -1297,6 +1302,7 @@ dependencies = [
  "base64 0.23.1",
  "i-agent",
  "i-context-budget",
+ "i-protocol",
  "i-tools",
  "i-wasm-protocol",
  "js-sys",

@@ -78,10 +78,10 @@ keep explicit source file overrides in the same directory, including in tests.
 | i-kernel | Cordis-style scopes, services and shutdown | none |
 | i-session | Single writer, journal, history, Share protocol and dispatch | i-protocol, i-context-budget |
 | i-tools | File operations, platform traits, tool schemas | i-protocol |
-| i-services | Native plugin catalog, provider adapters, goal policy, terminal jobs and observers | i-session, i-context-budget |
-| i-terminal | Editor, console, local Share commands | i-session, i-services, i-context-budget |
+| i-services | Native plugin catalog, provider adapters, goal policy, terminal jobs and observers | i-session, i-context-budget, i-protocol |
+| i-terminal | Editor, console, local Share commands | i-session, i-services, i-protocol |
 | i-plugins | Native command and worker entry points | i-terminal, i-services, i-session |
-| i-web | Browser adapter, OPFS and WASM bindings | i-tools, i-agent, i-context-budget, optional i-wasm-protocol |
+| i-web | Browser adapter, OPFS and WASM bindings | i-tools, i-agent, i-context-budget, i-protocol, optional i-wasm-protocol |
 
 The native client supplies a model catalog callback at bind time. SessionHost
 checks remote access before calling it, drops the state lock during the call,
@@ -140,8 +140,12 @@ sandbox: install only trusted executables and declarations.
 ## Runtime map
 
 The console owns the session lock protocol, user decisions and task dispatch.
-`plugins/services/goal.rs` evaluates bounded continuation without starting
-tasks or reading files. `plugins/tools/native/terminal.rs` defines the validated
+Native and browser hosts use `crates/protocol/src/goal_input.rs` for direct
+promotion requests and `goal_progress.rs` for evidence-based continuation.
+Neither dispatches tasks nor reads files. `plugins/services/goal.rs` binds
+that policy to native budgets, local constraints and verification attempts.
+The host appends a live promotion notice only at the next model boundary;
+the model loop does not schedule goal runs. `plugins/tools/native/terminal.rs` defines the validated
 model protocol; its optional `background` feature hosts the PTY jobs in the
 long-lived console, not in the agent loop. Share dispatch receives revocable
 callbacks instead of process handles. Web meter formatting lives in

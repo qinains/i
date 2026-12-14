@@ -26,6 +26,7 @@ impl Host {
                 .transpose()?;
             Ok((turn, receipt))
         })?;
+        self.goals.reset();
         self.active = Some(ActiveTurn { id: turn, key });
         if let Some(receipt) = receipt {
             self.emit(HostEvent::Receipt { receipt })?;
@@ -84,6 +85,7 @@ impl Host {
         }
         self.reply = None;
         self.gate = None;
+        self.goals.reset();
         self.interrupt = false;
         self.decision = None;
         if self.active.take().is_some_and(|turn| turn.key.is_some()) {

@@ -59,5 +59,47 @@ pub(crate) fn read_png() -> Result<Vec<u8>> {
         bytes.len() <= 8 * 1024 * 1024 && bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]),
         "Invalid clipboard PNG"
     );
-    Ok(bytes)
+    if std::env::var_os("I_CLIPBOARD_ORIGINAL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return Ok(bytes);
+    }
+    Ok(scaled_png(&bytes)?.unwrap_or(bytes))
+}
+
+fn scaled_png(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    use image::{ImageFormat, ImageReader, imageops::FilterType};
+    use std::io::Cursor;
+    let reader = || ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    let (width, height) = reader().into_dimensions()?;
+    let longest = width.max(height);
+    if longest <= 1024 {
+        return Ok(None);
+    }
+    ensure!(
+        u64::from(width) * u64::from(height) <= 32_000_000,
+        "Clipboard image too large to resize"
+    );
+    let mut decoder = reader();
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    decoder.limits(limits);
+    let side = (longest * 3 + 2) / 4;
+    let reduced = decoder.decode()?.resize(side, side, FilterType::Triangle);
+    let mut out = Cursor::new(Vec::new());
+    reduced.write_to(&mut out, ImageFormat::Png)?;
+    Ok((out.get_ref().len() < bytes.len()).then(|| out.into_inner()))
+}
+
+#[test]
+fn clipboard_scales_once_and_keeps_small_images() {
+    for (width, expected) in [(640, None), (1600, Some(1200)), (2560, Some(1920))] {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(width, 400)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        let scaled = scaled_png(out.get_ref()).unwrap();
+        assert_eq!(
+            scaled.map(|data| image::load_from_memory(&data).unwrap().width()),
+            expected
+        );
+    }
 }

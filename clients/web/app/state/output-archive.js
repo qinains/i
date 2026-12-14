@@ -71,31 +71,32 @@ async function window(entry,offset,limit){
 export async function archiveSearch(entry,query,offset=0){
     if(typeof query!=='string'||!query.length||ENCODER.encode(query).length>256||!Number.isSafeInteger(offset)||offset<0)
         throw new Error('Invalid output search query or offset.');
-    const data=await window(entry,offset,64*1024);
-    if(!data)return null;
-    const {text,size}=data,rows=[];
-    const bytes=ENCODER.encode(text),queryBytes=ENCODER.encode(query).length;
+    if(!entry)return null;
+    const size=entry.payload?.length??entry.blob.size;
+    if(offset>size||size>BATCH_BYTES)throw new Error('Invalid output offset or size.');
+    const bytes=entry.payload??new Uint8Array(await entry.blob.arrayBuffer());
+    const rows=[],queryBytes=ENCODER.encode(query).length;
     const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-    const offsetAt=index=>offset+ENCODER.encode(text.slice(0,index)).length;
-    let start=text.indexOf(query);
-    while(start!==-1&&rows.length<6){
-        const end=start+query.length;
-        const at=offsetAt(start)-offset,after=at+queryBytes;
-        let left=Math.max(0,at-192),right=Math.min(bytes.length,after+192);
-        while((bytes[left]&192)===128)left++;
-        while((bytes[right]&192)===128)right--;
-        const before=decoder.decode(bytes.subarray(left,at)).split('\n').slice(-2).join('\n');
-        const following=decoder.decode(bytes.subarray(after,right)).split('\n').slice(0,2).join('\n');
-        rows.push({offset:offset+at,preview:before+query+following});
-        start=text.indexOf(query,end);
+    // Keep decoding bounded. Read ahead just enough to catch a match crossing the boundary.
+    for(let base=offset;base<size;){
+        let next=Math.min(size,base+64*1024);
+        while((bytes[next]&192)===128)next++;
+        let end=Math.min(size,next+queryBytes-1);
+        while((bytes[end]&192)===128)end--;
+        const text=decoder.decode(bytes.subarray(base,end));
+        for(let start=text.indexOf(query);start!==-1;start=text.indexOf(query,start+query.length)){
+            const at=base+ENCODER.encode(text.slice(0,start)).length;
+            if(rows.length===6)return {id:entry.id,matches:rows,next_offset:at};
+            const after=at+queryBytes;
+            let left=Math.max(offset,at-192),right=Math.min(size,after+192);
+            while((bytes[left]&192)===128)left++;
+            while((bytes[right]&192)===128)right--;
+            const before=decoder.decode(bytes.subarray(left,at)).split('\n').slice(-2).join('\n');
+            const following=decoder.decode(bytes.subarray(after,right)).split('\n').slice(0,2).join('\n');
+            rows.push({offset:at,preview:before+query+following});
+            next=Math.max(next,after);
+        }
+        base=next;
     }
-    const end=offsetAt(text.length);
-    let overlap=0;
-    for(const char of Array.from(text.slice(-256)).reverse()){
-        const size=ENCODER.encode(char).length;
-        if(overlap+size>=queryBytes)break;
-        overlap+=size;
-    }
-    return {id:entry.id,matches:rows,next_offset:start!==-1?offsetAt(start):
-        end<size?end-overlap:null};
+    return {id:entry.id,matches:rows,next_offset:null};
 }

@@ -42,12 +42,31 @@ pub struct GoalStatus {
     pub turn: usize,
     pub max_turns: u8,
     pub budget: Option<String>,
+    pub progress: usize,
+    pub blocked: bool,
+    pub running: bool,
+    pub ticket: Option<uuid::Uuid>,
+    // A digest of the private goal must never become a public fingerprint.
+    #[serde(skip)]
+    pub revision: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalAction {
+    Pause,
+    Resume,
+    Edit(String),
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     GoalStatus,
+    GoalAction {
+        ticket: uuid::Uuid,
+        action: GoalAction,
+    },
     ContextStatus,
     OwnerTerminal {
         command: String,
