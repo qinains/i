@@ -23,6 +23,12 @@ class LocalLinks(HTMLParser):
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_public_site_and_app_share_one_wordmark(self):
+        subprocess.run(["python3", str(ROOT / "scripts/build_site.py")], check=True)
+        site = ROOT / "dist/site"
+        self.assertEqual((site / "assets/wordmark.svg").read_bytes(),
+                         (site / "app/icons/wordmark.svg").read_bytes())
+
     def test_unlisted_downloads_never_enter_the_public_site(self):
         with tempfile.NamedTemporaryFile(dir=ROOT / "clients/web/app/downloads", suffix="-private-canary.json") as canary:
             subprocess.run(["python3", str(ROOT / "scripts/build_site.py")], check=True)

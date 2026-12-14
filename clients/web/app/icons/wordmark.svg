@@ -1,11 +1,18 @@
-<svg width="180" height="180" viewBox="0 0 180 180" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title">
+<svg width="148" height="94" viewBox="16 44 148 94" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title">
   <title id="title">lninl logo</title>
-  <g transform="translate(0 41.95)">
-    <g stroke="#101715" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round">
+  <style>
+    .ink { color: #172923; }
+    .accent { stroke: #087c68; }
+    @media (prefers-color-scheme: dark) {
+      .ink { color: #e0eee5; }
+      .accent { stroke: #67e8d0; }
+    }
+  </style>
+  <g class="ink" transform="translate(0 41.95)">
+    <g stroke="currentColor" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M23 10V58" />
       <path d="M41.5 58V39.6C41.5 32.6 48.4 28.3 56.5 28.3C64.6 28.3 71.5 32.6 71.5 39.6V58" />
-      <path d="M90 28.3V58" />
-      <path d="M90 14.55V15.05" />
+      <path class="accent" d="M90 28.3V58M90 14.55V15.05" />
       <path d="M108.5 58V39.6C108.5 32.6 115.4 28.3 123.5 28.3C131.6 28.3 138.5 32.6 138.5 39.6V58" />
       <path d="M157 10V58" />
     </g>

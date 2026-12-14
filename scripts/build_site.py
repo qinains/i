@@ -403,6 +403,7 @@ def main():
         if name in expected and hashlib.sha256(source.read_bytes()).hexdigest() != expected[name]:
             raise SystemExit("Stale application build; rebuild before publishing: " + name)
         target = staging / "app" / name; target.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(source, target)
+    shutil.copyfile(staging / "app/icons/wordmark.svg", staging / "assets/wordmark.svg")
     (staging / ".harness-site-build").write_text("generated\n")
     if output.exists():
         if not (output / ".harness-site-build").is_file():
