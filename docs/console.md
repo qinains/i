@@ -379,7 +379,8 @@ assistant Markdown, `/copy 2` for the previous reply, or `/raw 2` to select
 part of its source. Clipboard writing uses pbcopy, PowerShell, wl-copy or
 xclip. Web and Share copy buttons use message text, not formatted HTML.
 
-Typing a complete command such as `/share` shows its subcommands immediately.
+Typing or completing a command such as `/share` shows the command itself and
+its subcommands immediately, without appending a space.
 Use Up/Down and Tab to fill a choice. Enter on the unchanged `/share` still
 creates a control link. Multi-word options like `/model effort me` also complete.
 

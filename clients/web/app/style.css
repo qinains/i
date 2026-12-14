@@ -308,10 +308,7 @@ display:block;
 flex:0 0 auto;
 box-sizing:border-box;
 object-fit:contain;
-padding:4px 8px;
-border:1px solid var(--line);
-border-radius:9px;
-background:var(--input-bg);
+padding:4px;
 margin-inline-end:4px
 }
 #add-workspace {

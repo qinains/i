@@ -114,8 +114,9 @@ fn slash_menu_filters_navigates_and_fills_without_submission() {
     editor.insert("/appr");
     assert_eq!(editor.suggestions()[0].0, "/approval");
     assert!(editor.completion_key(&Key::Enter));
-    assert_eq!(editor.text, "/approval ");
-    assert_eq!(editor.suggestions().len(), 2);
+    assert_eq!(editor.text, "/approval");
+    assert_eq!(editor.suggestions().len(), 3);
+    assert!(editor.completion_key(&Key::Next));
     assert!(editor.completion_key(&Key::Next));
     assert!(editor.completion_key(&Key::Tab));
     assert_eq!(editor.text, "/approval auto");
@@ -153,15 +154,18 @@ fn slash_menu_ignores_prose_paste_and_dismisses_until_edit() {
 }
 
 #[test]
-fn share_submits_immediately_but_tab_shows_permissions() {
+fn share_completion_preserves_default_and_permission_choices() {
     let mut editor = Editor::default();
-    editor.insert("/share");
+    editor.insert("/sha");
+    assert!(editor.completion_key(&Key::Tab));
+    assert_eq!(editor.text, "/share");
     assert_eq!(editor.suggestions()[0].0, "/share");
     assert_eq!(editor.suggestions()[1].0, "/share view");
     assert!(editor.suggestions()[1].1.contains("read-only"));
     assert!(!editor.completion_key(&Key::Enter));
     assert!(editor.completion_key(&Key::Tab));
-    assert_eq!(editor.suggestions()[0].0, "/share view");
+    assert_eq!(editor.suggestions()[0].0, "/share");
+    assert_eq!(editor.suggestions()[1].0, "/share view");
     assert!(
         editor
             .suggestions()
@@ -180,13 +184,17 @@ fn share_submits_immediately_but_tab_shows_permissions() {
 fn subcommands_are_visible_without_a_space_and_support_multiple_words() {
     let mut editor = Editor::default();
     for (name, _, args) in crate::console_editor::catalog("console") {
+        editor.approval_pending = matches!(name.as_str(), "/approve" | "/deny");
         editor.insert(&name);
+        assert!(editor.completion_key(&Key::Tab));
+        assert_eq!(editor.text, name);
         let rows = editor.suggestions();
         for arg in args {
             assert!(rows.iter().any(|row| row.0 == format!("{name} {arg}")));
         }
         editor.submit();
     }
+    editor.approval_pending = false;
     editor.insert("/model effort me");
     assert_eq!(editor.suggestions()[0].0, "/model effort medium");
     editor.submit();

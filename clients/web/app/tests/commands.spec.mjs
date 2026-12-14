@@ -26,6 +26,17 @@ test('multiline composer grows and Shift+Enter never accepts a suggestion',async
     await expect.poll(async()=>(await input.boundingBox()).height).toBeGreaterThan(wide);
     expect(errors).toEqual([]);
 });
+test('completed command keeps the default and subcommands visible without adding a space',async({page})=>{
+    await start(page);
+    const input=page.locator('#input'),menu=page.locator('#command-menu');
+    await input.fill('/mo');
+    await input.press('Tab');
+    await expect(input).toHaveValue('/mode');
+    await expect(menu.locator('strong')).toHaveText(['/mode','/mode ask','/mode auto','/mode status']);
+    await input.press('Enter');
+    await expect(input).toHaveValue('');
+    await expect(menu).toBeHidden();
+});
 test('slash menu filters, completes without executing, and supports Escape, IME and phone taps',async({page})=>{
     await start(page);const input=page.locator('#input'),menu=page.locator('#command-menu');await input.fill('/');await expect(menu).toBeVisible();await expect(menu).toContainText('/mode');await expect(menu).not.toContainText('/compact');await input.fill('/mo');await input.press('Enter');await expect(input).toHaveValue('/mode');await expect(page.locator('#output')).not.toContainText('> /mode');await input.fill('/mode a');await input.press('ArrowDown');await input.press('Tab');await expect(input).toHaveValue('/mode auto');await expect(page.locator('#execution-mode')).toHaveValue('ask');await input.press('Enter');await expect(page.locator('#execution-mode')).toHaveValue('auto');
     await input.fill('/');await input.press('Escape');await expect(menu).toBeHidden();await input.fill('explain /mode');await expect(menu).toBeHidden();await input.dispatchEvent('compositionstart');await input.fill('/mo');await expect(menu).toBeHidden();await input.dispatchEvent('compositionend');await expect(menu).toBeVisible();

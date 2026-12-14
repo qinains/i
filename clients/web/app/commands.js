@@ -20,12 +20,14 @@ export function searchUserInputs(history,query,selectedRole='user'){
 export function commandCandidates(catalog,text,{sessions=[],files=[]}={}){
     if(!text.startsWith('/')||/[\r\n]/u.test(text))return [];
     const commands=catalog.filter(item=>item.platforms.includes('web'));
-    if(!/\s/u.test(text))return commands.filter(item=>item.name.startsWith(text)&&item.name!==text).map(item=>({value:item.name,description:item.description}));
-    const [name,...args]=text.split(/\s/u),prefix=args.join(' '),command=commands.find(item=>item.name===name);if(!command)return [];
+    const [name,...args]=text.split(/\s/u),prefix=args.join(' '),command=commands.find(item=>item.name===name);
+    if(!command)return args.length?[]:commands.filter(item=>item.name.startsWith(text)).map(item=>({value:item.name,description:item.description}));
     let candidates=command.arguments.map(value=>({value:`${name} ${value}`,description:command.description}));
     if(name==='/resume')candidates=sessions.map(record=>({value:`/resume ${record.id}`,description:record.name}));
     if(name==='/download')candidates=files.map(file=>({value:`/download ${file.path}`,description:file.path}));
-    return candidates.filter(item=>item.value.startsWith(`${name} ${prefix}`)&&item.value!==text).slice(0,40);
+    const matches=candidates.filter(item=>item.value.startsWith(`${name} ${prefix}`)&&item.value!==text);
+    if(text===name&&matches.length)matches.unshift({value:name,description:command.description});
+    return matches.slice(0,40);
 }
 export function mountCommands(input,catalog,context){
     return mountCommandMenu(input,text=>commandCandidates(catalog,text,context()),uiText);

@@ -412,9 +412,9 @@ const {restorePreview,resize}=composer({$,input,button,image,attach,renderModels
 const commands=mountCommandMenu(input,text=>{
   if(permission!=="control" || png || !text.startsWith("/"))return [];
   const items=[["/goal","Show goal"],["/context","Show context"]];
-  if(goalTicket && text.startsWith("/goal "))items.push(
-    ["/goal pause","Pause goal"],["/goal resume","Resume goal"],["/goal edit ","Edit goal"]);
-  return items.filter(([value])=>value.startsWith(text)&&value!==text)
+  if(goalTicket && (text==="/goal" || text.startsWith("/goal ")))items.push(
+    ["/goal pause","Pause goal"],["/goal resume","Resume goal"],["/goal edit","Edit goal"]);
+  return items.filter(([value])=>value.startsWith(text)&&(value!==text||text==="/goal"&&goalTicket))
     .map(([value,description])=>({value,description}));
 },tr);
 function updateDraft(){

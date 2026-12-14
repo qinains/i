@@ -581,7 +581,7 @@ printf 'Saved choice.\n'
         filled.contains("/approval ask") && !filled.contains("[mode:"),
         "{filled}"
     );
-    let chosen = console.expect(b"\x1b[B\t", |text| text.contains("/approval auto"));
+    let chosen = console.expect(b"\x1b[B\x1b[B\t", |text| text.contains("/approval auto"));
     assert!(
         chosen.contains("/approval auto") && !chosen.contains("[mode:"),
         "{chosen}"
@@ -609,7 +609,7 @@ printf 'Saved choice.\n'
                 .contains("unknown or multiline slash command"))
             .contains("unknown or multiline slash command")
     );
-    console.expect(b"/share", |text| {
+    console.expect(b"/sha\t", |text| {
         text.contains("/share view") && text.contains("/share stop")
     });
     console.send(b"\x15");

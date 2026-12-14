@@ -90,7 +90,7 @@ export function mountCommandMenu(input,candidates,uiText){
     input.setAttribute('role','combobox');input.setAttribute('aria-autocomplete','list');input.setAttribute('aria-controls',menu.id);input.setAttribute('aria-expanded','false');
     let choices=[],selected=0,composing=false,dismissed=null;
     function hide(){menu.hidden=true;input.setAttribute('aria-expanded','false');input.removeAttribute('aria-activedescendant');}
-    function choose(index){const value=choices[index]?.value;if(!value)return;input.value=value;dismissed=value;hide();input.dispatchEvent(new Event('input',{bubbles:true}));input.focus();}
+    function choose(index){const value=choices[index]?.value;if(!value)return;input.value=value;dismissed=null;input.focus();input.dispatchEvent(new Event('input',{bubbles:true}));}
     function paint(){
         menu.replaceChildren(...choices.map((item,index)=>{const button=node('button');button.type='button';button.role='option';button.id=`command-option-${index}`;button.setAttribute('aria-selected',String(index===selected));button.append(node('strong',item.value),node('span',uiText(item.description)));button.addEventListener('mousedown',event=>event.preventDefault());button.addEventListener('click',()=>choose(index));return button;}));
         menu.hidden=false;input.setAttribute('aria-expanded','true');input.setAttribute('aria-activedescendant',`command-option-${selected}`);menu.children[selected]?.scrollIntoView({block:'nearest'});
@@ -102,7 +102,10 @@ export function mountCommandMenu(input,candidates,uiText){
         if(composing||event.isComposing||event.keyCode===229||menu.hidden)return;
         if(event.key==='Escape'){event.preventDefault();event.stopImmediatePropagation();dismissed=input.value;hide();return;}
         if(['ArrowDown','ArrowUp'].includes(event.key)){event.preventDefault();event.stopImmediatePropagation();selected=(selected+(event.key==='ArrowDown'?1:-1)+choices.length)%choices.length;paint();}
-        else if(!event.shiftKey && (event.key==='Enter'||event.key==='Tab')){event.preventDefault();event.stopImmediatePropagation();choose(selected);}
+        else if(!event.shiftKey && (event.key==='Enter'||event.key==='Tab')){
+            if(event.key==='Enter'&&choices[selected]?.value===input.value){hide();return;}
+            event.preventDefault();event.stopImmediatePropagation();choose(selected);
+        }
     },true);
     return {hide,refresh};
 }

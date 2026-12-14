@@ -482,29 +482,10 @@ impl Editor {
                 let has_arguments = catalog("console")
                     .iter()
                     .any(|entry| entry.0 == selected && !entry.2.is_empty());
-                if matches!(key, Key::Enter)
-                    && selected == self.text
-                    && (self.text.contains(' ')
-                        || !has_arguments
-                        || matches!(
-                            self.text.as_str(),
-                            "/model"
-                                | "/approval"
-                                | "/login"
-                                | "/share"
-                                | "/goal"
-                                | "/tools"
-                                | "/bg"
-                                | "/memory"
-                                | "/skills"
-                        ))
-                {
+                if matches!(key, Key::Enter) && selected == self.text {
                     return false;
                 }
                 self.text = selected;
-                if has_arguments {
-                    self.text.push(' ');
-                }
                 self.cursor = self.text.len();
                 self.completion_selected = 0;
                 self.completion_dismissed = !has_arguments;

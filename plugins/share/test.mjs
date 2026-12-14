@@ -687,6 +687,8 @@ test(
     page.on("pageerror", console.error);
     await page.goto(link);
     await pair(page, link);
+    assert.equal(await page.locator("header").getByRole("img",{name:"lninl"}).count(),1);
+    assert.equal(await page.locator("header").getByText("Share",{exact:true}).count(),0);
     await t.test("Share keeps tool results and text-only diffs in one disclosure", async () => {
       const rows = await page.evaluate(async () => {
         const {renderer} = await import("./render.mjs");
