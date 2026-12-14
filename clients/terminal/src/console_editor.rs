@@ -250,13 +250,25 @@ pub(super) struct Editor {
     completion_selected: usize,
     completion_dismissed: bool,
     pub approval_pending: bool,
+    pub workspace: Option<std::path::PathBuf>,
+    paths: std::cell::RefCell<Option<(String, Vec<String>)>>,
     pastes: Vec<(String, String)>,
 }
+static CATALOG: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../web/app/commands.json"))
+        .expect("valid shared slash command catalog")
+});
+fn argument_row(name: &str, value: &str, description: &str) -> (String, String) {
+    let hint = CATALOG
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .and_then(|entry| entry["argumentHints"][value].as_str())
+        .unwrap_or(description);
+    (format!("{name} {value}"), hint.into())
+}
 pub(super) fn catalog(platform: &str) -> Vec<(String, String, Vec<String>)> {
-    static CATALOG: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
-        serde_json::from_str(include_str!("../../web/app/commands.json"))
-            .expect("valid shared slash command catalog")
-    });
     CATALOG
         .as_array()
         .expect("command catalog array")
@@ -270,7 +282,10 @@ pub(super) fn catalog(platform: &str) -> Vec<(String, String, Vec<String>)> {
             (
                 entry["name"].as_str().unwrap().into(),
                 entry["description"].as_str().unwrap().into(),
-                entry["arguments"]
+                entry
+                    .get("consoleArguments")
+                    .filter(|_| platform == "console")
+                    .unwrap_or(&entry["arguments"])
                     .as_array()
                     .unwrap()
                     .iter()
@@ -286,19 +301,111 @@ impl Editor {
         self.selected = None;
         self.draft.clear();
     }
+    fn path_suggestions(&self) -> Vec<(String, String)> {
+        let Some((before, query)) = self.text.rsplit_once('@') else {
+            return Vec::new();
+        };
+        if !before.is_empty() && !before.ends_with(char::is_whitespace)
+            || query.contains(['\\', '"', ':'])
+            || query.starts_with('/')
+        {
+            return Vec::new();
+        }
+        let Some(root) = &self.workspace else {
+            return Vec::new();
+        };
+        let (parent, fragment) = query.split_at(query.rfind('/').map_or(0, |i| i + 1));
+        if parent.split('/').any(|part| matches!(part, "." | "..")) || fragment.starts_with(' ') {
+            return Vec::new();
+        }
+        // The footer redraws on a timer. Only scan on entering a different folder.
+        let mut cache = self.paths.borrow_mut();
+        if cache.as_ref().is_none_or(|(dir, _)| dir != parent) {
+            let Ok(dir) = dunce::canonicalize(root.join(parent)) else {
+                return Vec::new();
+            };
+            if !dir.starts_with(root) {
+                return Vec::new();
+            }
+            let Ok(entries) = dir.read_dir() else {
+                return Vec::new();
+            };
+            let mut names = Vec::new();
+            for entry in entries.take(4096).flatten() {
+                let Ok(mut name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if name.contains(char::is_control) || name.contains(['"', '@', '\\', ':']) {
+                    continue;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    name.push('/');
+                } else if !kind.is_file() {
+                    continue;
+                }
+                names.push(name);
+            }
+            names.sort();
+            *cache = Some((parent.to_owned(), names));
+        }
+        let needle = fragment.to_lowercase();
+        cache
+            .as_ref()
+            .unwrap()
+            .1
+            .iter()
+            .filter(|name| {
+                (!name.starts_with('.') || fragment.starts_with('.'))
+                    && name.to_lowercase().starts_with(&needle)
+            })
+            .take(64)
+            .map(|name| {
+                (
+                    format!("{parent}{name}"),
+                    if name.ends_with('/') {
+                        "Directory"
+                    } else {
+                        "File"
+                    }
+                    .into(),
+                )
+            })
+            .collect()
+    }
+
     pub fn suggestions(&self) -> Vec<(String, String)> {
         if self.completion_dismissed
             || self.cursor != self.text.len()
-            || !self.text.starts_with('/')
             || self.text.contains(['\n', '\r', '\t'])
         {
             return Vec::new();
         }
-        let entries = catalog("console");
-        if let Some((name, argument)) = self.text.split_once(' ') {
-            if argument.contains(' ') {
+        if !self.text.starts_with('/') {
+            if self.approval_pending {
                 return Vec::new();
             }
+            if self.pastes.is_empty()
+                && let Some(command) = self.text.strip_prefix('!')
+            {
+                let command = command.trim_start();
+                return vec![
+                    (
+                        format!("/bg run {command}"),
+                        "Local shell, unsandboxed · fill only".into(),
+                    ),
+                    (
+                        format!("/bg pty {command}"),
+                        "Local PTY, unsandboxed · fill only".into(),
+                    ),
+                ];
+            }
+            return self.path_suggestions();
+        }
+        let entries = catalog("console");
+        if let Some((name, argument)) = self.text.split_once(' ') {
             return entries
                 .into_iter()
                 .filter(|entry| entry.0 == name)
@@ -307,7 +414,7 @@ impl Editor {
                         .2
                         .into_iter()
                         .filter(|value| value.starts_with(argument))
-                        .map(move |value| (format!("{name} {value}"), entry.1.clone()))
+                        .map(move |value| argument_row(name, &value, &entry.1))
                 })
                 .collect();
         }
@@ -317,7 +424,15 @@ impl Editor {
                 entry.0.starts_with(&self.text)
                     && (self.approval_pending || !["/approve", "/deny"].contains(&entry.0.as_str()))
             })
-            .map(|entry| (entry.0, entry.1))
+            .flat_map(|(name, description, args)| {
+                let exact = self.text == name;
+                let base = (name.clone(), description.clone());
+                std::iter::once(base).chain(
+                    args.into_iter()
+                        .filter(move |_| exact)
+                        .map(move |arg| argument_row(&name, &arg, &description)),
+                )
+            })
             .collect()
     }
     pub fn completion_index(&self) -> usize {
@@ -343,6 +458,27 @@ impl Editor {
             }
             Key::Tab | Key::Enter => {
                 let selected = suggestions[self.completion_index()].0.clone();
+                if !self.text.starts_with('/') {
+                    let next = if self.text.starts_with('!') {
+                        selected
+                    } else {
+                        let prefix = self.text.rsplit_once('@').unwrap().0;
+                        if selected.ends_with('/') {
+                            format!("{prefix}@{selected}")
+                        } else if selected.contains(' ') {
+                            format!("{prefix}@\"{selected}\" ")
+                        } else {
+                            format!("{prefix}@{selected} ")
+                        }
+                    };
+                    if self.expanded(&next).len() <= LIMIT {
+                        self.completion_dismissed = !next.ends_with('/') || next.starts_with('/');
+                        self.text = next;
+                        self.cursor = self.text.len();
+                        self.completion_selected = 0;
+                    }
+                    return true;
+                }
                 let has_arguments = catalog("console")
                     .iter()
                     .any(|entry| entry.0 == selected && !entry.2.is_empty());
@@ -350,7 +486,18 @@ impl Editor {
                     && selected == self.text
                     && (self.text.contains(' ')
                         || !has_arguments
-                        || matches!(self.text.as_str(), "/model" | "/login" | "/share"))
+                        || matches!(
+                            self.text.as_str(),
+                            "/model"
+                                | "/approval"
+                                | "/login"
+                                | "/share"
+                                | "/goal"
+                                | "/tools"
+                                | "/bg"
+                                | "/memory"
+                                | "/skills"
+                        ))
                 {
                     return false;
                 }
@@ -387,7 +534,8 @@ impl Editor {
         } else {
             self.insert(&clean)
         };
-        self.completion_dismissed = true;
+        self.completion_dismissed =
+            !(inserted && self.text.starts_with('!') && self.pastes.is_empty());
         inserted
     }
     fn expanded(&self, visible: &str) -> String {
@@ -531,6 +679,7 @@ impl Editor {
         self.completion_selected = 0;
         self.cursor = 0;
         self.selected = None;
+        self.paths.get_mut().take();
         self.draft.clear();
         let mut matches: Vec<_> = tokens
             .iter()

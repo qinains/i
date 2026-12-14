@@ -30,6 +30,14 @@ impl Ui {
         write!(io::stderr(), "\x1b]7501;{fields}\x1b\\")?;
         io::stderr().flush()
     }
+    pub fn session_title(&mut self, title: Option<String>) -> io::Result<()> {
+        if self.program_title.session == title {
+            return Ok(());
+        }
+        self.program_title.session = title;
+        self.program_title.current = None;
+        self.refresh_program_title(false)
+    }
     pub fn refresh_program_title(&mut self, animate: bool) -> io::Result<()> {
         let prior = self.program_title.status;
         if self.mode.is_some()
@@ -38,7 +46,9 @@ impl Ui {
                     .update(self.program_status, animate, Instant::now())
         {
             let mut stderr = io::stderr().lock();
-            write!(stderr, "\x1b]0;{title}\x07")?;
+            let prefix = title.strip_suffix('i').unwrap_or(title);
+            let name = self.program_title.session.as_deref().unwrap_or("i");
+            write!(stderr, "\x1b]0;{prefix}{name}\x07")?;
             stderr.flush()?;
             drop(stderr);
             if matches!(prior, ProgramStatus::Choice)

@@ -42,6 +42,32 @@ pub(crate) fn inline(text: &str, style: Style) -> String {
 }
 
 fn emphasis(text: &str, style: Style) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("](") {
+        let Some((url, tail)) = after.split_once(')') else {
+            break;
+        };
+        if let Some((prefix, label)) = before.rsplit_once('[')
+            && !label.is_empty()
+            && (url.starts_with("https://") || url.starts_with("http://"))
+            && !url.contains(char::is_whitespace)
+        {
+            out.push_str(&styled_text(prefix, style));
+            out.push_str(&paint(label, "4;36", style.color));
+            if label != url {
+                out.push_str(&paint(&format!(" ({url})"), "2", style.color));
+            }
+        } else {
+            out.push_str(&styled_text(&rest[..rest.len() - tail.len()], style));
+        }
+        rest = tail;
+    }
+    out.push_str(&styled_text(rest, style));
+    out
+}
+
+fn styled_text(text: &str, style: Style) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
@@ -187,7 +213,7 @@ pub(crate) fn render_line(line: &str, fence: &mut Option<String>, style: Style) 
         let rest = rest.strip_prefix(' ').unwrap_or(rest);
         return paint(&format!("│ {}", inline(rest, style)), "2", style.color);
     }
-    if let Some((indent, text)) = bullet(trimmed) {
+    if let Some((indent, text)) = bullet(line) {
         let marker = if style.color { "•" } else { "-" };
         return format!("{}{} {}", " ".repeat(indent), marker, inline(text, style));
     }

@@ -1,3 +1,4 @@
+import {replyView} from './markdown.js';
 import {uiText} from './i18n.js';
 import {downloadBlob} from './download.js';
 import {modelBalanceError} from './model-errors.js';
@@ -12,9 +13,8 @@ function offerFullMessage(container,record){
     button.addEventListener('click',()=>downloadBlob(new Blob([record.text],{type:'text/plain;charset=utf-8'}),'i-message.txt'));
     container.append(button);
 }
-export function node(tag,text='',className='') {
-    const el=document.createElement(tag);el.textContent=text;el.className=className;return el;
-}
+import {node,toolEntry,renderDiff} from './chat-ui.js';
+export {node};
 export function toolLabel(name,subject){
     return [name,typeof subject==='string'?subject.replace(/\s+/gu,' ').trim():''].filter(Boolean).join(' · ').slice(0,180).replace(/[\uD800-\uDBFF]$/u,'');
 }
@@ -26,22 +26,6 @@ function folding(el,summary,record,render,onChange){
         if(el.open)render();onChange();
     });
 }
-function renderDiff(diff){
-    const panel=node('section','','tool-diff');
-    panel.append(node('h5',`Changes · ${diff.path??''}`));
-    for(const row of diff.rows??[]){
-        if(row.kind==='gap'){panel.append(node('div','…','tool-diff-gap'));continue;}
-        const change=node('div','',`tool-diff-row diff-${row.kind}`);
-        change.append(node('span',String(row.old??''),'tool-diff-line'),node('span',String(row.new??''),'tool-diff-line'),
-            node('span',row.kind==='add'?'+':row.kind==='remove'?'-':' '),node('code',row.text??''));
-        panel.append(change);
-        if(row.no_newline)panel.append(node('div','No newline at end of file','tool-diff-gap'));
-    }
-    if(diff.omitted)panel.append(node('p','Diff unavailable for this file size or format.'));
-    else if(diff.truncated)panel.append(node('p','… More changes omitted from this preview.'));
-    else if(!diff.rows?.length)panel.append(node('p',diff.new_file?'Created an empty file.':'No text changes.'));
-    return panel;
-}
 function renderToolGroup(record,onChange){
     const group=node('details','','line tool tool-group');
     const count=record.calls.length,latest=record.calls.at(-1);
@@ -51,12 +35,12 @@ function renderToolGroup(record,onChange){
     folding(group,summary,record,()=>{
         if(contents.childElementCount)return;
         for(const call of record.calls){
-            const details=node('details','','tool-entry');
-            const heading=node('summary',`${call.label}${state(call)}`);
-            details.append(heading);contents.append(details);
+            const details=toolEntry(call.label+state(call));
+            const heading=details.firstChild;
+            contents.append(details);
             folding(details,heading,call,()=>{
                 if(details.childElementCount>1)return;
-                if(call.diff)details.append(renderDiff(call.diff));
+                if(call.diff)details.append(renderDiff(call.diff,uiText));
                 let args=call.arguments;
                 try{args=JSON.stringify(JSON.parse(args),null,2);}catch{}
                 details.append(node('h5','Arguments'),node('pre',args));
@@ -104,7 +88,14 @@ export function renderMessage(record,{onChange=()=>{},onConfigure}={}) {
     }
     const el=node('div',messagePreview(record.text),`line ${record.type}`);
     el.dir=record.type==='tool'?'ltr':'auto';
-    if((record.type==='assistant'||record.type==='analysis') && record.text) {
+    if(record.type==='assistant' && record.text) {
+        const reply=replyView(record.text,{preview:messagePreview(record.text),buttonClass:'copy-btn',
+            label(button,state){
+                button.dataset.i18n={copy:'Copy',done:'Copied',error:'Copy unavailable'}[state];
+                button.textContent=uiText(button.dataset.i18n);
+            }});
+        el.replaceChildren(reply.body,reply.copy);
+    } else if(record.type==='analysis' && record.text) {
         const copy=node('button',uiText('Copy'),'copy-btn');copy.type='button';copy.dataset.i18n='Copy';
         copy.addEventListener('click',async()=>{let key;try{await navigator.clipboard.writeText(record.text);key='Copied';}catch{key='Copy unavailable';}copy.dataset.i18n=key;copy.textContent=uiText(key);});
         el.append(copy);

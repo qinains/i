@@ -7,6 +7,39 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn write_markdown(text: &str) -> Result<()> {
+    use std::io::{Seek, Write};
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/pbcopy");
+        c.env("LC_ALL", "en_US.UTF-8");
+        c
+    } else if cfg!(windows) {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; [Console]::InputEncoding = [Text.Encoding]::UTF8; [System.Windows.Forms.Clipboard]::SetText([Console]::In.ReadToEnd())"]);
+        c
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Command::new("wl-copy")
+    } else {
+        let mut c = Command::new("xclip");
+        c.args(["-selection", "clipboard", "-in"]);
+        c
+    };
+    // Keep model text out of shell arguments and avoid blocking on a full pipe.
+    let mut input = tempfile::tempfile()?;
+    input.write_all(text.as_bytes())?;
+    input.rewind()?;
+    command
+        .stdin(input)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    ensure!(
+        clipboard_status(&mut command)?,
+        "Clipboard write failed; use /raw instead"
+    );
+    Ok(())
+}
+
 // Called only for an explicit Ctrl-V, never on startup or while polling input.
 pub(crate) fn read_png() -> Result<Vec<u8>> {
     let file = tempfile::NamedTempFile::new()?;
@@ -28,23 +61,8 @@ pub(crate) fn read_png() -> Result<Vec<u8>> {
         c
     };
     command.stdin(Stdio::null()).stderr(Stdio::null());
-    let mut child = command
-        .group_spawn()
-        .context("Clipboard image unavailable (macOS osascript, Windows PowerShell or Linux wl-paste is required)")?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("Clipboard read timed out");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
     ensure!(
-        status.success(),
+        clipboard_status(&mut command)?,
         "Clipboard does not contain a readable PNG image"
     );
     ensure!(
@@ -63,6 +81,25 @@ pub(crate) fn read_png() -> Result<Vec<u8>> {
         return Ok(bytes);
     }
     Ok(scaled_png(&bytes)?.unwrap_or(bytes))
+}
+
+fn clipboard_status(command: &mut Command) -> Result<bool> {
+    let mut child = command
+        .group_spawn()
+        .context("Clipboard helper unavailable")?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Clipboard operation timed out");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    Ok(status.success())
 }
 
 fn scaled_png(bytes: &[u8]) -> Result<Option<Vec<u8>>> {

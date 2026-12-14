@@ -2,6 +2,27 @@ import {test, expect} from './fixtures.mjs';
 import {readFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {pluginPackage} from './plugin-fixtures.mjs';
+test('assistant Markdown and raw copy survive a reload', async({page})=>{
+    await configure(page);
+    const raw='# Hello\n\n- **测试** [docs](https://example.org)\n\n<img src=x onerror=alert(1)>';
+    await page.route('**/mock/v1/chat/completions',route=>route.fulfill({
+        contentType:'text/event-stream',
+        body:'data: '+JSON.stringify({choices:[{index:0,delta:{content:raw},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n'
+    }));
+    await submit(page,'markdown');
+    for (const reload of [false,true]) {
+        if(reload)await page.reload();
+        const reply=page.locator('.line.assistant');
+        await expect(reply.locator('strong')).toHaveText('测试');
+        await expect(reply.locator('a')).toHaveAttribute('href','https://example.org');
+        await expect(reply.locator('img')).toHaveCount(0);
+        await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:s=>{window.rawCopy=s;}}}));
+        await reply.locator('.copy-btn').click();
+        expect(await page.evaluate(()=>window.rawCopy)).toBe(raw);
+        await expect(page.locator('#status')).toHaveText('Ready');
+    }
+});
+
 async function configure(page,language) {
     await page.goto(language?`/?lang=${language}`:'/');
     if(language)await expect(page.locator('html')).toHaveAttribute('lang',language);

@@ -1,3 +1,4 @@
+import {bindComposer,drawThumbnail,pastedImages,imageScale} from './chat-ui.js';
 import {uiText} from './i18n.js';
 const TEXT_LIMIT=64*1024,IMAGE_LIMIT=8*1024*1024,TOTAL_IMAGES=16*1024*1024;
 const byteLength=text=>new TextEncoder().encode(text).length;
@@ -18,9 +19,8 @@ async function shrinkPaste(blob){
     }
     const bitmap=await createImageBitmap(blob);
     try{
-        const side=Math.max(bitmap.width,bitmap.height);
-        if(side<=1024)return blob;
-        const scale=.75;
+        const scale=imageScale(bitmap.width,bitmap.height);
+        if(scale===1)return blob;
         const canvas=document.createElement('canvas');
         canvas.width=Math.max(1,Math.round(bitmap.width*scale));
         canvas.height=Math.max(1,Math.round(bitmap.height*scale));
@@ -79,16 +79,14 @@ function thumbnail(blob){
         const bitmap=await createImageBitmap(blob);
         try{
             const canvas=document.createElement('canvas');
-            const scale=Math.min(1,96/Math.max(bitmap.width,bitmap.height));
-            canvas.width=Math.max(1,Math.round(bitmap.width*scale));
-            canvas.height=Math.max(1,Math.round(bitmap.height*scale));
-            canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);
+            drawThumbnail(canvas,bitmap);
             return await new Promise(resolve=>canvas.toBlob(resolve));
         }finally{bitmap.close();}
     })().catch(()=>null));
     return previews.get(blob);
 }
 export function mountComposer({input,list,getRecord,isDisabled,onChange,onError}){
+    const resize=bindComposer(input,input.form.querySelector('[type=submit]'));
     const images=new Map();
     const observer=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
         for(const entry of entries)if(entry.isIntersecting){
@@ -104,6 +102,7 @@ export function mountComposer({input,list,getRecord,isDisabled,onChange,onError}
     }
     let pasteQueue=Promise.resolve();
     function refresh(){
+        resize();
         observer?.disconnect();
         for(const img of images.keys())if(img.src)URL.revokeObjectURL(img.src);
         images.clear();list.replaceChildren();
@@ -134,7 +133,7 @@ export function mountComposer({input,list,getRecord,isDisabled,onChange,onError}
     }
     input.addEventListener('paste',event=>{
         const record=getRecord();if(!record||isDisabled())return;
-        const images=[...(event.clipboardData?.items??[])].filter(item=>item.type.startsWith('image/')).map(item=>item.getAsFile()).filter(Boolean);
+        const images=pastedImages(event);
         const text=event.clipboardData?.getData('text/plain')??'';
         if(!images.length&&!text)return;event.preventDefault();
         const run=async()=>{

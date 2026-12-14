@@ -266,7 +266,7 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   folds to `[Pasted Content #N ... chars]`; the actual task retains the full text,
   including line breaks and tabs. Unfolded tabs appear as `\t` in the editable row.
   Other pasted control characters are removed.
-- In the main console, a leading `/` opens the supported-command menu with descriptions. Prefix typing filters; Up/Down selects; Tab or Enter only fills a candidate. Press Enter again with the menu closed to execute, or Escape while idle to dismiss it. `/approval ` completes `ask`, `auto`, `status`. Pending approval commands appear only when there is a pending request. Slash characters inside prose do not open the menu.
+- In the main console, a leading `/` opens the supported-command menu with descriptions. Prefix typing filters; Up/Down selects; Tab or Enter only fills a candidate. Press Enter again with the menu closed to execute, or Escape while idle to dismiss it. Enter on `/approval` shows the current mode; choose `ask` or `auto` to change it. Pending approval commands appear only when there is a pending request. Slash characters inside prose do not open the menu.
 - `/help` and the menu use the same platform-filtered `clients/web/app/commands.json` catalog as the browser. Unknown commands, multiline slash commands and invalid arguments on argumentless commands never become model tasks or steering instructions. The old raw `i` readline fallback retains Tab prefix completion, not the full popup; its help no longer advertises placeholder setup/language/session operations or a fake resume action.
 - Ctrl-D on an empty draft closes input (the current task can finish); with a
   nonempty draft it deletes at the cursor. Ctrl-C aborts the current task/console.
@@ -332,6 +332,9 @@ prompt. Reply with a new message; the old tool call is never retried.
 Enter or type the number; Esc cancels. `/resume NAME` also accepts the original session ID.
 Generated sessions take their title from the first user's task; use `/rename TITLE`
 to change the display title without changing its ID or history.
+Interactive terminals also receive the manually chosen title (OSC 0), including
+on resume. Unnamed sessions use `i` instead of exposing the first task in the
+window title. The terminal or editor may override the title.
 Each new console gets a separate session unless started with `i start --session-name NAME`.
 See [recovery limits](network.md#resume-an-existing-session).
 
@@ -369,6 +372,22 @@ The host accumulates paired counts per task and renders them without branching
 on the provider's identity.
 
 ## Output, fallback and cleanup
+
+Live and resumed assistant replies use the same Markdown styling. Terminal
+selection copies displayed characters. Use `/copy` for the latest saved
+assistant Markdown, `/copy 2` for the previous reply, or `/raw 2` to select
+part of its source. Clipboard writing uses pbcopy, PowerShell, wl-copy or
+xclip. Web and Share copy buttons use message text, not formatted HTML.
+
+Typing a complete command such as `/share` shows its subcommands immediately.
+Use Up/Down and Tab to fill a choice. Enter on the unchanged `/share` still
+creates a control link. Multi-word options like `/model effort me` also complete.
+
+Type `@` at a word boundary to browse the current workspace one directory at
+a time. Tab or Enter inserts a path, not file contents. Hidden names require
+a leading dot. At the start of a line, `!command` offers local `/bg run` or
+`/bg pty`. The first Enter fills the command; review it before pressing Enter
+again to run an unsandboxed command. Esc dismisses suggestions.
 
 In Zed's terminal, the timing, input, and optional statusline remain fixed at
 the bottom while mouse wheel or Page Up/Down scroll the output above them.

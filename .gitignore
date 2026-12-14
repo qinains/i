@@ -18,6 +18,9 @@ __pycache__/
 /clients/web/app/LICENSE.txt
 /clients/web/app/THIRD_PARTY_LICENSES.txt
 /clients/web/app/service-worker.js
+/clients/web/app/markdown.js
+/clients/web/app/chat-ui.js
+/clients/web/app/chat-ui.css
 /clients/web/app/locale-catalog.js
 /clients/web/app/locale-index.js
 /clients/web/app/locale-packs/

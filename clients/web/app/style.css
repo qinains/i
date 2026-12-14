@@ -107,11 +107,6 @@ padding:10px;
 .composer-chip {display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:4px 8px;border:1px solid var(--border,#303945);border-radius:6px;font-size:12px;overflow-wrap:anywhere}
 .composer-chip img {width:36px;height:36px;object-fit:contain}
 .composer-chip button {padding:2px 6px;min-height:28px}
-.command-menu {position:absolute;bottom:calc(100% + 5px);left:10px;right:10px;z-index:7;max-height:min(320px,40dvh);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:7px;box-shadow:0 -10px 35px #0005;padding:5px}
-.command-menu button {display:flex;align-items:center;gap:15px;width:100%;border:0;background:transparent;text-align:left;min-height:40px}
-.command-menu button[aria-selected=true] {background:var(--selected)}
-.command-menu strong {min-width:90px;overflow-wrap:anywhere;color:var(--accent)}
-.command-menu span {font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .file-heading {display:flex;align-items:center;justify-content:space-between;gap:8px}
 .file-heading h2 {margin:0}
 #close-files {font-size:20px;padding:0 9px;min-height:32px}
@@ -190,7 +185,6 @@ font-size:12px
 @media(max-width:700px) {
 #mode-hint {display:none}
 #mode-control {margin-right:auto}
-.command-menu button {min-height:44px}
 #preview-back {display:block}
 .preview-content[data-mode=split] {flex-direction:column}
 .preview-content[data-mode=split]>#preview-frame,.preview-content[data-mode=split]>#preview-source {width:100%;flex:1 0 180px}
@@ -544,14 +538,6 @@ color:var(--tool)
 .tool-entries { margin-block:.3rem; }
 .tool-group summary,.tool-entry summary { cursor:pointer; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .tool-entry { margin-block:.2rem; }
-.tool-entry h5,.tool-diff h5 { margin:.6rem 0 .25rem; }
-.tool-entry pre { margin:.25rem 0; white-space:pre-wrap; overflow-wrap:anywhere; }
-.tool-diff { overflow:auto; }
-.tool-diff-row { display:grid; grid-template-columns:4ch 4ch 2ch minmax(0,1fr); gap:.5ch; }
-.tool-diff-row code { white-space:pre-wrap; overflow-wrap:anywhere; }
-.tool-diff-line,.tool-diff-gap { opacity:.7; }
-.diff-add { background:color-mix(in srgb,#2a9d55 19%,transparent); }
-.diff-remove { background:color-mix(in srgb,#dc4545 19%,transparent); }
 .line.error {
 color:var(--error)
 }

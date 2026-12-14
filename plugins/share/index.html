@@ -7,6 +7,33 @@
   />
   <meta name="color-scheme" content="light dark" />
   <title>i Share</title>
+  <style id="chat-ui">
+.chat-input { box-sizing:border-box; line-height:24px; resize:none; max-height:min(28dvh,180px); overflow-y:auto; }
+.command-menu {position:absolute;bottom:calc(100% + 5px);left:10px;right:10px;z-index:7;max-height:min(320px,40dvh);overflow:auto;background:var(--panel,var(--card));border:1px solid var(--line);border-radius:7px;box-shadow:0 -10px 35px #0005;padding:5px}
+.command-menu button {display:flex;align-items:center;gap:15px;width:100%;border:0;background:transparent;text-align:start;min-height:44px}
+.command-menu button[aria-selected=true] {background:var(--selected,var(--tint))}
+.command-menu strong {min-width:90px;overflow-wrap:anywhere;color:var(--accent)}
+.command-menu span {font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.reply-md { overflow-wrap: anywhere; min-width: 0; }
+.reply-md :is(h3,ul,ol,blockquote,pre,table) { margin: .45em 0; }
+.reply-md h3 { font-size: 1.12em; line-height: 1.45; }
+.reply-md :is(ul,ol) { padding-inline-start: 1.5em; }
+.reply-md li::marker, .reply-md a { color: var(--accent); }
+.reply-md blockquote { border-inline-start: 3px solid var(--accent); padding-inline-start: .8em; color: var(--muted); }
+.reply-md code, .reply-md pre { background: color-mix(in srgb,currentColor 7%,transparent); border-radius: .35em; }
+.reply-md code { padding: .1em .3em; font-size: .9em; }
+.reply-md pre { padding: .75em; white-space: pre; overflow-x: auto; }
+.reply-md table { display: block; overflow-x: auto; border-collapse: collapse; }
+.reply-md :is(td,th) { padding: .25em .6em; border: 1px solid var(--line); text-align: start; }
+.tool-entry h5,.tool-diff h5 { margin:.6rem 0 .25rem; }
+.tool-entry pre { margin:.25rem 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.tool-diff { overflow:auto; }
+.tool-diff-row { display:grid; grid-template-columns:4ch 4ch 2ch minmax(0,1fr); gap:.5ch; }
+.tool-diff-row code { white-space:pre-wrap; overflow-wrap:anywhere; }
+.tool-diff-line,.tool-diff-gap { opacity:.7; }
+.diff-add { background:color-mix(in srgb,#2a9d55 19%,transparent); }
+.diff-remove { background:color-mix(in srgb,#dc4545 19%,transparent); }
+  </style>
   <style>
     :root {
       color-scheme: light;
@@ -254,6 +281,7 @@
       overflow-wrap: anywhere;
       line-height: 1.75;
     }
+    .copy-raw { color: var(--muted); font-size: 13px; padding: 3px 6px; min-height: 32px; }
     .meter { font-size: .85em; opacity: .75; }
     .history-page {
       display: flow-root;
@@ -315,12 +343,6 @@
       background: var(--soft);
       border-radius: 10px;
     }
-    .add {
-      background: #19aa5330;
-    }
-    .remove {
-      background: #ec444430;
-    }
     section,
     #gate {
       overflow: auto;
@@ -361,15 +383,12 @@
       flex: none;
     }
     form {
+      position: relative;
       align-items: flex-end;
       gap: 6px;
     }
     textarea {
-      resize: none;
-      line-height: 24px;
       padding: 10px;
-      max-height: min(28dvh, 180px);
-      field-sizing: content;
     }
     #image {
       color: var(--accent);
@@ -832,7 +851,7 @@
     <button id="image" hidden></button>
     <form>
       <button id="attach" type="button" hidden>＋</button>
-      <textarea id="message" rows="1" disabled maxlength="2048"></textarea>
+      <textarea id="message" class="chat-input" rows="1" disabled maxlength="2048"></textarea>
       <button id="send" class="primary" disabled>
         <span data-t="send"></span
         ><svg

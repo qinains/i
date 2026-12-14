@@ -1,10 +1,11 @@
+import {resolveTheme} from './chat-ui.js';
 const KEY='i_harness_theme';
 const valid=value=>['auto','light','dark'].includes(value);
 export function createTheme({root,storage,media,meta,window:host}){
     let mode='auto';const listeners=new Set();
     try{const saved=storage.getItem(KEY);if(valid(saved))mode=saved;}catch{}
     function apply(){
-        const resolved=mode==='auto'?(media.matches?'dark':'light'):mode;
+        const resolved=resolveTheme(mode,media.matches);
         root.dataset.theme=resolved;root.dataset.appearance=mode;root.style.colorScheme=resolved;
         if(meta)meta.content=resolved==='dark'?'#101318':'#f3f5f8';
         for(const listener of listeners)listener(mode);

@@ -687,6 +687,39 @@ test(
     page.on("pageerror", console.error);
     await page.goto(link);
     await pair(page, link);
+    await t.test("Share keeps tool results and text-only diffs in one disclosure", async () => {
+      const rows = await page.evaluate(async () => {
+        const {renderer} = await import("./render.mjs");
+        const {render} = renderer({tr:key=>key});
+        const target = document.createElement("div");
+        render(target,{tool:{type:"tool",id:"a",name:"edit",arguments:{path:"note"}}});
+        render(target,{tool:{type:"tool_result",id:"a",display:{output:"done",diff:{path:"note",
+          rows:[{kind:"remove",old:1,text:"old"},{kind:"add",new:1,text:"<img>"}]}}}});
+        return [target.querySelectorAll("details").length,target.querySelectorAll("img").length,
+          target.querySelector(".diff-remove").textContent,target.querySelector(".diff-add").textContent,
+          target.querySelector("details").lastChild.textContent];
+      });
+      assert.deepEqual(rows,[1,0,"1-old","1+<img>","done"]);
+    });
+    await t.test("Share renders streamed and restored Markdown and copies source", async () => {
+      const raw = "**hello** [link](https://example.org)\n\n<img src=x>";
+      const result = await page.evaluate(async text => {
+        const {renderer} = await import("./render.mjs");
+        const {render} = renderer({tr:key=>key});
+        const target = document.createElement("section");
+        render(target,{output:text.slice(0,4)});
+        render(target,{output:text.slice(4)});
+        render(target,{output:text,messageId:"saved"});
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+        const copied = [];
+        Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:s=>copied.push(s)}});
+        try {
+          for (const button of target.querySelectorAll(".copy-raw")) await button.onclick();
+        } finally { delete navigator.clipboard; }
+        return [target.querySelectorAll("strong").length,target.querySelectorAll("img").length,copied];
+      },raw);
+      assert.deepEqual(result,[2,0,[raw,raw]]);
+    });
     // Headless WebKit may not produce ICE candidates. Let its real negotiation
     // complete and require a working fallback instead of forcing RTC off.
     const transport = engine === webkit ? /^(P2P|Relay) · 可读写/ : /^P2P · 可读写/;
@@ -1173,7 +1206,7 @@ test(
       const ask = text => {
         const input = document.querySelector("#message");
         input.value = text;
-        input.oninput();
+        input.dispatchEvent(new Event("input",{bubbles:true}));
         input.form.requestSubmit();
       };
       ask("/goal");
@@ -1196,6 +1229,16 @@ test(
     owner.setDefaultTimeout(7500);
     try {
       await owner.getByText("Relay · 可控制").waitFor();
+      await owner.fill("#message", "/");
+      assert.deepEqual(await owner.locator("#command-menu strong").allTextContents(),["/goal","/context"]);
+      await owner.press("#message", "ArrowDown");
+      await owner.press("#message", "Enter");
+      assert.equal(await owner.inputValue("#message"),"/context");
+      await owner.press("#message", "Shift+Enter");
+      assert.equal(await owner.inputValue("#message"),"/context\n");
+      await page.fill("#message","/");
+      assert.ok(await page.locator("#command-menu").isHidden());
+      await page.fill("#message","");
       await owner.fill("#message", "/goal status");
       await owner.press("#message", "Enter");
       await owner.getByText(/未保存目标/).waitFor();

@@ -12,6 +12,21 @@ export function goalLabel(goal,tr){
 }
 
 export const words = {
+  "Available commands": ["可用命令","Available commands"],
+  "Show goal": ["查看目标","Show goal"],
+  "Show context": ["查看上下文","Show context"],
+  "Pause goal": ["暂停目标","Pause goal"],
+  "Resume goal": ["恢复目标","Resume goal"],
+  "Edit goal": ["编辑目标","Edit goal"],
+  Changes: ["改动","Changes"],
+  "No newline at end of file": ["文件末尾无换行","No newline at end of file"],
+  "Diff unavailable for this file size or format.": ["此文件大小或格式不支持对比。","Diff unavailable for this file size or format."],
+  "… More changes omitted from this preview.": ["… 其余改动已省略。","… More changes omitted from this preview."],
+  "Created an empty file.": ["已创建空文件。","Created an empty file."],
+  "No text changes.": ["无文本改动。","No text changes."],
+  copyRaw: ["复制原文", "Copy Markdown"],
+  copiedRaw: ["已复制", "Copied"],
+  copyFailed: ["无法复制", "Copy unavailable"],
   network: ["连接和流量","Connection & traffic"],
   netClose: ["关闭","Close"],
   netRoute: ["当前路径","Path"],

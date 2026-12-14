@@ -112,6 +112,23 @@ pub(super) fn saved_dialogue(session: &Path, workspace: &Path) -> Result<SavedDi
 }
 
 #[test]
+fn copy_reads_full_saved_markdown_not_the_preview_or_reasoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let mut writer = super::session_log::Writer::open(&path, dir.path()).unwrap();
+    let long = "**bold**\n\n".repeat(3000);
+    writer.commit(&[
+        json!({"role":"user","content":"start"}),
+        json!({"role":"assistant","content":long}),
+        json!({"role":"assistant","content":[{"type":"reasoning","text":"hidden"},{"type":"output_text","text":"# last\n"}]}),
+        json!({"role":"tool","content":"hidden"}),
+    ], &Value::Null).unwrap();
+    assert_eq!(raw_reply(&path, dir.path(), 1).unwrap(), "# last\n");
+    assert_eq!(raw_reply(&path, dir.path(), 2).unwrap(), long);
+    assert!(raw_reply(&path, dir.path(), 3).is_err());
+}
+
+#[test]
 fn cli_resume_defers_older_pages_and_keeps_recent_editor_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.json");
@@ -483,6 +500,50 @@ fn saved_inputs(
     saved_inputs_from(&index, query, limit, for_editor, role)
 }
 
+fn message_text(message: &Value) -> Option<String> {
+    let content = &message["content"];
+    if let Some(text) = content.as_str() {
+        return Some(text.to_owned());
+    }
+    Some(
+        content
+            .as_array()?
+            .iter()
+            .filter(|part| {
+                matches!(
+                    part["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            })
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+pub(super) fn raw_reply(session: &Path, workspace: &Path, mut n: usize) -> Result<String> {
+    ensure!(n > 0 && session.try_exists()?, "no such saved reply");
+    let index = Index::shared(session, Some(workspace))?;
+    for i in (0..index.len()).rev() {
+        let message = index.read(i)?;
+        if message["role"] != "assistant"
+            || message["_i_verification"] == true
+            || message["_i_tool_images"] == true
+        {
+            continue;
+        }
+        if let Some(text) = message_text(&message)
+            && !text.trim().is_empty()
+        {
+            n -= 1;
+            if n == 0 {
+                return Ok(text);
+            }
+        }
+    }
+    anyhow::bail!("no such saved reply")
+}
+
 fn saved_inputs_from(
     index: &Index,
     query: &str,
@@ -496,17 +557,7 @@ fn saved_inputs_from(
         if message["role"] != role || message["_i_verification"] == true {
             continue;
         }
-        let content = &message["content"];
-        let raw = if let Some(text) = content.as_str() {
-            text.to_owned()
-        } else if let Some(parts) = content.as_array() {
-            parts
-                .iter()
-                .filter(|part| part["type"] == "text")
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
+        let Some(raw) = message_text(&message) else {
             continue;
         };
         let text: String = raw
@@ -819,15 +870,22 @@ fn remember_default(
     Ok(())
 }
 
-pub(super) fn title(store: &Path, session: &Path) -> String {
+pub(super) fn explicit_title(store: &Path, session: &Path) -> Option<String> {
     if let Ok(path) = title_path(store, session)
         && let Some(value) = read(&path, 4096)
         && let Some(title) = value["title"].as_str()
     {
         let title: String = display_text(title).chars().take(64).collect();
         if !title.trim().is_empty() {
-            return title;
+            return Some(title);
         }
+    }
+    None
+}
+
+pub(super) fn title(store: &Path, session: &Path) -> String {
+    if let Some(title) = explicit_title(store, session) {
+        return title;
     }
     let id = name(session).unwrap_or("New session");
     let generated = generated_id(session);

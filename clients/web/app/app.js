@@ -25,6 +25,7 @@ import {applyWorkspaceTranslations,detectLanguage,loadLanguage,populateLanguageS
 import {openPluginStore} from './plugins/store.js';
 import {inspectPluginPackage} from './plugins/runner.js';
 import {mountPluginSettings} from './plugins/ui.js';
+import {optionButtons} from './chat-ui.js';
 import {mountComposer,stageText} from './composer.js';
 import {mountHandoffs} from './handoff-ui.js';
 import {mountPrivateMemory} from './private-memory.js';
@@ -220,9 +221,8 @@ function updateControls(){
         $('question-text').textContent=question?redact(question.question):'';
         $('question-custom').value=questionDrafts.get(question)??'';
         $('question-custom').setCustomValidity('');
-        $('question-options').replaceChildren(...(question?.options??[]).map((label,choice)=>{
-            const button=node('button',String.fromCharCode(65+choice)+'. '+redact(label));button.type='button';
-            button.onclick=()=>{if(tasks.pendingQuestion?.spec===question)replyToQuestion(choice);};return button;
+        $('question-options').replaceChildren(...optionButtons((question?.options??[]).map(label=>redact(label)),choice=>{
+            if(tasks.pendingQuestion?.spec===question)replyToQuestion(choice);
         }));
         if(question){
             $('question-panel').scrollTop=0;
@@ -873,7 +873,6 @@ function bind(){
         setText('config-status','Connection attached. No request was sent.');
     }));
     $('input-line').addEventListener('submit',event=>{event.preventDefault();if(!event.isComposing)safe(()=>submit($('input').value))();});
-    $('input').addEventListener('keydown',event=>{if(event.key==='Enter'&&(event.isComposing||event.keyCode===229))event.preventDefault();});
     $('input').addEventListener('keydown',event=>{if(event.key==='Tab'&&event.shiftKey&&!event.isComposing&&!event.repeat&&$('command-menu')?.hidden){event.preventDefault();if($('execution-mode').disabled)return;safe(async()=>{const mode=active().mode==='auto'?'ask':'auto';if(mode==='auto'&&!confirm(uiText('Automatically approve file changes in this conversation? Shell remains disabled. Pending approvals still require your decision.')))return;await changeMode(mode);})();}});
     $('input').addEventListener('input',()=>{const record=active();if(record){record.draft=$('input').value;controller.later(record);}updateComposerAction();});
     $('output').addEventListener('scroll',()=>{const record=active();if(record){record.scroll=$('output').scrollTop;controller.later(record);}});

@@ -233,10 +233,12 @@ pub fn run(args: &[String]) -> Result<i32> {
     let signal = cancelled.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
     let mut ui = Ui::new()?;
+    ui.set_workspace(&workspace);
     if !args.iter().any(|arg| arg == "--no-logo") {
         ui.note(&brand::banner())?;
     }
     ui.note(&format!("[session: {}]", current_session.display()))?;
+    ui.session_title(console_sessions::explicit_title(&store, &current_session))?;
     ui.refresh_program_title(false)?;
     let layout = RefCell::new(match statusline::Layout::load(&paths.config_dir) {
         Ok(layout) => layout,
@@ -1385,6 +1387,32 @@ pub fn run(args: &[String]) -> Result<i32> {
             continue;
         }
         let command_name = command.first().copied();
+        if matches!(command_name, Some("/copy" | "/raw")) {
+            let number = match command.as_slice() {
+                [_] => Some(1),
+                [_, n] => n.parse::<usize>().ok().filter(|n| *n > 0),
+                _ => None,
+            };
+            if !ui.is_interactive() {
+                ui.note("[requires a local interactive terminal]")?;
+            } else if let Some(n) = number {
+                match console_sessions::raw_reply(&current_session, &workspace, n) {
+                    Ok(text) if command_name == Some("/copy") => {
+                        match super::clipboard::write_markdown(&text) {
+                            Ok(()) => ui.note(&format!("[copied Markdown · reply {n}]"))?,
+                            Err(error) => {
+                                ui.note(&format!("[copy failed: {error}; try /raw {n}]"))?
+                            }
+                        }
+                    }
+                    Ok(text) => ui.note(&text.replace('\x1b', "\\x1b"))?,
+                    Err(error) => ui.note(&format!("[Markdown unavailable: {error}]"))?,
+                }
+            } else {
+                ui.note("[usage: /copy [N] or /raw [N]; 1 = latest saved assistant reply]")?;
+            }
+            continue;
+        }
         let promotion = i_protocol::goal_input::promotion(&line);
         if promotion.is_some() || matches!(command_name, Some("/goal" | "/bg")) {
             if exiting || approval.load(Ordering::Acquire) {
@@ -2060,6 +2088,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                     #[cfg(unix)]
                     local_tickets.clear();
                     current_session = path;
+                    ui.session_title(console_sessions::explicit_title(&store, &current_session))?;
                     session_elapsed = console_sessions::elapsed(&store, &current_session);
                     last_turn = None;
                     last_slots.borrow_mut().clear();
@@ -2105,6 +2134,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 match console_sessions::rename(&store, &current_session, title) {
                     Ok(title) => {
                         ui.note(&format!("[session renamed: {title}]"))?;
+                        ui.session_title(Some(title))?;
                         refresh_footer(&mut ui, &backend, &current_session)?;
                     }
                     Err(error) => ui.note(&format!("[session unchanged: {error:#}]"))?,
@@ -2118,7 +2148,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                 ["auto"] => Some("auto"),
                 ["ask"] => Some("ask"),
                 _ => {
-                    ui.note("[usage: /approval [ask|auto|status]]")?;
+                    ui.note(
+                        "[usage: /approval to show current mode, /approval ask|auto to change it]",
+                    )?;
                     continue;
                 }
             };

@@ -42,18 +42,27 @@ impl Archive {
         let entry = if let Some(index) = cached {
             self.cached.remove(index).unwrap()
         } else {
+            let color = self.color;
             let rows = self.pages[page]
                 .iter()
                 .flat_map(|message| {
+                    let mut fence = None;
                     message
                         .text
                         .split('\n')
                         .enumerate()
-                        .flat_map(|(index, line)| {
+                        .flat_map(move |(index, line)| {
                             let line = line.replace('\t', "    ");
                             if message.is_user {
                                 let indent = if index > 0 { continuation(columns) } else { "" };
-                                wrap_panel(&format!("{indent}{line}"), columns, self.color)
+                                wrap_panel(&format!("{indent}{line}"), columns, color)
+                            } else if color && message.group.is_none() {
+                                let rendered = super::markdown::render_line(
+                                    &line,
+                                    &mut fence,
+                                    super::markdown::Style { color },
+                                );
+                                wrap(&rendered, columns)
                             } else {
                                 wrap(&line, columns)
                             }
@@ -597,6 +606,40 @@ fn wrap_indented(text: &str, columns: usize, indent: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_markdown_matches_live_rendering_without_touching_user_text() {
+        let mut archive = Archive {
+            color: true,
+            ..Default::default()
+        };
+        let raw = "- **bold** [docs](https://example.org)";
+        archive.pages.push(vec![
+            SavedMessage {
+                text: "> **user**".into(),
+                is_user: true,
+                group: None,
+            },
+            SavedMessage {
+                text: format!("{raw}\n\x60\x60\x60\n**literal**"),
+                is_user: false,
+                group: None,
+            },
+            SavedMessage {
+                text: raw.into(),
+                is_user: false,
+                group: None,
+            },
+        ]);
+        let rows = archive.page_rows(0, 100);
+        assert!(rows[0].0.contains("**user**"));
+        let live =
+            crate::markdown::render_line(raw, &mut None, crate::markdown::Style { color: true });
+        assert!(live.contains("\x1b[1mbold") && live.contains("\x1b[4;36mdocs"));
+        assert_eq!(rows[2].0, wrap(&live, 100)[0]);
+        assert!(rows[4].0.contains("**literal**"));
+        assert_eq!(rows[6].0, rows[2].0);
+    }
 
     #[test]
     fn wrapping_keeps_style_and_cjk_width() {

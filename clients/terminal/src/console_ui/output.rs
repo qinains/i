@@ -73,7 +73,7 @@ impl Ui {
             );
             if self.mode.is_some() {
                 self.text(&rendered)?;
-                self.finish_tail()?;
+                self.text("\n")?;
             } else {
                 writeln!(io::stdout(), "{rendered}")?;
             }
@@ -96,6 +96,11 @@ impl Ui {
         } else {
             writeln!(io::stdout(), "{rendered}")?;
         }
+        Ok(())
+    }
+    pub(super) fn end_markdown(&mut self) -> io::Result<()> {
+        self.flush_markdown_line()?;
+        self.markdown_fence = None;
         Ok(())
     }
     pub(super) fn decode(&mut self, stream: usize, bytes: &[u8], end: bool) -> io::Result<()> {
@@ -171,7 +176,7 @@ impl Ui {
                     self.decode(stream, &[], true)?;
                     self.finish_tail()?;
                     if stream == 0 && self.markdown {
-                        self.flush_markdown_line()?;
+                        self.end_markdown()?;
                     }
                 }
                 Output::Bytes(0, bytes) => {

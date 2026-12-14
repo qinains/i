@@ -1,3 +1,18 @@
+// Hand-hinted from assets/lninl.svg for 1:2 terminal cells. Only the middle
+// column group is tinted; the smile uses the terminal foreground.
+pub const MARK: &[(&str, &str, &str)] = &[
+    ("▟▙            ", "▄▄", "            ▟▙"),
+    ("██            ", "▀▀", "            ██"),
+    ("██  ▗▄███▄▖   ", "▟▙", "   ▗▄███▄▖  ██"),
+    ("██ ▗██▀ ▀██▖  ", "██", "  ▗██▀ ▀██▖ ██"),
+    ("██ ▐█▌   ▐█▌  ", "██", "  ▐█▌   ▐█▌ ██"),
+    ("██ ▐█▌   ▐█▌  ", "██", "  ▐█▌   ▐█▌ ██"),
+    ("▀▀ ▝▀▘   ▝▀▘  ", "▀▀", "  ▝▀▘   ▝▀▘ ▀▀"),
+    ("          ▗▄▖▗  ▖▗▄▖", "", ""),
+    ("         ▝██▙▟▄▄▙▟██▘", "", ""),
+    ("           ▀▀█▄▄█▀▀", "", ""),
+];
+
 // Terminal mask from lninl-32.png, cropped to its nontransparent bounds.
 // '.' is transparent, '#' uses the terminal foreground, and 'i' is the accent.
 pub const ROWS: &[&str] = &[

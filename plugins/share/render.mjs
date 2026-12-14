@@ -1,10 +1,9 @@
-export function node(tag, text, cls) {
-  const el = document.createElement(tag);
-  el.textContent = text;
-  if (cls) el.className = cls;
-  return el;
-}
+import { markdown, replyView } from "./markdown.mjs";
+
+import {node,toolEntry,renderDiff} from './chat-ui.mjs';
+export {node};
 export function renderer({ tr, notice, canControl, send }) {
+  const replies = new WeakMap();
   function tool(target, t) {
     const id = String(t.id);
     let box;
@@ -14,11 +13,9 @@ export function renderer({ tr, notice, canControl, send }) {
       );
     }
     if (!box) {
-      box = node("details", "");
+      box = toolEntry(t.name || tr("result"));
       box.dataset.id = id;
-      const summary = node("summary", t.name || tr("result"));
-      if (!t.name) summary.dataset.t = "result";
-      box.append(summary);
+      if (!t.name) box.firstChild.dataset.t = "result";
       target.append(box);
     }
     if (t.type === "tool") {
@@ -34,29 +31,7 @@ export function renderer({ tr, notice, canControl, send }) {
     } else {
       box.dataset.done = "1";
       const d = t.display?.diff;
-      if (d) {
-        box.append(node("strong", d.path));
-        for (const r of d.rows ?? [])
-          box.append(
-            node(
-              "div",
-              r.kind === "gap"
-                ? "…"
-                : (r.old ?? "") +
-                    "\t" +
-                    (r.new ?? "") +
-                    "\t" +
-                    (r.kind === "add"
-                      ? "+ "
-                      : r.kind === "remove"
-                        ? "- "
-                        : "  ") +
-                    (r.text ?? ""),
-              r.kind,
-            ),
-          );
-        if (d.truncated || d.omitted) box.append("…");
-      }
+      if (d) box.append(renderDiff(d,tr));
       box.append(node("pre", t.display?.output ?? t.text ?? ""));
       if (t.display?.truncated) box.append("…");
     }
@@ -167,9 +142,28 @@ export function renderer({ tr, notice, canControl, send }) {
       el.dataset.notice = msg.notice;
       target.append(el);
     } else if (msg.output) {
-      if (target.lastChild?.nodeType === Node.TEXT_NODE)
-        target.lastChild.appendData(String(msg.output));
-      else target.append(String(msg.output));
+      const previous = !msg.messageId && replies.get(target.lastChild);
+      if (previous) {
+        previous.text += msg.output;
+        if (!previous.pending) {
+          previous.pending = requestAnimationFrame(() => {
+            previous.pending = 0;
+            previous.body.replaceChildren(markdown(previous.text));
+          });
+        }
+        return;
+      }
+      const box = node("div", "", "reply");
+      const reply = replyView(String(msg.output), {
+        buttonClass: "copy-raw",
+        label(button, state) {
+          button.dataset.t = {copy:"copyRaw",done:"copiedRaw",error:"copyFailed"}[state];
+          button.textContent = tr(button.dataset.t);
+        },
+      });
+      if (!msg.messageId) replies.set(box, reply);
+      box.append(reply.body, reply.copy);
+      target.append(box);
     }
   }
   return { render, imageReads, clearImages };

@@ -6,7 +6,7 @@
 
 | 命令 | 作用 |
 |---|---|
-| `/approval` 或 `/approval status` | 显示当前请求模式 |
+| `/approval` | 直接回车查看当前审批模式，不修改设置 |
 | `/approval ask` | 默认策略对修改、Shell、外部工具询问；内置 read/view_image/list/glob/search 默认免询问 |
 | `/approval auto` | 默认策略自动允许未被策略拒绝的工具；无沙箱 Shell 默认仍须逐次确认 |
 

@@ -544,11 +544,13 @@ printf 'Saved choice.\n'
     });
     assert!(missing.contains("session: build"), "{missing}");
     let renamed = console.expect("/rename 打包验证\r".as_bytes(), |text| {
-        text.contains("session: 打包验证")
+        text.contains("session: 打包验证") && text.contains("\x1b]0;打包验证\x07")
     });
     assert!(renamed.contains("[session renamed: 打包验证]"), "{renamed}");
     let fresh = console.expect(b"/new\r", |text| {
-        text.contains("next task uses this conversation") && text.contains("session: Session ")
+        text.contains("next task uses this conversation")
+            && text.contains("session: Session ")
+            && text.contains("\x1b]0;i\x07")
     });
     assert!(fresh.contains("[new session:"), "{fresh}");
     assert!(store.join("sessions/build.json").is_file());
@@ -557,6 +559,9 @@ printf 'Saved choice.\n'
         !after_new.contains("继续打包") && !after_new.contains("先检查状态"),
         "{after_new}"
     );
+    console.expect(b"/resume build\r", |text| {
+        text.contains("next task uses this conversation") && text.contains("\x1b]0;打包验证\x07")
+    });
     let menu = console.expect(b"/", |text| {
         text.contains("Show available commands") && text.contains("/approval")
     });
@@ -565,7 +570,7 @@ printf 'Saved choice.\n'
         "{menu}"
     );
     let filtered = console.expect(b"appr", |text| {
-        text.contains("View or change approval mode")
+        text.contains("Enter to show current approval mode")
     });
     assert!(
         filtered.contains("/approval") && !filtered.contains("Show available commands"),
@@ -604,6 +609,10 @@ printf 'Saved choice.\n'
                 .contains("unknown or multiline slash command"))
             .contains("unknown or multiline slash command")
     );
+    console.expect(b"/share", |text| {
+        text.contains("/share view") && text.contains("/share stop")
+    });
+    console.send(b"\x15");
     console.send(b"/help");
     console.send(b"\x1b");
     thread::sleep(Duration::from_millis(150));

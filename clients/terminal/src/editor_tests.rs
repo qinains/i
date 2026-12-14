@@ -115,12 +115,23 @@ fn slash_menu_filters_navigates_and_fills_without_submission() {
     assert_eq!(editor.suggestions()[0].0, "/approval");
     assert!(editor.completion_key(&Key::Enter));
     assert_eq!(editor.text, "/approval ");
-    assert_eq!(editor.suggestions().len(), 3);
+    assert_eq!(editor.suggestions().len(), 2);
     assert!(editor.completion_key(&Key::Next));
     assert!(editor.completion_key(&Key::Tab));
     assert_eq!(editor.text, "/approval auto");
     assert!(!editor.completion_key(&Key::Enter));
     assert_eq!(editor.submit(), "/approval auto");
+    editor.insert("/approval");
+    assert_eq!(
+        editor
+            .suggestions()
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        ["/approval", "/approval ask", "/approval auto"]
+    );
+    assert!(!editor.completion_key(&Key::Enter));
+    assert_eq!(editor.submit(), "/approval");
 }
 #[test]
 fn slash_menu_ignores_prose_paste_and_dismisses_until_edit() {
@@ -145,6 +156,9 @@ fn slash_menu_ignores_prose_paste_and_dismisses_until_edit() {
 fn share_submits_immediately_but_tab_shows_permissions() {
     let mut editor = Editor::default();
     editor.insert("/share");
+    assert_eq!(editor.suggestions()[0].0, "/share");
+    assert_eq!(editor.suggestions()[1].0, "/share view");
+    assert!(editor.suggestions()[1].1.contains("read-only"));
     assert!(!editor.completion_key(&Key::Enter));
     assert!(editor.completion_key(&Key::Tab));
     assert_eq!(editor.suggestions()[0].0, "/share view");
@@ -160,6 +174,56 @@ fn share_submits_immediately_but_tab_shows_permissions() {
             .iter()
             .any(|row| row.0 == "/share revoke")
     );
+}
+
+#[test]
+fn subcommands_are_visible_without_a_space_and_support_multiple_words() {
+    let mut editor = Editor::default();
+    for (name, _, args) in crate::console_editor::catalog("console") {
+        editor.insert(&name);
+        let rows = editor.suggestions();
+        for arg in args {
+            assert!(rows.iter().any(|row| row.0 == format!("{name} {arg}")));
+        }
+        editor.submit();
+    }
+    editor.insert("/model effort me");
+    assert_eq!(editor.suggestions()[0].0, "/model effort medium");
+    editor.submit();
+    editor.insert("/share");
+    assert!(editor.completion_key(&Key::Next));
+    assert!(editor.completion_key(&Key::Enter));
+    assert_eq!(editor.text, "/share view");
+    assert!(!editor.completion_key(&Key::Enter));
+}
+
+#[test]
+fn mentions_complete_workspace_paths_without_reading_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/my file.rs"), "private").unwrap();
+    let mut editor = Editor::default();
+    editor.workspace = Some(dunce::canonicalize(dir.path()).unwrap());
+    editor.insert("see @sr");
+    assert!(editor.completion_key(&Key::Tab));
+    assert_eq!(editor.text, "see @src/");
+    assert!(editor.completion_key(&Key::Enter));
+    assert_eq!(editor.submit(), "see @\"src/my file.rs\" ");
+    for input in ["user@src", "@../", "@/"] {
+        editor.insert(input);
+        assert!(editor.suggestions().is_empty());
+        editor.submit();
+    }
+}
+
+#[test]
+fn bang_only_fills_a_local_command_before_submission() {
+    let mut editor = Editor::default();
+    editor.insert("!");
+    editor.paste("echo ok");
+    assert!(editor.completion_key(&Key::Enter));
+    assert_eq!(editor.text, "/bg run echo ok");
+    assert!(!editor.completion_key(&Key::Enter));
 }
 
 #[test]

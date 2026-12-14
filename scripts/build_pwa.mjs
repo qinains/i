@@ -5,6 +5,13 @@ import {fileURLToPath} from 'node:url';
 import {stageWebPackage} from './stage_web_package.mjs';
 execFileSync('python3',[fileURLToPath(new URL('./build_cors_extension.py',import.meta.url))]);
 const root = new URL('../clients/web/app/',import.meta.url);
+for(const file of ['markdown.mjs','chat-ui.mjs']){
+    await copyFile(new URL('../plugins/share/'+file,import.meta.url),new URL(file.replace(/\.mjs$/,'.js'),root));
+}
+const shareHtml=await readFile(new URL('../plugins/share/index.html',import.meta.url),'utf8');
+const chatStyle=shareHtml.match(/<style id="chat-ui">([\s\S]*?)<\/style>/u)?.[1].trim();
+if(!chatStyle)throw new Error('Missing shared chat styles in Share viewer');
+await writeFile(new URL('chat-ui.css',root),chatStyle+'\n');
 const localeRoot=new URL('../locales/',import.meta.url);
 const languages=JSON.parse(await readFile(new URL('languages.json',localeRoot),'utf8'));
 const catalogs=Object.fromEntries(await Promise.all(languages.map(async ({code})=>[code,JSON.parse(await readFile(new URL(`web/${code}.json`,localeRoot),'utf8'))])));
@@ -46,7 +53,7 @@ const downloads=['downloads/cors-helper.json',...Object.values(corsDownloads)];
 const pluginAssets=[...await walk('plugin-pkg/'), 'plugins/worker.js', promptPackage];
 const lazyPaths=new Set([...localePacks,...localizedManifests,...downloads,...pluginAssets.filter(path=>path!=='plugin-pkg/builtin-prompts.js'),
     'LICENSE.txt','THIRD_PARTY_LICENSES.txt','module-lexer.LICENSE','module-lexer.NOTICE','plugins/vendor/NOTICE']);
-const corePaths=['index.html','commands.json',...modules,...await walk('state/'),...await walk('plugins/'),
+const corePaths=['index.html','commands.json','chat-ui.css',...modules,...await walk('state/'),...await walk('plugins/'),
     'plugin-pkg/builtin-prompts.js','style.css','manifest.webmanifest','icons/icon.svg','icons/wordmark.svg','icons/icon-192.png','icons/icon-512.png'];
 const {version,precache,lazy,worker,manifest:assetList}=await inventory(root,pkg,corePaths,lazyPaths);
 await writeFile(new URL('service-worker.js',root),worker);

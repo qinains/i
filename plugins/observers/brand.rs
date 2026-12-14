@@ -14,27 +14,17 @@ pub fn render(color: bool, ascii: bool) -> String {
             output.push('\n');
         }
     } else {
-        for rows in design::ROWS.chunks(2) {
+        for &(left, accent, right) in design::MARK {
             output.push_str("  ");
-            let lower = rows.get(1).map(|row| row.as_bytes()).unwrap_or_default();
-            let mut last_accent = false;
-            for (column, upper) in rows[0].bytes().enumerate() {
-                let below = lower.get(column).copied().unwrap_or(b'.');
-                let accent = color && (upper == b'i' || below == b'i');
-                if accent != last_accent {
-                    output.push_str(if accent { ACCENT } else { "\x1b[0m" });
-                    last_accent = accent;
-                }
-                output.push(match (upper != b'.', below != b'.') {
-                    (true, true) => '\u{2588}',
-                    (true, false) => '\u{2580}',
-                    (false, true) => '\u{2584}',
-                    (false, false) => ' ',
-                });
-            }
-            if last_accent {
+            output.push_str(left);
+            if color && !accent.is_empty() {
+                output.push_str(ACCENT);
+                output.push_str(accent);
                 output.push_str("\x1b[0m");
+            } else {
+                output.push_str(accent);
             }
+            output.push_str(right);
             output.push('\n');
         }
     }

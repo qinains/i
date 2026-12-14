@@ -1,5 +1,24 @@
 import {test,expect} from './fixtures.mjs';
 async function start(page){await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');}
+test('multiline composer grows and Shift+Enter never accepts a suggestion',async({page})=>{
+    await start(page);
+    const input=page.locator('#input');
+    await input.fill('/mo');
+    const height=(await input.boundingBox()).height;
+    await input.press('Shift+Enter');
+    await expect(input).toHaveValue('/mo\n');
+    await expect(page.locator('#command-menu')).toBeHidden();
+    expect((await input.boundingBox()).height).toBeGreaterThan(height);
+    await input.fill('/help');
+    await input.dispatchEvent('compositionstart');
+    await input.press('Enter');
+    await expect(input).not.toHaveValue('');
+    await input.dispatchEvent('compositionend');
+    await input.fill('/help');
+    await input.press('Enter');
+    await expect(input).toHaveValue('');
+    await expect.poll(async()=>(await input.boundingBox()).height).toBe(height);
+});
 test('slash menu filters, completes without executing, and supports Escape, IME and phone taps',async({page})=>{
     await start(page);const input=page.locator('#input'),menu=page.locator('#command-menu');await input.fill('/');await expect(menu).toBeVisible();await expect(menu).toContainText('/mode');await expect(menu).not.toContainText('/compact');await input.fill('/mo');await input.press('Enter');await expect(input).toHaveValue('/mode');await expect(page.locator('#output')).not.toContainText('> /mode');await input.fill('/mode a');await input.press('ArrowDown');await input.press('Tab');await expect(input).toHaveValue('/mode auto');await expect(page.locator('#execution-mode')).toHaveValue('ask');await input.press('Enter');await expect(page.locator('#execution-mode')).toHaveValue('auto');
     await input.fill('/');await input.press('Escape');await expect(menu).toBeHidden();await input.fill('explain /mode');await expect(menu).toBeHidden();await input.dispatchEvent('compositionstart');await input.fill('/mo');await expect(menu).toBeHidden();await input.dispatchEvent('compositionend');await expect(menu).toBeVisible();

@@ -91,6 +91,7 @@ pub(super) enum ProgramStatus {
 
 #[derive(Default)]
 struct ProgramTitle {
+    session: Option<String>,
     current: Option<&'static str>,
     status: ProgramStatus,
     next_frame: usize,
@@ -716,6 +717,10 @@ impl Ui {
     pub fn is_interactive(&self) -> bool {
         self.mode.is_some()
     }
+    pub fn set_workspace(&mut self, root: &std::path::Path) {
+        self.editor.workspace = Some(root.to_owned());
+    }
+
     pub fn replace_input_history(&mut self, inputs: Vec<String>) {
         self.editor.replace_history(inputs);
     }
@@ -805,7 +810,7 @@ impl Ui {
             self.decode(0, &[], true)?;
             self.finish_tail()?;
             if self.markdown {
-                self.flush_markdown_line()?;
+                self.end_markdown()?;
             }
         }
         Ok(self.draw()?)

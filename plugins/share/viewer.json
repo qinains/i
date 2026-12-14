@@ -6,6 +6,8 @@
   "labels.mjs",
   "projects.mjs",
   "render.mjs",
+  "markdown.mjs",
+  "chat-ui.mjs",
   "replay.mjs",
   "transport.mjs",
   "wire.mjs"

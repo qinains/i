@@ -1,3 +1,4 @@
+import {mountCommandMenu,optionButtons,resolveTheme} from "./chat-ui.mjs";
 import { connect } from "./wire.mjs";
 import {validInvite, link, project, projectMenu, saveProjects, storedKey} from "./projects.mjs";
 import {node, renderer} from "./render.mjs";
@@ -131,12 +132,7 @@ function displayPhase(next = phase) {
   $("#hint").hidden = !online || permission === "view";
 }
 function appearance() {
-  document.documentElement.dataset.tone =
-    theme.value === "auto"
-      ? systemDark.matches
-        ? "dark"
-        : "light"
-      : theme.value;
+  document.documentElement.dataset.tone = resolveTheme(theme.value,systemDark.matches);
 }
 const {projectList, switchProject}=projectMenu({$, node, tr,
   hasDraft:()=>input.value || png || draft || outbox.size, draftKey:url=>draftKey(url)});
@@ -296,10 +292,6 @@ function viewport() {
 }
 window.visualViewport?.addEventListener("resize", viewport);
 window.visualViewport?.addEventListener("scroll", viewport);
-input.oninput = () => {
-  input.style.height = "auto";
-  input.style.height = input.scrollHeight + "px";
-};
 viewport();
 let control = false,
   goalTicket,
@@ -412,11 +404,23 @@ const canControl=()=>control, send=msg=>session.broadcast(msg);
 const terminal = terminalPanel({$,send,tr});
 const {render, imageReads, clearImages}=renderer({tr, notice, canControl,send});
 const timeline=transcript({main,older,tr,render,displayPhase,send,canControl,activeTurn:()=>turn});
-const {restorePreview}=composer({$,input,button,image,attach,renderModels,tr,state:{
+const {restorePreview,resize}=composer({$,input,button,image,attach,renderModels,tr,state:{
   get control(){return control;},
   get png(){return png;},set png(value){png=value;},
   get dimensions(){return dimensions;},set dimensions(value){dimensions=value;},
 }});
+const commands=mountCommandMenu(input,text=>{
+  if(permission!=="control" || png || !text.startsWith("/"))return [];
+  const items=[["/goal","Show goal"],["/context","Show context"]];
+  if(goalTicket && text.startsWith("/goal "))items.push(
+    ["/goal pause","Pause goal"],["/goal resume","Resume goal"],["/goal edit ","Edit goal"]);
+  return items.filter(([value])=>value.startsWith(text)&&value!==text)
+    .map(([value,description])=>({value,description}));
+},tr);
+function updateDraft(){
+  commands.hide();
+  resize();
+}
 const panel = document.querySelector("section");
 let pendingId,
   draft = "";
@@ -457,14 +461,7 @@ function showQuestion(q) {
       text: key ? text : "/answer " + text,
     });
   }
-  for (const [index, label] of (q.spec.options ?? []).entries()) {
-    const option = document.createElement("button"),
-      key = String.fromCharCode(65 + index);
-    option.textContent = key + ". " + label;
-    option.disabled = input.disabled;
-    option.onclick = () => answer(key);
-    panel.append(option);
-  }
+  panel.append(...optionButtons(q.spec.options??[],(_,key)=>answer(key),input.disabled));
   if (input.disabled) return;
   const submit = document.createElement("button");
   submit.dataset.t = "answer";
@@ -552,7 +549,7 @@ function offerDraft(id, rejected = false) {
     dimensions = item.dimensions;
     image.hidden = !png;
     if (png) image.textContent = tr("image") + " " + dimensions + " × " + tr("remove");
-    input.oninput();
+    updateDraft();
     renderModels();
     input.focus();
     outbox.delete(id);
@@ -733,7 +730,7 @@ if (new URL(link).hash)
           }
           session.broadcast(query);
           input.value="";
-          input.oninput();
+          updateDraft();
         } else timeline.receive({notice:tr("hostCommand")});
         return;
       }
@@ -763,7 +760,7 @@ if (new URL(link).hash)
         session.broadcast({...payload, nickname: name});
         image.onclick();
         input.value = "";
-        input.oninput();
+        updateDraft();
         input.focus();
       }
     };

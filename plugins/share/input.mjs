@@ -1,14 +1,9 @@
-export function imageScale(width, height, original = false) {
-  const side = Math.max(width,height);
-  return original || side <= 1024 ? 1 : .75;
-}
+import {imageScale,drawThumbnail,pastedImages,bindComposer} from './chat-ui.mjs';
+export {imageScale};
 export function composer({ $, input, button, image, attach, renderModels, tr, state }) {
   const preview = $("#preview");
   function drawPreview(source) {
-    const scale = Math.min(1, 96 / Math.max(source.width, source.height));
-    preview.width = Math.max(1, Math.round(source.width * scale));
-    preview.height = Math.max(1, Math.round(source.height * scale));
-    preview.getContext("2d").drawImage(source, 0, 0, preview.width, preview.height);
+    drawThumbnail(preview,source);
     preview.hidden = false;
   }
   async function restorePreview(data) {
@@ -79,18 +74,13 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
     f.click();
   };
   input.onpaste = (e) => {
-    if (state.control && e.clipboardData.files.length) {
+    const [file]=pastedImages(e);
+    if (state.control && file) {
       e.preventDefault();
-      prepare(e.clipboardData.files[0]);
+      prepare(file);
     }
   };
-  input.onkeydown = (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      if (!button.disabled) input.form.requestSubmit();
-    }
-  };
-  return {restorePreview};
+  return {restorePreview, resize:bindComposer(input,button)};
 }
 export function terminalPanel({$,send,tr}) {
   const panel = $("#terminal"), toggle = $("#terminal-toggle");
