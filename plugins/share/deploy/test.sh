@@ -17,7 +17,11 @@ bash deploy/render-unit.sh "$SHARE_ROOT/nr_open" | grep -Fx 'LimitNOFILE=2097152
 printf '1024\n' > "$SHARE_ROOT/nr_open"
 if bash deploy/render-unit.sh "$SHARE_ROOT/nr_open" 2>/dev/null; then exit 1; fi
 mkdir -p "$SHARE_ROOT/releases/base"
-cp relay.mjs "$SHARE_ROOT/releases/base/"
+bash deploy/archive.sh > "$SHARE_ROOT/package.tgz"
+tar -xzf "$SHARE_ROOT/package.tgz" -C "$SHARE_ROOT/releases/base"
+[[ ! -e "$SHARE_ROOT/releases/base/node_modules" && ! -e "$SHARE_ROOT/releases/base/relay.mjs" ]]
+node() { echo "Unexpected deployment dependency on Node" >&2; return 127; }
+export -f node
 ln -s releases/base "$SHARE_ROOT/web"
 # An interrupted legacy activation must not block a new release or rollback.
 ln -s releases/base "$SHARE_ROOT/.switch-$"
@@ -25,7 +29,7 @@ ln -s releases/base "$SHARE_ROOT/.switch-$"
 # process to exit and no child inherits the activator's deployment lock.
 manage() {
   cd "$SHARE_ROOT"
-  local script="$1" port=0 relay=
+  local port=0 relay=
   stop() {
     if [[ -n "$relay" ]]; then
       kill "$relay" 2>/dev/null || true
@@ -35,7 +39,7 @@ manage() {
   }
   trap 'stop; exit 0' TERM
   while true; do
-    PORT="$port" node "$script" > url.next &
+    (cd -P web && PORT="$port" exec ./i-share-relay) > url.next &
     relay=$!
     for n in {1..100}; do
       if [[ -s url.next ]]; then break; fi
@@ -48,10 +52,9 @@ manage() {
     while [[ ! -f restart ]]; do sleep 0.05; done
     stop
     rm restart
-    script=web/relay.mjs
   done
 }
-manage "$PWD/relay.mjs" &
+manage &
 manager=$!
 for n in {1..100}; do
   if [[ -s "$SHARE_ROOT/url" ]]; then break; fi
@@ -83,13 +86,15 @@ sudo() {
 }
 export -f sudo
 archive() {
-  bash deploy/archive.sh
+  cat "$SHARE_ROOT/package.tgz"
 }
 archive | bash deploy/activate.sh
 first=$(readlink "$SHARE_ROOT/web")
 [[ "$first" != releases/base ]]
 [[ "$(readlink "$SHARE_ROOT/.switch-$")" == releases/base ]]
 export first
+# Simulate the first rollback to a Rust relay with only a legacy Node probe.
+rm "$SHARE_ROOT/web/i-share-check"
 if [[ $(uname) == Linux ]]; then
   # A second deployment must fail before staging, even with a valid archive.
   archive > "$SHARE_ROOT/candidate.tar.gz"
@@ -128,7 +133,8 @@ grep -q "Activation failed; restoring" "$SHARE_ROOT/error"
 [[ "$(readlink "$SHARE_ROOT/web")" == "$first" ]]
 [[ $(wc -l < "$SHARE_ROOT/restarts") -eq 3 ]]
 [[ $(wc -l < "$SHARE_ROOT/started") -eq 4 ]]
-node "$SHARE_ROOT/web/health.mjs" "$SHARE_BASE"
+cp "$SHARE_ROOT/bad/i-share-check" "$SHARE_ROOT/web/"
+"$SHARE_ROOT/web/i-share-check" "$SHARE_ROOT/web" "$SHARE_BASE"
 code=0
 archive | FAIL_RESTART=new bash deploy/activate.sh 2>"$SHARE_ROOT/error" || code=$?
 [[ "$code" == 1 && "$(readlink "$SHARE_ROOT/web")" == "$first" ]]

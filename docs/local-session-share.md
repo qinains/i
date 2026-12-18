@@ -705,7 +705,9 @@ One-time operator setup (not performed by the workflow):
    upgrades. Preserve the public Host header. Browser Origin must match that
    HTTPS host; HTTP is accepted only for loopback development. Native clients
    may omit Origin. Neither Origin nor room ID replaces invitation authentication.
-2. On Linux install Node 22, tar and flock. Prepare a dedicated release tree
+2. On Linux install Bash, GNU coreutils, tar and flock. Node 22 is only
+   needed on the build/test host; both the relay and health probe are Rust.
+   Prepare a dedicated release tree
    under /opt/i-share with a writable releases/ directory and web pointing
    to a known-good release via a relative symlink (e.g. releases/base).
    Migrate an existing real web directory only in a planned maintenance
@@ -722,15 +724,17 @@ One-time operator setup (not performed by the workflow):
    Provision the dedicated private key as SHARE_KEY and the independently
    verified i.lninl.com SSH host key line as SHARE_KNOWN_HOSTS in the
    protected environment. Restrict deployments to reviewed main revisions.
-4. The activator serializes releases and stages the archive. Missing listed
-   files or invalid module syntax fail before the switch, cleaning only the
+4. CI checks module syntax before packaging. The activator serializes
+   releases and stages the archive. Missing listed files fail before the switch, cleaning only the
    new staging directory. Install the updated forced command separately;
    uploading a release does not update that script. The activator atomically
    replaces the web symlink. After restart it checks every viewer asset
    against the staged bytes and performs a random-room WebSocket round trip.
    A failed restart or probe restores the preceding pointer and restarts it.
    Rollback runs the previous release's own health probe against the same
-   public address. Exit 2 indicates rollback failed or cannot be verified;
+   public address. During migration from the Node probe, the candidate's
+   native probe checks the previous release against its own manifest.
+   Exit 2 indicates rollback failed or cannot be verified;
    inspect the service and previous release.
    A machine crash or SIGKILL requires manual verification. Retain the last
    known-good release when pruning older builds. Test locally using

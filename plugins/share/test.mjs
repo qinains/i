@@ -531,7 +531,7 @@ test(
     });
     async function launch(bin, ...args) {
       const child = spawn(bin, args, {
-        cwd,
+        cwd: bin === resolve(release, "i-share-relay") ? release : cwd,
         env,
         stdio: ["pipe", "pipe", args[0] === "join" ? "pipe" : "inherit"],
       });
@@ -557,8 +557,8 @@ test(
     t.after(() => rmSync(release, {recursive:true,force:true}));
     const archive = execFileSync("bash", [resolve(import.meta.dirname, "deploy/archive.sh")],{maxBuffer:16*1024*1024});
     execFileSync("tar", ["-xzf", "-", "-C", release], {input:archive});
-    env.I_SHARE_URL = (await launch(process.execPath, resolve(release, "relay.mjs"))).line;
-    for (const name of ["viewer.json","relay.mjs","i-share-relay","health.mjs","main.mjs","node_modules/ws/package.json"]) {
+    env.I_SHARE_URL = (await launch(resolve(release, "i-share-relay"))).line;
+    for (const name of ["viewer.json","relay.mjs","i-share-relay","i-share-check","health.mjs","main.mjs","node_modules/ws/package.json"]) {
       const response = await fetch(env.I_SHARE_URL + "/s/" + name);
       assert.equal(response.status, 404, name);
     }

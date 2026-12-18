@@ -5,7 +5,9 @@ names=$(node -e 'console.log(require("./viewer.json").join("\n"))')
 files=()
 while IFS= read -r name; do
   [[ "$name" == index.html || "$name" =~ ^[a-z][a-z0-9-]*\.mjs$ ]] || exit 1
+  [[ "$name" == index.html ]] || node --check "$name"
   files+=("$name")
 done <<< "$names"
 cargo build --release --locked --manifest-path relay/Cargo.toml --target-dir relay/target
-tar -czf - viewer.json "${files[@]}" relay.mjs node_modules/ws -C deploy health.mjs -C ../relay/target/release i-share-relay
+relay/target/release/i-share-check .
+tar -czf - viewer.json "${files[@]}" -C relay/target/release i-share-relay i-share-check
