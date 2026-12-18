@@ -392,6 +392,8 @@ fn read_only_panels_do_not_consume_mutation_commands() {
         "/config",
         "/context show",
         "/history query",
+        "/tools",
+        "/tools saved 1",
         "/meter",
         "/goal status",
         "/approval",

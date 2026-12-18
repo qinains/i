@@ -421,6 +421,7 @@ fn transient_command(line: &str) -> bool {
             | ["/goal"]
             | ["/goal", "status"]
             | ["/jobs"]
+            | ["/tools", ..]
             | ["/approval"]
             | ["/approval", "status"]
             | ["/raw", ..]

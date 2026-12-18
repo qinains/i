@@ -461,8 +461,11 @@ with open('shell-probe', 'a') as lock:
             assert positions==sorted(positions), (expected,positions)
         peer.send('/queue rejoined\r')
         host.wait(lambda:host.finished(4))
-        for guest,count in [(guests[1],4),(peer,1)]:
-            guest.wait(lambda:b'ack-rejoined' in guest.data and guest.finished(count))
+        for guest in [guests[1],peer]:
+            # Replayed history isn't a reliable count of live completion events.
+            guest.wait(lambda:b'ack-rejoined' in guest.data and
+                       b'\x1b]7501;state=done:app=i\x1b\\' in guest.data.split(b'ack-rejoined',1)[1])
+        assert calls==expected+['rejoined'], calls
         host.send('/exit\r')
         host.finish(0)
         for guest in [guests[1],peer]:
@@ -877,6 +880,7 @@ else: print('任务完成',flush=True)
             console.send(b'\x1b')
             console.wait(lambda:not any('▸ #12 shell' in line for line in rows()))
             check_gap('saved reply')
+            assert not any('/tools saved 1' in line for line in rows())
             console.send('focus-check\r')
             console.wait(lambda:b'FOCUS_READY' in console.data)
             check_gap('FOCUS_READY')
