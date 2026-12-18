@@ -76,7 +76,7 @@ complete -c i -n "__fish_i_needs_command" -l memory-title -d 'Title for a new pr
 complete -c i -n "__fish_i_needs_command" -l memory-file -d 'Local UTF-8 text file for a new private memory' -r -F
 complete -c i -n "__fish_i_needs_command" -l use-memory -d 'Send an explicitly selected private memory to the model for this task only (repeatable, max 4)' -r
 complete -c i -n "__fish_i_needs_command" -l max-steps -r
-complete -c i -n "__fish_i_needs_command" -l timeout -d 'Shell timeout in seconds (0 means no timeout)' -r
+complete -c i -n "__fish_i_needs_command" -l timeout -d 'Shell time cap in seconds (default: 120 unless the tool specifies a duration; 0 disables the cap)' -r
 complete -c i -n "__fish_i_needs_command" -s C -l dir -d 'Workspace directory' -r -f -a "(__fish_complete_directories)"
 complete -c i -n "__fish_i_needs_command" -l effort -d 'Thinking effort: auto, none, minimal, low, medium, high, xhigh, max (model dependent)' -r -f -a "auto\t''
 none\t''
@@ -165,7 +165,7 @@ complete -c i -n "__fish_i_using_subcommand start" -l memory-title -d 'Title for
 complete -c i -n "__fish_i_using_subcommand start" -l memory-file -d 'Local UTF-8 text file for a new private memory' -r -F
 complete -c i -n "__fish_i_using_subcommand start" -l use-memory -d 'Send an explicitly selected private memory to the model for this task only (repeatable, max 4)' -r
 complete -c i -n "__fish_i_using_subcommand start" -l max-steps -r
-complete -c i -n "__fish_i_using_subcommand start" -l timeout -d 'Shell timeout in seconds (0 means no timeout)' -r
+complete -c i -n "__fish_i_using_subcommand start" -l timeout -d 'Shell time cap in seconds (default: 120 unless the tool specifies a duration; 0 disables the cap)' -r
 complete -c i -n "__fish_i_using_subcommand start" -s C -l dir -d 'Workspace directory' -r -f -a "(__fish_complete_directories)"
 complete -c i -n "__fish_i_using_subcommand start" -l effort -d 'Thinking effort: auto, none, minimal, low, medium, high, xhigh, max (model dependent)' -r -f -a "auto\t''
 none\t''
@@ -198,6 +198,7 @@ complete -c i -n "__fish_i_using_subcommand start" -s h -l help -d 'Print help'
 complete -c i -n "__fish_i_using_subcommand start" -s V -l version -d 'Print version'
 complete -c i -n "__fish_i_using_subcommand resume" -l config -d 'API config JSON, relative to launch directory' -r -F
 complete -c i -n "__fish_i_using_subcommand resume" -s m -l model -d 'Model (or config.model / API_MODEL)' -r
+complete -c i -n "__fish_i_using_subcommand resume" -l timeout -d 'Shell time cap in seconds (default: 120 unless the tool specifies a duration; 0 disables the cap)' -r
 complete -c i -n "__fish_i_using_subcommand resume" -s C -l dir -d 'Workspace directory' -r -f -a "(__fish_complete_directories)"
 complete -c i -n "__fish_i_using_subcommand resume" -l effort -d 'Thinking effort: auto, none, minimal, low, medium, high, xhigh, max (model dependent)' -r -f -a "auto\t''
 none\t''

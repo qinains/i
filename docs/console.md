@@ -556,8 +556,11 @@ route is available, Bell fallback requests a terminal bell. Set
 to silence background alerts. Hosts may suppress a notification without
 reporting an error; check terminal settings, OS notification permissions and
 Focus/Do Not Disturb. No additional notification daemon is installed.
-Shell commands have no deadline by default; use
-`i start --timeout 900` to opt into a 15-minute per-command deadline.
+Shell defaults to 120 seconds unless the tool requests its own duration.
+`i start --timeout 900` or `i resume ID --timeout 900` sets a hard 15-minute cap;
+zero disables the host deadline. After 30 seconds without stdout or stderr the
+console shows a quiet indicator. Output clears it without extending the deadline.
+Timeout returns partial output to the model, not an automatic replay.
 While a task is running, plain text or `/steer TEXT` queues a user message.
 The current tool can finish, but pending steering skips the rest of its tool
 batch before the next dispatch. The next model request receives completed tool

@@ -597,7 +597,7 @@ _i() {
             return 0
             ;;
         i__subcmd__resume)
-            opts="-m -C -h --ask --no-logo --no-statusline --config --model --allow-unsandboxed-shell --allow-all --dir --effort --help"
+            opts="-m -C -h --ask --no-logo --no-statusline --config --model --allow-unsandboxed-shell --allow-all --timeout --dir --effort --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -612,6 +612,10 @@ _i() {
                     return 0
                     ;;
                 -m)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --timeout)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

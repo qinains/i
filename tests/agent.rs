@@ -165,6 +165,52 @@ fn tool_reply(name: &str, args: Value) -> Value {
 }
 
 #[test]
+fn shell_deadline_returns_partial_output_to_model_without_replaying() {
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = if cfg!(windows) {
+        "echo before & ping -n 10 127.0.0.1 > nul"
+    } else {
+        "echo before; sleep 10"
+    };
+    let (base, fixture) = server(vec![
+        (
+            200,
+            tool_reply("shell", json!({"command":cmd,"timeout_seconds":600})),
+        ),
+        (200, final_reply()),
+    ]);
+    let output = run(
+        dir.path(),
+        &base,
+        &["--allow-all", "--timeout", "1", "test"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = fixture.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let result = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    for expected in [
+        "timed_out: true",
+        "cancelled: false",
+        "timeout: 1s",
+        "before",
+        "Do not retry blindly",
+    ] {
+        assert!(result.contains(expected), "{result}");
+    }
+}
+
+#[test]
 fn console_edit_details_show_actual_changes_without_growing_model_history() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("notes.txt");

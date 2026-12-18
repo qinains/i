@@ -173,7 +173,7 @@ Native and external tools use the same validation → approval → execution →
 - `--yolo` (alias `--dangerously-skip-permissions`) selects auto approval; `--yes` was removed. Use only in trusted environments. Explicit ask/deny policies still apply; these flags do not grant Files cleanup permissions.
 - File paths reject workspace escape. Reads reject non-regular files; images check type signatures, size, and paths.
 - `--image FILE` and tool results support PNG/JPEG/GIF/WebP; at most 8 images per task/batch and 8 MiB per image. Aggregate transport limits can be reached earlier.
-- Shell has no timeout by default. Use `i start --timeout SECONDS` to opt into a per-command deadline. In the console, Esc twice stops the current task. Windows uses `cmd.exe /D /C` and Job Objects through `command-group`.
+- Shell defaults to 120 seconds unless the tool specifies a duration. Set a hard cap with `i start --timeout SECONDS` or `i resume ID --timeout SECONDS`; zero removes the host deadline. Esc twice stops the task. Windows uses `cmd.exe /D /C` and Job Objects through `command-group`.
 - Workers have a 15-second call deadline, including blocked writes, and 48 MiB request/response frame caps. Failure evicts and kills the worker; a **later call** can start a fresh one. No transparent retry of side effects.
 - Workers are scoped to the running core process, not a daemon shared across separate CLI invocations.
 

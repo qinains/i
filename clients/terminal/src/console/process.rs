@@ -5,6 +5,7 @@ pub(crate) enum RunProgress {
     Shell {
         started: Instant,
         timeout: u64,
+        quiet: bool,
     },
     Retry {
         started: Instant,
@@ -79,6 +80,12 @@ pub(crate) fn relay(
                                         (event == b":model").then(Instant::now);
                                 } else if matches!(event, b":shell-done" | b":retry-done") {
                                     *signals.progress.lock().unwrap() = None;
+                                } else if matches!(event, b":shell-quiet" | b":shell-active") {
+                                    if let Some(RunProgress::Shell { quiet, .. }) =
+                                        signals.progress.lock().unwrap().as_mut()
+                                    {
+                                        *quiet = event == b":shell-quiet";
+                                    }
                                 } else if let Some(timeout) = event
                                     .strip_prefix(b":shell:")
                                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -87,6 +94,7 @@ pub(crate) fn relay(
                                     *signals.progress.lock().unwrap() = Some(RunProgress::Shell {
                                         started: Instant::now(),
                                         timeout,
+                                        quiet: false,
                                     });
                                 } else if let Some(progress) = event
                                     .strip_prefix(b":retry:")
@@ -239,13 +247,20 @@ impl Running {
         } else {
             let progress = *self.signals.progress.lock().unwrap();
             match progress {
-                Some(RunProgress::Shell { timeout, .. }) => {
+                Some(RunProgress::Shell { timeout, quiet, .. }) => {
                     let limit = if timeout == 0 {
                         "no limit".into()
                     } else {
                         elapsed_label(timeout)
                     };
-                    format!("[Shell running | {limit}]")
+                    if quiet {
+                        format!(
+                            "[Shell · {} | {limit} · Esc ×2]",
+                            crate::labels::UI.shell_quiet
+                        )
+                    } else {
+                        format!("[Shell running | {limit}]")
+                    }
                 }
                 Some(RunProgress::Retry {
                     started,

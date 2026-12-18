@@ -54,7 +54,7 @@ _i() {
 '--memory-file[Local UTF-8 text file for a new private memory]:MEMORY_FILE:_files' \
 '(--sessions --clean-disk --task-card --handoff-dir --handoff-check --provider-action --analyze --memory)*--use-memory[Send an explicitly selected private memory to the model for this task only (repeatable, max 4)]:USE_MEMORY:_default' \
 '--max-steps[]:MAX_STEPS:_default' \
-'--timeout[Shell timeout in seconds (0 means no timeout)]:TIMEOUT:_default' \
+'--timeout[Shell time cap in seconds (default\: 120 unless the tool specifies a duration; 0 disables the cap)]:TIMEOUT:_default' \
 '-C+[Workspace directory]:DIR:_files -/' \
 '--dir[Workspace directory]:DIR:_files -/' \
 '--effort[Thinking effort\: auto, none, minimal, low, medium, high, xhigh, max (model dependent)]:EFFORT:(auto none minimal low medium high xhigh max)' \
@@ -127,7 +127,7 @@ _arguments "${_arguments_options[@]}" : \
 '--memory-file[Local UTF-8 text file for a new private memory]:MEMORY_FILE:_files' \
 '(--sessions --clean-disk --task-card --handoff-dir --handoff-check --provider-action --analyze --memory)*--use-memory[Send an explicitly selected private memory to the model for this task only (repeatable, max 4)]:USE_MEMORY:_default' \
 '--max-steps[]:MAX_STEPS:_default' \
-'--timeout[Shell timeout in seconds (0 means no timeout)]:TIMEOUT:_default' \
+'--timeout[Shell time cap in seconds (default\: 120 unless the tool specifies a duration; 0 disables the cap)]:TIMEOUT:_default' \
 '-C+[Workspace directory]:DIR:_files -/' \
 '--dir[Workspace directory]:DIR:_files -/' \
 '--effort[Thinking effort\: auto, none, minimal, low, medium, high, xhigh, max (model dependent)]:EFFORT:(auto none minimal low medium high xhigh max)' \
@@ -162,6 +162,7 @@ _arguments "${_arguments_options[@]}" : \
 '--config[API config JSON, relative to launch directory]:CONFIG:_files' \
 '-m+[Model (or config.model / API_MODEL)]:MODEL:_default' \
 '--model[Model (or config.model / API_MODEL)]:MODEL:_default' \
+'--timeout[Shell time cap in seconds (default\: 120 unless the tool specifies a duration; 0 disables the cap)]:TIMEOUT:_default' \
 '-C+[Workspace directory]:DIR:_files -/' \
 '--dir[Workspace directory]:DIR:_files -/' \
 '--effort[Thinking effort\: auto, none, minimal, low, medium, high, xhigh, max (model dependent)]:EFFORT:(auto none minimal low medium high xhigh max)' \

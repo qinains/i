@@ -13,6 +13,7 @@ pub(crate) struct Timing {
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Labels {
+    pub shell_quiet: String,
     pub timing: Timing,
     pub user_input: String,
     pub context_strategy: String,

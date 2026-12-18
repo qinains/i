@@ -182,7 +182,7 @@ fn workspace() -> (TempDir, Workspace) {
         root: dunce::canonicalize(dir.path()).unwrap(),
         yes: true,
         recovering_effects: false,
-        timeout: Duration::from_millis(100),
+        timeout: Some(Duration::from_millis(100)),
         io_limit: 24000,
         meter: Default::default(),
         read_versions: Default::default(),
@@ -679,7 +679,7 @@ fn native_file_reads_reject_pipes_without_blocking() {
             yes: false,
             recovering_effects: false,
             io_limit: 24000,
-            timeout: Duration::from_secs(1),
+            timeout: Some(Duration::from_secs(1)),
             meter: Default::default(),
             read_versions: Default::default(),
         };
@@ -711,7 +711,7 @@ fn shell_stdout_truncation_marks_the_last_visible_line() {
     let (output, timed_out) = ws
         .shell(
             "printf '%s\\n' nsh/examples/rust another-path",
-            ws.timeout,
+            ws.timeout.unwrap(),
             &|| false,
         )
         .unwrap();
@@ -950,8 +950,10 @@ fn sessions_round_trip_and_reject_different_workspace() {
 #[test]
 fn shell_runs_on_native_platform() {
     let (_dir, mut ws) = workspace();
-    ws.timeout = Duration::from_secs(5);
-    let (output, timed_out) = ws.shell("echo portable", ws.timeout, &|| false).unwrap();
+    ws.timeout = Some(Duration::from_secs(5));
+    let (output, timed_out) = ws
+        .shell("echo portable", ws.timeout.unwrap(), &|| false)
+        .unwrap();
     assert!(!timed_out);
     assert!(
         output.contains("portable") && output.contains("timed_out: false"),
@@ -963,7 +965,7 @@ fn shell_runs_on_native_platform() {
 async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (_dir, mut ws) = workspace();
-    ws.timeout = Duration::from_secs(5);
+    ws.timeout = Some(Duration::from_secs(5));
     let args = json!({"command":"python3 -I -S -B -c \"import json,sys; print(sum(map(int,json.load(sys.stdin).values())))\"","output_ids":["left","right","left"]});
     let mut plugins = validate(&json!({"tools":[],"shell_output_inputs":true}), None).unwrap();
     let loads = AtomicUsize::new(0);
@@ -1021,7 +1023,7 @@ fn windows_shell_times_out_process_tree() {
     let (_dir, ws) = workspace();
     let start = Instant::now();
     let (output, timed_out) = ws
-        .shell("ping -n 30 127.0.0.1 > nul", ws.timeout, &|| false)
+        .shell("ping -n 30 127.0.0.1 > nul", ws.timeout.unwrap(), &|| false)
         .unwrap();
     assert!(timed_out);
     assert!(output.contains("timed_out: true"));
@@ -1032,11 +1034,11 @@ fn windows_shell_times_out_process_tree() {
 #[test]
 fn shell_captures_output_and_exit_status() {
     let (_dir, mut ws) = workspace();
-    ws.timeout = Duration::from_secs(5);
+    ws.timeout = Some(Duration::from_secs(5));
     let (output, _) = ws
         .shell(
             "printf hello; printf error >&2; exit 7",
-            ws.timeout,
+            ws.timeout.unwrap(),
             &|| false,
         )
         .unwrap();
@@ -1051,7 +1053,7 @@ fn shell_times_out_pipelines() {
     let (_dir, ws) = workspace();
     let start = Instant::now();
     let (output, timed_out) = ws
-        .shell("sleep 10 | sleep 10", ws.timeout, &|| false)
+        .shell("sleep 10 | sleep 10", ws.timeout.unwrap(), &|| false)
         .unwrap();
     assert!(timed_out);
     assert!(output.contains("timed_out: true"), "{output}");
@@ -1066,9 +1068,9 @@ fn shell_times_out_pipelines() {
 #[test]
 fn shell_drains_large_output_without_deadlock() {
     let (_dir, mut ws) = workspace();
-    ws.timeout = Duration::from_secs(5);
+    ws.timeout = Some(Duration::from_secs(5));
     let (output, _) = ws
-        .shell("head -c 100000 /dev/zero", ws.timeout, &|| false)
+        .shell("head -c 100000 /dev/zero", ws.timeout.unwrap(), &|| false)
         .unwrap();
     assert!(output.contains("timed_out: false"));
     assert!(output.contains("[truncated]"));
@@ -1076,13 +1078,27 @@ fn shell_drains_large_output_without_deadlock() {
 }
 
 #[test]
-fn shell_has_no_timeout_unless_the_user_sets_one() {
-    assert_eq!(Args::try_parse_from(["i"]).unwrap().timeout, 0);
+fn shell_default_allows_long_builds_and_distinguishes_explicit_zero() {
+    assert_eq!(Args::try_parse_from(["i"]).unwrap().timeout, None);
+    assert_eq!(
+        Args::try_parse_from(["i", "--timeout", "0"])
+            .unwrap()
+            .timeout,
+        Some(0)
+    );
+    assert_eq!(
+        shell_call_timeout(&json!({}), None).unwrap(),
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        shell_call_timeout(&json!({"timeout_seconds":600}), None).unwrap(),
+        Duration::from_secs(600)
+    );
     assert_eq!(
         Args::try_parse_from(["i", "--timeout", "75"])
             .unwrap()
             .timeout,
-        75
+        Some(75)
     );
 }
 
@@ -1090,15 +1106,15 @@ fn shell_has_no_timeout_unless_the_user_sets_one() {
 fn shell_call_timeout_only_tightens_a_configured_host_limit() {
     let host = Duration::from_secs(10);
     assert_eq!(
-        shell_call_timeout(&json!({}), Duration::ZERO).unwrap(),
+        shell_call_timeout(&json!({}), Some(Duration::ZERO)).unwrap(),
         Duration::ZERO
     );
-    assert_eq!(shell_call_timeout(&json!({}), host).unwrap(), host);
+    assert_eq!(shell_call_timeout(&json!({}), Some(host)).unwrap(), host);
     assert_eq!(
-        shell_call_timeout(&json!({"timeout_seconds":20}), host).unwrap(),
+        shell_call_timeout(&json!({"timeout_seconds":20}), Some(host)).unwrap(),
         host
     );
-    for host in [host, Duration::ZERO] {
+    for host in [Some(host), Some(Duration::ZERO), None] {
         assert_eq!(
             shell_call_timeout(&json!({"timeout_seconds":1}), host).unwrap(),
             Duration::from_secs(1)

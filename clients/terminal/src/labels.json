@@ -1,5 +1,6 @@
 {
   "en": {
+    "shell_quiet": "No output for 30s",
     "timing": { "turn": "Turn", "tool": "Tool", "model": "Model", "step": "Step", "day": "d", "second": "s", "millisecond": "ms" },
     "config": {
       "Language": "Language · restart to apply",
@@ -37,6 +38,7 @@
     "older": "↑ Older inputs"
   },
   "zh-CN": {
+    "shell_quiet": "已 30 秒无输出",
     "timing": { "turn": "本轮", "tool": "工具", "model": "模型", "step": "步骤", "day": "天", "second": "秒", "millisecond": "毫秒" },
     "config": {
       "hint": "←→ 切换范围 · ↑↓ 选择 · Enter 应用 · Esc 返回",
@@ -130,6 +132,7 @@
     "older": "↑ 继续查找更早输入"
   },
   "zh-TW": {
+    "shell_quiet": "已 30 秒無輸出",
     "timing": { "turn": "本輪", "tool": "工具", "model": "模型", "step": "步驟", "day": "天", "second": "秒", "millisecond": "毫秒" },
     "scope_user": "使用者",
     "scope_session": "工作階段",
@@ -153,6 +156,7 @@
     "older": "↑ 查看更早輸入"
   },
   "ja": {
+    "shell_quiet": "30秒間出力なし",
     "timing": { "turn": "ターン", "tool": "ツール", "model": "モデル", "step": "ステップ", "day": "日", "second": "秒", "millisecond": "ミリ秒" },
     "scope_user": "ユーザー",
     "scope_session": "セッション",
@@ -176,6 +180,7 @@
     "older": "↑ 前の入力"
   },
   "ko": {
+    "shell_quiet": "30초 동안 출력 없음",
     "timing": { "turn": "턴", "tool": "도구", "model": "모델", "step": "단계", "day": "일", "second": "초", "millisecond": "밀리초" },
     "scope_user": "사용자",
     "scope_session": "세션",
@@ -199,6 +204,7 @@
     "older": "↑ 이전 입력"
   },
   "fr": {
+    "shell_quiet": "Sans sortie depuis 30 s",
     "timing": { "turn": "Tour", "tool": "Outil", "model": "Modèle", "step": "Étape", "day": " j", "second": " s", "millisecond": " ms" },
     "scope_user": "Utilisateur",
     "scope_session": "Session",
@@ -222,6 +228,7 @@
     "older": "↑ Saisies précédentes"
   },
   "de": {
+    "shell_quiet": "Seit 30 s keine Ausgabe",
     "timing": { "turn": "Runde", "tool": "Werkzeug", "model": "Modell", "step": "Schritt", "day": " T", "second": " s", "millisecond": " ms" },
     "scope_user": "Benutzer",
     "scope_session": "Sitzung",
@@ -245,6 +252,7 @@
     "older": "↑ Ältere Eingaben"
   },
   "es": {
+    "shell_quiet": "Sin salida durante 30 s",
     "timing": { "turn": "Turno", "tool": "Herramienta", "model": "Modelo", "step": "Paso", "day": " d", "second": " s", "millisecond": " ms" },
     "scope_user": "Usuario",
     "scope_session": "Sesión",
@@ -268,6 +276,7 @@
     "older": "↑ Entradas anteriores"
   },
   "pt": {
+    "shell_quiet": "Sem saída há 30 s",
     "timing": { "turn": "Turno", "tool": "Ferramenta", "model": "Modelo", "step": "Etapa", "day": " d", "second": " s", "millisecond": " ms" },
     "scope_user": "Usuário",
     "scope_session": "Sessão",
@@ -291,6 +300,7 @@
     "older": "↑ Entradas anteriores"
   },
   "it": {
+    "shell_quiet": "Nessun output da 30 s",
     "timing": { "turn": "Turno", "tool": "Strumento", "model": "Modello", "step": "Passo", "day": " g", "second": " s", "millisecond": " ms" },
     "scope_user": "Utente",
     "scope_session": "Sessione",
@@ -314,6 +324,7 @@
     "older": "↑ Input precedenti"
   },
   "ru": {
+    "shell_quiet": "Нет вывода 30 с",
     "timing": { "turn": "Ход", "tool": "Инструмент", "model": "Модель", "step": "Шаг", "day": " д", "second": " с", "millisecond": " мс" },
     "scope_user": "Пользователь",
     "scope_session": "Сеанс",
@@ -337,6 +348,7 @@
     "older": "↑ Ранние записи"
   },
   "ar": {
+    "shell_quiet": "لا مخرجات منذ 30 ثانية",
     "timing": { "turn": "جولة", "tool": "أداة", "model": "نموذج", "step": "خطوة", "day": " ي", "second": " ث", "millisecond": " ملث" },
     "scope_user": "المستخدم",
     "scope_session": "الجلسة",
@@ -360,6 +372,7 @@
     "older": "↑ مدخلات سابقة"
   },
   "nl": {
+    "shell_quiet": "Geen uitvoer sinds 30 s",
     "timing": { "turn": "Beurt", "tool": "Tool", "model": "Model", "step": "Stap", "day": " d", "second": " s", "millisecond": " ms" },
     "scope_user": "Gebruiker",
     "scope_session": "Sessie",
@@ -383,6 +396,7 @@
     "older": "↑ Eerdere invoer"
   },
   "pl": {
+    "shell_quiet": "Brak danych od 30 s",
     "timing": { "turn": "Tura", "tool": "Narzędzie", "model": "Model", "step": "Krok", "day": " d", "second": " s", "millisecond": " ms" },
     "scope_user": "Użytkownik",
     "scope_session": "Sesja",
@@ -406,6 +420,7 @@
     "older": "↑ Starsze wpisy"
   },
   "tr": {
+    "shell_quiet": "30 sn çıktı yok",
     "timing": { "turn": "Tur", "tool": "Araç", "model": "Model", "step": "Adım", "day": " g", "second": " sn", "millisecond": " ms" },
     "scope_user": "Kullanıcı",
     "scope_session": "Oturum",
@@ -429,6 +444,7 @@
     "older": "↑ Önceki girdiler"
   },
   "th": {
+    "shell_quiet": "ไม่มีผลลัพธ์ 30 วินาที",
     "timing": { "turn": "รอบ", "tool": "เครื่องมือ", "model": "โมเดล", "step": "ขั้นตอน", "day": " วัน", "second": " วิ", "millisecond": " มิลลิวินาที" },
     "scope_user": "ผู้ใช้",
     "scope_session": "เซสชัน",
@@ -452,6 +468,7 @@
     "older": "↑ ข้อมูลก่อนหน้า"
   },
   "vi": {
+    "shell_quiet": "Không có đầu ra trong 30 giây",
     "timing": { "turn": "Lượt", "tool": "Công cụ", "model": "Mô hình", "step": "Bước", "day": " ngày", "second": " giây", "millisecond": " ms" },
     "scope_user": "Người dùng",
     "scope_session": "Phiên",

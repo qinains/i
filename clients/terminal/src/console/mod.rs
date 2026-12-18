@@ -154,7 +154,7 @@ pub fn resume_args(args: &[String]) -> Result<Vec<String>> {
             | "--allow-unsandboxed-shell"
             | "--no-logo"
             | "--no-statusline" => tail,
-            "-C" | "--dir" | "--config" | "--model" | "-m" | "--effort"
+            "-C" | "--dir" | "--config" | "--model" | "-m" | "--effort" | "--timeout"
                 if !tail.is_empty() && !tail[0].starts_with('-') =>
             {
                 &tail[1..]

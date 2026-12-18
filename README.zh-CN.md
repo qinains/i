@@ -138,7 +138,7 @@ i --runtime paths -C /path/to/project
 - `--yolo`（别名 `--dangerously-skip-permissions`）选择自动审批，旧 `--yes` 已移除。仅用于可信环境；显式 ask/deny 仍生效，不隐式授予 Files 清理权限。
 - 路径限制在工作区内；读取拒绝非普通文件；图片校验签名、大小与路径。
 - 支持 PNG/JPEG/GIF/WebP；每个任务/工具批次最多8张，每张8 MiB；总传输限制可能更早触发。
-- Shell 默认不限时；可用 `i start --timeout 秒数` 为每条命令显式设限。终端执行中按 Esc 可停止当前任务。Windows 使用 `cmd.exe /D /C` 与 Job Objects。
+- Shell 未指定时限时默认 120 秒，长构建可由模型单独指定时长。`i start --timeout 秒数` 或 `i resume ID --timeout 秒数` 可设置模型不能突破的上限，0 取消宿主时限。连按两次 Esc 停止任务。Windows 使用 `cmd.exe /D /C` 与 Job Objects。
 - worker 每次调用15秒，包含阻塞写入；请求/响应帧上限48 MiB。出错即逐出并清理，**不透明重试可能已有副作用的操作**。
 - worker 只在当前核心进程内复用，不是跨任务进程的全局 daemon。预算不再依赖内嵌 tokenizer/词表。
 

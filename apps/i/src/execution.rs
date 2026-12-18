@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Re-read at dispatch: the owner can revoke a Control grant during a hook.
 fn console_requires_ask(allow_all: bool) -> bool {
@@ -443,22 +444,25 @@ impl Workspace {
             .stderr(Stdio::piped());
         ensure!(!cancelled(), "cancelled");
         let mut child = cmd.group_spawn().context("start shell")?;
+        let activity = Arc::new(AtomicBool::new(false));
         let stdout = drain(
             child.inner().stdout.take().context("missing stdout")?,
             self.io_limit,
+            activity.clone(),
         );
         let stderr = drain(
             child.inner().stderr.take().context("missing stderr")?,
             self.io_limit,
+            activity.clone(),
         );
         let started = Instant::now();
         console_frame(&format!(":shell:{}", limit.as_secs()));
-        let outcome = wait_process(child, started, limit, cancelled);
+        let outcome = wait_process(child, started, limit, cancelled, &activity);
         let elapsed = started.elapsed();
         console_frame(":shell-done");
         let (status, timed_out, cancelled) = outcome?;
         let hint = if timed_out {
-            "\nThe effective shell time limit was reached. Do not retry the same command unchanged without checking partial results."
+            "\nShell timed out. Do not retry blindly. Check partial output and side effects, then diagnose the blocked step separately. For known long builds set timeout_seconds within the host cap."
         } else {
             ""
         };
@@ -484,27 +488,28 @@ impl Workspace {
     }
 }
 
-pub(super) fn shell_call_timeout(args: &Value, host: Duration) -> Result<Duration> {
+pub(super) fn shell_call_timeout(args: &Value, host: Option<Duration>) -> Result<Duration> {
     let Some(timeout) = args.get("timeout_seconds") else {
-        return Ok(host);
+        return Ok(host.unwrap_or(Duration::from_secs(120)));
     };
     let seconds = timeout
         .as_u64()
         .filter(|value| (1..=86_400).contains(value))
         .context("shell timeout_seconds must be an integer in 1..=86400")?;
     let requested = Duration::from_secs(seconds);
-    Ok(if host.is_zero() {
-        requested
-    } else {
-        host.min(requested)
-    })
+    Ok(host
+        .filter(|cap| !cap.is_zero())
+        .map_or(requested, |cap| cap.min(requested)))
 }
 pub(super) fn wait_process(
     mut child: GroupChild,
     start: Instant,
     limit: Duration,
     cancelled: &dyn Fn() -> bool,
+    activity: &AtomicBool,
 ) -> Result<(ExitStatus, bool, bool)> {
+    let mut last_output = start;
+    let mut quiet = false;
     loop {
         if let Some(status) = child.try_wait()? {
             let _ = child.kill();
@@ -516,17 +521,31 @@ pub(super) fn wait_process(
             let _ = child.kill();
             return Ok((child.wait()?, timed_out, was_cancelled));
         }
+        if activity.swap(false, Ordering::Relaxed) {
+            last_output = Instant::now();
+        }
+        let silent = last_output.elapsed() >= Duration::from_secs(30);
+        if silent != quiet {
+            quiet = silent;
+            console_frame(if quiet {
+                ":shell-quiet"
+            } else {
+                ":shell-active"
+            });
+        }
         thread::sleep(Duration::from_millis(10));
     }
 }
 pub(super) fn drain(
     mut reader: impl Read + Send + 'static,
     limit: usize,
+    activity: Arc<AtomicBool>,
 ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buffer = [0; 8192];
         while let n @ 1.. = reader.read(&mut buffer)? {
+            activity.store(true, Ordering::Relaxed);
             let retain = n.min((limit + 1).saturating_sub(kept.len()));
             kept.extend_from_slice(&buffer[..retain]);
         }

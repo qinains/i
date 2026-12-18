@@ -100,7 +100,7 @@
     "type": "function",
     "function": {
       "name": "shell",
-      "description": "Unsandboxed shell; host approval applies. Timeout only shortens host limit. Describe action in user's language, no secrets.",
+      "description": "Unsandboxed shell; host approval applies. Default 120s; set timeout_seconds for long builds or short probes. Explicit host cap wins. Describe action in user's language, no secrets.",
       "parameters": {
         "type": "object",
         "properties": {

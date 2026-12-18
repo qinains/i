@@ -55,6 +55,7 @@ fn command() -> Command {
                                 | "config"
                                 | "model"
                                 | "effort"
+                                | "timeout"
                                 | "allow-all"
                                 | "allow-unsandboxed-shell"
                         )

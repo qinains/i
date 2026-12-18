@@ -26,7 +26,7 @@ pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
         root,
         yes: args.yes,
         recovering_effects: false,
-        timeout: Duration::from_secs(args.timeout),
+        timeout: args.timeout.map(Duration::from_secs),
         io_limit: 0,
         meter: meter.clone(),
         read_versions: Default::default(),

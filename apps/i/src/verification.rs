@@ -218,6 +218,7 @@ fn run_command(
         .stderr(Stdio::piped())
         .group_spawn()
         .context("start verification command")?;
+    let activity = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stdout = drain(
         child
             .inner()
@@ -225,6 +226,7 @@ fn run_command(
             .take()
             .context("missing verification stdout")?,
         512,
+        activity.clone(),
     );
     let stderr = drain(
         child
@@ -233,6 +235,7 @@ fn run_command(
             .take()
             .context("missing verification stderr")?,
         512,
+        activity.clone(),
     );
     console_frame(&format!(":shell:{seconds}"));
     let result = wait_process(
@@ -240,6 +243,7 @@ fn run_command(
         Instant::now(),
         Duration::from_secs(seconds),
         cancelled,
+        &activity,
     );
     console_frame(":shell-done");
     let (status, timed_out, was_cancelled) = result?;

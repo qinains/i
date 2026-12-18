@@ -244,8 +244,7 @@ pub(super) struct Args {
     pub(super) max_steps: usize,
     #[arg(
         long,
-        default_value_t = 0,
-        help = "Shell timeout in seconds (0 means no timeout)"
+        help = "Shell time cap in seconds (default: 120 unless the tool specifies a duration; 0 disables the cap)"
     )]
-    pub(super) timeout: u64,
+    pub(super) timeout: Option<u64>,
 }
