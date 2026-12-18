@@ -523,7 +523,7 @@ issue new ones. Never forward invitation fragments to another origin.
   bridge watches the invitation directory and verifies the file before
   authorizing a device and when a peer becomes active. It also checks
   every second with connected guests or if watching is unavailable.
-  With no guests and a working watcher, the fallback interval is 15 seconds
+  With no guests and a working watcher, the fallback interval is 4 seconds
   in case a filesystem notification is lost. Ctrl-C alone stops the bridge but
   does not rotate a persistent invitation. Never commit or copy the secrets.
 - Use separate browser tabs for simultaneous sessions. The project menu

@@ -145,7 +145,9 @@ test("idle invitation checks slow down only with a working watcher and no guests
       t.mock.timers.tick(1000);
       if (mode === "idle" || mode === "missed") {
         assert.equal(revoked, 0);
-        t.mock.timers.tick(14000);
+        t.mock.timers.tick(2999);
+        assert.equal(revoked, 0);
+        t.mock.timers.tick(1);
       }
     }
     assert.equal(revoked, 1, mode);

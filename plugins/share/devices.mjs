@@ -67,7 +67,8 @@ export function monitorInvite(file, link, revoked, observe = watch) {
   }
   function schedule() {
     clearInterval(timer);
-    if (!stopped) timer = setInterval(check, watcher && peers === 0 ? 15000 : 1000);
+    // Bound revocation even when the OS drops a directory notification.
+    if (!stopped) timer = setInterval(check, watcher && peers === 0 ? 4000 : 1000);
   }
   function fallback() {
     watcher?.close();

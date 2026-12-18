@@ -1257,7 +1257,10 @@ else: print('任务完成',flush=True)
         screen='\n'.join(''.join(row) for row in console.screen.lines)
         assert screen.index('1 tool call') < screen.index('second instruction') < screen.index('59 tool calls'),screen
         (root/'finish-focus').touch()
-        console.wait(lambda:b'FOCUS_DONE' in console.data and console.finished(1))
+        # The fixture does not consume steering. A fast follow-up can
+        # complete in the same PTY read, so check the ordered first finish.
+        console.wait(lambda:b'FOCUS_DONE' in console.data and
+                     b'\x1b]7501;state=done:app=i\x1b\\' in console.data.split(b'FOCUS_DONE',1)[1])
         console.send('/exit\r');console.finish(0,'tool groups separated by steering')
     finally:
         console.close()
