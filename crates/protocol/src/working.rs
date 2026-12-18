@@ -23,6 +23,8 @@ impl Format {
         for row in rows.iter_mut().filter(|r| r["role"] == "assistant") {
             if let Some(fields) = row.as_object_mut() {
                 for key in [
+                    "_i_replay_scope",
+                    "extra_content",
                     "_responses_output",
                     "_anthropic_content",
                     "reasoning_content",
@@ -33,6 +35,18 @@ impl Format {
                     "thought_signature",
                 ] {
                     fields.remove(key);
+                }
+                for call in fields
+                    .get_mut("tool_calls")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(fields) = call.as_object_mut() {
+                        for key in ["extra_content", "thought_signature", "signature", "index"] {
+                            fields.remove(key);
+                        }
+                    }
                 }
             }
         }
@@ -93,8 +107,8 @@ impl Format {
     }
     pub fn from_protocol(protocol: &str) -> Self {
         match protocol {
-            "responses" => Self::Responses,
-            "anthropic" => Self::Anthropic,
+            "responses" | "xai" | "grok" => Self::Responses,
+            "anthropic" | "bailian-plan" | "ark-plan" => Self::Anthropic,
             _ => Self::Chat,
         }
     }

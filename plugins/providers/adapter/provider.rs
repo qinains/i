@@ -12,68 +12,20 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     super::text(value, name)
 }
 
-// Apply vendor conventions to the disposable wire copy, never the session log.
-fn adapt_chat(kind: &str, body: &mut Value) {
-    let fields = body.as_object_mut().expect("chat request object");
-    if matches!(kind, "deepseek" | "mimo" | "kimi" | "kimi-global")
-        && let Some(messages) = fields.get_mut("messages").and_then(Value::as_array_mut)
-    {
-        for msg in messages.iter_mut().filter(|m| m["role"] == "assistant") {
-            let calls = msg["tool_calls"].as_array().is_some_and(|c| !c.is_empty());
-            if calls && msg["content"].is_null() {
-                msg["content"] = json!("");
-            }
-            if (calls || matches!(kind, "deepseek" | "mimo")) && msg["reasoning_content"].is_null()
-            {
-                msg["reasoning_content"] = json!("");
-            }
-        }
-    }
-    if !matches!(
-        kind,
-        "qwen" | "glm" | "zai" | "mimo" | "kimi" | "kimi-global" | "openrouter"
-    ) {
-        return;
-    }
-    let Some(Value::String(effort)) = fields.get("reasoning_effort") else {
-        return;
-    };
-    let effort = effort.clone();
-    fields.remove("reasoning_effort");
-    if matches!(effort.as_str(), "auto" | "default") {
-        return;
-    }
-    let enabled = effort != "none";
-    match kind {
-        "qwen" => {
-            fields.entry("enable_thinking").or_insert(json!(enabled));
-        }
-        "openrouter" => {
-            let options = fields.entry("reasoning").or_insert(json!({}));
-            if let Some(options) = options.as_object_mut()
-                && !options.contains_key("max_tokens")
-            {
-                options.entry("effort").or_insert(json!(effort));
-            }
-        }
-        _ => {
-            fields
-                .entry("thinking")
-                .or_insert(json!({"type": if enabled { "enabled" } else { "disabled" }}));
-        }
-    }
-}
+use super::presets::compat::{Wire, policy};
+#[path = "provider_compat.rs"]
+mod compat;
 
 pub(crate) fn handle(event: &str, data: Value) -> Result<Value> {
     ensure!(data["version"] == 1, "unsupported provider contract");
     let kind = super::presets::canonical(field(&data, "protocol")?);
-    let responses = matches!(kind, "responses" | "xai");
-    let protocol = match kind {
-        "openai" | "deepseek" | "responses" => Protocol::Openai,
-        "bailian-plan" | "ark-plan" => Protocol::Anthropic,
-        _ if super::presets::find(kind).is_some() => Protocol::Openai,
-        "anthropic" => Protocol::Anthropic,
-        _ => bail!("unknown provider adapter: {kind}"),
+    let policy = policy(kind, data["model"].as_str().unwrap_or_default())
+        .with_context(|| format!("unknown provider adapter: {kind}"))?;
+    let responses = policy.wire == Wire::Responses;
+    let protocol = if policy.wire == Wire::Messages {
+        Protocol::Anthropic
+    } else {
+        Protocol::Openai
     };
     match event {
         "provider_prepare" => {
@@ -99,6 +51,19 @@ pub(crate) fn handle(event: &str, data: Value) -> Result<Value> {
                 base
             };
             let history = data["history"].as_array().context("missing history")?;
+            if policy.text_only {
+                ensure!(
+                    !history
+                        .iter()
+                        .any(|m| m["content"]
+                            .as_array()
+                            .is_some_and(|parts| parts.iter().any(|part| matches!(
+                                part["type"].as_str(),
+                                Some("image_url" | "input_image" | "video_url" | "file")
+                            )))),
+                    "Text-only model: switch to a multimodal model or remove attachments; no request sent"
+                );
+            }
             let max_tokens = data["max_tokens"].as_u64().context("missing max_tokens")?;
             // Built-ins grow on discovery; keep the existing wire prefix intact.
             let mut definitions = data["plugin_tools"]
@@ -137,8 +102,14 @@ pub(crate) fn handle(event: &str, data: Value) -> Result<Value> {
                     .context("missing extra_body")?
                     .clone(),
             );
-            if protocol == Protocol::Openai && !responses {
-                adapt_chat(kind, &mut body);
+            if protocol == Protocol::Openai {
+                compat::adapt(&policy, &mut body);
+                if !responses && data["chat_stream"] == true {
+                    body["stream"] = json!(true);
+                    if body.get("stream_options").is_none() {
+                        body["stream_options"] = json!({"include_usage":true});
+                    }
+                }
             }
             let mut prepared = json!({"version":1,"url":wire::endpoint(base,protocol),"body":body,
                 "headers":{},"auth":{"header":"authorization","prefix":"Bearer "}});

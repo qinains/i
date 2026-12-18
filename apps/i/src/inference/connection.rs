@@ -100,7 +100,7 @@ impl Api {
             None
         };
         let mut request = json!({"event":"provider_complete","workspace":self.plugins.root,
-                "data":{"version":1,"protocol":self.protocol,"history":provider_history(history),"model":self.request_model(bounded_summary),
+                "data":{"version":1,"protocol":self.protocol,"history":self.wire_history(history,self.request_model(bounded_summary)),"model":self.request_model(bounded_summary),
                     "tools":builtins,"plugin_tools":additional,"compact":compact,
                     "max_tokens":max_tokens,"extra_body":extra_body,
                     "reuse_input_prefix": reuse.is_some() && !compact && !self.turn.private_turn && self.turn.private_context.is_none(),
@@ -299,6 +299,8 @@ impl Api {
         let anchor = scope
             .filter(|scope| Some(scope) == self.budget_scope(false).as_ref())
             .map(|scope| i_services::managed_budget_anchor(&json!(history), &self.model, &scope));
+        result["choices"][0]["message"]["_i_replay_scope"] =
+            self.replay_scope(self.request_model(bounded_summary));
         result["choices"][0]["message"]["_usage"] = json!({"tokens":usage,"anchor":anchor});
         Ok(result)
     }

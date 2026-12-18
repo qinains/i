@@ -16,6 +16,10 @@ pub(crate) fn endpoint(config: &Value, backend: &[String]) -> (String, String) {
     (protocol, url)
 }
 
+fn public_router(protocol: &str, url: &str) -> bool {
+    protocol == "openrouter" && url.trim_end_matches('/') == "https://openrouter.ai/api/v1"
+}
+
 pub(super) fn official_chat(protocol: &str, url: &str) -> bool {
     matches!(protocol, "openai" | "deepseek")
         && matches!(
@@ -103,6 +107,7 @@ pub fn scope(provider: &Value, protocol: &str, url: &str, key: &str) -> Option<S
             .as_str()
             .filter(|s| !s.is_empty())?
             .to_owned(),
+        None if provider["completion"].is_null() && public_router(protocol, url) => "public".into(),
         None if provider["completion"].is_null()
             && official_chat(protocol, url)
             && !key.is_empty() =>
@@ -123,7 +128,7 @@ pub fn scope(provider: &Value, protocol: &str, url: &str, key: &str) -> Option<S
 pub fn config_scope(config: &Value, backend: &[String]) -> Option<String> {
     let (protocol, url) = endpoint(config, backend);
     let provider = &config["provider"];
-    let key = if provider["managed_connection"].is_null() {
+    let key = if provider["managed_connection"].is_null() && !public_router(&protocol, &url) {
         deepseek_key(config, backend).ok()?
     } else {
         String::new()
@@ -157,26 +162,31 @@ fn client_config(config: &Value) -> Result<ureq::config::Config> {
         .build())
 }
 
-fn deepseek_catalog(config: &Value, key: &str) -> Result<Value> {
-    let mut response = ureq::Agent::new_with_config(client_config(config)?)
-        .get("https://api.deepseek.com/models")
-        .header("Authorization", format!("Bearer {key}"))
+fn direct_catalog(config: &Value, key: Option<&str>) -> Result<Value> {
+    let agent = ureq::Agent::new_with_config(client_config(config)?);
+    let request = match key {
+        Some(key) => agent
+            .get("https://api.deepseek.com/models")
+            .header("Authorization", format!("Bearer {key}")),
+        None => agent.get("https://openrouter.ai/api/v1/models"),
+    };
+    let mut response = request
         .call()
-        .map_err(|_| anyhow::anyhow!("DeepSeek catalog unavailable; check network/proxy"))?;
+        .map_err(|_| anyhow::anyhow!("Model catalog unavailable; check network/proxy"))?;
     ensure!(
         response.status().is_success(),
-        "DeepSeek catalog unavailable (HTTP {})",
+        "Model catalog unavailable (HTTP {})",
         response.status().as_u16()
     );
     let mut bytes = Vec::new();
     response
         .body_mut()
         .as_reader()
-        .take(2_000_001)
+        .take(8_000_001)
         .read_to_end(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("interrupted DeepSeek catalog response"))?;
-    ensure!(bytes.len() <= 2_000_000, "DeepSeek catalog exceeds limit");
-    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid DeepSeek model catalog"))
+        .map_err(|_| anyhow::anyhow!("interrupted model catalog response"))?;
+    ensure!(bytes.len() <= 8_000_000, "model catalog exceeds limit");
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid model catalog"))
 }
 
 /// Metadata-only, never an inference request. Recheck the identity after I/O,
@@ -186,7 +196,8 @@ pub fn refresh(paths: &AppPaths, backend: &[String]) -> Result<Value> {
     let model = model_settings::selected(&config, backend).0;
     let provider = &config["provider"];
     let (protocol, url) = endpoint(&config, backend);
-    let key = if provider["managed_connection"].is_null() {
+    let router = public_router(&protocol, &url);
+    let key = if provider["managed_connection"].is_null() && !router {
         super::deepseek_key(&config, backend)?
     } else {
         String::new()
@@ -196,7 +207,7 @@ pub fn refresh(paths: &AppPaths, backend: &[String]) -> Result<Value> {
     let data = if provider["managed_connection"].is_string() {
         connections::managed_catalog(paths, provider)?
     } else {
-        deepseek_catalog(&config, &key)?
+        direct_catalog(&config, (!router).then_some(key.as_str()))?
     };
     let current = model_settings::current(paths, backend)?;
     ensure!(

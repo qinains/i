@@ -13,7 +13,17 @@ fn summary(facts: &Value) -> String {
             fields.push(format!("{label} {n}"));
         }
     }
-    for (field, label) in [("supports_vision", "images"), ("supports_tools", "tools")] {
+    for key in ["prompt", "completion", "input_cache_read"] {
+        if let Some(rate) = facts["usd_per_million"][key].as_f64() {
+            fields.push(format!("{key} ${rate}/1M"));
+        }
+    }
+    for (field, label) in [
+        ("supports_vision", "images"),
+        ("supports_video", "video"),
+        ("supports_file", "files"),
+        ("supports_tools", "tools"),
+    ] {
         fields.push(format!(
             "{label} {}",
             match facts[field].as_bool() {
@@ -72,7 +82,7 @@ impl Target {
             "select a model first"
         );
         let scope = model_caps::config_scope(&config, backend).context(
-            "no supported model profile; use a signed-in managed provider or official DeepSeek Chat API",
+            "no supported model profile; use a signed-in managed provider, OpenRouter or official DeepSeek Chat API",
         )?;
         let file = path(paths, &scope, &model)?;
         let catalog = model_caps::report(paths, &scope, &model);

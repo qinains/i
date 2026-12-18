@@ -16,6 +16,7 @@ mod providers {
         #[cfg(test)]
         use crate::{Value, json};
 
+        pub mod chat_stream;
         pub mod connection_job;
         pub mod connections;
         pub mod credentials;
@@ -33,7 +34,7 @@ mod providers {
 }
 use providers::adapter::responses;
 pub use providers::adapter::{
-    connections, credentials, model_caps, model_evaluation, model_settings, presets,
+    chat_stream, connections, credentials, model_caps, model_evaluation, model_settings, presets,
     provider_files, proxy,
 };
 mod context {

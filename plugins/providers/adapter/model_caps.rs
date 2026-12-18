@@ -20,10 +20,35 @@ pub(crate) use discovery::direct_chat;
 pub(crate) use discovery::endpoint;
 pub use discovery::{apply_chat_thinking, config_scope, refresh, scope};
 
+#[test]
+fn public_catalog_only_uses_the_canonical_endpoint_and_typed_facts() {
+    let scope = |url, key| scope(&Value::Null, "openrouter", url, key);
+    let url = "https://openrouter.ai/api/v1";
+    assert!(scope(url, "").is_some());
+    assert_eq!(scope(url, "a"), scope(url, "b"));
+    assert!(scope("https://openrouter.ai.example/api/v1", "a").is_none());
+    let row = facts(
+        &json!({"context_length":4096,"architecture":{"input_modalities":["text","file","video"]},"pricing":{"prompt":"0.000002","completion":"-1"},"supported_parameters":["tools"],"secret":"ignore"}),
+    );
+    assert_eq!(
+        row,
+        json!({"context_window":4096,"supports_file":true,"supports_video":true,"supports_vision":false,"supports_tools":true,"usd_per_million":{"prompt":2.0}})
+    );
+    assert_eq!(row, facts(&row));
+}
+
 fn facts(row: &Value) -> Value {
     let mut facts = json!({});
-    for key in ["context_window", "max_output_tokens"] {
-        if let Some(n) = row[key]
+    for (key, fallback) in [
+        ("context_window", &row["context_length"]),
+        (
+            "max_output_tokens",
+            &row["top_provider"]["max_completion_tokens"],
+        ),
+    ] {
+        if let Some(n) = row
+            .get(key)
+            .unwrap_or(fallback)
             .as_u64()
             .filter(|n| (1..=1_000_000_000_000).contains(n))
         {
@@ -49,22 +74,54 @@ fn facts(row: &Value) -> Value {
             facts["api_capabilities"]["anthropic_messages"][key] = value.clone();
         }
     }
-    let vision = row["supports_vision"].as_bool().or_else(|| {
-        let modes = row["input_modalities"].as_array()?;
-        if modes.iter().any(|m| m == "image") {
-            Some(true)
-        } else {
+    for (key, mode) in [
+        ("supports_vision", "image"),
+        ("supports_video", "video"),
+        ("supports_file", "file"),
+    ] {
+        if let Some(v) = row[key].as_bool().or_else(|| {
+            let modes = row
+                .get("input_modalities")
+                .unwrap_or(&row["architecture"]["input_modalities"])
+                .as_array()?;
+            if modes.iter().any(|m| m == mode) {
+                return Some(true);
+            }
             (!modes.is_empty()
-                && modes
-                    .iter()
-                    .all(|m| matches!(m.as_str(), Some("text" | "audio" | "video" | "file"))))
+                && modes.iter().all(|m| {
+                    matches!(
+                        m.as_str(),
+                        Some("text" | "audio" | "image" | "video" | "file")
+                    )
+                }))
             .then_some(false)
+        }) {
+            facts[key] = json!(v);
         }
-    });
-    if let Some(v) = vision {
-        facts["supports_vision"] = json!(v);
     }
-    if let Some(v) = row["supports_tools"].as_bool() {
+    // Informational base rates only. Never replace a configured billing policy.
+    for key in ["prompt", "completion", "input_cache_read"] {
+        if let Some(rate) = row["usd_per_million"][key]
+            .as_f64()
+            .or_else(|| {
+                row["pricing"][key]
+                    .as_str()?
+                    .parse::<f64>()
+                    .ok()
+                    .map(|n| n * 1_000_000.0)
+            })
+            .filter(|n| (0.0..=1e9).contains(n))
+        {
+            facts["usd_per_million"][key] = json!(rate);
+        }
+    }
+    if let Some(v) = row["supports_tools"].as_bool().or_else(|| {
+        row["supported_parameters"]
+            .as_array()?
+            .iter()
+            .any(|p| p == "tools")
+            .then_some(true)
+    }) {
         facts["supports_tools"] = json!(v);
     }
     if let Some(list) = row["supported_reasoning_efforts"]

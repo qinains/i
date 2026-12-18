@@ -1,4 +1,66 @@
 use super::*;
+#[test]
+fn per_model_effort_is_applied_only_on_the_matching_route() {
+    for (name, model, expected) in [
+        ("groq", "qwen/qwen3.6-27b", json!("default")),
+        ("groq", "openai/gpt-oss-20b", json!("high")),
+        ("groq", "llama-3.1-8b", Value::Null),
+        ("grok", "grok-4.6", json!("xhigh")),
+        ("xai", "grok-4.3", json!("high")),
+        ("xai", "grok-4.20-reasoning", Value::Null),
+        ("openai", "custom", json!("max")),
+        ("openai", "gpt-4o", Value::Null),
+    ] {
+        let nested = matches!(name, "xai" | "grok");
+        let mut input = request(name, json!([{"role":"user","content":"hi"}]));
+        input["model"] = json!(model);
+        input["extra_body"] = if nested {
+            json!({"reasoning":{"effort":"max","summary":"auto"}})
+        } else {
+            json!({"reasoning_effort":"max"})
+        };
+        let body = provider::handle("provider_prepare", input).unwrap()["body"].take();
+        assert_eq!(
+            if nested {
+                &body["reasoning"]["effort"]
+            } else {
+                &body["reasoning_effort"]
+            },
+            &expected,
+            "{name}/{model}"
+        );
+        assert!(body["reasoning"]["summary"].is_null());
+    }
+}
+
+#[test]
+fn mistral_pairs_short_ids_and_text_models_do_not_silently_drop_images() {
+    let input = request(
+        "mistral",
+        json!([
+            {"role":"assistant","tool_calls":[{"id":"call_bad"},{"id":"000000000"}]},
+            {"role":"tool","tool_call_id":"000000000","content":"A"},
+            {"role":"tool","tool_call_id":"call_bad","content":"B"}
+        ]),
+    );
+    let result = provider::handle("provider_prepare", input).unwrap();
+    let sent = &result["body"]["messages"];
+    assert_eq!(sent[0]["tool_calls"][0]["id"], "000000001");
+    assert_eq!(sent[2]["tool_call_id"], "000000001");
+    assert_eq!(sent[1]["tool_call_id"], "000000000");
+    let mut input = request(
+        "qwen",
+        json!([{"role":"user","content":[{"type":"image_url"}]}]),
+    );
+    input["model"] = json!("qwen3-coder-plus");
+    assert!(
+        provider::handle("provider_prepare", input)
+            .unwrap_err()
+            .to_string()
+            .contains("Text-only")
+    );
+}
+
 fn request(kind: &str, history: Value) -> Value {
     json!({"version":1,"protocol":kind,"base_url":"https://provider.invalid/v1","model":"fixture",
         "max_tokens":128,"history":history,"tools":[],"plugin_tools":[],"extra_body":{},"compact":false})

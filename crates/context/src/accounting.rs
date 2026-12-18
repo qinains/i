@@ -12,18 +12,21 @@ pub fn cache_usage(value: &Value) -> Option<CacheUsage> {
     let zero = json!(0);
     let result = if value.get("prompt_tokens").is_some() {
         let input = value["prompt_tokens"].as_u64()?;
-        let read = value
-            .get("prompt_cache_hit_tokens")
-            .unwrap_or(&value["prompt_tokens_details"]["cached_tokens"])
-            .as_u64()?;
-        if let Some(miss) = value.get("prompt_cache_miss_tokens")
-            && read.checked_add(miss.as_u64()?)? != input
-        {
+        // Some chat gateways (including Kimi) use top-level cached_tokens.
+        // Aliases describe the same reads; contradictory reports are unknown.
+        let mut counters = [
+            value.get("prompt_cache_hit_tokens"),
+            value["prompt_tokens_details"].get("cached_tokens"),
+            value.get("cached_tokens"),
+        ]
+        .into_iter()
+        .flatten();
+        let read = counters.next()?.as_u64()?;
+        if counters.any(|n| n.as_u64() != Some(read)) {
             return None;
         }
-        if value.get("prompt_cache_hit_tokens").is_some()
-            && let Some(cached) = value["prompt_tokens_details"].get("cached_tokens")
-            && cached.as_u64()? != read
+        if let Some(miss) = value.get("prompt_cache_miss_tokens")
+            && read.checked_add(miss.as_u64()?)? != input
         {
             return None;
         }
@@ -60,4 +63,14 @@ pub fn cache_usage(value: &Value) -> Option<CacheUsage> {
         }
     };
     (result.read.checked_add(result.write)? <= result.input).then_some(result)
+}
+
+#[test]
+fn top_level_cache_is_an_alias_not_an_extra_charge() {
+    let mut usage = json!({"prompt_tokens":12,"cached_tokens":7});
+    assert_eq!(cache_usage(&usage).unwrap().read, 7);
+    usage["prompt_tokens_details"] = json!({"cached_tokens":7});
+    assert_eq!(cache_usage(&usage).unwrap().read, 7);
+    usage["cached_tokens"] = json!(8);
+    assert!(cache_usage(&usage).is_none());
 }

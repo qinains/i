@@ -98,7 +98,7 @@ pub(crate) fn model_ids(value: &Value) -> Vec<String> {
         .filter_map(|entry| entry["id"].as_str().or_else(|| entry["slug"].as_str()))
         .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
         .filter(|id| seen.insert((*id).to_owned()))
-        .take(100)
+        .take(1024)
         .map(str::to_owned)
         .collect()
 }

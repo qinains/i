@@ -1,4 +1,6 @@
 //! Provider names, endpoints and credential scopes shared by setup and wire adapters.
+pub(crate) mod compat;
+
 pub struct Preset {
     pub names: &'static [&'static str],
     pub base: &'static str,

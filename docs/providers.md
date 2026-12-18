@@ -1,5 +1,13 @@
 # Provider worker：协议与核心解耦
 
+## 按厂商与模型适配
+
+预设地址和凭证变量见 `presets.rs`；`presets/compat.rs` 按协议和模型选择请求格式、思考参数和历史回放规则。仅在请求副本上改写。例如 Groq 的 Qwen 与百炼的 Qwen 不共用思考开关；Mistral 的工具 ID 和返回值同步转换。已标记来源的历史切换连接或模型时不转发旧推理签名。未知来源的旧会话保留原来的协议转换规则。
+
+- 原生 Chat Completions 可在配置文件顶层设置 `"chat_stream": true`，默认关闭。仅支持单个候选、每行一个 JSON 的 SSE；收到完整响应、结束原因和 `[DONE]` 后才交付结果。不是终端逐字显示。若网关不支持 `stream_options` 或上述格式，请关闭此项。
+- 官方 OpenRouter 地址支持 `/model check` 和 `/model capabilities`。读取[公开目录](https://openrouter.ai/docs/guides/overview/models)，不附带 API 密钥。目录缓存 24 小时；基础单价按美元/百万 token 展示，不覆盖账单或本地预算。输入类型表示模型能力，不会自动上传文件。已知纯文本模型遇到附件会提示切换模型，不静默丢弃附件。
+- 缓存统计接受 `usage.cached_tokens`；与其他缓存计数矛盾时记为未知，不累加。
+
 ## 当前边界
 
 核心不再包含 OpenAI/Anthropic 的端点拼接、鉴权格式、图片块转换、工具 schema 转换或响应解析分支。

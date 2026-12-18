@@ -64,7 +64,7 @@ pub(crate) fn visible_models(paths: &AppPaths, scope: &str) -> Option<Vec<String
     }
     let ids: Vec<String> = serde_json::from_value(row["visible"].clone()).ok()?;
     (!ids.is_empty()
-        && ids.len() <= 100
+        && ids.len() <= 1024
         && ids.iter().all(|id| {
             !id.trim().is_empty()
                 && id.len() <= 256
@@ -86,7 +86,7 @@ pub(crate) fn remember(paths: &AppPaths, scope: &str, data: &Value) -> Result<()
         .or_else(|| data["data"].as_array())
         .context("invalid model catalog")?
         .iter()
-        .take(100)
+        .take(1024)
     {
         if let Some(model) = row["id"]
             .as_str()

@@ -305,7 +305,7 @@ impl Api {
         let data = self.plugins.emit(
             "before_request",
             json!({"url":prepared["url"],"provider_scope":self.scope(),
-            "body":prepared["body"],"history":provider_history(history),"compact":compact}),
+            "body":prepared["body"],"history":self.wire_history(history,self.request_model(bounded_summary)),"compact":compact}),
         )?;
         let anchor = data["budget_anchor"].clone();
         let mut plan = prepared.clone();
@@ -379,10 +379,24 @@ impl Api {
             result["choices"][0]["message"].is_object(),
             "provider returned no assistant message"
         );
+        result["choices"][0]["message"]["_i_replay_scope"] =
+            self.replay_scope(self.request_model(bounded_summary));
         result["choices"][0]["message"]["_usage"] =
             json!({"tokens":data["response"]["usage"],"anchor":anchor});
         Ok(result)
     }
+    fn replay_scope(&self, model: &str) -> Value {
+        let scope = json!([self.budget_connection, self.protocol, model]);
+        json!(format!(
+            "{:x}",
+            sha2::Sha256::digest(scope.to_string().as_bytes())
+        ))
+    }
+
+    fn wire_history(&self, history: &[Value], model: &str) -> Value {
+        provider_history(history, &self.replay_scope(model))
+    }
+
     pub(super) async fn prepare(
         &self,
         history: &[Value],
@@ -401,11 +415,14 @@ impl Api {
         max_tokens: usize,
         model: &str,
     ) -> Result<Value> {
-        let mut input = json!({"base_url":self.url,"model":model,"history":provider_history(history),
+        let mut input = json!({"base_url":self.url,"model":model,"history":self.wire_history(history,model),
             "max_tokens":max_tokens,"tools":self.plugins.presented(),"compact":compact,
             "plugin_tools":self.plugins.disclosed(&self.plugins.definitions),
             "use_max_tokens":self.config.use_max_tokens,"extra_body":self.config.extra_body,
             "allow_operations":self.config.provider_operations,"allow_cleanup":self.config.provider_cleanup,"action":management.map(|(action, _)| action)});
+        if self.config.chat_stream && management.is_none() && !self.plugins.uses_responses_hook() {
+            input["chat_stream"] = json!(true);
+        }
         if self.config.provider_operations {
             input["credential_scope"] = self.credential_scope();
         }
@@ -628,6 +645,10 @@ impl Api {
             }
             return Err(error);
         }
+        if self.config.chat_stream && prepared["body"]["stream"] == true {
+            return i_services::chat_stream::decode(&response.body)
+                .context(blockers::Kind::ProviderInvalidResponse);
+        }
         serde_json::from_slice(&response.body).context(blockers::Kind::ProviderInvalidResponse)
     }
     fn credential_scope(&self) -> Value {
@@ -671,7 +692,7 @@ impl Api {
         }
         let data = self.plugins.emit(
             "context_budget",
-            json!({"history":provider_history(messages),"model":self.model,"provider_scope":self.budget_scope(compact),"budget_connection":self.budget_connection,
+            json!({"history":self.wire_history(messages,&self.model),"model":self.model,"provider_scope":self.budget_scope(compact),"budget_connection":self.budget_connection,
             "reuse_budget_prefix":!self.turn.private_turn && self.turn.private_context.is_none(),
             "max_tokens":self.max_tokens,"tools":self.plugins.presented(),
             "plugin_tools":self.plugins.disclosed(&self.plugins.budget_tools),
@@ -683,15 +704,40 @@ impl Api {
         Ok(data)
     }
 }
-pub(super) fn provider_history(history: &[Value]) -> Value {
+#[test]
+fn replay_only_for_same_route_and_model() {
+    let rows = vec![
+        json!({"role":"assistant","_i_replay_scope":"old","_responses_output":[{}],"reasoning_content":"private","tool_calls":[{"id":"a","extra_content":{"google":{"thought_signature":"sig"}}}]}),
+        json!({"role":"tool","tool_call_id":"a","content":"ok"}),
+        json!({"role":"assistant","_i_replay_scope":"new","content":"text","reasoning_content":"current"}),
+    ];
+    let out = provider_history(&rows, &json!("new"));
+    assert_eq!(
+        out[0],
+        json!({"role":"assistant","tool_calls":[{"id":"a"}]})
+    );
+    assert_eq!(out[1], rows[1]);
+    assert_eq!(out[2]["reasoning_content"], "current");
+    assert!(out[2].get("_i_replay_scope").is_none());
+    assert_eq!(rows[0]["reasoning_content"], "private");
+}
+
+fn provider_history(history: &[Value], scope: &Value) -> Value {
     let mut history = json!(history);
     i_session::image_markers::strip(&mut history);
     if let Some(rows) = history.as_array_mut() {
         i_context_budget::request_audit::InputOrigin::strip_projection(rows);
+        // Only replay the uninterrupted tail signed by this route and model.
+        if let Some(index) = rows.iter().rposition(|r| {
+            r["role"] == "assistant" && r.get("_i_replay_scope").is_some_and(|s| s != scope)
+        }) {
+            i_protocol::working::Format::clear_replay(&mut rows[..=index]);
+        }
     }
     for message in history.as_array_mut().into_iter().flatten() {
         if let Some(record) = message.as_object_mut() {
             record.remove(i_session::session_log::SAVED_TOOL_DIFF);
+            record.remove("_i_replay_scope");
             record.remove("_i_local_input");
             record.remove("_i_shared_input");
             record.remove("_i_private_context_used");

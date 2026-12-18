@@ -50,6 +50,8 @@ pub(super) struct ApiConfig {
     #[serde(default)]
     pub(super) use_max_tokens: bool,
     #[serde(default)]
+    pub(super) chat_stream: bool,
+    #[serde(default)]
     pub(super) extra_body: serde_json::Map<String, Value>,
 }
 

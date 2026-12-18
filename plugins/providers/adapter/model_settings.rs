@@ -272,13 +272,10 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
         "Unknown effort; use auto, none, minimal, low, medium, high, xhigh or max (availability depends on model)"
     );
     let protocol = config["protocol"].as_str().unwrap_or("openai").to_owned();
-    ensure!(
-        matches!(
-            protocol.as_str(),
-            "openai" | "responses" | "deepseek" | "anthropic"
-        ) || super::presets::find(&protocol).is_some(),
-        "Configure a supported provider protocol first"
-    );
+    use super::presets::compat::{Wire, policy};
+    let wire = policy(&protocol, "")
+        .context("Configure a supported provider protocol first")?
+        .wire;
     if let Some(model) = model {
         bind_config_budget(config);
         config["model"] = json!(model);
@@ -292,8 +289,8 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
     );
     let extra = config["extra_body"].as_object_mut().unwrap();
     let auto = matches!(effort, "auto" | "default");
-    match protocol.as_str() {
-        "responses" | "xai" | "grok" => {
+    match wire {
+        Wire::Responses => {
             let reasoning = extra.entry("reasoning").or_insert(json!({}));
             let object = reasoning
                 .as_object_mut()
@@ -307,7 +304,7 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
                 extra.remove("reasoning");
             }
         }
-        "anthropic" | "bailian-plan" | "ark-plan" => {
+        Wire::Messages => {
             ensure!(
                 !matches!(effort, "minimal"),
                 "Claude does not accept minimal effort; use low or auto"

@@ -38,6 +38,35 @@ fn https_dispatch_sends_client_hello_instead_of_panicking() {
         observed.expect("HTTPS must start a TLS handshake, not close TCP before ClientHello");
     assert_eq!(&header[..2], &[0x16, 0x03]);
 }
+#[test]
+fn opt_in_chat_stream_waits_for_done() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        let body = request(&mut stream);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        let delta =
+            json!({"choices":[{"index":0,"delta":{"content":"streamed"},"finish_reason":"stop"}]});
+        let data = format!("data: {delta}\n\ndata: [DONE]\n\n");
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
+    });
+    let output = run(
+        root.path(),
+        &base,
+        json!({"chat_stream":true,"network_retries":0}),
+    );
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("streamed"));
+}
+
 fn request(stream: &mut TcpStream) -> Value {
     request_with_agent(stream).0
 }
