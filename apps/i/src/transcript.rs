@@ -200,7 +200,7 @@ impl Transcript {
     ) -> Result<Self> {
         let dir = Self::directory(path);
         if !dir.try_exists()? {
-            let mut builder = fs::DirBuilder::new();
+            let builder = &mut fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;

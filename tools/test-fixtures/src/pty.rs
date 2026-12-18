@@ -245,6 +245,7 @@ printf 'Saved choice.\n'
         .arg(root.path())
         .current_dir(root.path())
         .env("HOME", root.path())
+        .env("LC_ALL", "en_US.UTF-8")
         .env("TERM", "xterm-256color")
         .env("TERM_PROGRAM", "pty-fixture")
         .env("I_OFFLINE_RATES", "1")
@@ -579,18 +580,15 @@ printf 'Saved choice.\n'
             && text.contains("\x1b]0;打包验证\x07")
             && text.contains("[ask]")
     });
-    let menu = console.expect(b"/", |text| {
-        text.contains("Show available commands") && text.contains("/approval")
+    // The first page prioritizes recently used commands, not necessarily /help.
+    console.expect(b"/", |text| {
+        text.contains("/resume") && text.contains("/approval")
     });
-    assert!(
-        menu.contains("Show available commands") && menu.contains("/approval"),
-        "{menu}"
-    );
     let filtered = console.expect(b"appr", |text| {
         text.contains("Enter to show current approval mode")
     });
     assert!(
-        filtered.contains("/approval") && !filtered.contains("Show available commands"),
+        filtered.contains("/approval") && !filtered.contains("/resume"),
         "{filtered}"
     );
     let filled = console.expect(b"\r", |text| text.contains("/approval ask"));
@@ -713,7 +711,11 @@ printf 'Saved choice.\n'
         "{current}"
     );
     console.expect(b"/config\r", |text| {
-        text.contains("Status line · above input") && text.contains("Appearance")
+        text.contains("【Session】") && text.contains("Context")
+    });
+    console.expect(b"\x1b[C", |text| text.contains("【User】"));
+    console.expect(b"\x1b[B".repeat(6).as_slice(), |text| {
+        text.contains("> Appearance")
     });
     console.expect(b"\r", |text| {
         text.contains("[x] Emoji icons") && text.contains("Screen mode: Auto")
