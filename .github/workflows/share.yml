@@ -58,5 +58,5 @@ jobs:
           trap 'rm -f "$key" "$hosts"' EXIT
           printf '%s\n' "$SHARE_KEY" > "$key"
           printf '%s\n' "$SHARE_KNOWN_HOSTS" > "$hosts"
-          bash deploy/archive.sh |
+          bash deploy/archive.sh --viewer |
             ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" -i "$key" share-deploy@i.lninl.com

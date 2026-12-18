@@ -26,7 +26,7 @@ export function validSqlCall({name,arguments:args}) {
 export function queryFixture(sql,ledger=csv) {
     const windows=process.platform==='win32';
     const child=spawnSync(windows?'python':'python3',['-I','-S','-B',executor],{
-        input:JSON.stringify({sql,csv:ledger}),encoding:'utf8',timeout:3000,killSignal:'SIGKILL',
+        input:JSON.stringify({sql,csv:ledger}),encoding:'utf8',timeout:windows?15000:3000,killSignal:'SIGKILL',
         env:{PATH:process.env.PATH,...(windows?{SystemRoot:process.env.SystemRoot}:{})},
         maxBuffer:32*1024,windowsHide:true,
     });

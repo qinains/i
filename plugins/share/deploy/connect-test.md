@@ -10,6 +10,8 @@
 
 ## 正式站
 
+正式发布使用 `deploy/archive.sh --viewer`，仅打包清单内的静态文件。受限账号的强制命令为 `deploy/activate-viewer.sh`，在 `/opt/i-share-prod/site` 切换 `current`，逐个核对 HTTPS 响应，失败自动回滚。`/opt/i-share-prod/viewer` 指向 `site/current`。不重启服务。`deploy/activate.sh` 仅用于独立自托管部署。
+
 两端唯一入口均为 `/s/`；`/share` 和 `/share/` 仅 308 到 `/s/`。CLI 不覆盖用户的本机/自托管设置；使用公网时配置 `I_SHARE_URL=https://i.lninl.com/s/`。使用新插件创建新邀请，旧协议的邀请不会因跳转而恢复。`node deploy/check-connect-test.mjs --production` 验证正式连接；设置 `I_SHARE_TEST_FORCE_TURN=1` 强制 TURN，或 `I_SHARE_TEST_QUOTA_NOTICE=1` 仅在本次浏览器测试模拟额度耗尽，不改真实账本。
 
 正式 Caddy 只从 `/opt/i-share-prod/viewer` 发布 viewer.json 清单内容。`connect.lninl.com` 连接隔离的 `connect-prod`，仅监听 127.0.0.1:18793，不提供账号路由。ICE 正式地址为 `ice.lninl.com:3478`，独立中继端口池 49224–49287/UDP。旧的 `i-share-web`、`i-share-stun` 与本部署互斥。不要再从旧 Node 发布脚本启动它们。

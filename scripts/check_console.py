@@ -4,6 +4,7 @@ import codecs
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -799,9 +800,12 @@ else: print('任务完成',flush=True)
         console=Console(work,backend,auto_screen=fixed,terminal={'TERM_PROGRAM':'zed'})
         try:
             console.send('tool-stream\r')
-            console.wait(lambda:b'shell' in console.data)
+            # At 32 columns the summary can truncate the tool name after the count.
+            def latest_count():
+                return max(map(int,re.findall(rb'(\d+) tool calls?\b',console.data)),default=0)
+            console.wait(lambda:latest_count()>0)
             assert (b'\x1b[?1049h' in console.data)==fixed
-            initial=len(console.data)
+            initial=latest_count()
             times=[]
             for n in range(40):
                 draft=f'草稿{n:02}'
@@ -812,7 +816,7 @@ else: print('任务完成',flush=True)
                     assert time.monotonic()-start<2, console.screen.line()
                     console.pump(.001)
                 times.append((time.monotonic()-start)*1000)
-            assert b'shell' in console.data[initial:], 'tool output stalled during editing'
+            assert latest_count()>initial, 'tool output stalled during editing'
             # A fixed sleep can sample an unrelated tool repaint mid-frame.
             for key, expected in [(b'\x1b[A', '> tool-stream'), (b'\x1b[B', '> '+draft)]:
                 os.write(console.master,key)

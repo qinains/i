@@ -246,7 +246,9 @@ mod tests {
                 isolated:!!process.env.API_KEY && !process.env.PATH && !process.env.NODE_OPTIONS && !process.env.HOME
             }));
         "#;
-        let result = invoke(script, Duration::from_secs(5))?;
+        // Windows CI may spend several seconds starting a cold Node process.
+        let startup = Duration::from_secs(if cfg!(windows) { 20 } else { 5 });
+        let result = invoke(script, startup)?;
         assert_eq!(
             result["args"],
             serde_json::json!(["--model", "fixture", "--run", "--images"])
@@ -272,7 +274,7 @@ mod tests {
         }
         if invoke(
             "console.log(process.allowedNodeEnvironmentFlags.has('--use-env-proxy'))",
-            Duration::from_secs(5),
+            startup,
         )? == true
         {
             let routed = execute(
@@ -282,14 +284,14 @@ mod tests {
                 &[],
                 &AtomicBool::new(false),
                 Some("http://127.0.0.1:3067"),
-                Duration::from_secs(5),
+                startup,
             )?;
             assert_eq!(
                 routed,
                 serde_json::json!(["http://127.0.0.1:3067/", true, null])
             );
         }
-        let error = invoke("console.log('x'.repeat(9000))", Duration::from_secs(5)).unwrap_err();
+        let error = invoke("console.log('x'.repeat(9000))", startup).unwrap_err();
         assert!(error.to_string().contains("too large"));
         let error = invoke("setInterval(()=>{},1000)", Duration::from_millis(150)).unwrap_err();
         assert!(error.to_string().contains("timed out"));

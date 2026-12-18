@@ -12,6 +12,14 @@ cleanup() {
   rm -rf "$SHARE_ROOT"
 }
 trap cleanup EXIT
+# The Connect-backed production site must never ship host or relay code.
+mkdir "$SHARE_ROOT/viewer"
+bash deploy/archive.sh --viewer | tar -xzf - -C "$SHARE_ROOT/viewer"
+node -e 'const fs=require("node:fs"),assert=require("node:assert/strict");
+  const dir=process.env.SHARE_ROOT+"/viewer/";
+  const names=require("./viewer.json");
+  assert.deepEqual(fs.readdirSync(dir).sort(),names.sort());
+  for (const name of names) assert.deepEqual(fs.readFileSync(dir+name),fs.readFileSync(name));'
 printf '2097152\n' > "$SHARE_ROOT/nr_open"
 bash deploy/render-unit.sh "$SHARE_ROOT/nr_open" | grep -Fx 'LimitNOFILE=2097152:2097152'
 printf '1024\n' > "$SHARE_ROOT/nr_open"

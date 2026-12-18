@@ -93,7 +93,8 @@ pub fn checked_exe(paths: &AppPaths, id: &str, enabled: bool) -> Result<PathBuf>
         hash(&state::read_bounded(&exe, LIMIT)?) == record["sha256"].as_str().unwrap_or(""),
         "Plugin integrity check failed; reinstall it"
     );
-    Ok(exe)
+    // Package manifests use '/', but saved worker bindings use native paths.
+    Ok(exe.components().collect())
 }
 fn enable(paths: &AppPaths, id: &str, enabled: bool) -> Result<()> {
     valid(id)?;
