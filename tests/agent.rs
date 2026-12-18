@@ -4414,7 +4414,7 @@ fn dashboard_pairs_oversized_requests_with_their_own_wire_audit() {
     }
     fs::write(
         &session,
-        json!({"version":1,"workspace":dir.path().canonicalize().unwrap(),
+        json!({"version":1,"workspace":dunce::canonicalize(dir.path()).unwrap(),
                                "messages":history})
         .to_string(),
     )

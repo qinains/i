@@ -169,6 +169,6 @@ impl Ui {
         {
             return self.note("[Frames discarded · draft changed or image limit reached]");
         }
-        self.note("[Frames ready · add a question, then Enter to send · Ctrl-U clears]")
+        self.note("[Frames ready · add a question · Enter sends · Ctrl-U clears]")
     }
 }

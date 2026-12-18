@@ -267,9 +267,12 @@ def check_prompt_editor():
             console.wait(lambda:'Ctrl+P 完善提示词'.encode() in console.data)
             console.send(b'\x10')
             console.send(b'\x1b[B'*3+b'\r')
-            console.send(b'\x1b[B\r')
-            preference=Path(root)/'config'/'prompt-model.json'
-            console.wait(lambda:preference.exists())
+            # Session choices start with inherit, then the current chat model.
+            console.send(b'\x1b[B'*2+b'\r')
+            preferences=Path(root)/'config'/'session-prompt-models'
+            console.wait(lambda:any(preferences.glob('*.json')))
+            preference, = preferences.glob('*.json')
+            assert not (Path(root)/'config'/'prompt-model.json').exists()
             assert json.loads(preference.read_text())=='advanced-fixture'
             console.send('\r')
             console.wait(lambda:b'edited draft' in console.data)
@@ -1293,7 +1296,7 @@ else: print('任务完成',flush=True)
         console.pump(.4)
         assert not console.data, f'unfocused tool output: {bytes(console.data[:300])!r}'
         console.send(b'\x1b[I')
-        console.wait(lambda:b'Turn ' in console.data and b'\x1b[?1002h' in console.data and b'60 tool calls' in console.data)
+        console.wait(lambda:'本轮 '.encode() in console.data and b'\x1b[?1002h' in console.data and b'60 tool calls' in console.data)
         (root/'finish-focus').touch()
         console.wait(lambda:b'FOCUS_DONE' in console.data and console.finished(1))
         console.send('/exit\r');console.finish(0,'focus')

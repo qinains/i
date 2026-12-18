@@ -28,7 +28,14 @@ pub fn shell_status(text: &str) -> (Option<i32>, Option<u64>, bool) {
     };
     let code = status
         .strip_prefix("exit status: ")
-        .and_then(|s| s.split(';').next()?.parse::<i32>().ok());
+        .or_else(|| status.strip_prefix("exit code: "))
+        .and_then(|s| {
+            let value = s.split(';').next()?;
+            match value.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok().map(|n| n as i32),
+                None => value.parse::<i32>().ok(),
+            }
+        });
     let ms = status
         .split("; ")
         .find_map(|s| {
@@ -48,6 +55,16 @@ pub fn shell_status(text: &str) -> (Option<i32>, Option<u64>, bool) {
             || status.starts_with("signal:"),
     )
 }
+
+#[test]
+fn shell_status_accepts_windows_exit_codes_only_in_the_header() {
+    for (value, code) in [("7", 7), ("0x0", 0), ("0xc0000005", -1073741819)] {
+        let output =
+            format!("status: exit code: {value}; elapsed: 0.1s\nstdout:\nstatus: exit code: 9");
+        assert_eq!(shell_status(&output), (Some(code), Some(100), code != 0));
+    }
+}
+
 pub fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key]
         .as_str()
