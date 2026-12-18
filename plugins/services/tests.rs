@@ -280,6 +280,7 @@ fn memory_roundtrip_permissions_and_no_implicit_files() {
         json!({"prompt":"base"})
     );
     assert!(!dir.path().join("memory.json").exists());
+    assert!(!dir.path().join("memory.lock").exists());
     memory_tool(
         dir.path(),
         "memory_set",
@@ -356,10 +357,13 @@ fn memory_validation_and_concurrent_updates() {
         memory_tool(dir.path(), "memory_get", json!({}))["output"],
         "{\"keep\":\"safe\"}"
     );
+    let barrier = std::sync::Barrier::new(10);
     thread::scope(|scope| {
+        let barrier = &barrier;
         for number in 0..10 {
             let root = dir.path();
             scope.spawn(move || {
+                barrier.wait();
                 memory_tool(
                     root,
                     "memory_set",

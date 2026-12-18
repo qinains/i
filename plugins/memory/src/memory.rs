@@ -1,7 +1,7 @@
 use super::{context, state, text};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::path::Path;
 const LIMIT: usize = 16_000;
 fn read(path: &Path) -> Result<Value> {
     if !path.try_exists()? {
@@ -17,14 +17,14 @@ fn read(path: &Path) -> Result<Value> {
     Ok(value)
 }
 pub(crate) fn handle(event: &str, mut data: Value, workspace: &Path) -> Result<Value> {
-    let path = state::workspace_state(workspace, "memory.json")?;
+    let path = || state::workspace_state(workspace, "memory.json");
     if ["before_turn", "before_compact_commit"].contains(&event) {
-        context::update(&mut data, "memory", read(&path)?)?;
+        context::update(&mut data, "memory", read(&path()?)?)?;
     } else if event == "tool" {
         let args = &data["arguments"];
         match text(&data, "name")? {
             "memory_get" => {
-                let memory = read(&path)?;
+                let memory = read(&path()?)?;
                 let result = if args.get("key").is_some() {
                     &memory[text(args, "key")?]
                 } else {
@@ -42,8 +42,11 @@ pub(crate) fn handle(event: &str, mut data: Value, workspace: &Path) -> Result<V
                             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
                     "invalid memory key"
                 );
-                fs::create_dir_all(path.parent().unwrap())?;
-                let _guard = state::Lock::acquire(&path.with_extension("lock"))?;
+                // On Windows a concurrent replacement can change the name
+                // reported by an open file handle during canonicalization.
+                let lock = state::workspace_state(workspace, "memory.lock")?;
+                let _guard = state::Lock::acquire(&lock)?;
+                let path = path()?;
                 let mut memory = read(&path)?;
                 if name == "memory_set" {
                     let value = text(args, "value")?;
