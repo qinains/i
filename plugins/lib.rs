@@ -22,6 +22,7 @@ mod providers {
         pub mod model_caps;
         pub mod model_evaluation;
         pub mod model_settings;
+        pub mod presets;
         pub mod provider;
         pub mod provider_files;
         #[cfg(test)]
@@ -32,7 +33,8 @@ mod providers {
 }
 use providers::adapter::responses;
 pub use providers::adapter::{
-    connections, credentials, model_caps, model_evaluation, model_settings, provider_files, proxy,
+    connections, credentials, model_caps, model_evaluation, model_settings, presets,
+    provider_files, proxy,
 };
 mod context {
     pub(crate) use src::context::{digest, update};

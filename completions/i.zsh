@@ -299,7 +299,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (setup)
 _arguments "${_arguments_options[@]}" : \
-'--provider[]:NAME:(deepseek openai openai-chat anthropic)' \
+'--provider[]:NAME:(deepseek openai responses openai-chat anthropic claude bailian-plan ark-plan hunyuan stepfun mimo longcat inclusionai ling meta muse gemini google xai grok qwen dashscope kimi moonshot kimi-global glm zhipu zai minimax minimax-global doubao ark mistral cohere groq openrouter siliconflow ollama)' \
 '--url[]:URL:_default' \
 '--model[]:MODEL:_default' \
 '--key-env[]:NAME:_default' \

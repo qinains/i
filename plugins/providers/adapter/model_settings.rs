@@ -273,7 +273,10 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
     );
     let protocol = config["protocol"].as_str().unwrap_or("openai").to_owned();
     ensure!(
-        ["openai", "responses", "deepseek", "anthropic"].contains(&protocol.as_str()),
+        matches!(
+            protocol.as_str(),
+            "openai" | "responses" | "deepseek" | "anthropic"
+        ) || super::presets::find(&protocol).is_some(),
         "Configure a supported provider protocol first"
     );
     if let Some(model) = model {
@@ -290,7 +293,7 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
     let extra = config["extra_body"].as_object_mut().unwrap();
     let auto = matches!(effort, "auto" | "default");
     match protocol.as_str() {
-        "responses" => {
+        "responses" | "xai" | "grok" => {
             let reasoning = extra.entry("reasoning").or_insert(json!({}));
             let object = reasoning
                 .as_object_mut()
@@ -304,7 +307,7 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
                 extra.remove("reasoning");
             }
         }
-        "anthropic" => {
+        "anthropic" | "bailian-plan" | "ark-plan" => {
             ensure!(
                 !matches!(effort, "minimal"),
                 "Claude does not accept minimal effort; use low or auto"

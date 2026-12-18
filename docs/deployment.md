@@ -36,7 +36,46 @@ i start -C /path/to/project
 | `deepseek` | `deepseek` | `https://api.deepseek.com` |
 | `openai` / `responses` | `responses` | `https://api.openai.com/v1` |
 | `openai-chat` | `openai` | `https://api.openai.com/v1` |
-| `anthropic` | `anthropic` | `https://api.anthropic.com` |
+| `anthropic` / `claude` | `anthropic` | `https://api.anthropic.com` |
+| `bailian-plan` | `bailian-plan` (Anthropic Messages, BAILIAN_PLAN_API_KEY) | `https://coding.dashscope.aliyuncs.com/apps/anthropic` |
+| `ark-plan` | `ark-plan` (Anthropic Messages, ARK_PLAN_API_KEY) | `https://ark.cn-beijing.volces.com/api/plan` |
+| `gemini` / `google` | `gemini`（Chat Completions） | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| `xai` / `grok` | `xai`（Responses） | `https://api.x.ai/v1` |
+
+Google Gemini 默认读取 `GEMINI_API_KEY`，xAI Grok 读取 `XAI_API_KEY`。例如 `i setup --provider grok --model MODEL_ID --key-env XAI_API_KEY`，将 MODEL_ID 换成账号可用的模型。Gemini 使用 Google 的兼容接口，不是 Vertex AI 或原生 generateContent。
+
+套餐预设只适用于服务商允许的交互式编程客户端，使用独立 Bearer 密钥。`i setup --provider ark-plan --model MODEL_ID --key-env ARK_PLAN_API_KEY` 中的模型 ID 以套餐控制台为准。`InvalidSubscription` 请检查套餐状态；百炼若返回 405 拒绝客户端，请使用服务商支持的工具。不会自动切换到按量计费的 `qwen` 或 `doubao`，也不会读取 Claude 配置。
+
+其他 Chat Completions 预设（第一个名称为保存的协议名）。国内和海外服务分别配置，不自动跨区切换。
+
+思考模式默认使用 `auto`，由模型决定。对下表的 `qwen`、`glm`、`zai`、`mimo`、`kimi` 和 `kimi-global`，`none` 表示关闭，其他显式等级只转换为开启，不保证区分强度。OpenRouter 使用 `reasoning.effort`。手动配置的原生字段优先。不同模型的工具和思考支持不同，若拒绝参数，先恢复 `auto` 并检查 `extra_body`。
+
+| 名称或别名 | 默认密钥环境变量 | 默认地址 |
+|---|---|---|
+| `qwen` / `dashscope` | `DASHSCOPE_API_KEY` | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| `kimi` / `moonshot` | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` |
+| `kimi-global` | `MOONSHOT_GLOBAL_API_KEY` | `https://api.moonshot.ai/v1` |
+| `glm` / `zhipu` | `ZHIPU_API_KEY` | `https://open.bigmodel.cn/api/paas/v4` |
+| `zai` | `ZAI_API_KEY` | `https://api.z.ai/api/paas/v4` |
+| `minimax` | `MINIMAX_API_KEY` | `https://api.minimax.cn/v1` |
+| `minimax-global` | `MINIMAX_GLOBAL_API_KEY` | `https://api.minimax.io/v1` |
+| `doubao` / `ark` | `ARK_API_KEY` | `https://ark.cn-beijing.volces.com/api/v3` |
+| `mistral` | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` |
+| `cohere` | `COHERE_API_KEY` | `https://api.cohere.ai/compatibility/v1` |
+| `groq` | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` |
+| `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` |
+| `siliconflow` | `SILICONFLOW_API_KEY` | `https://api.siliconflow.cn/v1` |
+| `ollama` | `OLLAMA_API_KEY` | `http://127.0.0.1:11434/v1` |
+| `hunyuan` | `HUNYUAN_API_KEY` | `https://api.hunyuan.cloud.tencent.com/v1` |
+| `stepfun` | `STEPFUN_API_KEY` | `https://api.stepfun.com/v1` |
+| `mimo` | `MIMO_API_KEY` | `https://api.xiaomimimo.com/v1` |
+| `longcat` | `LONGCAT_API_KEY` | `https://api.longcat.chat/openai/v1` |
+| `inclusionai` / `ling` | `LING_API_KEY` | `https://api.ant-ling.com/v1` |
+| `meta` / `muse` | `META_API_KEY` | `https://api.meta.ai/v1` |
+
+例如通义千问用 `qwen`，豆包用 `doubao`，混元用 `hunyuan`，阶跃星辰用 `stepfun`，智谱用 `glm`，蚂蚁百灵用 `ling`。选择账号实际支持工具调用的模型 ID；不要使用截图中的模型数量。Ollama 本地服务无密钥时可指定 `--key-env OLLAMA_API_KEY` 并留空该变量。
+
+订阅登录仍使用 `/login chatgpt` 或 `/login claude`，与 API Key 独立。可灵、Vidu 视频生成，BAAI BGE、GTE 向量检索和 TypeSafe AI 分类不属于对话接口，不能作为这里的主模型。
 
 自建兼容服务改 URL 即可；不同 wire-format 的自定义 provider 仍需高级配置。模型和 URL 的命令行参数仍可覆盖配置。保留 `~/.i` 和已有 `I_*_DIR` 约定，不静默搬迁用户数据。
 

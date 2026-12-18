@@ -10,7 +10,8 @@ mod tests;
 pub(crate) fn run(command: &str, args: &[String]) -> Result<i32> {
     if args.iter().any(|a| a == "--help") {
         println!(
-            "i install [--bin-dir DIR] [--replace] [--add-to-path] [--sha256 HASH]\ni setup [--provider deepseek|openai|openai-chat|anthropic] [--url URL] [--model MODEL] [--key-env NAME | --key-stdin] [--context-window N] [--confirm] [--migrate-builtins]\ni --runtime migrate-lean --confirm\ni start [--ask] [--allow-unsandboxed-shell | --allow-all] [console / core options]\n--allow-unsandboxed-shell skips default Shell confirmation in auto mode for this launch; explicit policy still applies.\nSetup preserves advanced settings, backs up changes, and never probes a paid API. --key-stdin requires a pipe and stores the key in OS credential storage, not argv/config JSON."
+            "i install [--bin-dir DIR] [--replace] [--add-to-path] [--sha256 HASH]\ni setup [--provider NAME] [--url URL] [--model MODEL] [--key-env NAME | --key-stdin] [--context-window N] [--confirm] [--migrate-builtins]\n{}\ni --runtime migrate-lean --confirm\ni start [--ask] [--allow-unsandboxed-shell | --allow-all] [console / core options]\n--allow-unsandboxed-shell skips default Shell confirmation in auto mode for this launch; explicit policy still applies.\nSetup preserves advanced settings, backs up changes, and never probes a paid API. --key-stdin requires a pipe and stores the key in OS credential storage, not argv/config JSON.",
+            i_services::presets::help()
         );
         return Ok(0);
     }

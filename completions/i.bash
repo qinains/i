@@ -648,7 +648,7 @@ _i() {
             fi
             case "${prev}" in
                 --provider)
-                    COMPREPLY=($(compgen -W "deepseek openai openai-chat anthropic" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "deepseek openai responses openai-chat anthropic claude bailian-plan ark-plan hunyuan stepfun mimo longcat inclusionai ling meta muse gemini google xai grok qwen dashscope kimi moonshot kimi-global glm zhipu zai minimax minimax-global doubao ark mistral cohere groq openrouter siliconflow ollama" -- "${cur}"))
                     return 0
                     ;;
                 --url)

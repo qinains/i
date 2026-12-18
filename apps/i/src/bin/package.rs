@@ -80,7 +80,7 @@ a custom policy can still ask or deny. Pending questions need an explicit answer
 Bindings can replace approval with an absolute worker argv; console workers receive
 --mode-file PATH. Invalid decisions or worker failures never fall back to allowing.
 
-Provider workers own vendor wire formats: openai, deepseek, anthropic, responses.
+Provider workers own vendor wire formats. Run i setup --help for built-in providers.
 Core HTTP/TLS, credentials, origin checks, retries and tool gates remain generic.
 Use protocol=responses with the lean manifest, not the legacy responses hook.
 A core-only build requires an external provider worker or sibling i-plugins;

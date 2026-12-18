@@ -242,6 +242,45 @@ print(json.dumps(r))"#
     }
 }
 #[test]
+fn gemini_round_trips_tool_signature_and_grok_uses_stateless_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note.txt"), "fixture").unwrap();
+    let mut call = tool_reply("read", json!({"files":[{"path":"note.txt"}]}));
+    call["choices"][0]["message"]["tool_calls"][0]["extra_content"] =
+        json!({"google":{"thought_signature":"fixture-signature"}});
+    let (base, worker) = server(vec![(200, call), (200, final_reply())]);
+    let out = run(
+        dir.path(),
+        &base,
+        &["--protocol", "gemini", "--yolo", "read"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let requests = worker.join().unwrap();
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert!(messages.iter().any(
+        |m| m["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+            == "fixture-signature"
+    ));
+    let reply = json!({"status":"completed","output":[{"type":"message","role":"assistant",
+        "content":[{"type":"output_text","text":"Grok fixture"}]}]});
+    let (base, worker) = server_route(vec![(200, reply)], "responses");
+    let out = run(dir.path(), &base, &["--protocol", "xai", "hello"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Grok fixture"));
+    let requests = worker.join().unwrap();
+    assert_eq!(requests[0]["store"], false);
+    assert!(requests[0].get("include").is_none());
+}
+
+#[test]
 fn native_responses_provider_works_without_the_legacy_responses_hook() {
     let dir = tempfile::tempdir().unwrap();
     let reply = json!({"status":"completed","output":[{"type":"message","role":"assistant",

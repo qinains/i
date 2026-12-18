@@ -521,6 +521,17 @@ impl Api {
                 request = request.header(name, value);
             }
         }
+        if self.protocol == "bailian-plan"
+            && let Some(headers) = request.headers_mut()
+        {
+            headers
+                .entry(http::header::USER_AGENT)
+                .or_insert(http::HeaderValue::from_static(concat!(
+                    "lninl-i/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (Coding Agent; Anthropic-compatible)"
+                )));
+        }
         let request = request.body(payload.to_vec())?;
         let send = async {
             match retry {
@@ -577,6 +588,27 @@ impl Api {
             {
                 return Err(anyhow::Error::new(worker::ContextRejection)
                     .context(blockers::Kind::ContextLimit));
+            }
+            if matches!(response.status, 400 | 403 | 405)
+                && response.body.len() <= 16_384
+                && let Ok(body) = serde_json::from_slice::<Value>(&response.body)
+            {
+                let error = &body["error"];
+                let hint = if error["code"] == "InvalidSubscription" {
+                    Some(
+                        "InvalidSubscription: check the plan's subscription status, expiry and dedicated API key",
+                    )
+                } else if error == "Coding Plan is currently only available for Coding Agents" {
+                    Some(
+                        "Coding Plan rejected this client. Check supported coding agents or configure a separate standard API key",
+                    )
+                } else {
+                    None
+                };
+                if let Some(hint) = hint {
+                    return Err(anyhow::Error::new(blockers::Kind::ProviderHttpError)
+                        .context(format!("API {}: {hint}", response.status)));
+                }
             }
             let error = anyhow::Error::new(blockers::Kind::ProviderHttpError).context(format!(
                 "API {}: {}",

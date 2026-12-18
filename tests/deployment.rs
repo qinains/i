@@ -304,6 +304,93 @@ fn bundled_anthropic_provider_translates_native_shell_calls() {
     );
 }
 #[test]
+fn preset_setup_is_offline_and_keeps_credentials_separate() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config/config.json");
+    for (name, protocol, url, key) in [
+        (
+            "google",
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "GEMINI_API_KEY",
+        ),
+        ("grok", "xai", "https://api.x.ai/v1", "XAI_API_KEY"),
+        (
+            "bailian-plan",
+            "bailian-plan",
+            "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+            "BAILIAN_PLAN_API_KEY",
+        ),
+        (
+            "ark-plan",
+            "ark-plan",
+            "https://ark.cn-beijing.volces.com/api/plan",
+            "ARK_PLAN_API_KEY",
+        ),
+        (
+            "MiMo",
+            "mimo",
+            "https://api.xiaomimimo.com/v1",
+            "MIMO_API_KEY",
+        ),
+        ("muse", "meta", "https://api.meta.ai/v1", "META_API_KEY"),
+        (
+            "claude",
+            "anthropic",
+            "https://api.anthropic.com",
+            "ANTHROPIC_API_KEY",
+        ),
+    ] {
+        let out = command(root.path())
+            .args([
+                "setup",
+                "--provider",
+                name,
+                "--model",
+                "offline",
+                "--confirm",
+            ])
+            .env(key, "fixture-not-for-storage")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut cfg = value(&path);
+        assert_eq!(cfg["protocol"], protocol);
+        assert_eq!(cfg["base_url"], url);
+        assert_eq!(cfg["api_key_env"], key);
+        assert!(cfg.get("extra_body").is_none_or(Value::is_object));
+        assert!(cfg.get("api_key").is_none());
+        assert!(cfg.get("provider").is_none());
+        assert!(cfg["extra_body"].get("reasoning_effort").is_none());
+        assert!(!cfg.to_string().contains("fixture-not-for-storage"));
+        cfg["api_key"] = json!("synthetic-old-key");
+        cfg["provider"] = json!({"managed_connection":"chatgpt","completion":"plugin"});
+        cfg["extra_body"] = json!({"reasoning_effort":"high"});
+        fs::write(&path, cfg.to_string()).unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+    for unsupported in ["kling", "vidu", "baai", "gte", "typesafe", "chatgpt"] {
+        let out = command(root.path())
+            .args([
+                "setup",
+                "--provider",
+                unsupported,
+                "--model",
+                "offline",
+                "--confirm",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
 fn simple_setup_is_offline_portable_and_preserves_advanced_configuration() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("config");

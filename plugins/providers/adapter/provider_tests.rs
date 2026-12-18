@@ -4,6 +4,108 @@ fn request(kind: &str, history: Value) -> Value {
         "max_tokens":128,"history":history,"tools":[],"plugin_tools":[],"extra_body":{},"compact":false})
 }
 #[test]
+fn chat_dialects_keep_explicit_options_and_omit_empty_tools() {
+    let prepare = |name, extra| {
+        let mut input = request(name, json!([{"role":"user","content":"hello"}]));
+        input["extra_body"] = extra;
+        provider::handle("provider_prepare", input).unwrap()["body"].take()
+    };
+    for (name, field, enabled, disabled) in [
+        ("dashscope", "enable_thinking", json!(true), json!(false)),
+        (
+            "openrouter",
+            "reasoning",
+            json!({"effort":"high"}),
+            json!({"effort":"none"}),
+        ),
+        (
+            "zhipu",
+            "thinking",
+            json!({"type":"enabled"}),
+            json!({"type":"disabled"}),
+        ),
+        (
+            "mimo",
+            "thinking",
+            json!({"type":"enabled"}),
+            json!({"type":"disabled"}),
+        ),
+        (
+            "moonshot",
+            "thinking",
+            json!({"type":"enabled"}),
+            json!({"type":"disabled"}),
+        ),
+    ] {
+        for (effort, expected) in [("high", enabled), ("none", disabled)] {
+            let body = prepare(name, json!({"reasoning_effort":effort}));
+            assert_eq!(body[field], expected, "{name}");
+            for key in ["tools", "tool_choice", "reasoning_effort"] {
+                assert!(body.get(key).is_none());
+            }
+        }
+        assert!(prepare(name, json!({})).get(field).is_none());
+    }
+    let body = prepare(
+        "kimi",
+        json!({"reasoning_effort":"low","thinking":{"type":"enabled","keep":"all"}}),
+    );
+    assert_eq!(body["thinking"]["keep"], "all");
+    let body = prepare(
+        "openrouter",
+        json!({"reasoning_effort":"high","reasoning":{"max_tokens":500}}),
+    );
+    assert_eq!(body["reasoning"], json!({"max_tokens":500}));
+}
+
+#[test]
+fn thinking_tool_history_preserves_original_fields_and_pairs() {
+    let history = json!([
+        {"role":"assistant","content":"before","reasoning_content":"fixture"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"abc","type":"function","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"abc","content":"ok"}
+    ]);
+    for name in ["deepseek", "kimi-global", "mimo", "openai"] {
+        let out = provider::handle("provider_prepare", request(name, history.clone())).unwrap();
+        let sent = &out["body"]["messages"];
+        assert_eq!(sent[0], history[0]);
+        assert_eq!(sent[1]["tool_calls"], history[1]["tool_calls"]);
+        assert_eq!(sent[2], history[2]);
+        if name == "openai" {
+            assert_eq!(sent, &history);
+        } else {
+            assert_eq!(sent[1]["reasoning_content"], "");
+            assert_eq!(sent[1]["content"], "");
+        }
+    }
+}
+#[test]
+fn all_preset_aliases_prepare_their_own_endpoint() {
+    for preset in presets::PRESETS {
+        for &name in preset.names {
+            let mut input = request(name, json!([{"role":"user","content":"hello"}]));
+            input["base_url"] = json!(preset.base);
+            let prepared = provider::handle("provider_prepare", input).unwrap();
+            let (suffix, limit) = if preset.names[0] == "xai" {
+                ("responses", "max_output_tokens")
+            } else if matches!(name, "bailian-plan" | "ark-plan") {
+                assert_eq!(prepared["headers"]["anthropic-version"], "2023-06-01");
+                assert_eq!(prepared["auth"]["prefix"], "Bearer ");
+                ("v1/messages", "max_tokens")
+            } else {
+                ("chat/completions", "max_tokens")
+            };
+            assert_eq!(
+                prepared["url"],
+                format!("{}/{suffix}", preset.base),
+                "{name}"
+            );
+            assert_eq!(prepared["auth"]["header"], "authorization");
+            assert_eq!(prepared["body"][limit], 128);
+        }
+    }
+}
+#[test]
 fn provider_adapters_own_routes_auth_images_and_token_fields() {
     let history = json!([{"role":"system","content":"fixed"},{"role":"user","content":[
         {"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,abcd"}}]}]);
@@ -21,6 +123,10 @@ fn provider_adapters_own_routes_auth_images_and_token_fields() {
             "authorization",
         ),
         ("anthropic", "messages", "max_tokens", "x-api-key"),
+        ("gemini", "chat/completions", "max_tokens", "authorization"),
+        ("google", "chat/completions", "max_tokens", "authorization"),
+        ("xai", "responses", "max_output_tokens", "authorization"),
+        ("grok", "responses", "max_output_tokens", "authorization"),
         (
             "responses",
             "responses",
@@ -42,7 +148,11 @@ fn provider_adapters_own_routes_auth_images_and_token_fields() {
                 prepared["body"]["messages"][0]["content"][1]["source"]["data"],
                 "abcd"
             );
-        } else if kind == "responses" {
+        } else if route == "responses" {
+            assert_eq!(
+                prepared["body"].get("include").is_some(),
+                kind == "responses"
+            );
             assert_eq!(prepared["body"]["store"], false);
             assert_eq!(
                 prepared["body"]["input"][1]["content"][1]["type"],

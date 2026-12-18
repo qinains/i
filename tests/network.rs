@@ -39,6 +39,10 @@ fn https_dispatch_sends_client_hello_instead_of_panicking() {
     assert_eq!(&header[..2], &[0x16, 0x03]);
 }
 fn request(stream: &mut TcpStream) -> Value {
+    request_with_agent(stream).0
+}
+fn request_with_agent(stream: &mut TcpStream) -> (Value, String) {
+    let mut agent = String::new();
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
@@ -51,6 +55,11 @@ fn request(stream: &mut TcpStream) -> Value {
             break;
         }
         if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("user-agent")
+        {
+            agent = value.trim().to_owned();
+        }
+        if let Some((name, value)) = line.split_once(':')
             && name.eq_ignore_ascii_case("content-length")
         {
             length = value.trim().parse().unwrap();
@@ -58,7 +67,7 @@ fn request(stream: &mut TcpStream) -> Value {
     }
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    (serde_json::from_slice(&bytes).unwrap(), agent)
 }
 fn answer() -> Value {
     json!({"choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],
@@ -252,6 +261,54 @@ fn disconnect_after_tool_preserves_checkpoint_without_replaying_request_or_tool(
     .unwrap();
     assert_eq!(metrics["totals"]["prepared_requests"], 2);
     assert_eq!(metrics["totals"]["observed_responses"], 1);
+}
+#[test]
+fn plan_rejections_do_not_trigger_history_repair_or_expose_account_details() {
+    for (status, error, hint) in [
+        (
+            400,
+            json!({"code":"InvalidSubscription","message":"account fixture-private expired"}),
+            "InvalidSubscription",
+        ),
+        (
+            405,
+            json!("Coding Plan is currently only available for Coding Agents"),
+            "rejected this client",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            let (_, agent) = request_with_agent(&mut stream);
+            reply(&mut stream, status, &json!({"error":error}), "");
+            agent
+        });
+        let protocol = if status == 405 {
+            "bailian-plan"
+        } else {
+            "ark-plan"
+        };
+        let output = run(
+            root.path(),
+            &base,
+            json!({"network_retries":5,"protocol":protocol}),
+        );
+        let agent = server.join().unwrap();
+        assert_eq!(
+            agent.starts_with("lninl-i/") && agent.contains("Coding Agent"),
+            status == 405
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(hint),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("fixture-private") && !stderr.contains("rejected message history")
+        );
+    }
 }
 #[test]
 fn http_errors_and_redirects_make_only_one_request_and_preserve_checkpoint() {

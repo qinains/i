@@ -61,12 +61,49 @@ wizard does not fetch model lists or make billable test requests.
 | `deepseek` | `deepseek` | `https://api.deepseek.com` |
 | `openai` / `responses` | `responses` | `https://api.openai.com/v1` |
 | `openai-chat` | `openai` | `https://api.openai.com/v1` |
-| `anthropic` | `anthropic` | `https://api.anthropic.com` |
+| `gemini` / `google` | `gemini` (Chat Completions, GEMINI_API_KEY) | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| `xai` / `grok` | `xai` (Responses, XAI_API_KEY) | `https://api.x.ai/v1` |
+| `anthropic` / `claude` | `anthropic` | `https://api.anthropic.com` |
+| `bailian-plan` | `bailian-plan` (Anthropic Messages, BAILIAN_PLAN_API_KEY) | `https://coding.dashscope.aliyuncs.com/apps/anthropic` |
+| `ark-plan` | `ark-plan` (Anthropic Messages, ARK_PLAN_API_KEY) | `https://ark.cn-beijing.volces.com/api/plan` |
 
 Change the URL for a compatible self-hosted service. A different wire protocol
 still needs an advanced provider configuration. CLI model and URL options
 override stored settings. The wizard respects `~/.i` and `I_*_DIR` and does not
 silently move user data.
+
+Plan presets use separate Bearer keys for eligible interactive coding clients only. Use a model listed in your plan, e.g. `i setup --provider ark-plan --model MODEL_ID --key-env ARK_PLAN_API_KEY`. Check plan status on InvalidSubscription. If Bailian returns 405 for an unsupported client, use a supported tool. No automatic fallback to metered `qwen` or `doubao`, and no automatic import from Claude.
+
+Additional Chat Completions presets. The first name is the saved protocol. Regional endpoints are separate and do not fail over to each other.
+
+Use `auto` for model defaults. For `qwen`, `glm`, `zai`, `mimo`, `kimi` and `kimi-global`, `none` disables thinking and explicit levels enable it without guaranteeing a particular intensity. OpenRouter uses `reasoning.effort`. Explicit native fields take precedence. Check model support for tools and thinking; if an option is rejected, try `auto` and review `extra_body`.
+
+| Selection | Default key variable | Default URL |
+|---|---|---|
+| `qwen` / `dashscope` | `DASHSCOPE_API_KEY` | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| `kimi` / `moonshot` | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` |
+| `kimi-global` | `MOONSHOT_GLOBAL_API_KEY` | `https://api.moonshot.ai/v1` |
+| `glm` / `zhipu` | `ZHIPU_API_KEY` | `https://open.bigmodel.cn/api/paas/v4` |
+| `zai` | `ZAI_API_KEY` | `https://api.z.ai/api/paas/v4` |
+| `minimax` | `MINIMAX_API_KEY` | `https://api.minimax.cn/v1` |
+| `minimax-global` | `MINIMAX_GLOBAL_API_KEY` | `https://api.minimax.io/v1` |
+| `doubao` / `ark` | `ARK_API_KEY` | `https://ark.cn-beijing.volces.com/api/v3` |
+| `mistral` | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` |
+| `cohere` | `COHERE_API_KEY` | `https://api.cohere.ai/compatibility/v1` |
+| `groq` | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` |
+| `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` |
+| `siliconflow` | `SILICONFLOW_API_KEY` | `https://api.siliconflow.cn/v1` |
+| `ollama` | `OLLAMA_API_KEY` | `http://127.0.0.1:11434/v1` |
+| `hunyuan` | `HUNYUAN_API_KEY` | `https://api.hunyuan.cloud.tencent.com/v1` |
+| `stepfun` | `STEPFUN_API_KEY` | `https://api.stepfun.com/v1` |
+| `mimo` | `MIMO_API_KEY` | `https://api.xiaomimimo.com/v1` |
+| `longcat` | `LONGCAT_API_KEY` | `https://api.longcat.chat/openai/v1` |
+| `inclusionai` / `ling` | `LING_API_KEY` | `https://api.ant-ling.com/v1` |
+| `meta` / `muse` | `META_API_KEY` | `https://api.meta.ai/v1` |
+
+For example, use `i setup --provider grok --model MODEL_ID --key-env XAI_API_KEY`. Select an actual tool-capable model ID. For local Ollama without auth, pass `--key-env OLLAMA_API_KEY` and leave it unset.
+
+Use `/login chatgpt` or `/login claude` for managed sign-in, separate from API keys. Kling/Vidu video generation, BAAI BGE/GTE retrieval and TypeSafe AI classification are not chat providers.
 
 For unattended setup, set `OPENAI_API_KEY` securely before running:
 

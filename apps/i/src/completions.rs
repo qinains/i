@@ -109,12 +109,9 @@ fn command() -> Command {
                 clap::arg!(--sha256 <HASH>),
             ]),
             Command::new("setup").about("Configure a provider").args([
-                clap::arg!(--provider <NAME>).value_parser([
-                    "deepseek",
-                    "openai",
-                    "openai-chat",
-                    "anthropic",
-                ]),
+                clap::arg!(--provider <NAME>).value_parser(
+                    clap::builder::PossibleValuesParser::new(i_services::presets::names()),
+                ),
                 clap::arg!(--url <URL>),
                 clap::arg!(--model <MODEL>),
                 clap::arg!(--"key-env" <NAME>),

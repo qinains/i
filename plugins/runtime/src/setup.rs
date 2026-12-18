@@ -25,20 +25,32 @@ fn prompt(label: &str, default: &str) -> Result<String> {
     })
 }
 fn presets(name: &str) -> Result<(&'static str, &'static str, &'static str)> {
-    match name {
+    let name = name.trim().to_ascii_lowercase();
+    match name.as_str() {
+        "chatgpt" => {
+            bail!("For ChatGPT sign-in use /login chatgpt. For API keys use --provider openai.")
+        }
+        "kling" | "vidu" => bail!("Video generation is not a chat completion provider"),
+        "baai" | "gte" => bail!("Embedding and reranking models cannot be used for chat"),
+        "typesafe" | "typesafe.ai" => {
+            bail!("TypeSafe AI classification is not a chat completion provider")
+        }
         "deepseek" => Ok(("deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY")),
         "openai" | "responses" => Ok(("responses", "https://api.openai.com/v1", "OPENAI_API_KEY")),
         "openai-chat" => Ok(("openai", "https://api.openai.com/v1", "OPENAI_API_KEY")),
-        "anthropic" => Ok((
+        "anthropic" | "claude" => Ok((
             "anthropic",
             "https://api.anthropic.com",
             "ANTHROPIC_API_KEY",
         )),
-        _ => {
-            bail!(
-                "choose deepseek, openai, openai-chat or anthropic; custom adapters remain configurable in API JSON"
-            )
-        }
+        _ => i_services::presets::find(&name)
+            .map(|p| (p.names[0], p.base, p.key_env))
+            .with_context(|| {
+                format!(
+                    "choose one of: {}",
+                    i_services::presets::names().collect::<Vec<_>>().join(", ")
+                )
+            }),
     }
 }
 fn endpoint(value: &str) -> Result<String> {
@@ -229,8 +241,9 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     ensure!(config.is_object(), "API config must be an object");
     let existing = config["protocol"].as_str().unwrap_or("deepseek");
     let provider = opts.get("--provider").cloned().map(Ok).unwrap_or_else(|| {
+        eprintln!("{}", i_services::presets::help());
         prompt(
-            "Provider (deepseek / openai / openai-chat / anthropic)",
+            "Provider",
             if existing == "openai" {
                 "openai-chat"
             } else {
@@ -239,7 +252,27 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         )
     })?;
     let (protocol, default_url, default_env) = presets(&provider)?;
-    let same = config["protocol"].as_str() == Some(protocol);
+    let managed = config["provider"]["managed_connection"].is_string();
+    let same = !managed && config["protocol"].as_str() == Some(protocol);
+    super::model_settings::bind_config_budget(&mut config);
+    if !same {
+        // A managed worker would override the selected HTTP endpoint. The old
+        // configuration is backed up; its credential store is left untouched.
+        if managed {
+            config.as_object_mut().unwrap().remove("provider");
+        }
+        if let Some(extra) = config.get_mut("extra_body").and_then(Value::as_object_mut) {
+            for key in [
+                "reasoning",
+                "reasoning_effort",
+                "thinking",
+                "enable_thinking",
+                "output_config",
+            ] {
+                extra.remove(key);
+            }
+        }
+    }
     let default_url = if same {
         config["base_url"].as_str().unwrap_or(default_url)
     } else {
@@ -253,19 +286,27 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             Ok(default_url)
         }
     })?;
+    let url = endpoint(&url)?;
+    let same_endpoint = same && url == endpoint(default_url)?;
+    if !same_endpoint || opts.contains_key("--key-env") || opts.contains_key("--key-stdin") {
+        config.as_object_mut().unwrap().remove("api_key");
+    }
     let model = opts.get("--model").cloned().map(Ok).unwrap_or_else(|| {
         prompt(
             "Model (required; no paid discovery/probing)",
-            config["model"].as_str().unwrap_or(""),
+            if same {
+                config["model"].as_str().unwrap_or("")
+            } else {
+                ""
+            },
         )
     })?;
     ensure!(
         !model.trim().is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
         "model is required and must be a valid identifier"
     );
-    super::model_settings::bind_config_budget(&mut config);
     config["protocol"] = json!(protocol);
-    config["base_url"] = json!(endpoint(&url)?);
+    config["base_url"] = json!(url);
     config["model"] = json!(model);
     if before.is_none() {
         config["max_tokens"] = json!(1024);
@@ -321,7 +362,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         );
     }
     let key_env = opts.get("--key-env").cloned().unwrap_or_else(|| {
-        if same {
+        if same_endpoint {
             config["api_key_env"]
                 .as_str()
                 .unwrap_or(default_env)
