@@ -1,4 +1,79 @@
 use super::*;
+
+#[test]
+fn config_categories_expose_only_their_own_fields() {
+    let layout = statusline::Layout::default();
+    let categories = config_options(&layout, None);
+    assert!(
+        categories
+            .iter()
+            .any(|(_, key)| key == "section:appearance")
+    );
+    assert!(!categories.iter().any(|(_, key)| key == "clear"));
+    for (_, key) in &categories {
+        let section = key.strip_prefix("section:").unwrap();
+        let rows = config_options(&layout, Some(section));
+        let resets: Vec<_> = rows
+            .iter()
+            .map(|(_, k)| k.as_str())
+            .filter(|k| k.starts_with("reset_"))
+            .collect();
+        assert_eq!(resets, [format!("reset_{section}")]);
+    }
+    let top = config_options(&layout, Some("top"));
+    assert_eq!(top[1].1, "clear");
+    assert_eq!(top[2].1, "reset_top");
+    assert!(top.iter().any(|(_, key)| key == "top:tool"));
+    assert!(!top.iter().any(|(_, key)| key.starts_with("bottom:")));
+    let bottom = config_options(&layout, Some("bottom"));
+    assert_eq!(bottom[1].1, "clear");
+    assert_eq!(bottom[2].1, "reset_bottom");
+    let appearance = config_options(&layout, Some("appearance"));
+    assert!(appearance.iter().any(|(_, key)| key == "emoji"));
+    assert!(!appearance.iter().any(|(_, key)| key == "clear"));
+}
+#[test]
+fn network_samples_are_private_frames_and_require_authentication() {
+    let net = dashboard::Samples::default();
+    let signals = RunSignals {
+        net: Some(net.clone()),
+        ..RunSignals::default()
+    };
+    let sample = json!({"stage":"native.model.request","body":{"example":"local only"}});
+    let input = format!("before\x1etoken:net:{sample}\x1eafter");
+    let mut visible = Vec::new();
+    relay(
+        input.as_bytes(),
+        &mut visible,
+        &AtomicBool::new(false),
+        Some("token"),
+        Some(&signals),
+    )
+    .unwrap();
+    assert_eq!(visible, b"beforeafter");
+    let mut captured = net.lock().unwrap().rows.pop_front().unwrap();
+    assert!(
+        captured
+            .as_object_mut()
+            .unwrap()
+            .remove("sequence")
+            .unwrap()
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(captured, sample);
+    relay(
+        input.as_bytes(),
+        &mut Vec::new(),
+        &AtomicBool::new(false),
+        Some("wrong"),
+        Some(&signals),
+    )
+    .unwrap();
+    assert!(net.lock().unwrap().rows.is_empty());
+}
+
 #[test]
 fn resource_control_frames_do_not_leak_into_the_transcript() {
     let resources = json!({"requests":2,"priced_responses":1,"padding":"x".repeat(2200)});
@@ -23,17 +98,32 @@ fn resource_control_frames_do_not_leak_into_the_transcript() {
 #[test]
 fn elapsed_labels_switch_units_without_losing_seconds() {
     for (seconds, label) in [
-        (0, "0s"),
-        (59, "59s"),
-        (60, "1m 00s"),
-        (125, "2m 05s"),
-        (3723, "1h 02m 03s"),
+        (60, "01:00"),
+        (89, "01:29"),
+        (125, "02:05"),
+        (3599, "59:59"),
+        (3600, "01:00:00"),
+        (3723, "01:02:03"),
     ] {
         assert_eq!(elapsed_label(seconds), label);
     }
+    let t = &crate::labels::UI.timing;
+    assert_eq!(elapsed_label(0), format!("0{}", t.second));
+    assert_eq!(elapsed_label(59), format!("59{}", t.second));
+    assert_eq!(elapsed_label(86400), format!("1{} 00:00:00", t.day));
+    assert_eq!(elapsed_label(1536845), format!("17{} 18:54:05", t.day));
 }
 #[test]
 fn live_session_is_throttled_but_turn_and_tool_show_seconds() {
+    let ui = &crate::labels::UI;
+    let t = &ui.timing;
+    let expected = |session: &str, turn: u64, phase: &str, seconds: u64| {
+        [
+            format!("{} {session}", ui.scope_session),
+            format!("{} {turn}{}", t.turn, t.second),
+            format!("{phase} {seconds}{}", t.second),
+        ]
+    };
     let saved = Duration::from_secs(62);
     let timing = TurnTiming {
         elapsed: Duration::from_secs(39),
@@ -42,7 +132,7 @@ fn live_session_is_throttled_but_turn_and_tool_show_seconds() {
     };
     assert_eq!(
         timing.live_labels(saved, None),
-        ["Session 1m 32s", "Turn 39s", "Tool 3s"]
+        expected("01:32", 39, &t.tool, 3)
     );
     let next = TurnTiming {
         elapsed: Duration::from_secs(40),
@@ -51,11 +141,11 @@ fn live_session_is_throttled_but_turn_and_tool_show_seconds() {
     };
     assert_eq!(
         next.live_labels(saved, None),
-        ["Session 1m 32s", "Turn 40s", "Tool 3s"]
+        expected("01:32", 40, &t.tool, 3)
     );
     assert_eq!(
         next.live_labels(saved, Some(Duration::from_secs(2))),
-        ["Session 1m 32s", "Turn 40s", "Model 2s"]
+        expected("01:32", 40, &t.model, 2)
     );
     assert_eq!(
         next.live_status(
@@ -71,7 +161,7 @@ fn live_session_is_throttled_but_turn_and_tool_show_seconds() {
     );
     assert_eq!(
         timing.labels(saved + timing.elapsed),
-        ["Session 1m 41s", "Turn 39s", "Tool 3s"]
+        expected("01:41", 39, &t.tool, 3)
     );
 }
 #[test]

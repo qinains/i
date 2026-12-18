@@ -208,6 +208,7 @@
   "Pending messages": "Bekleyen mesajlar",
   "Pending messages ({count})": "Bekleyen mesajlar ({count})",
   "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "Eksik veya bozuk görüntü içeren oturumlar: {count}. Açılmadan saklandılar.",
+  "Sessions with missing or damaged history: {count}. Kept in storage, not opened.": "Geçmişi eksik veya bozuk oturumlar: {count}. Açılmadan saklandılar.",
   "Queue message": "Mesajı kuyruğa ekle",
   "Queue paused": "Kuyruk duraklatıldı",
   "Sends after the current task": "Geçerli görevden sonra gönderilir",

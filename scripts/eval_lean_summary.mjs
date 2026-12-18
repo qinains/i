@@ -71,12 +71,16 @@ export function cacheObservation(usage) {
 // Include incorrect and interrupted runs. Discounts are already reflected in
 // the host price and can be negative when cached input is more expensive.
 function costs(rows) {
+    const billed=rows.filter(row=>money(row.billed_usd)!==null);
     const priced=rows.filter(row=>money(row.usage?.api_equivalent_usd)!==null);
     const complete=priced.filter(row=>row.usage.complete_cost).length;
     const recorded=priced.length?sum(priced,row=>row.usage.api_equivalent_usd):null;
     const total=complete===rows.length?recorded:null;
     const correct=rows.filter(row=>row.correct===true).length;
+    const net=billed.length && billed.length===rows.length?sum(billed,row=>row.billed_usd):null;
     return {runs:rows.length,correct,priced_runs:priced.length,fully_priced_runs:complete,
+        billed_runs:billed.length,total_billed_usd:net,
+        billed_usd_per_correct_result:correct && net!==null?net/correct:null,
         priced_responses:sum(priced,row=>row.usage.priced_responses),
         recorded_api_equivalent_usd:recorded,total_api_equivalent_usd:total,
         usd_per_correct_result:correct && total!==null?total/correct:null,
@@ -86,7 +90,9 @@ function costs(rows) {
 
 export function summarizeRuns(rows) {
     const meter=rows.filter(row=>row.usage);
-    const pairedCache=meter.filter(row=>row.usage.cache_hit.input!==null);
+    const pairedCache=meter.filter(({usage:{cache_hit:hit}})=>
+        count(hit.paired_responses)>0 && count(hit.input)>0 &&
+        count(hit.cached)!==null && hit.cached<=hit.input);
     const cacheInput=sum(pairedCache,row=>row.usage.cache_hit.input);
     const cached=sum(pairedCache,row=>row.usage.cache_hit.cached);
     const timed=rows.filter(row=>Number.isFinite(row.seconds)&&row.seconds>=0);
@@ -112,6 +118,7 @@ export function summarizeRuns(rows) {
         cache_paired_input_tokens:cacheInput>0?cacheInput:null,
         cache_paired_cached_tokens:cacheInput>0?cached:null,
         cache_paired_responses:sum(meter,row=>row.usage.cache_hit.paired_responses),
+        cache_counted_responses:sum(pairedCache,row=>row.usage.cache_hit.paired_responses),
         cache_observations:Object.fromEntries(['reported_zero','reported_hit','unknown'].map(state=>{
             return [state,costs(rows.filter(row=>(row.cache_observation??'unknown')===state))];
         })),
@@ -121,8 +128,11 @@ export function summarizeRuns(rows) {
     };
 }
 
-// A descriptive comparison, not a significance test. Cache discounts already
-// enter the total price; a higher hit rate is not a second reward.
+// Never mix invoices and reference prices. Cache is only a final tie-breaker.
+function costBasis(results) {
+    return results.some(row=>row.billed_usd!=null)?'billed_usd':'api_equivalent_usd';
+}
+
 function compareRuns(results,expectedRuns,pairs,groups,baseline,candidate) {
     const changed = winner => pairs.filter(pair=>pair[winner].correct===true &&
         pair[baseline].correct!==pair[candidate].correct).map(pair=>{
@@ -139,15 +149,23 @@ function compareRuns(results,expectedRuns,pairs,groups,baseline,candidate) {
     if (regressions.length || improvements.length) return decision('quality',regressions.length?baseline:candidate);
     const a=groups[baseline], b=groups[candidate];
     if (!a.correct) return decision('no_correct_results');
-    const x=a.total_api_equivalent_usd,y=b.total_api_equivalent_usd;
+    const key='total_'+costBasis(results);
+    const x=a[key],y=b[key];
     if (x===null || y===null) return decision('incomplete_cost');
-    if (Math.abs(x-y)>1e-10*Math.max(1,x,y)) return decision('total_api_equivalent_usd',x<y?baseline:candidate);
+    if (Math.abs(x-y)>1e-10*Math.max(1,x,y)) return decision(key,x<y?baseline:candidate);
+    if (a.unmetered_runs || b.unmetered_runs) return decision('incomplete_requests');
     if (a.observed_requests!==b.observed_requests)
         return decision('requests',a.observed_requests<b.observed_requests?baseline:candidate);
     if (a.timed_runs!==a.runs || b.timed_runs!==b.runs) return decision('incomplete_timing');
     // The evaluator records tenths of a second.
     const dt=Math.round(a.total_seconds*10)-Math.round(b.total_seconds*10);
-    return dt ? decision('seconds',dt<0?baseline:candidate) : decision('tie');
+    if(dt) return decision('seconds',dt<0?baseline:candidate);
+    const covered=g=>g.cache_counted_responses===g.cache_paired_responses &&
+        g.cache_paired_responses===g.reported_responses &&
+        g.reported_responses===g.observed_requests && g.cache_hit_ratio!==null;
+    if(covered(a)&&covered(b)&&a.cache_hit_ratio!==b.cache_hit_ratio)
+        return decision('cache_hit_ratio',a.cache_hit_ratio>b.cache_hit_ratio?baseline:candidate);
+    return decision('tie');
 }
 
 export function compareProfiles(results,arms,expectedRuns=results.length) {
@@ -175,27 +193,31 @@ export function compareProfiles(results,arms,expectedRuns=results.length) {
 }
 
 export function reportSummary(results,[baseline,candidate]=['lean-no-paging','lean'],expectedRuns=results.length) {
-    const groups = {};
-    for (const profile of [baseline,candidate]) {
-        groups[profile]=summarizeRuns(results.filter(row=>row.profile===profile));
-    }
+    if (!baseline || !candidate || baseline===candidate) throw Error('Expected two distinct profiles');
+    const groups = Object.fromEntries([baseline,candidate].map(profile=>
+        [profile,summarizeRuns(results.filter(row=>row.profile===profile))]));
     const pairs = new Map();
     for (const row of results) {
         const key=JSON.stringify([row.model,row.task,row.repeat]);
-        const pair=pairs.get(key) ?? {};
-        pair[row.profile]=row;
+        const pair=pairs.get(key) ?? Object.create(null);
+        // Keep duplicates in group totals, but never let arrival order pick a price.
+        pair[row.profile]=Object.hasOwn(pair,row.profile)?null:row;
         pairs.set(key,pair);
     }
     const completed=[...pairs.values()].filter(pair=>pair[baseline] && pair[candidate]);
     const bothCorrect=completed.filter(pair=>pair[baseline].correct===true && pair[candidate].correct===true);
-    const pricedPairs=bothCorrect.filter(pair=>pair[baseline].usage?.complete_cost && pair[candidate].usage?.complete_cost);
-    const baselineUsd=sum(pricedPairs,pair=>pair[baseline].usage.api_equivalent_usd);
-    const candidateUsd=sum(pricedPairs,pair=>pair[candidate].usage.api_equivalent_usd);
+    const basis=costBasis(results);
+    const price=row=>basis==='billed_usd'?money(row.billed_usd):
+        row.usage?.complete_cost?money(row.usage.api_equivalent_usd):null;
+    const pricedPairs=bothCorrect.filter(pair=>price(pair[baseline])!==null && price(pair[candidate])!==null);
+    const usable=pricedPairs.length>0 && (basis!=='billed_usd' || results.every(row=>price(row)!==null));
+    const baselineUsd=usable?sum(pricedPairs,pair=>price(pair[baseline])):null;
+    const candidateUsd=usable?sum(pricedPairs,pair=>price(pair[candidate])):null;
     return {groups,decision:compareRuns(results,expectedRuns,completed,groups,baseline,candidate),paired:{
         observed:completed.length,both_correct:bothCorrect.length,both_correct_with_prices:pricedPairs.length,
         ...(results.some(row=>row.newly_folded_replies!=null)?{observed_with_folding:completed.filter(
             pair=>pair[baseline].newly_folded_replies===0&&pair[candidate].newly_folded_replies>0).length}:{}),
-        baseline,baseline_usd:pricedPairs.length?baselineUsd:null,candidate,candidate_usd:pricedPairs.length?candidateUsd:null,
+        cost_basis:basis,baseline,baseline_usd:baselineUsd,candidate,candidate_usd:candidateUsd,
         candidate_savings_ratio:baselineUsd>0?1-candidateUsd/baselineUsd:null,
     }};
 }

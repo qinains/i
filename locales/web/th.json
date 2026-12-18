@@ -208,6 +208,7 @@
   "Pending messages": "ข้อความรอส่ง",
   "Pending messages ({count})": "ข้อความรอส่ง ({count})",
   "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "เซสชันที่มีรูปภาพสูญหายหรือเสียหาย: {count} เก็บไว้โดยไม่ได้เปิด",
+  "Sessions with missing or damaged history: {count}. Kept in storage, not opened.": "เซสชันที่ประวัติสูญหายหรือเสียหาย: {count} รายการ เก็บไว้โดยไม่เปิด",
   "Queue message": "เพิ่มข้อความเข้าคิว",
   "Queue paused": "พักคิวแล้ว",
   "Sends after the current task": "ส่งหลังงานปัจจุบันเสร็จ",

@@ -12,13 +12,18 @@ use std::{
 };
 
 const BATCH_BYTES: usize = 8 * 1024 * 1024;
-const SESSION_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PACKS: usize = 512;
+pub const SESSION_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_PACKS: usize = 4096;
+// Bound copy-on-write of the active pack to the average session storage
+// budget per pack. A large result must not be recopied for every tiny result.
+const MERGE_BYTES: u64 = SESSION_BYTES / MAX_PACKS as u64;
 const MAX_ITEMS: usize = 64;
 const HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize, Serialize)]
 struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zstd_bytes: Option<usize>,
     #[serde(default)]
     fingerprint: Option<[u8; 32]>,
     tool: String,
@@ -26,8 +31,28 @@ struct Entry {
     original_bytes: usize,
 }
 
+impl Entry {
+    fn stored(&self) -> usize {
+        self.zstd_bytes.unwrap_or(self.bytes)
+    }
+
+    fn decode(&self, reader: &mut impl Read) -> Result<Vec<u8>> {
+        let mut raw = vec![0; self.stored()];
+        reader.read_exact(&mut raw)?;
+        if self.zstd_bytes.is_some() {
+            let mut decoder = zstd::bulk::Decompressor::new()?;
+            decoder.window_log_max(23)?;
+            raw = decoder.decompress(&raw, self.bytes)?;
+            ensure!(raw.len() == self.bytes, "invalid compressed output size");
+        }
+        Ok(raw)
+    }
+}
+
 pub struct Batch {
     key: String,
+    prefix: Option<(PathBuf, u64)>,
+    single: bool,
     entries: Vec<(Entry, String)>,
     bytes: usize,
 }
@@ -40,17 +65,64 @@ impl Batch {
             .as_nanos();
         Self {
             key: format!("{timestamp:032x}-{}", uuid::Uuid::new_v4().simple()),
+            prefix: None,
+            single: false,
             entries: Vec::new(),
             bytes: 0,
         }
     }
 
+    /// Multi-call batches need the full 8 MiB budget for later outputs.
+    pub fn for_calls(count: usize) -> Self {
+        Self {
+            single: count == 1,
+            ..Self::new()
+        }
+    }
+
     /// Reuse storage only after execution; never treat an input signature as a result.
     pub fn store(&mut self, session: &Path, tool: &str, text: &str) -> Option<(String, usize)> {
-        recent(session, tool, text)
-            .ok()
-            .flatten()
-            .or_else(|| self.push(tool, text))
+        if let Ok(Some(found)) = recent(session, tool, text) {
+            return Some(found);
+        }
+        if self.single
+            && self.entries.is_empty()
+            && !text.is_empty()
+            && text.len() as u64 <= MERGE_BYTES
+        {
+            // An unavailable or unsuitable tail never prevents creating a fresh pack.
+            let _ = self.load_tail(session);
+        }
+        self.push(tool, text)
+    }
+
+    // The session writer lock serializes commits. Keep the old indices (including
+    // holes in forked sessions) so all previously published IDs remain stable.
+    fn load_tail(&mut self, session: &Path) -> Result<()> {
+        let Some(dir) = directory(session, false)? else {
+            return Ok(());
+        };
+        let Some((key, size)) = packs(&dir)?.into_iter().next() else {
+            return Ok(());
+        };
+        if size > MERGE_BYTES || key >= self.key {
+            return Ok(());
+        }
+        let (mut reader, entries, _) = open_pack(&dir, &key)?;
+        if entries.len() >= 16 || entries.iter().any(|e| e.zstd_bytes.is_some()) {
+            return Ok(());
+        }
+        let mut prior = Vec::new();
+        for entry in entries {
+            let mut raw = vec![0; entry.bytes];
+            reader.read_exact(&mut raw)?;
+            prior.push((entry, String::from_utf8(raw)?));
+        }
+        self.prefix = Some((dir, size));
+        self.key = key;
+        self.bytes = prior.iter().map(|(e, _)| e.bytes).sum();
+        self.entries = prior;
+        Ok(())
     }
 
     pub fn push(&mut self, tool: &str, text: &str) -> Option<(String, usize)> {
@@ -73,6 +145,7 @@ impl Batch {
         let tool = tool.chars().filter(|c| !c.is_control()).take(64).collect();
         self.entries.push((
             Entry {
+                zstd_bytes: None,
                 fingerprint: (len == text.len()).then(|| Sha256::digest(text).into()),
                 tool,
                 bytes: len,
@@ -97,14 +170,31 @@ impl Batch {
                 .map(|(entry, _)| entry)
                 .collect::<Vec<_>>(),
         )?;
-        let next = used.saturating_add((self.bytes + header.len() + 1) as u64);
+        let replaced = if let Some((dir, size)) = &self.prefix {
+            ensure!(
+                *dir == directory
+                    && packs
+                        .first()
+                        .is_some_and(|(k, n)| k == &self.key && n == size),
+                "archive changed during batch"
+            );
+            *size
+        } else {
+            0
+        };
+        let count = packs.len() + usize::from(self.prefix.is_none());
+        let mut next = (used - replaced).saturating_add((self.bytes + header.len() + 1) as u64);
+        if next >= SESSION_BYTES * 4 / 5 || count >= MAX_PACKS * 4 / 5 {
+            next -= compact_cold(&directory, &packs, next);
+        }
         ensure!(
             header.len() < HEADER_BYTES,
             "tool output archive header is too large"
         );
         ensure!(
-            packs.len() < MAX_PACKS && next <= SESSION_BYTES,
-            "tool output archive is full; existing entries retained"
+            count <= MAX_PACKS && next <= SESSION_BYTES,
+            "tool output archive full ({} of {MAX_PACKS} packs, {used} of {SESSION_BYTES} bytes used); existing entries retained; start a new session with /new",
+            packs.len()
         );
         let mut file = tempfile::NamedTempFile::new_in(&directory)?;
         file.write_all(&header)?;
@@ -113,7 +203,12 @@ impl Batch {
             file.write_all(text.as_bytes())?;
         }
         file.as_file().sync_all()?;
-        file.persist_noclobber(directory.join(format!("{}.out", self.key)))?;
+        let path = directory.join(format!("{}.out", self.key));
+        if self.prefix.is_some() {
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path)?;
+        }
         #[cfg(unix)]
         File::open(&directory)?.sync_all()?;
         FINGERPRINTS.with_borrow_mut(|memo| {
@@ -123,7 +218,7 @@ impl Batch {
         });
         Ok(
             (used < SESSION_BYTES * 4 / 5 && next >= SESSION_BYTES * 4 / 5)
-                || packs.len() + 1 == MAX_PACKS * 4 / 5,
+                || (self.prefix.is_none() && count == MAX_PACKS * 4 / 5),
         )
     }
 }
@@ -236,12 +331,12 @@ pub fn copy_referenced(source: &Path, destination: &Path, outputs: &[Value]) -> 
         for (index, entry) in entries.into_iter().enumerate() {
             if keep.contains(&index) {
                 ensure!(
-                    std::io::copy(&mut reader.by_ref().take(entry.bytes as u64), &mut temp)?
-                        == entry.bytes as u64,
+                    std::io::copy(&mut reader.by_ref().take(entry.stored() as u64), &mut temp)?
+                        == entry.stored() as u64,
                     "truncated archive"
                 );
             } else {
-                reader.seek(SeekFrom::Current(entry.bytes as i64))?;
+                reader.seek(SeekFrom::Current(entry.stored() as i64))?;
             }
         }
         temp.as_file().sync_all()?;
@@ -250,6 +345,64 @@ pub fn copy_referenced(source: &Path, destination: &Path, outputs: &[Value]) -> 
     #[cfg(unix)]
     File::open(status)?.sync_all()?;
     Ok(())
+}
+
+// Run only under the session writer lock. Never touch the two newest packs.
+// Bound normal maintenance per checkpoint, even for incompressible archives.
+fn compact_cold(dir: &Path, packs: &[(String, u64)], projected: u64) -> u64 {
+    thread_local! {
+        static CURSOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let cold = packs.len().saturating_sub(2);
+    let mut saved = 0;
+    for step in 0..cold {
+        if step >= 4 && projected - saved <= SESSION_BYTES {
+            break;
+        }
+        let i = CURSOR.with(|cursor| {
+            let i = cursor.get() % cold;
+            cursor.set(i + 1);
+            i
+        });
+        let (key, size) = &packs[packs.len() - 1 - i];
+        if *size >= 1024 {
+            saved += compress_pack(dir, key, *size).unwrap_or(0);
+        }
+    }
+    saved
+}
+
+fn compress_pack(dir: &Path, key: &str, size: u64) -> Result<u64> {
+    let (mut reader, mut entries, _) = open_pack(dir, key)?;
+    if entries.iter().any(|e| e.zstd_bytes.is_some()) {
+        return Ok(0);
+    }
+    let mut payload = Vec::new();
+    for entry in &mut entries {
+        let raw = entry.decode(&mut reader)?;
+        if raw.len() >= 512 {
+            let compressed = zstd::bulk::compress(&raw, 1)?;
+            if compressed.len() + 64 < raw.len() {
+                entry.zstd_bytes = Some(compressed.len());
+                payload.extend_from_slice(&compressed);
+                continue;
+            }
+        }
+        payload.extend_from_slice(&raw);
+    }
+    drop(reader);
+    let header = serde_json::to_vec(&entries)?;
+    let new_size = (header.len() + 1 + payload.len()) as u64;
+    if header.len() >= HEADER_BYTES || new_size + 64 >= size {
+        return Ok(0);
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(&header)?;
+    temp.write_all(b"\n")?;
+    temp.write_all(&payload)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dir.join(format!("{key}.out")))?;
+    Ok(size - new_size)
 }
 
 fn packs(path: &Path) -> Result<Vec<(String, u64)>> {
@@ -341,8 +494,12 @@ fn recent(session: &Path, tool: &str, text: &str) -> Result<Option<(String, usiz
     if e.tool != tool || e.bytes != text.len() || e.bytes != e.original_bytes {
         return Ok(None);
     }
-    let offset = header + entries[..index].iter().map(|e| e.bytes).sum::<usize>();
+    let offset = header + entries[..index].iter().map(Entry::stored).sum::<usize>();
     file.seek(SeekFrom::Start(offset as u64))?;
+    if e.zstd_bytes.is_some() {
+        return Ok((e.decode(&mut file)? == text.as_bytes())
+            .then(|| (format!("{key}-{index}"), text.len())));
+    }
     let mut buffer = [0; 16384];
     for chunk in text.as_bytes().chunks(buffer.len()) {
         file.read_exact(&mut buffer[..chunk.len()])?;
@@ -375,10 +532,12 @@ fn open_pack(directory: &Path, key: &str) -> Result<(BufReader<File>, Vec<Entry>
     ensure!(
         entries.len() <= MAX_ITEMS
             && entries.iter().all(|entry| entry.bytes <= BATCH_BYTES
+                && entry.zstd_bytes.is_none_or(|n| n > 0 && n < entry.bytes)
                 && entry.bytes <= entry.original_bytes
                 && entry.tool.chars().count() <= 64
                 && entry.tool.chars().all(|c| !c.is_control()))
-            && entries.iter().map(|r| r.bytes as u64).sum::<u64>() + header.len() as u64
+            && entries.iter().map(|r| r.bytes as u64).sum::<u64>() <= BATCH_BYTES as u64
+            && entries.iter().map(|r| r.stored() as u64).sum::<u64>() + header.len() as u64
                 == metadata.len(),
         "invalid archive metadata"
     );
@@ -500,14 +659,17 @@ fn read_window(
     let tail = offset.is_none();
     let offset = offset.unwrap_or_else(|| entry.bytes.saturating_sub(limit));
     ensure!(offset <= entry.bytes, "invalid output offset");
-    let base = header_bytes
-        + entries[..index]
-            .iter()
-            .map(|entry| entry.bytes)
-            .sum::<usize>();
-    reader.seek(SeekFrom::Start((base + offset) as u64))?;
+    let base = header_bytes + entries[..index].iter().map(Entry::stored).sum::<usize>();
     let mut raw = vec![0; limit.min(entry.bytes - offset)];
-    reader.read_exact(&mut raw)?;
+    if entry.zstd_bytes.is_some() {
+        reader.seek(SeekFrom::Start(base as u64))?;
+        let decoded = entry.decode(&mut reader)?;
+        let end = offset + raw.len();
+        raw.copy_from_slice(&decoded[offset..end]);
+    } else {
+        reader.seek(SeekFrom::Start((base + offset) as u64))?;
+        reader.read_exact(&mut raw)?;
+    }
     if tail {
         let skip = raw.iter().take_while(|b| **b & 0xc0 == 0x80).count();
         raw.drain(..skip);
@@ -532,6 +694,97 @@ fn read_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_packs_preserve_offsets_reuse_and_fork_isolation() {
+        let root = tempfile::tempdir().unwrap();
+        let session = root.path().join("s.json");
+        let mut batch = Batch::new();
+        let text = format!("{}needle", "你".repeat(4096));
+        let (id, _) = batch.push("read", &text).unwrap();
+        let (other, _) = batch.push("read", "second").unwrap();
+        batch.commit(&session).unwrap();
+        for n in 0..2 {
+            let mut hot = Batch::new();
+            hot.push("shell", &format!("{n}{}", "x".repeat(4096)))
+                .unwrap();
+            hot.commit(&session).unwrap();
+        }
+        let dir = directory(&session, false).unwrap().unwrap();
+        let before = packs(&dir).unwrap();
+        assert!(compact_cold(&dir, &before, SESSION_BYTES) > 8000);
+        assert_eq!(packs(&dir).unwrap()[..2], before[..2]);
+        assert_eq!(complete(&session, &id, text.len()).unwrap().unwrap(), text);
+        assert_eq!(
+            page(&session, &other, 0, 6).unwrap().unwrap()["text"],
+            "second"
+        );
+        assert_eq!(tail(&session, &id, 6).unwrap().unwrap()["text"], "needle");
+        assert_eq!(
+            search(&session, &id, "needle", 0).unwrap().unwrap()["matches"][0]["offset"],
+            12288
+        );
+        assert_eq!(Batch::new().store(&session, "read", &text).unwrap().0, id);
+        let fork = root.path().join("fork.json");
+        copy_referenced(&session, &fork, &[json!(id)]).unwrap();
+        assert_eq!(complete(&fork, &id, text.len()).unwrap().unwrap(), text);
+        assert!(page(&fork, &other, 0, 6).unwrap().is_none());
+    }
+
+    #[test]
+    fn small_append_does_not_replace_large_pack() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let session = root.path().join("s.json");
+        let mut batch = Batch::for_calls(1);
+        let text = "a".repeat(128 * 1024);
+        let id = batch.store(&session, "shell", &text).unwrap().0;
+        batch.commit(&session)?;
+        let mut next = Batch::for_calls(1);
+        next.store(&session, "shell", "small").unwrap();
+        assert!(next.prefix.is_none());
+        next.commit(&session)?;
+        assert_eq!(complete(&session, &id, text.len())?, Some(text));
+        Ok(())
+    }
+
+    #[test]
+    fn small_results_share_packs_after_the_old_limit_and_keep_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let session = root.path().join("s.json");
+        let dir = directory(&session, true).unwrap().unwrap();
+        for n in 0..512 {
+            let key = format!("{n:032x}-{n:032x}");
+            fs::write(
+                dir.join(format!("{key}.out")),
+                b"[{\"tool\":\"read\",\"bytes\":3,\"original_bytes\":3}]\nold",
+            )
+            .unwrap();
+        }
+        let old = list(&session, 0).unwrap()["outputs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut ids = Vec::new();
+        for n in 0..32 {
+            let mut batch = Batch::for_calls(1);
+            let text = format!("result-{n}");
+            let (id, _) = batch.store(&session, "shell", &text).unwrap();
+            batch.commit(&session).unwrap();
+            ids.push((id, text));
+        }
+        assert_eq!(pack_files(&session).unwrap().len(), 514);
+        assert_eq!(complete(&session, &old, 3).unwrap().unwrap(), "old");
+        for (id, text) in &ids {
+            assert_eq!(complete(&session, id, 100).unwrap().as_ref(), Some(text));
+        }
+        let fork = root.path().join("fork.json");
+        copy_referenced(&session, &fork, &[json!(ids[0].0)]).unwrap();
+        assert!(page(&fork, &old, 0, 16).unwrap().is_none());
+        assert_eq!(complete(&fork, &ids[0].0, 100).unwrap().unwrap(), ids[0].1);
+        let mut multi = Batch::for_calls(2);
+        multi.store(&session, "shell", "first").unwrap();
+        assert_eq!(multi.entries.len(), 1);
+    }
 
     #[test]
     fn archive_reuses_identical_entries_and_reads_complete_tail_characters() {

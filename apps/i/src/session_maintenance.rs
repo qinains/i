@@ -12,7 +12,7 @@ use std::{
 };
 
 const FILE_LIMIT: u64 = 64 * 1024 * 1024;
-const MANIFEST_LIMIT: u64 = 256 * 1024;
+const MANIFEST_LIMIT: u64 = 1024 * 1024;
 const STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
@@ -251,13 +251,14 @@ pub(super) fn context_view(
                 .get("context_undo")
                 .context("no previous context projection")?,
         )?;
+        crate::transcript::Transcript::check_projection_undo(lock.path())?;
         i_session::session_log::Writer::open(lock.path(), workspace)?.undo_context()?;
         state = i_session::session_log::read(lock.path())?;
     }
     let report = i::agent::session_ops::context_report(
         state["messages"].as_array().context("missing history")?,
         state["context_folds"].clone(),
-        state.get("context_undo").is_some(),
+        state.get("context_undo").cloned(),
     );
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -456,7 +457,7 @@ pub(super) fn restore(session: &Path, source: &Path, workspace: &Path) -> Result
     let manifest: Bundle =
         serde_json::from_slice(&read_file(&source.join("manifest.json"), MANIFEST_LIMIT)?)?;
     ensure!(
-        manifest.version == 1 && manifest.outputs.len() <= 512,
+        manifest.version == 1 && manifest.outputs.len() <= i_session::output_archive::MAX_PACKS,
         "unsupported or oversized backup manifest"
     );
     let data = read_file(&source.join("session.json"), FILE_LIMIT)?;
@@ -488,7 +489,7 @@ pub(super) fn restore(session: &Path, source: &Path, workspace: &Path) -> Result
     let staged_session = stage.path().join("session.json");
     let staged_archive = archive_dir(&staged_session)?;
     private_dir(&staged_archive)?;
-    let mut remaining = FILE_LIMIT;
+    let mut remaining = i_session::output_archive::SESSION_BYTES;
     for (name, expected) in &manifest.outputs {
         ensure!(
             i_session::output_archive::valid_pack_name(name),

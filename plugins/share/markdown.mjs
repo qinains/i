@@ -1,3 +1,7 @@
+export function visibleReply(text) {
+  return /[^\p{White_Space}]/u.test(text ?? "");
+}
+
 // Only create known elements. Model output is never HTML or an image source.
 function element(tag, text) {
   const el = document.createElement(tag);
@@ -67,7 +71,15 @@ export function markdown(source) {
     if (fence) {
       const start = ++i;
       while (i < lines.length && !lines[i].trimStart().startsWith(fence[1])) i++;
-      root.append(element("pre", lines.slice(start, i).join("\n")));
+      const code=lines.slice(start,i).join("\n");
+      const button=element("button","Copy");
+      button.type="button";
+      button.className="copy-btn";
+      button.onclick=async()=>{
+        try {await navigator.clipboard.writeText(code);button.textContent="Copied";}
+        catch {button.textContent="Copy failed";}
+      };
+      root.append(element("pre",code),button);
       continue;
     }
     if (line.includes("|") && lines[i+1]?.includes("|") &&

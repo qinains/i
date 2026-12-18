@@ -308,6 +308,50 @@ async fn search_snippet_centers_on_match_in_long_unicode_line() {
 }
 
 #[tokio::test]
+async fn tracked_reads_keep_hot_ranges_but_evict_idle_versions() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = workspace(&root);
+    ws.fs
+        .write_file(Path::new("a"), "same\n".repeat(33).as_bytes())
+        .await
+        .unwrap();
+    let read = |line: usize, since: Value| json!({"files":[{"path":"a","start_line":line,"end_line":line,"since":since}]});
+    let mut ids = Vec::new();
+    for line in 1..=32 {
+        let page = result(
+            ws.execute("read", &read(line, json!("track")))
+                .await
+                .unwrap(),
+        );
+        ids.push(page["results"][0]["version"].clone());
+    }
+    for line in [1, 33, 1, 2] {
+        let since = ids.get(line - 1).cloned().unwrap_or(json!("track"));
+        let page = result(ws.execute("read", &read(line, since)).await.unwrap());
+        let row = &page["results"][0];
+        if line == 1 {
+            assert_eq!(row["unchanged"], true);
+            assert_eq!(row["content"], "");
+        } else {
+            assert_eq!(row["content"], format!("{line}: same\n"));
+            assert!(row["delta"].is_null());
+        }
+    }
+    // Range 4 is now the oldest. Inserting its changed version must not
+    // evict the very baseline the caller is still comparing against.
+    for value in ["changed", "again"] {
+        let text = format!("{}{}\n", "same\n".repeat(3), value);
+        ws.fs
+            .write_file(Path::new("a"), text.as_bytes())
+            .await
+            .unwrap();
+        let page = result(ws.execute("read", &read(4, ids[3].clone())).await.unwrap());
+        assert_eq!(page["results"][0]["delta"], true);
+        assert_eq!(page["results"][0]["content"], format!("4: {value}\n"));
+    }
+}
+
+#[tokio::test]
 async fn tracked_reads_budget_the_delta_before_paginating_the_original() {
     let root = tempfile::tempdir().unwrap();
     let ws = workspace(&root);

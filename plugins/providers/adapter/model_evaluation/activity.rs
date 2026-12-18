@@ -3,7 +3,7 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Work {
     #[default]
@@ -306,6 +306,38 @@ pub(super) fn describe(rows: &[&Activity]) -> String {
         }
     }
     report
+}
+
+// Report observations, not automatic capability overrides: workload and
+// environment can change even for a fixed provider/model revision.
+pub(super) fn shifts(rows: &[&Activity]) -> Vec<String> {
+    let mut groups = BTreeMap::new();
+    for row in rows {
+        if let (Some(passed), Some(_)) = (row.checked, row.effort.as_ref()) {
+            groups.entry(row.work).or_insert_with(Vec::new).push(passed);
+        }
+    }
+    groups.into_iter().filter_map(|(work,checks)|{
+        let last=checks.get(checks.len().checked_sub(10)?..)?;
+        let rate=|slice:&[bool]|slice.iter().filter(|&&v|v).count()*20;
+        let (before,after)=(rate(&last[..5]),rate(&last[5..]));
+        (before.abs_diff(after)>=40).then(||format!("  {work:?}: verified success {before}% -> {after}% (5 vs 5); possible drift, recheck with synthetic probes."))
+    }).collect()
+}
+
+#[test]
+fn drift_uses_only_verified_like_work() {
+    let mut data: Vec<_> = (0..10)
+        .map(|i| Activity {
+            work: Work::Edit,
+            checked: Some(i < 5),
+            effort: Some("auto".into()),
+            ..Default::default()
+        })
+        .collect();
+    assert!(shifts(&data.iter().collect::<Vec<_>>())[0].contains("100% -> 0%"));
+    data[0].work = Work::Inspect;
+    assert!(shifts(&data.iter().collect::<Vec<_>>()).is_empty());
 }
 
 pub(super) fn breakdown(rows: &[&Activity]) -> Vec<String> {

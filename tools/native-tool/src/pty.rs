@@ -462,7 +462,7 @@ fn records(root: &Path) -> Vec<String> {
         .collect()
 }
 fn completed(pty: &Pty) -> usize {
-    pty.text().matches("[task finished]").count()
+    pty.text().matches("[Turn finished]").count()
 }
 fn console_start(binary: &Path, root: &Path, backend: &Path) -> Result<Pty> {
     console_start_with_footer(binary, root, backend, false)
@@ -505,10 +505,14 @@ pub fn console(binary: &Path) -> Result<()> {
             root.join("config/config.json"),
             br#"{"model":"fixture","provider":{"completion":"plugin"}}"#,
         )?;
+        fs::write(
+            root.join("config/statusline.json"),
+            br#"{"bottom":["cache"]}"#,
+        )?;
         let mut p = console_start_with_footer(binary, &root, &backend_path, true)?;
-        p.until(|p| p.text().contains("Stats --"))?;
+        p.until(|p| p.text().contains("Stats:--"))?;
         p.send("缓存统计\r")?;
-        p.until(|p| p.text().contains("Cache 25.0% (1/2)"))?;
+        p.until(|p| p.text().contains("Cache 25% (1/2)"))?;
         ensure!(
             completed(&p) == 0,
             "Cache did not appear until task completion"
@@ -522,7 +526,7 @@ pub fn console(binary: &Path) -> Result<()> {
                     .screen
                     .rows
                     .iter()
-                    .any(|row| row.iter().collect::<String>().contains("Cache 25.0%"))
+                    .any(|row| row.iter().collect::<String>().contains("Cache 25%"))
         })?;
         p.send("/exit\r")?;
         p.finish(0)?;
@@ -627,7 +631,7 @@ pub fn console(binary: &Path) -> Result<()> {
     );
     p.send(b"\x15")?;
     ensure!(
-        (0..p.screen.y).any(|row| p.screen.line_at(row) == "[task finished]"),
+        (0..p.screen.y).any(|row| p.screen.line_at(row) == "[Turn finished]"),
         "Missing previous task output"
     );
     p.send("很长中文".repeat(3))?;
@@ -646,7 +650,7 @@ pub fn console(binary: &Path) -> Result<()> {
     p.send(b"\x15")?;
     ensure!(
         p.screen.line() == ">"
-            && (0..p.screen.y).any(|row| p.screen.line_at(row) == "[task finished]"),
+            && (0..p.screen.y).any(|row| p.screen.line_at(row) == "[Turn finished]"),
         "Resize damaged prior output"
     );
     p.send("/mode auto\r")?;

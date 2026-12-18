@@ -442,6 +442,10 @@ home 0.5.12
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [1bc86297d03201537284dc3f7bc105c8ab7b053b3372d96ab935bc54acc7a430]; LICENSE-MIT [30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652]
 
+html5gum 0.7.0
+Declared license: MIT
+Notices: LICENSE [0dd353a7eb6de82e8c4982b9c10c096979868e19feb7f8f5af4fb7b8988a2dd3]
+
 http 1.5.0
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [881c9fe2d29b216aac4499364653fda35310c7212321b54dc4f8af51fa1d5d36]; LICENSE-MIT [f47894ff9c86dc7e364e3c161a13b4b7414da6192b91d0eccf0161f944f753e5]
@@ -573,6 +577,10 @@ Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be
 itoa 1.0.18
 Declared license: MIT OR Apache-2.0
 Notices: LICENSE-APACHE [85ad950cce8752f716dbf49be95b2639172cb49f291336d57f1fdc9989e38179]; LICENSE-MIT [30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652]
+
+jobserver 0.1.35
+Declared license: MIT OR Apache-2.0
+Notices: LICENSE-APACHE [954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76]; LICENSE-MIT [84e1bbfebd74e4196cfa0ea5cf58e677aa24b47c6661adbb19fb07920d089d1d]
 
 js-sys 0.3.106
 Declared license: MIT OR Apache-2.0
@@ -1518,6 +1526,18 @@ zopfli 0.8.4
 Declared license: Apache-2.0
 Notices: COPYING [b969ab4be2f63a5d3ca347ebfef198a59ef386d94ff2e32756fc544fe7d9bc11]
 
+zstd 0.13.6
+Declared license: BSD-3-Clause
+Notices: LICENSE [769153f04f135a5bc87cd68f6dcf5168ad3c136749616e8dbd9b78b0199e0b18]
+
+zstd-safe 7.4.2
+Declared license: BSD-3-Clause
+Notices: LICENSE [769153f04f135a5bc87cd68f6dcf5168ad3c136749616e8dbd9b78b0199e0b18]
+
+zstd-sys 2.2.0+zstd.1.6.0
+Declared license: BSD-3-Clause AND BSD-2-Clause
+Notices: LICENSE [769153f04f135a5bc87cd68f6dcf5168ad3c136749616e8dbd9b78b0199e0b18]; LICENSE.BSD-2-Clause [f4a2109ed3f807826bb6d9f7bb1854d73184bb0c710256ac278eac649733ce68]; LICENSE.BSD-3-Clause [08728d1c12d66320bd53177c8c026f2191e0a2e14fe0f3c143dcf49d3cd476d1]
+
 zune-core 0.5.4
 Declared license: MIT OR Apache-2.0 OR Zlib
 Notices: LICENSE-APACHE [283ea6cc2997a1a70da0049e09adf9317bb60ca1b51279b65196b83a69e1996b]; LICENSE-MIT [4ae441972cdd6fe41abb11d67cf6ae8731271a82cd0c864cc450b55248e4966c]; LICENSE-ZLIB [b8cba0284c86612bc1113ef3dc114b47d70fdcfb923498c07569d09ffcda5a30]
@@ -1630,6 +1650,40 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
 OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+===== 08728d1c12d66320bd53177c8c026f2191e0a2e14fe0f3c143dcf49d3cd476d1 =====
+The auto-generated bindings are under the 3-clause BSD license:
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 ===== 0d8a0aecbcbaf0573dea8de966d252874fa4b99f3e1650976dc8a0a2fc062c71 =====
 Copyright (c) The rust-url developers
 
@@ -1656,6 +1710,27 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+===== 0dd353a7eb6de82e8c4982b9c10c096979868e19feb7f8f5af4fb7b8988a2dd3 =====
+Copyright (c) 2021 Markus Unterwaditzer
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ===== 0e3cbff251c122b9dc79d8193e04f631640c3dbaa90faaae9a439ebf8cda96cb =====
 Apache License
@@ -6588,6 +6663,36 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
    defend, and hold each Contributor harmless for any liability
    incurred by, or claims asserted against, such Contributor by reason
    of your accepting any such warranty or additional liability.
+
+===== 769153f04f135a5bc87cd68f6dcf5168ad3c136749616e8dbd9b78b0199e0b18 =====
+BSD 3-Clause License
+
+Copyright (c) 2026, Alexandre Bury
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ===== 76c0e37c107dd35a99628d1c9817a685668b89d1c2a465d0d898bacd7eb94475 =====
 Copyright Mozilla Foundation
@@ -12479,6 +12584,37 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+===== f4a2109ed3f807826bb6d9f7bb1854d73184bb0c710256ac278eac649733ce68 =====
+The decoders for legacy formats, in zstd/lib/legacy/, include code under the
+2-clause BSD license:
+
+BSD 2-Clause License
+
+Copyright (C) 2013-2016, Yann Collet.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ===== f73e51eb49941a3d270525016f2815da8f1282a74083884fa2784ad565f61b7a =====
 Copyright (c) 2022 Steven Fackler

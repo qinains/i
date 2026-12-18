@@ -599,7 +599,10 @@ fn finished_work_frees_capacity_without_replaying_a_duplicate() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("submissions.json");
     let mut host = Host::open(path.clone()).unwrap();
-    let first = input("first", Intent::FollowUp);
+    host.foreground_share(Some(Access::Submit));
+    host.models.push("old".into());
+    let mut first = input("first", Intent::FollowUp);
+    first.model = Some("old".into());
     host.submit(first.clone()).unwrap();
     host.commit(|journal| {
         journal.entries[0].receipt.delivery = Delivery::Interrupted;
@@ -611,6 +614,7 @@ fn finished_work_frees_capacity_without_replaying_a_duplicate() {
         Ok(())
     })
     .unwrap();
+    host.foreground_share(None);
     let next = input("next", Intent::FollowUp);
     host.submit(next.clone()).unwrap();
     drop(host);
@@ -629,6 +633,13 @@ fn finished_work_frees_capacity_without_replaying_a_duplicate() {
             }
         }
     ));
+    assert!(
+        host.submit(Input {
+            model: None,
+            ..first.clone()
+        })
+        .is_err()
+    );
     assert_eq!(host.submit(first).unwrap().delivery, Delivery::Interrupted);
     assert_eq!(host.claim(Intent::FollowUp, 2).unwrap(), vec![next]);
 }
@@ -738,6 +749,134 @@ fn read_only_guest_cannot_submit_and_frames_are_bounded() {
     ));
     assert!(host.claim(Intent::FollowUp, 1).unwrap().is_empty());
     assert!(read_frame::<Request>(&u32::MAX.to_be_bytes()[..]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn killed_host_reconnects_without_replaying_claimed_input() -> Result<()> {
+    use std::{fs, process::Command, time::Duration};
+    const ROOT: &str = "I_TEST_KILLED_HOST_DIR";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let server = host::SessionHost::open(&root.join("share"), None)?;
+        let mut host = server.state()?;
+        let inputs: Vec<Input> = serde_json::from_slice(&fs::read(root.join("inputs"))?)?;
+        host.foreground_share(Some(Access::Control));
+        host.models.push("fixture".into());
+        for item in inputs {
+            host.submit(item)?;
+        }
+        assert_eq!(host.claim(Intent::FollowUp, 1)?.len(), 1);
+        host.start_turn()?;
+        fs::write(root.join("ready"), b"")?;
+        std::thread::sleep(Duration::from_secs(30));
+        panic!("host was not killed");
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("share");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
+    let mut inputs = ["running", "second", "third"].map(|s| input(s, Intent::FollowUp));
+    inputs[0].model = Some("fixture".into());
+    inputs[1].png = Some("iVBORw0KGgo=".into());
+    fs::write(dir.path().join("inputs"), serde_json::to_vec(&inputs)?)?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("killed_host_reconnects_without_replaying_claimed_input")
+        .env(ROOT, dir.path())
+        .spawn()?;
+    let ready = dir.path().join("ready");
+    for _ in 0..500 {
+        if ready.exists() || child.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill()?;
+    assert!(!child.wait()?.success());
+    assert!(ready.exists());
+    let restarted = local::LocalHost::bind(&path)?;
+    let client = local::LocalClient::discover(&path)?;
+    // A restarted console can have different approval settings. Even queued
+    // work must remain interrupted when a client retries the old IDs.
+    for (index, item) in inputs.into_iter().enumerate() {
+        let response = client.request(Request::Submit {
+            input: item.clone(),
+        })?;
+        assert!(
+            matches!(response, Response::Receipt { receipt } if receipt.delivery == Delivery::Interrupted && receipt.sequence == index as u64 + 1)
+        );
+        if index < 2 {
+            let mut changed = item.clone();
+            changed.model = None;
+            changed.png = None;
+            assert!(matches!(
+                client.request(Request::Submit { input: changed })?,
+                Response::Rejected { .. }
+            ));
+            let fresh = Input {
+                id: uuid::Uuid::new_v4(),
+                ..item
+            };
+            assert!(matches!(
+                client.request(Request::Submit { input: fresh })?,
+                Response::Rejected { .. }
+            ));
+        }
+    }
+    assert!(restarted.state()?.claim(Intent::FollowUp, 3)?.is_empty());
+    let fresh = input("second", Intent::FollowUp);
+    client.request(Request::Submit {
+        input: fresh.clone(),
+    })?;
+    assert_eq!(restarted.state()?.claim(Intent::FollowUp, 3)?, [fresh]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_reconnects_share_one_receipt_even_after_claim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("share");
+    let server = local::LocalHost::bind(&path)?;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    server.state()?.on_wake(false, move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    let item = input("one logical submission", Intent::FollowUp);
+    let send = || -> Result<Receipt> {
+        let client = local::LocalClient::discover(&path)?;
+        let Response::Receipt { receipt } = client.request(Request::Submit {
+            input: item.clone(),
+        })?
+        else {
+            anyhow::bail!("missing receipt")
+        };
+        Ok(receipt)
+    };
+    let barrier = std::sync::Barrier::new(4);
+    let receipts = std::thread::scope(|scope| {
+        let clients = std::array::from_fn::<_, 4, _>(|_| {
+            scope.spawn(|| {
+                barrier.wait();
+                send()
+            })
+        });
+        clients.map(|client| client.join().unwrap().unwrap())
+    });
+    assert!(receipts.iter().all(|r| *r == receipts[0]));
+    assert_eq!(receipts[0].delivery, Delivery::Queued);
+    assert_eq!(
+        server.state()?.claim(Intent::FollowUp, 4)?,
+        std::slice::from_ref(&item)
+    );
+    let claimed = send()?;
+    assert_eq!(claimed.sequence, receipts[0].sequence);
+    assert_eq!(claimed.delivery, Delivery::Claimed);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert!(server.state()?.claim(Intent::FollowUp, 4)?.is_empty());
+    Ok(())
 }
 
 #[cfg(unix)]

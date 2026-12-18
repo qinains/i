@@ -246,6 +246,44 @@ fn setup_start_uses_the_bundled_provider() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("bundled provider works"));
     server.join().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let path = stderr
+        .lines()
+        .find_map(|s| s.strip_prefix("[session: ")?.strip_suffix(']'))
+        .unwrap();
+    let id = Path::new(path)
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("console-")
+        .unwrap();
+    let hyphenated = format!(
+        "{}-{}-{}-{}-{}",
+        &id[..8],
+        &id[8..12],
+        &id[12..16],
+        &id[16..20],
+        &id[20..]
+    );
+    for key in [id, &hyphenated] {
+        let resumed = command(root.path())
+            .args(["resume", key, "-C"])
+            .arg(root.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&resumed.stderr);
+        assert!(resumed.status.success() && log.contains(path), "{log}");
+    }
+    let missing = command(root.path())
+        .args(["resume", "unknown", "-C"])
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(!Path::new(path).with_file_name("unknown.json").exists());
 }
 #[test]
 fn bundled_anthropic_provider_translates_native_shell_calls() {

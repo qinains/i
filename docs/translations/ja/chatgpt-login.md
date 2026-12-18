@@ -34,8 +34,6 @@ ChatGPT または Claude を選び、権限を確認してからプラグイン�
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 設定を変更する際は、未完了のタスク、承認、またはキューされたアイテムがない場合にのみ行ってください。設定は接続ごとに保存され、書き込み前にプライベートなバックアップが作成されます。モデルリストをキャンセルすると、設定は変更されません。モデルのみを変更すると、設定はプロバイダーのデフォルトに戻ります。これにより、別のモデルの設定を保持することなく、設定をリセットできます。`auto` および `default` は、努力に関する情報を明示しません。その他の値は `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、および `max` です。すべてのモデルがすべての値をサポートしているわけではなく、カタログがその機能を宣伝しているとは限りません。設定を変更すると、請求可能な生成リクエストは送信されません。プロバイダーは、その後のリクエストでサポートを確認します。Responses API では `reasoning.effort`、Chat Completions API では `reasoning_effort` を使用します。 Claude では、適応的な思考と組み合わせて `output_config.effort` を使用します。`none` は、そのモードをサポートするモデルで思考を無効化するように要求します。すべてのモデルがより高い努力をサポートするか、思考を無効化することを前提にしないでください。OpenAI の [reasoning](https://developers.openai.com/api/docs/guides/reasoning) および Claude の [effort](https://platform.claude.com/docs/en/build-with-claude/effort) を参照してください。

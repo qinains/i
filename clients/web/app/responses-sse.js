@@ -7,7 +7,7 @@ function same(a,b){
     if(Array.isArray(a))return Array.isArray(b)&&a.length===b.length&&a.every((value,index)=>same(value,b[index]));
     return object(a)&&object(b)&&Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(key=>Object.hasOwn(b,key)&&same(a[key],b[key]));
 }
-export async function readResponses(reader,{signal,onDelta=()=>{},onReasoning=()=>{},onProgress=()=>{},maxBytes=LIMIT,allowedTools=[]}={}) {
+export async function readResponses(reader,{signal,onDelta=()=>{},onReasoning=()=>{},onProgress=()=>{},onValidation=()=>{},maxBytes=LIMIT,allowedTools=[]}={}) {
     const tools=new Set([...TOOLS,...allowedTools]),items=[],ids=new Set(),calls=new Set();
     const decoder=new TextDecoder('utf-8',{fatal:true});
     let pending='',data=[],eventName='',size=0,start=null,result=null,visibleParts=0;
@@ -27,7 +27,13 @@ export async function readResponses(reader,{signal,onDelta=()=>{},onReasoning=()
         check(object(value)&&typeof value.type==='string'&&(!eventName||eventName===value.type));eventName='';
         check(!result,'Event after Responses completion');
         const type=value.type;
-        if(type==='error'||type==='response.failed')throw new Error('Responses API stream failed. Pending tool calls were not executed.');
+        if(type==='error'||type==='response.error'||type==='response.failed'){
+            if(!items.length&&(!start||!value.response?.id||value.response.id===start.id)
+                &&(!value.response?.output||Array.isArray(value.response.output)&&!value.response.output.length)){
+                onValidation(value.response?.error??value.error??value);
+            }
+            throw new Error('Responses API stream failed. Pending tool calls were not executed.');
+        }
         if(type==='response.incomplete'){
             const reason=value.response?.incomplete_details?.reason;
             const hint=reason==='max_output_tokens'?'Output token limit reached. Check Maximum output tokens in Settings > Model connection.':reason==='content_filter'?'The provider stopped this response with a content filter.':'The provider stopped this response before completion.';

@@ -2,6 +2,25 @@
 
 ## Upgrade and rollback gate
 
+Exercise installation and relocation with the same bundled binary as packaging.
+An unoptimized executable can exceed the 64 MiB installer limit even without
+debug info. Keep the limit in place. On Unix, from the repository root:
+
+```sh
+cargo build --locked --features bundled,packaging --bin i --bin i-package --profile min-size
+I_DEPLOYMENT_TEST_BINARY="$PWD/target/min-size/i" cargo test --locked --features bundled,packaging --test deployment
+```
+
+On Windows set `I_DEPLOYMENT_TEST_BINARY` to the absolute path of
+`target/min-size/i.exe`. The test harness uses temporary homes and workspaces.
+
+Check latency on the same distribution profile, not just the faster default
+release build. On a quiet Unix host use
+`python3 scripts/bench_console.py target/min-size/i --strict --runs 31 --probes 100 --check`.
+The profile preserves per-message SHA-256 integrity checks and compiles only
+the hashing dependency at speed level 3. Both large payloads and many short
+records matter; see [console benchmarks](console.md) for fixture details.
+
 Use two **trusted** bundled executables for the same OS/architecture. A
 checksum beside a package detects corruption, not publisher identity. Never
 run the integration checks on an untrusted download. The Python and Rust
@@ -87,6 +106,7 @@ From the repository root on macOS:
 
 ```sh
 export I_SHARE_TEST_BINARY=target/release/i
+cargo build --release --locked --manifest-path plugins/share/relay/Cargo.toml --target-dir plugins/share/relay/target
 I_SHARE_TEST_BROWSER=chromium node --test plugins/share/test.mjs
 I_SHARE_TEST_BROWSER=firefox node --test plugins/share/test.mjs
 I_SHARE_TEST_BROWSER=webkit node --test plugins/share/test.mjs

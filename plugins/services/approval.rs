@@ -8,8 +8,64 @@ pub fn set_mode(path: &Path, mode: &str) -> Result<()> {
     ensure!(matches!(mode, "ask" | "auto"), "mode must be ask or auto");
     state::atomic(path, &json!({"mode":mode}))
 }
+/// A Control grant belongs to one submission and is revoked by any mode write.
+pub fn bind_submission(path: &Path, id: &str, control: bool) -> Result<()> {
+    let selected = mode(path)?;
+    if control && selected == "auto" {
+        state::atomic(path, &json!({"mode":"auto","control_task":id}))
+    } else {
+        set_mode(path, &selected)
+    }
+}
+
+/// Read at dispatch time, never from a cached launch decision.
+pub fn requires_ask(
+    path: Option<&Path>,
+    shared: Option<&std::ffi::OsStr>,
+    allow_all: bool,
+) -> bool {
+    if shared.is_some() && !allow_all {
+        return true;
+    }
+    let Some(path) = path else {
+        return shared.is_some();
+    };
+    read_mode(path).map_or(true, |value| {
+        value["mode"] != "auto"
+            || shared.is_some_and(|id| {
+                id.to_str()
+                    .is_none_or(|id| value["control_task"].as_str() != Some(id))
+            })
+    })
+}
+
+fn read_mode(path: &Path) -> Result<Value> {
+    Ok(serde_json::from_slice(&state::read_bounded(path, 4096)?)?)
+}
+
+#[test]
+fn grants_are_scoped_revocable_and_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mode.json");
+    let ask = |id: &str, allow| requires_ask(Some(&path), Some(std::ffi::OsStr::new(id)), allow);
+    assert!(ask("a", true));
+    set_mode(&path, "auto").unwrap();
+    assert!(ask("a", true));
+    bind_submission(&path, "a", true).unwrap();
+    assert!(!ask("a", true));
+    assert!(ask("b", true));
+    assert!(ask("a", false));
+    set_mode(&path, "ask").unwrap();
+    bind_submission(&path, "a", true).unwrap();
+    assert!(ask("a", true));
+    set_mode(&path, "auto").unwrap();
+    assert!(ask("a", true));
+    std::fs::write(&path, b"{").unwrap();
+    assert!(requires_ask(Some(&path), None, true));
+}
+
 pub fn mode(path: &Path) -> Result<String> {
-    let value: Value = serde_json::from_slice(&state::read_bounded(path, 4096)?)?;
+    let value = read_mode(path)?;
     let mode = value["mode"].as_str().context("missing approval mode")?;
     ensure!(matches!(mode, "ask" | "auto"), "mode must be ask or auto");
     Ok(mode.into())

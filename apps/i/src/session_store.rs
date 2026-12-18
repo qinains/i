@@ -2,7 +2,19 @@ use super::*;
 
 impl Api {
     pub(super) fn snapshot_folds(&self) -> Value {
-        self.turn.lean_run.lock().unwrap().fold_snapshot()
+        let mut snapshot = self
+            .turn
+            .archive_folds
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.turn.lean_run.lock().unwrap().fold_snapshot());
+        // A remote editor never changes the local owner's future working view.
+        if self.plugins.virtual_context
+            && let Some(map) = snapshot.as_object_mut()
+        {
+            map.remove("working_edit");
+        }
+        snapshot
     }
 
     pub(super) fn save(&self, path: Option<&Path>, history: &mut Vec<Value>) -> Result<()> {
@@ -20,22 +32,34 @@ impl Api {
         path: Option<&Path>,
         history: &[Value],
     ) -> Result<Vec<Value>> {
-        let data = self
+        if !self.plugins.handles("before_save") {
+            return checked_history(Value::Array(history.to_vec()));
+        }
+        let mut data = self
             .plugins
             .emit("before_save", json!({"messages":history,"path":path}))?;
-        checked_history(data["messages"].clone())
+        checked_history(data["messages"].take())
     }
 
     pub(super) fn commit_save(&self, path: Option<&Path>, history: &[Value]) -> Result<()> {
         self.write_checkpoint(path, history)?;
-        self.plugins
-            .emit("after_save", json!({"path":path,"messages":history}))?;
-        Ok(())
+        self.plugins.after_save(path, history)
     }
 
     pub(super) fn write_checkpoint(&self, path: Option<&Path>, history: &[Value]) -> Result<()> {
         let folds = self.snapshot_folds();
-        self.with_session_writer(path, |writer| writer.commit(history, &folds))
+        self.with_session_writer(path, |writer| {
+            let result = writer.commit(history, &folds);
+            if result.as_ref().is_err_and(storage_wait::full) {
+                self.turn
+                    .disk_failure
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if storage_wait::release() && !writer.requires_reopen() {
+                    return writer.commit(history, &folds);
+                }
+            }
+            result
+        })
     }
 
     pub(super) fn with_session_writer(

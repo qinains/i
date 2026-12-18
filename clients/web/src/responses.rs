@@ -71,6 +71,7 @@ pub(super) fn body(
 }
 
 pub(super) fn normalize_response(response: Value, extra: &[Value]) -> Result<Value> {
+    ensure!(response["refusal"].is_null(), "provider declined this turn");
     ensure!(response["object"] == "response", "invalid Responses object");
     ensure!(
         response["status"] == "completed",

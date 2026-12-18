@@ -50,3 +50,22 @@ pub fn banner() -> String {
         logo
     }
 }
+
+pub fn welcome(color: bool) -> String {
+    let version = super::HOST_VERSION.get().copied().unwrap_or("");
+    let mut rows = Vec::new();
+    for (left, middle, right, detail) in [
+        ("█       ", "▄", "       █", format!("i {version}")),
+        ("█ ▗▄█▄▖ ", "▄", " ▗▄█▄▖ █", String::new()),
+        ("█ █   █ ", "█", " █   █ █", "/resume  History".into()),
+        ("      ▀▄", "▄", "▄▀      ", "/help    Commands".into()),
+    ] {
+        let line = if color && left.starts_with('█') {
+            format!("  {left}\x1b[38;2;56;203;203m{middle}\x1b[0m{right}    {detail}")
+        } else {
+            format!("  {left}{middle}{right}    {detail}")
+        };
+        rows.push(line.trim_end().to_owned());
+    }
+    rows.join("\n")
+}

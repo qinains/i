@@ -249,6 +249,10 @@ async fn worker(backend: Backend) -> Result<()> {
                 if crate::inference::worker_context_rejection(&error) {
                     reply["error_kind"] = json!("context_length_exceeded");
                 }
+                if let Some(rejection) = crate::inference::worker_history_rejection(&error) {
+                    reply["history_rejection"] = json!(rejection.kind);
+                    reply["history_detail"] = json!(rejection);
+                }
                 if let Some(seconds) = crate::inference::refresh_retry_after_seconds(&error) {
                     reply["retry_after_seconds"] = json!(seconds);
                 }

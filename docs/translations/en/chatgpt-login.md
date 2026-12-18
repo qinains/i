@@ -35,8 +35,6 @@ Authorization and model listing do not send generation requests. The connection 
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 Change settings only when no tasks, approvals, or queued items are pending. Settings are saved per connection, with a private backup before writing. Canceling the model list leaves the configuration unchanged. Switching only the model resets effort to the provider default so you do not carry over another model's settings.

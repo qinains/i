@@ -208,6 +208,7 @@
   "Pending messages": "送信待ちメッセージ",
   "Pending messages ({count})": "送信待ちメッセージ（{count}）",
   "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "画像が見つからないか破損しているセッションが {count} 件あります。開かずに保存したままにしています。",
+  "Sessions with missing or damaged history: {count}. Kept in storage, not opened.": "履歴が欠落または破損しているセッション：{count} 件。開かずに保存しています。",
   "Queue message": "追加",
   "Queue paused": "キューを一時停止中",
   "Sends after the current task": "現在のタスク終了後に送信",

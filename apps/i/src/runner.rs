@@ -26,7 +26,37 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
             .map(|dir| dir.join("config.json"))
             .filter(|p| p.is_file())
     });
-    let mut config = load_config(args.config.as_deref())?;
+    // Freeze the effective preferences for this turn, not each model request.
+    let mut config = load_config_with(args.config.as_deref(), |value| {
+        if args.provider_action.is_none() && args.improve_draft.is_none() {
+            let mut flags = Vec::new();
+            for (key, opt) in [
+                ("protocol", &args.protocol),
+                ("base-url", &args.base_url),
+                ("model", &args.model),
+            ] {
+                if let Some(v) = opt {
+                    flags.push(format!("--{key}={v}"));
+                }
+            }
+            let layers = i_services::model_settings::scoped::Layers::load(
+                &workspace.root,
+                config_dir().as_deref(),
+                args.session.as_deref(),
+                value,
+                &flags,
+            )?;
+            layers.apply(value, &flags, args.model.is_none())?;
+        }
+        Ok(())
+    })?;
+    if args.improve_draft.is_some() {
+        ensure!(
+            !share_sandbox::shared(),
+            "draft editing requires a local connection"
+        );
+        config.extra_body.clear();
+    }
     workspace.io_limit = config.io_limit_bytes.unwrap_or(1024 * 1024);
     ensure!(
         (1..=48 * 1024 * 1024).contains(&workspace.io_limit),
@@ -42,6 +72,30 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         .or_else(|| config.plugins.as_ref().map(|p| parent.join(p)));
     let path = plugin_path.as_deref();
     let mut plugins = validate_for_turn(&capabilities::resolve(path)?, path, args.private_turn)?;
+    plugins.virtual_context = !args.private_turn
+        && private_context.is_none()
+        && (args.session.is_none() || share_sandbox::shared())
+        && env::var("I_FREEHAND").as_deref() != Ok("0");
+    let profile = env::var("I_TOOL_PROFILE").unwrap_or_default();
+    ensure!(
+        matches!(profile.as_str(), "" | "minimal" | "full"),
+        "I_TOOL_PROFILE must be minimal or full"
+    );
+    plugins.minimal = !share_sandbox::shared()
+        && !plugins.definitions.iter().any(|d| d["name"] == "tools")
+        && (profile == "minimal"
+            || (profile.is_empty()
+                && (console_tools_enabled()
+                    || (path.is_none() && !args.report_blockers && !interactive_question()))));
+    if share_sandbox::shared() && path.is_none() {
+        plugins.defer_file_tools = true;
+    }
+    if plugins.minimal || (profile == "full" && !share_sandbox::shared()) {
+        plugins.defer_file_tools = false;
+        if !plugins.minimal {
+            plugins.show_all_plugins();
+        }
+    }
     plugins.report_blockers = args.report_blockers;
     plugins.allow_all = args.allow_all;
     plugins.allow_unsandboxed_shell = args.allow_unsandboxed_shell || args.allow_all;
@@ -119,6 +173,11 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     };
     let catalog_scope = i_services::model_caps::scope(&plugins.provider, &protocol, &url, &key);
     let discover_budget = config.budget.is_null();
+    if let Some(level) = args.effort.as_deref() {
+        let mut settings = json!({"protocol":protocol,"extra_body":config.extra_body});
+        i_services::model_settings::edit(&mut settings, None, Some(level))?;
+        config.extra_body = serde_json::from_value(settings["extra_body"].take())?;
+    }
     let (model_facts, profile_effort) = if args.provider_action.is_none() {
         i_services::model_caps::apply_chat_thinking(
             &plugins.provider,
@@ -153,7 +212,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
             &facts,
             effort,
             !args.images.is_empty(),
-            args.analyze.is_none(),
+            args.analyze.is_none() && args.improve_draft.is_none(),
         )?;
         (facts, mode.to_owned())
     } else {
@@ -180,7 +239,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     };
     let client = net::client(config.proxy.as_deref().or(proxy.as_deref()))?;
     let cancel_file = env::var_os("I_CONSOLE_CANCEL_FILE").map(PathBuf::from);
-    let turn = TurnState::new(
+    let mut turn = TurnState::new(
         &config,
         &model,
         args.session.as_deref(),
@@ -189,6 +248,12 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         meter.clone(),
         cancel_file.clone(),
     )?;
+    if turn.context_strategy.is_none() && !args.private_turn {
+        match i_services::model_settings::project_strategy(&workspace.root) {
+            Ok(strategy) => turn.context_strategy = strategy,
+            Err(_) => eprintln!("[Ignoring invalid .i/context.json; using user settings]"),
+        }
+    }
     let api = Arc::new(Api {
         model_facts,
         client,
@@ -207,6 +272,9 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         connection_worker: Arc::default(),
         turn,
     });
+    if let Some(mode) = args.improve_draft {
+        return api.improve_draft(&mode).await;
+    }
     if args.session_context.as_deref() == Some("undo") {
         return session_maintenance::context_view(
             args.session
@@ -241,6 +309,9 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         return Ok(());
     }
     if args.analyze.is_none() {
+        if args.session.is_some() && !args.private_turn {
+            storage_wait::prepare();
+        }
         storage_wait::wait(
             &workspace.root,
             args.session.as_deref().filter(|_| !args.private_turn),
@@ -266,9 +337,25 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
             "task report must not replace the session file"
         );
     }
+    let editable = env::var("I_FREEHAND").as_deref() != Ok("0")
+        && !args.private_turn
+        && api.turn.private_context.is_none()
+        && !share_sandbox::shared()
+        && env::var_os("I_CONSOLE_SHARED_TASK").is_none()
+        && !api.plugins.needs_inline_history();
+    let mut resumed = None;
     let (mut messages, folds, card) =
         if let Some(path) = session_path.filter(|_| args.analyze.is_none() && !args.private_turn) {
-            let writer = i_session::session_log::Writer::open(path, &workspace.root)?;
+            let writer = if editable
+                && let Some((work, writer)) = transcript::Transcript::resume(path, &workspace.root)
+            {
+                resumed = Some(work);
+                writer
+            } else if api.plugins.needs_inline_history() {
+                i_session::session_log::Writer::open(path, &workspace.root)?
+            } else {
+                i_session::session_log::Writer::open_for_turn(path, &workspace.root)?
+            };
             workspace.recovering_effects = !writer.state()["journal"].is_null();
             let (messages, folds) = recovered_session(writer.state(), &workspace.root)?;
             let card = task_card::TaskCard::parse(&writer.state()["task_card"])?;
@@ -290,14 +377,26 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     let session_path = session_path.filter(|_| !args.private_turn);
     {
         let mut run = api.turn.lean_run.lock().unwrap();
-        run.restore_folds(&messages, folds);
+        if let Some(writer) = api.session_writer.lock().unwrap().as_ref() {
+            run.restore_session_folds(&messages, folds, |history| writer.outgoing(history))?;
+        } else {
+            run.restore_folds(&messages, folds);
+        }
         run.output_preview_bytes = api.plugins.output_preview_bytes;
+        run.model_managed_context = api.compaction_settings()?.strategy
+            == Some(i_context_budget::compaction::Strategy::Freehand);
         if !api.plugins.read_hints {
             run.set_advisor(None);
         }
     }
-    if api.plugins.defer_file_tools && disclosed_file_tools(&messages) {
+    let disclosure_history = resumed
+        .as_ref()
+        .map_or(messages.as_slice(), |work| work.rows());
+    if api.plugins.defer_file_tools && disclosed_file_tools(disclosure_history) {
         api.plugins.enable_file_tools();
+    }
+    if api.plugins.minimal {
+        api.plugins.restore_tools(disclosure_history);
     }
     if let Some(name) = args.analyze {
         ensure!(
@@ -310,7 +409,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         );
         return Ok(());
     }
-    if !args.private_turn {
+    if !args.private_turn && api.plugins.handles("session_load") {
         messages = checked_history(
             api.plugins
                 .emit("session_load", json!({"messages":messages}))?["messages"]
@@ -330,7 +429,18 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     let configured = api
         .plugins
         .emit("system_prompt", json!({"prompt":i::agent::LEAN_PROMPT}))?;
-    if workspace.recovering_effects {
+    // Keep journal reconciliation intact. Only new calls from an explicitly
+    // pre-approved local console may use its live policy after an interruption.
+    if workspace.recovering_effects
+        && args.allow_all
+        && !share_sandbox::shared()
+        && env::var_os("I_CONSOLE_APPROVAL_MODE_FILE").is_some()
+    {
+        eprintln!(
+            "[interrupted tool batch recovered; inspect results before repeating actions. No automatic replay; new calls use the live console policy]"
+        );
+        workspace.recovering_effects = false;
+    } else if workspace.recovering_effects {
         eprintln!(
             "[interrupted tool batch recovered; inspect results before repeating actions. Changes require fresh approval this turn]"
         );
@@ -340,7 +450,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     } else if workspace.recovering_effects {
         "Shell is not sandboxed. Interrupted batch: inspect outcomes first. Changes, shell and external tools require fresh approval."
     } else if args.allow_all {
-        "Shell is not sandboxed. Tool prompts are pre-approved in auto mode; denials still apply."
+        "Shell is not sandboxed. In local auto mode, prompts are pre-approved and read, list, glob, search and view_image accept absolute paths or ../ outside the workspace. Writes stay workspace-relative. Denials still apply."
     } else if args.allow_unsandboxed_shell {
         "Shell is not sandboxed; default confirmation is disabled for this launch, but policy can still require approval or deny a call."
     } else {
@@ -353,6 +463,9 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         shell_program(),
         workspace.root.display()
     );
+    if api.plugins.minimal {
+        system.push_str("\nUse tools with names to load missing functions before calling them. Loaded functions stay available. Prefer dedicated tools over shell.");
+    }
     if let Some(hint) = api
         .turn
         .task_usage
@@ -416,6 +529,29 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     if let Some(markers) = markers {
         message[i_session::image_markers::FIELD] = markers;
     }
+    if let Some(writer) = api.session_writer.lock().unwrap().as_mut() {
+        writer.capture_images(&mut message)?;
+    }
+    let transcript = if let Some(path) = session_path
+        && editable
+    {
+        let mut run = api.turn.lean_run.lock().unwrap();
+        let mut work = match resumed {
+            Some(work) => work,
+            None => transcript::Transcript::open(path, &messages, || {
+                run.project(&messages).into_owned()
+            })?,
+        };
+        work.set_format(api.working_format());
+        *api.turn.working_instruction.lock().unwrap() = Some(work.instruction());
+        if work.detached() {
+            let _ = api.turn.archive_folds.set(run.fold_snapshot());
+            run.restore_folds(work.rows(), Value::Null);
+        }
+        Some(work)
+    } else {
+        None
+    };
     messages.push(message);
     eprintln!(
         "{}",
@@ -433,6 +569,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     let started = std::time::Instant::now();
     let mut conversation = application.attach_conversation(messages)?;
     let mut host = NativeHost {
+        transcript,
         disk_workspace,
         session: session_path,
         i18n: &i18n,
@@ -446,6 +583,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         meter: meter.clone(),
         first_turn: true,
         preflight_done: false,
+        disk_warned: false,
     };
     let result = application
         .run(&mut host, &mut conversation, args.max_steps)

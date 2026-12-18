@@ -18,12 +18,23 @@ pub(super) fn config_dir() -> Option<PathBuf> {
             .map(|home| PathBuf::from(home).join(".i/config"))
     })
 }
+#[cfg(test)]
 pub(super) fn load_config(path: Option<&Path>) -> Result<ApiConfig> {
+    load_config_with(path, |_| Ok(()))
+}
+pub(super) fn load_config_with(
+    path: Option<&Path>,
+    overlay: impl FnOnce(&mut Value) -> Result<()>,
+) -> Result<ApiConfig> {
     let text = path
         .map(read_text)
         .transpose()?
         .unwrap_or_else(|| "{}".into());
-    let config: ApiConfig = serde_json::from_str(&text).context("parse API config")?;
+    // Validate before converting to Value so duplicate fields aren't silently discarded.
+    serde_json::from_str::<ApiConfig>(&text).context("parse API config")?;
+    let mut value = serde_json::from_str(&text)?;
+    overlay(&mut value)?;
+    let config: ApiConfig = serde_json::from_value(value).context("parse effective API config")?;
     ensure!(
         config.network_retries.unwrap_or(5) <= 8,
         "network_retries must be 0..8"
@@ -175,6 +186,86 @@ pub(super) fn console_phase(phase: i::agent::lifecycle::Phase) {
 pub(super) fn console_frame(event: &str) {
     if let Ok(token) = env::var("I_APPROVAL_TOKEN") {
         eprint!("\x1e{token}{event}\x1e");
+    }
+}
+pub(super) fn net_sample(stage: &str, body: &serde_json::Value) {
+    if env::var_os("I_CONSOLE_NET").is_none() {
+        return;
+    }
+    fn redact(value: &serde_json::Value) -> serde_json::Value {
+        use serde_json::{Value, json};
+        match value {
+            Value::Object(entries) => Value::Object(
+                entries
+                    .iter()
+                    .map(|(key, value)| {
+                        let name = key.to_ascii_lowercase().replace('-', "_");
+                        let hide = matches!(
+                            name.as_str(),
+                            "authorization"
+                                | "proxy_authorization"
+                                | "cookie"
+                                | "set_cookie"
+                                | "api_key"
+                                | "apikey"
+                                | "access_token"
+                                | "refresh_token"
+                                | "secret"
+                                | "password"
+                                | "encrypted_content"
+                                | "signature"
+                        ) || (name == "data"
+                            && entries.get("type").and_then(Value::as_str) == Some("base64"));
+                        (
+                            key.clone(),
+                            if hide {
+                                json!("[redacted]")
+                            } else {
+                                redact(value)
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            Value::Array(values) => Value::Array(values.iter().map(redact).collect()),
+            Value::String(s) if s.starts_with("data:image/") => {
+                json!(format!("[image data: {} bytes]", s.len()))
+            }
+            Value::String(s) if s.len() > 8192 => {
+                let end = s.floor_char_boundary(8192);
+                json!(format!(
+                    "{} [truncated: {} bytes total]",
+                    &s[..end],
+                    s.len()
+                ))
+            }
+            other => other.clone(),
+        }
+    }
+    static TURN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let order = std::sync::atomic::Ordering::Relaxed;
+    let request = if matches!(
+        stage,
+        "host.model.before_plugin"
+            | "host.summary.before_plugin"
+            | "native.model.request"
+            | "native.summary.request"
+    ) {
+        REQUEST.fetch_add(1, order) + 1
+    } else {
+        REQUEST.load(order)
+    };
+    let mut sample = serde_json::json!({"stage":stage,"body":redact(body),
+        "turn":TURN.get_or_init(||format!("{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos())),
+        "request":request,"time_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()});
+    let data = sample.to_string();
+    if data.len() <= 48 * 1024 {
+        console_frame(&format!(":net:{data}"));
+    } else {
+        sample.as_object_mut().unwrap().remove("body");
+        sample["omitted"] = serde_json::json!("body exceeds 48 KiB inspection limit");
+        console_frame(&format!(":net:{sample}"));
     }
 }
 pub(super) fn interactive_question() -> bool {

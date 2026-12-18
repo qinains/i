@@ -100,7 +100,9 @@ impl BrowserHost {
         Ok((request_weight(&body, cost)? < before).then_some(body))
     }
     pub(super) fn request_body(&self, history: &[Value], definitions: &[Value]) -> Result<Value> {
-        self.projected_body(self.run.request_view(history).into_owned(), definitions)
+        let mut view = self.run.request_view(history);
+        self.repairs.apply(&mut view);
+        self.projected_body(view.into_owned(), definitions)
     }
     pub(super) fn projected_body(
         &self,
@@ -133,7 +135,8 @@ impl BrowserHost {
             );
         }
         i_context_budget::request_audit::InputOrigin::strip_projection(&mut request_history);
-        self.config.body_with_tools(&request_history, definitions)
+        self.config
+            .body_with_profile(&request_history, definitions, self.files_loaded)
     }
     pub(super) fn fit_request(
         &mut self,
@@ -149,12 +152,20 @@ impl BrowserHost {
             return Ok((body, false));
         };
         let image_tokens = policy.image_tokens;
-        let trigger = limits.trigger;
+        let trigger = if self.run.model_managed_context {
+            limits.capacity
+        } else {
+            limits.trigger
+        };
         let weigh = |host: &Self, body: &Value| -> Result<_> {
             let estimate = request_weight(body, image_tokens)?;
             Ok(host.calibrated_weight(history, body, image_tokens, estimate))
         };
         let (mut used, mut source) = weigh(self, &body)?;
+        if used >= limits.capacity && self.run.reject_edit() {
+            body = self.request_body(history, definitions)?;
+            (used, source) = weigh(self, &body)?;
+        }
         let mut folded = 0;
         let can_read = !self
             .config
@@ -224,6 +235,16 @@ impl BrowserHost {
             if folded_images > 0 && used >= limits.capacity {
                 folded_images +=
                     apply_fold(self, &mut used, &|run| run.trim_old_images(history, 1))?;
+            }
+        }
+        if can_read && old_outputs != Some(false) {
+            for keep_latest in [true, false] {
+                if used < limits.capacity {
+                    break;
+                }
+                folded += apply_fold(self, &mut used, &|run| {
+                    run.trim_recent_output(history, keep_latest)
+                })?;
             }
         }
         self.run.context = json!({"estimated_input_tokens":used,"image_tokens_per_part":image_tokens,"window":limits.window,"capacity":limits.capacity,

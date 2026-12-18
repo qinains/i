@@ -104,6 +104,22 @@ impl Link {
         let mut output = BufReader::new(link.child.stdout.take().context("missing share output")?);
         let mut line = String::new();
         output.read_line(&mut line)?;
+        // Never echo plugin output: it may contain an invitation or credentials.
+        match line.trim() {
+            "startup-error:host" => {
+                bail!("Share host unavailable; check the local session and host protocol")
+            }
+            "startup-error:origin" => bail!(
+                "invalid Share URL; use https://i.lninl.com/s/ in I_SHARE_URL or share-origin"
+            ),
+            "startup-error:invite" => {
+                bail!("Share invite setup failed; check saved invite origin and file permissions")
+            }
+            "startup-error:gateway" => {
+                bail!("Share gateway connection failed; check network, proxy and WebSocket access")
+            }
+            _ => {}
+        }
         ensure!(
             line.starts_with("https://") || line.starts_with("http://"),
             "unable to start Share; check I_SHARE_URL, saved invite origin and plugin version"

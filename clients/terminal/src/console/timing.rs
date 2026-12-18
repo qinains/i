@@ -1,19 +1,26 @@
 use super::{Duration, Path, console_sessions, statusline};
+use crate::labels::UI;
 
 pub(super) fn elapsed_label(seconds: u64) -> String {
-    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
-        (0, 0, s) => format!("{s}s"),
-        (0, m, s) => format!("{m}m {s:02}s"),
-        (h, m, s) => format!("{h}h {m:02}m {s:02}s"),
+    match (
+        seconds / 86400,
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60,
+    ) {
+        (0, 0, 0, s) => format!("{s}{}", UI.timing.second),
+        (0, 0, m, s) => format!("{m:02}:{s:02}"),
+        (0, h, m, s) => format!("{h:02}:{m:02}:{s:02}"),
+        (d, h, m, s) => format!("{d}{} {h:02}:{m:02}:{s:02}", UI.timing.day),
     }
 }
 pub(super) fn idle_labels(saved: Duration, last: Option<TurnTiming>) -> [String; 3] {
     last.map_or_else(
         || {
             [
-                format!("Session {}", elapsed_label(saved.as_secs())),
-                "Turn --".into(),
-                "Tool --".into(),
+                format!("{} {}", UI.scope_session, elapsed_label(saved.as_secs())),
+                format!("{} --", UI.timing.turn),
+                format!("{} --", UI.timing.tool),
             ]
         },
         |timing| timing.labels(saved),
@@ -40,7 +47,7 @@ impl TurnTiming {
     ) -> [String; 3] {
         let mut labels = self.labels(session);
         if let Some(wait) = model_wait {
-            labels[2] = format!("Model {}", elapsed_label(wait.as_secs()));
+            labels[2] = format!("{} {}", UI.timing.model, elapsed_label(wait.as_secs()));
         }
         labels
     }
@@ -56,7 +63,11 @@ impl TurnTiming {
         {
             status
         } else {
-            format!("{status} · Turn {}", elapsed_label(self.elapsed.as_secs()))
+            format!(
+                "{status} · {} {}",
+                UI.timing.turn,
+                elapsed_label(self.elapsed.as_secs())
+            )
         }
     }
     pub(super) fn labels(self, session: Duration) -> [String; 3] {
@@ -64,16 +75,20 @@ impl TurnTiming {
             || "--".into(),
             |duration| {
                 if !self.tool_running && duration.as_secs() == 0 {
-                    format!("{}ms", duration.as_millis())
+                    format!("{}{}", duration.as_millis(), UI.timing.millisecond)
                 } else {
                     elapsed_label(duration.as_secs())
                 }
             },
         );
         [
-            format!("Session {}", elapsed_label(session.as_secs())),
-            format!("Turn {}", elapsed_label(self.elapsed.as_secs())),
-            format!("Tool {tool}"),
+            format!("{} {}", UI.scope_session, elapsed_label(session.as_secs())),
+            format!(
+                "{} {}",
+                UI.timing.turn,
+                elapsed_label(self.elapsed.as_secs())
+            ),
+            format!("{} {tool}", UI.timing.tool),
         ]
     }
 }

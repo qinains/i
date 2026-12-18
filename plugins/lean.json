@@ -9,6 +9,6 @@
     {"events":["tool_approval"],"exec":["../target/debug/i-plugins","approval"],"module":"approval"},
     {"events":["system_prompt"],"exec":["../target/debug/i-plugins","prompts"]},
     {"events":["context_budget","before_request"],"exec":["../target/debug/i-plugins","budget"]},
-    {"events":["finish"],"exec":["../target/debug/i-plugins","skills"]}
+    {"events":["finish"],"finish_notification":true,"exec":["../target/debug/i-plugins","skills"]}
   ]
 }

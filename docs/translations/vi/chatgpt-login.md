@@ -34,8 +34,6 @@ Sử dụng `/cancel` để đóng menu. Bạn không thể thay đổi trình b
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 Chỉ thay đổi cài đặt khi không có công việc, phê duyệt hoặc các mục đang chờ xử lý. Cài đặt được lưu trữ cho mỗi kết nối, với bản sao lưu riêng tư trước khi ghi. Hủy bỏ danh sách mô hình sẽ giữ nguyên cấu hình. Chỉ chuyển đổi mô hình sẽ đặt lại nỗ lực về giá trị mặc định của nhà cung cấp, do đó bạn sẽ không chuyển giao cài đặt của một mô hình khác. `auto` và `default` sẽ không chỉ định nỗ lực. Các giá trị khác là `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, và `max`. Không phải tất cả các mô hình đều hỗ trợ tất cả các giá trị, và danh mục có thể không quảng cáo khả năng của chúng. Thay đổi cài đặt không gửi yêu cầu tạo hóa tính phí. Nhà cung cấp sẽ xác minh hỗ trợ trong các yêu cầu tiếp theo. API Responses dùng `reasoning.effort`, còn API Chat Completions dùng `reasoning_effort`. Claude sử dụng `output_config.effort` với tư duy thích ứng. Giá trị `none` yêu cầu tắt tư duy trên các mô hình hỗ trợ chế độ này. Không nên giả định rằng tất cả các mô hình đều hỗ trợ nỗ lực cao hơn hoặc tắt tư duy. Xem [tư duy của OpenAI](https://developers.openai.com/api/docs/guides/reasoning) và [nỗ lực của Claude](https://platform.claude.com/docs/en/build-with-claude/effort).

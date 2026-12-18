@@ -35,11 +35,40 @@ fn openai_outbound_history_removes_provider_private_metadata_without_mutating_hi
     let body = cfg.body(&history).unwrap();
     assert_eq!(
         body["messages"][0],
-        json!({"role":"assistant","content":"public text","reasoning_content":"public reasoning"})
+        json!({"role":"assistant","content":"public text"})
     );
+    assert!(
+        body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("earlier reasoning")
+    );
+    assert_eq!(history[0]["reasoning_content"], "public reasoning");
     assert!(history[0].get("_anthropic_content").is_some());
     assert!(!body.to_string().contains("private"));
 }
+#[test]
+fn browser_switch_preserves_pairs_and_does_not_modify_source() {
+    let cfg: BrowserConfig = serde_json::from_value(
+        json!({"base_url":"https://api.example/v1","model":"test","protocol":"anthropic"}),
+    )
+    .unwrap();
+    let history = vec![
+        json!({"role":"user","content":"go"}),
+        json!({"role":"assistant","content":"looking","_responses_output":[{"type":"reasoning","encrypted_content":"opaque-old"}],"tool_calls":[{"id":"call|1","type":"function","function":{"name":"read","arguments":"{}"}}]}),
+        json!({"role":"tool","tool_call_id":"call|1","content":"saved result"}),
+        json!({"role":"user","content":"continue"}),
+    ];
+    let body = cfg.body(&history).unwrap();
+    let id = body["messages"][1]["content"][1]["id"].as_str().unwrap();
+    assert!(!id.contains('|'));
+    assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], id);
+    assert!(body.to_string().contains("saved result"));
+    assert!(!body.to_string().contains("opaque-old"));
+    assert_eq!(history[2]["tool_call_id"], "call|1");
+    assert!(history[1].get("_responses_output").is_some());
+}
+
 #[test]
 fn browser_configuration_rejects_unsupported_protocols_and_invalid_limits() {
     for changes in [

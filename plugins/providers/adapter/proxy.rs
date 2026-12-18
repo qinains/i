@@ -19,7 +19,7 @@ const KEYS: [&str; 6] = [
     "https_proxy",
     "all_proxy",
 ];
-const SCOPES: [&str; 5] = ["default", "chatgpt", "claude", "plugins", "model"];
+const SCOPES: [&str; 6] = ["default", "chatgpt", "claude", "plugins", "model", "search"];
 fn read(paths: &AppPaths) -> Result<Value> {
     let file = paths.config_dir.join("proxy.json");
     if !file.try_exists()? {
@@ -173,7 +173,7 @@ pub fn handle(line: &str, paths: &AppPaths) -> Result<Option<String>> {
         [_, value] => update(paths, "default", value).map(Some),
         [_, scope, value] if SCOPES.contains(scope) => update(paths, scope, value).map(Some),
         _ => bail!(
-            "Usage: /proxy [default|chatgpt|claude|plugins|model] [no|noproxy|env|default|PORT|:PORT|HOST:PORT|URL]"
+            "Usage: /proxy [default|chatgpt|claude|plugins|model|search] [no|noproxy|env|default|PORT|:PORT|HOST:PORT|URL]"
         ),
     }
 }

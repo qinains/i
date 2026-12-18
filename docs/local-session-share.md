@@ -1,5 +1,13 @@
 # Share: one executor, multiple clients
 
+In a writable browser session or the standalone web app, the camera button
+opens a live preview on the **current device** (HTTPS or localhost, camera
+permission required). No microphone is requested. Choose a snapshot or a
+2x2 sheet of the latest four samples (one per second, in reading order).
+Only that image is attached to the draft; review it before sending. Closing
+the preview, hiding the tab or taking a picture stops capture. There is no
+remote camera control, continuous model submission or video over signaling.
+
 Attached local clients and control clients (browser or CLI) can
 inspect a saved checkpoint with `/goal status` and `/context show`.
 These queries do not submit a task or claim the approval lease. The host
@@ -63,6 +71,18 @@ background host exits after five minutes without clients or a bridge. It is
 not an OS service: there is no automatic restart or boot registration.
 Unattended approval prompts are denied. A normal interactive console can
 also own the session; closing that console stops its local endpoint.
+On orderly shutdown, a caught-up local terminal waiting for events receives
+an explicit host-closed acknowledgement and detaches normally. A socket
+failure without that acknowledgement is a disconnect, not proof of a clean
+shutdown. Check session history before resending input.
+
+The console holds an exclusive temporary file lock for each launched turn.
+The bundled runner checks it alongside normal cancellation, including every
+250 ms while awaiting a model response. If the host is killed, the OS releases
+the lock. The runner then cancels its local wait rather than continuing
+unattended. Detaching a guest does not release this lock. This cannot undo a
+remote request or guarantee that a tool already in progress has stopped.
+Inspect `/recover` before deciding whether to submit anything again.
 
 Local clients use private Unix sockets under the same OS account. Plain
 text during a run steers at a safe boundary, `/queue TEXT` submits a follow-up.
@@ -82,6 +102,10 @@ journal are separate files, not a single transaction.
 
 At 128 entries the host compacts completed and interrupted submissions,
 retaining up to 1024 recent IDs, input digests and receipts for deduplication.
+Within that window an authorized exact retry returns the existing receipt
+without waking the console, even if the original model is no longer listed.
+Changing text, model or attachment under the same ID is rejected. New IDs
+are subject to the current host's permissions and model list.
 If all 128 entries are active, new submissions are refused. Claimed work,
 stale steering and pending background inputs are not automatically replayed
 on restart. The Unix console also interrupts queued follow-ups on rebind:
@@ -209,20 +233,25 @@ question; restarting does not rerun it. An interactive owner answers locally.
 Answers are model inputs, not approvals. The host still denies unattended
 approval prompts. Never put secrets in a question or reply.
 
-## Optional network plugin (Node 22+)
+## Optional network plugin (Node 22+ host, Rust relay)
 
 From the repository root:
 
 ```sh
 npm ci --prefix plugins/share --ignore-scripts
+cargo build --release --locked --manifest-path plugins/share/relay/Cargo.toml --target-dir plugins/share/relay/target
 export I_SHARE_PLUGIN="$PWD/plugins/share/main.mjs"
-node plugins/share/relay.mjs
+(cd plugins/share && exec relay/target/release/i-share-relay)
 ```
 
 The relay serves the viewer and WebSocket signaling on 127.0.0.1:7466
 (PORT overrides it). For other devices, put this behind a trusted HTTPS
-reverse proxy at the root of a dedicated origin or at `/share/` on a
+reverse proxy at `/s/` on a
 trusted site, forwarding WebSocket upgrades under `/r/` and allowing long connections.
+Update saved viewer URLs to `/s/` and regenerate old invitations.
+The CLI command remains `/share`.
+Preserve the `mqtt` WebSocket subprotocol on `/r/mqtt`. This is independent
+of the optional model HTTP proxy in `server/relay.mjs`.
 All applications on the same origin share a browser trust boundary.
 Set access and rate
 limits on the proxy. The default loopback URL is only for local testing.
@@ -231,11 +260,78 @@ install the plugin directory under the app config directory as share/)
 and set I_SHARE_URL to that origin before starting i. Example:
 
 ```sh
-export I_SHARE_URL=https://i.lninl.com/share/
+export I_SHARE_URL=https://i.lninl.com/s/
 # Optional for NAT discovery: export I_SHARE_STUN=stun:stun.example.org:3478
 i host demo
 i share demo view
 ```
+
+### Share presence and RTC negotiation
+
+The i Share relay has its own MQTT 3.1.1 signaling endpoint. There is no
+global account directory in Share. The isolation unit is an invitation room
+owned by the local host, not a model account, a display name or a Relay
+account. Local Unix sockets, the device roster, the project picker, the
+host approval gate and read/write/control permissions are unchanged.
+
+* `/r/<room>/host` and `/r/<room>/guest` still establish membership,
+  pair devices, and control lifetime. On the guest path, the host must
+  accept the device and verify a fresh encrypted challenge response before
+  enabling its signaling grant. The public relay never determines tool
+  permissions. The guest sees only the host via its own ephemeral peer ID;
+  hosts see approved, online peers in that room only (at most eight).
+* The relay advertises support in `ready`. A live control socket requests a
+  20-second, one-use CONNECT password, bound to that socket and Origin.
+  Only its hash is held on the server. The browser and Node clients use
+  `wss://<share-origin>/r/mqtt` (plain WS only for local development).
+  No broker account, cookie, invitation key, project name or model token is
+  sent in the topic or URL. Do not log frames. The private endpoint accepts
+  only clean sessions, one exact subscription and non-retained QoS 0:
+  `i-share/v1/<random-room-scope>/<random-client-id>/{up,down}`.
+  Room replacement and reconnect rotate the scope and client ID respectively.
+* PINGREQ every 20 seconds, 60-second presence lease, explicit disconnect
+  or data socket close removes membership immediately. Loss of the MQTT
+  connection alone preserves a usable terminal. Clients retry with jittered
+  exponential backoff (30 s cap), request a fresh grant and resync the
+  current online set. Neither broker nor client queues offline submissions.
+* Only presence, resync and encrypted offer/answer/ICE frames enter the
+  side channel. The paired key authenticates an independent RTC sequence
+  and direction. A missing acknowledgement after 800 ms sends the same
+  sealed RTC frame over the original WebSocket; duplicates are ignored.
+  A missing MQTT route during setup uses the legacy encrypted negotiation.
+  Commands, terminal output, history, approvals, attachments and model
+  credentials never use MQTT. Data remains on the encrypted DataChannel or
+  the existing encrypted WebSocket fallback. Network details distinguish
+  signaling from the active data route.
+
+No MQTT port outside the existing HTTPS origin is needed. Use an isolated
+Share release and the existing rollback procedure; do not reuse Relay
+services or credentials. `I_SHARE_MQTT=0` on the relay disables advertisement
+and the endpoint. Either older peer can still negotiate without MQTT.
+The default `I_SHARE_SOCKET_LIMIT=512` bounds data sockets and separately
+MQTT sockets, with half as many rooms. Size the service and proxy for **two**
+sockets per connected client plus headroom before increasing this setting.
+The unit template sets both descriptor limits to 1048576. On the target Linux
+host, use `bash plugins/share/deploy/render-unit.sh` to print the unit with
+both limits set to that host's current `/proc/sys/fs/nr_open`. Review it before
+installation. This does not raise the host global limit or change proxy limits.
+The 256 MiB memory ceiling and socket limits remain separate; measure traffic
+and slow-reader load before increasing them. Single-process
+in-memory routing requires room affinity, including MQTT upgrades; do not
+add independent replicas behind a round-robin proxy.
+
+Offline verification (local processes, synthetic room IDs, no accounts):
+
+```sh
+cargo test --release --locked --manifest-path plugins/share/relay/Cargo.toml
+npm --prefix plugins/share test
+node plugins/share/deploy/check-mqtt-scale.mjs 1000 --realtime
+bash plugins/share/deploy/test.sh
+```
+
+The scale fixture raises its own loopback limit, runs three 20-second
+heartbeat cycles, and checks delivery and isolation in two-device rooms.
+It measures neither public TLS throughput nor terminal/ICE media capacity.
 
 With the official HTTPS origin, the bridge probes UDP 3478 once at startup
 without delaying the link. A matching STUN binding response enables that
@@ -259,8 +355,8 @@ corresponding cloud UDP rule.
 Use an address reachable directly over UDP, not an HTTP-only proxy. The
 host passes the configured STUN URL to guests. No TURN relay is required.
 
-To remember the HTTPS viewer base, store the origin or its `/share/` URL
-(e.g. `https://i.lninl.com/share/`) in `~/.i/config/share-origin` or
+To remember the HTTPS viewer base, store the origin or its `/s/` URL
+(e.g. `https://i.lninl.com/s/`) in `~/.i/config/share-origin` or
 `$I_CONFIG_DIR/share-origin`. `I_SHARE_URL` overrides this file. Without
 either setting the host uses the loopback relay. Guests use the origin of
 the invitation. The domain hosts the viewer and signaling, not a public
@@ -403,8 +499,10 @@ the host does not send this extension.
 `i join URL` also works but exposes
 the link to process listings and shell history.
 
-The shared-domain example in `plugins/share/deploy/` runs Node on loopback
-port 7467. Caddy routes `/share/*` and `/r/*` there and serves the remaining
+The shared-domain example in `plugins/share/deploy/` runs the standalone Rust
+Tokio/Axum service on loopback port 7467. Its narrow MQTT 3.1.1 codec is
+internal; no Aedes, external broker or database is needed. Caddy routes
+`/s/*` and `/r/*` there and serves the remaining
 paths from the GitHub Pages origin. Keep the Pages custom domain configured;
 check that the upstream still serves this host after each Pages deployment.
 When changing viewer origins, revoke persistent links on the old host and
@@ -603,7 +701,7 @@ not the checkout. The probe runs from the release root, beside the manifest.
 
 One-time operator setup (not performed by the workflow):
 
-1. Configure the HTTPS reverse proxy for /share/ and /r/ including WebSocket
+1. Configure the HTTPS reverse proxy for /s/ and /r/ including WebSocket
    upgrades. Preserve the public Host header. Browser Origin must match that
    HTTPS host; HTTP is accepted only for loopback development. Native clients
    may omit Origin. Neither Origin nor room ID replaces invitation authentication.
@@ -612,8 +710,11 @@ One-time operator setup (not performed by the workflow):
    to a known-good release via a relative symlink (e.g. releases/base).
    Migrate an existing real web directory only in a planned maintenance
    window, preserving its contents. The installer refuses a non-symlink.
-   The service must start from /opt/i-share/web/relay.mjs on each restart
-   as a separate unprivileged user. Keep private host files outside the tree.
+   Build the archive for the target OS, CPU and libc. The new service starts
+   /opt/i-share/web/i-share-relay as a separate unprivileged user. Keep
+   private host files outside the tree. Both candidate and rollback releases
+   must include the Rust executable and serve /s/.
+   Enable new CLI links only after /s/ is served.
 3. Give share-deploy write access to this release tree only. Install
    `plugins/share/deploy/activate.sh` as a root-owned forced SSH command
    outside the tree, with key restrictions (no forwarding or PTY). Permit

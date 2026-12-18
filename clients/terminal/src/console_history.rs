@@ -3,77 +3,259 @@ use super::{
     console_tools::ToolLog,
     console_ui::{ToolHit, ToolRow, clip_row},
 };
+use std::sync::Arc;
 use std::{
     collections::VecDeque,
     io::{self, Write},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+mod links;
+use links::Row;
 
 const MAX_LINES: usize = 4096;
 const MAX_BYTES: usize = 512 * 1024;
+const UNAVAILABLE: &str = "[Older history unavailable. Resume to refresh.]";
 const RESET: &str = "\x1b[0m";
 pub(super) const USER_PANEL: &str = "\x1b[38;5;254;48;5;238m";
 
 pub(super) use i_session::dialogue::SavedMessage;
 
-type ArchiveRow = (String, Option<usize>);
+type ArchiveRow = (Row, Option<usize>);
 struct Line {
     text: String,
-    rows: Vec<String>,
+    rows: Vec<Row>,
     group: Option<usize>,
+    paste: Option<Box<Paste>>,
 }
 
-// Page counts stay cheap to retain. Rewrap evicted pages only if the viewport revisits them.
+struct Paste {
+    target: Arc<str>,
+    body: String,
+    open: bool,
+    color: bool,
+}
+
+impl Paste {
+    fn rows(&self, summary: &str, columns: usize) -> Vec<Row> {
+        let label = if self.open {
+            format!("▼ {}", crate::labels::UI.collapse)
+        } else {
+            format!("▶ {}", crate::labels::UI.expand)
+        };
+        let mut rows = Vec::new();
+        for line in format!("> {label} · {summary}").split('\n') {
+            for text in wrap_panel(line, columns, self.color) {
+                let mut row = Row::from(text);
+                row.links.push(links::Hit {
+                    cells: 1..crate::console_ui::plain(&row.text).width() + 1,
+                    url: self.target.clone(),
+                });
+                rows.push(row);
+            }
+        }
+        if self.open {
+            for line in self.body.split('\n') {
+                rows.extend(
+                    wrap_panel(&format!("  {line}"), columns, self.color)
+                        .into_iter()
+                        .map(Row::from),
+                );
+            }
+        }
+        rows
+    }
+}
+
+// Width-independent Markdown survives a resize. Table layout is width-dependent.
+struct StyledMessage {
+    key: (usize, usize),
+    width_dependent: bool,
+    text: Arc<str>,
+    copies: std::collections::HashMap<usize, Arc<str>>,
+}
+
 #[derive(Default)]
-struct Archive {
+struct StyledCache(VecDeque<StyledMessage>);
+
+impl StyledCache {
+    fn get(&mut self, key: (usize, usize), raw: &str, columns: usize) -> &StyledMessage {
+        let message = if let Some(i) = self.0.iter().position(|m| m.key == key) {
+            self.0.remove(i).unwrap()
+        } else {
+            let mut copies = std::collections::HashMap::new();
+            let text = super::markdown::render_with_copies(
+                raw,
+                super::markdown::Style { color: true },
+                columns,
+                &mut copies,
+            );
+            StyledMessage {
+                key,
+                width_dependent: raw.contains('|'),
+                text: text.into(),
+                copies,
+            }
+        };
+        self.0.push_back(message);
+        while self.0.len() > 1
+            && (self.0.len() > 32
+                || self.0.iter().map(|m| m.text.len()).sum::<usize>() > 256 * 1024)
+        {
+            self.0.pop_front();
+        }
+        self.0.back().unwrap()
+    }
+}
+
+// The initial page and in-memory transcripts have no prior cursor. For older
+// pages retain the cursor and the original tool IDs, not the decoded text.
+enum Page {
+    Fixed(Vec<SavedMessage>),
+    Indexed {
+        cursor: super::console_sessions::DialogueReader,
+        groups: std::ops::Range<usize>,
+    },
+}
+
+impl Page {
+    fn contains_group(&self, group: usize) -> bool {
+        match self {
+            Self::Fixed(messages) => messages.iter().any(|m| m.group == Some(group)),
+            Self::Indexed { groups, .. } => groups.contains(&group),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Archive {
     older: Option<super::console_sessions::DialogueReader>,
-    pages: Vec<Vec<SavedMessage>>,
+    pages: Vec<Page>,
     color: bool,
     sizes: Vec<usize>,
     cached: VecDeque<(usize, Vec<ArchiveRow>)>,
-    tools: Vec<Vec<serde_json::Value>>,
+    styled: StyledCache,
+    tools: Vec<super::console_sessions::SavedGroup>,
     rows: usize,
 }
 
 impl Archive {
+    pub fn inline(saved: super::console_sessions::SavedDialogue, color: bool) -> Self {
+        Self {
+            older: saved.older,
+            pages: saved.pages.into_iter().map(Page::Fixed).collect(),
+            tools: saved.tools,
+            color,
+            ..Self::default()
+        }
+    }
+
+    pub fn group_log(&self, group: usize) -> Option<anyhow::Result<ToolLog>> {
+        self.tools
+            .get(group)
+            .map(|saved| saved.events().map(|events| ToolLog::from_archive(&events)))
+    }
+
+    pub fn inline_page(&mut self, columns: usize, panel: Option<&str>) -> Option<String> {
+        if !self.load_older(columns) {
+            return None;
+        }
+        let page = self.sizes.len() - 1;
+        let mut output = String::new();
+        for (row, group) in self.page_rows(page, columns) {
+            if let Some(text) = row.text.strip_prefix(USER_PANEL) {
+                output.push_str(panel.unwrap_or(USER_PANEL));
+                output.push_str(text);
+            } else {
+                output.push_str(&row.text);
+            }
+            if let Some(id) = group {
+                output.push_str(&format!(" · /tools saved {}", id + 1));
+            }
+            output.push('\n');
+        }
+        // The native terminal owns rows once printed. Retain only tool references.
+        self.pages.clear();
+        self.styled.0.clear();
+        self.cached.clear();
+        self.sizes.clear();
+        self.rows = 0;
+        Some(output)
+    }
+
     fn page_rows(&mut self, page: usize, columns: usize) -> &[ArchiveRow] {
         let cached = self.cached.iter().position(|(id, _)| *id == page);
         let entry = if let Some(index) = cached {
             self.cached.remove(index).unwrap()
         } else {
             let color = self.color;
-            let rows = self.pages[page]
+            let restored;
+            let messages = match &self.pages[page] {
+                Page::Fixed(messages) => messages,
+                Page::Indexed { cursor, groups } => {
+                    let mut local = Vec::new();
+                    let Ok(mut messages) = cursor.clone().next_page(&mut local) else {
+                        return self.unavailable_page(page, columns);
+                    };
+                    if local.len() != groups.len() || messages.is_empty() {
+                        return self.unavailable_page(page, columns);
+                    }
+                    for message in &mut messages {
+                        if let Some(id) = &mut message.group {
+                            *id += groups.start;
+                        }
+                    }
+                    restored = messages;
+                    &restored
+                }
+            };
+            let rows = messages
                 .iter()
-                .flat_map(|message| {
-                    let mut fence = None;
-                    message
-                        .text
-                        .split('\n')
+                .enumerate()
+                .flat_map(|(id, message)| {
+                    let styled = (!message.is_user && color && message.group.is_none())
+                        .then(|| self.styled.get((page, id), &message.text, columns));
+                    let text = styled.map_or(message.text.as_str(), |m| m.text.as_ref());
+                    text.split('\n')
                         .enumerate()
                         .flat_map(move |(index, line)| {
                             let line = line.replace('\t', "    ");
-                            if message.is_user {
+                            let mut rows = if message.is_user {
                                 let indent = if index > 0 { continuation(columns) } else { "" };
                                 wrap_panel(&format!("{indent}{line}"), columns, color)
-                            } else if color && message.group.is_none() {
-                                let rendered = super::markdown::render_line(
-                                    &line,
-                                    &mut fence,
-                                    super::markdown::Style { color },
-                                );
-                                wrap(&rendered, columns)
+                                    .into_iter()
+                                    .map(Row::from)
+                                    .collect()
                             } else {
-                                wrap(&line, columns)
+                                let mut rows = links::rows(&line, wrap(&line, columns));
+                                if let Some(row) = rows.first_mut() {
+                                    row.copy = styled.and_then(|m| m.copies.get(&index)).cloned();
+                                }
+                                rows
+                            };
+                            for row in rows.iter_mut().skip(1) {
+                                row.continuation = true;
                             }
+                            rows
                         })
                         .enumerate()
                         .map(|(index, row)| (row, if index == 0 { message.group } else { None }))
-                        .chain(std::iter::once((String::new(), None)))
+                        .chain(std::iter::once((Row::default(), None)))
+                        .collect::<Vec<_>>()
                 })
                 .collect();
             (page, rows)
         };
+        self.cache_page(entry)
+    }
+
+    fn unavailable_page(&mut self, page: usize, columns: usize) -> &[ArchiveRow] {
+        let mut rows = vec![(Row::from(clip_row(UNAVAILABLE, columns)), None)];
+        rows.resize_with(self.sizes.get(page).copied().unwrap_or(1), Default::default);
+        self.cache_page((page, rows))
+    }
+
+    fn cache_page(&mut self, entry: (usize, Vec<ArchiveRow>)) -> &[ArchiveRow] {
         self.cached.push_back(entry);
         if self.cached.len() > 2 {
             self.cached.pop_front();
@@ -83,27 +265,40 @@ impl Archive {
 
     fn load_older(&mut self, columns: usize) -> bool {
         let page = self.sizes.len();
+        let mut bookmark = None;
         if page == self.pages.len() {
             let Some(reader) = self.older.as_mut() else {
                 return false;
             };
+            let cursor = reader.clone();
+            let start = self.tools.len();
             match reader.next_page(&mut self.tools) {
-                Ok(messages) if !messages.is_empty() => self.pages.push(messages),
+                Ok(messages) if !messages.is_empty() => {
+                    bookmark = Some(Page::Indexed {
+                        cursor,
+                        groups: start..self.tools.len(),
+                    });
+                    self.pages.push(Page::Fixed(messages));
+                }
                 Ok(_) => {
                     self.older = None;
                     return false;
                 }
                 Err(_) => {
+                    self.tools.truncate(start);
                     self.older = None;
-                    self.pages.push(vec![SavedMessage {
-                        text: "[Older history unavailable. Resume to refresh.]".into(),
+                    self.pages.push(Page::Fixed(vec![SavedMessage {
+                        text: UNAVAILABLE.into(),
                         is_user: false,
                         group: None,
-                    }]);
+                    }]));
                 }
             }
         }
         let size = self.page_rows(page, columns).len();
+        if let Some(cursor) = bookmark {
+            self.pages[page] = cursor;
+        }
         self.sizes.push(size);
         self.rows += size;
         true
@@ -111,9 +306,49 @@ impl Archive {
 
     fn resize(&mut self, columns: usize, needed: usize) {
         self.cached.clear();
+        self.styled.0.retain(|m| !m.width_dependent);
         self.sizes.clear();
         self.rows = 0;
         while self.rows < needed && self.load_older(columns) {}
+    }
+
+    fn anchor(&mut self, mut below: usize, columns: usize) -> Option<(usize, usize, usize)> {
+        for page in 0..self.sizes.len() {
+            let size = self.sizes[page];
+            if below >= size {
+                below -= size;
+                continue;
+            }
+            let prefix = self.page_rows(page, columns).get(..size - below)?;
+            let start = prefix.iter().rposition(|(row, _)| !row.continuation)?;
+            let line = prefix[..start]
+                .iter()
+                .filter(|(row, _)| !row.continuation)
+                .count();
+            return Some((page, line, prefix.len() - start - 1));
+        }
+        None
+    }
+
+    fn locate(&mut self, page: usize, line: usize, wrap: usize, columns: usize) -> Option<usize> {
+        while self.sizes.len() <= page {
+            if !self.load_older(columns) {
+                return None;
+            }
+        }
+        let end = self.sizes[..=page].iter().sum::<usize>();
+        let rows = self.page_rows(page, columns);
+        let (start, _) = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (row, _))| !row.continuation)
+            .nth(line)?;
+        let extra = rows[start + 1..]
+            .iter()
+            .take(wrap)
+            .take_while(|(row, _)| row.continuation)
+            .count();
+        Some(end - start - extra)
     }
 
     fn visible(&mut self, mut skip: usize, limit: usize, columns: usize) -> Vec<ArchiveRow> {
@@ -145,6 +380,10 @@ impl Archive {
 }
 
 pub(super) struct History {
+    pub screen: Vec<String>,
+    copies: Vec<(usize, Arc<str>)>,
+    copied: Option<(std::sync::Weak<str>, std::time::Instant)>,
+    links: Vec<(usize, links::Hit)>,
     lines: VecDeque<Line>,
     archive: Archive,
     bytes: usize,
@@ -165,6 +404,10 @@ pub(super) struct History {
 impl History {
     pub fn new(columns: usize) -> Self {
         Self {
+            screen: Vec::new(),
+            copies: Vec::new(),
+            copied: None,
+            links: Vec::new(),
             lines: VecDeque::new(),
             archive: Archive::default(),
             bytes: 0,
@@ -191,16 +434,52 @@ impl History {
     pub fn restore(
         &mut self,
         pages: Vec<Vec<SavedMessage>>,
-        tools: Vec<Vec<serde_json::Value>>,
+        tools: Vec<super::console_sessions::SavedGroup>,
         color: bool,
     ) {
         let panel = self.panel.take();
         *self = Self::new(self.columns);
         self.panel = panel;
-        self.archive.pages = pages;
+        self.archive.pages = pages.into_iter().map(Page::Fixed).collect();
         self.archive.tools = tools;
         self.archive.color = color;
         self.archive.load_older(self.columns);
+    }
+
+    pub fn link_at(&self, row: usize, column: usize) -> Option<Arc<str>> {
+        self.links
+            .iter()
+            .find(|(r, h)| *r == row && h.cells.contains(&column))
+            .map(|(_, h)| h.url.clone())
+    }
+    pub fn code_at(&self, row: usize, column: usize) -> Option<Arc<str>> {
+        self.copies
+            .iter()
+            .find(|(r, _)| *r == row && (4..=9).contains(&column))
+            .map(|(_, code)| code.clone())
+    }
+    pub fn copied(&mut self, code: &Arc<str>) {
+        self.copied = Some((Arc::downgrade(code), std::time::Instant::now()));
+        self.dirty = true;
+    }
+
+    pub fn expire_copy(&mut self) -> bool {
+        if self
+            .copied
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed().as_millis() >= 1500)
+        {
+            self.copied = None;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn mark_copy(&mut self, code: Arc<str>) {
+        if let Some(row) = self.lines.back_mut().and_then(|l| l.rows.first_mut()) {
+            row.copy = Some(code);
+        }
     }
 
     pub fn tool_group_at(&self, row: usize, column: usize) -> Option<(usize, ToolHit)> {
@@ -209,17 +488,13 @@ impl History {
         })
     }
 
-    pub fn group_log(&self, group: usize) -> Option<ToolLog> {
-        self.archive
-            .tools
-            .get(group)
-            .map(|events| ToolLog::from_archive(events))
-            .or_else(|| {
-                self.live_logs
-                    .iter()
-                    .find(|(id, _)| *id == group)
-                    .map(|(_, log)| log.clone())
-            })
+    pub fn group_log(&self, group: usize) -> Option<anyhow::Result<ToolLog>> {
+        self.archive.group_log(group).or_else(|| {
+            self.live_logs
+                .iter()
+                .find(|(id, _)| *id == group)
+                .map(|(_, log)| Ok(log.clone()))
+        })
     }
 
     pub fn new_group(&mut self) -> usize {
@@ -240,7 +515,7 @@ impl History {
         {
             self.bytes = self.bytes - line.text.len() + label.len();
             line.text = label;
-            line.rows = vec![clip_row(&line.text, self.columns)];
+            line.rows = vec![clip_row(&line.text, self.columns).into()];
             self.dirty = true;
         }
     }
@@ -292,7 +567,7 @@ impl History {
             .archive
             .pages
             .iter()
-            .position(|page| page.iter().any(|message| message.group == Some(group)))?;
+            .position(|page| page.contains_group(group))?;
         while self.archive.sizes.len() <= page {
             self.archive.load_older(self.columns);
         }
@@ -312,11 +587,7 @@ impl History {
             .map_or(0, |(_, rows)| rows.len().saturating_sub(1))
     }
 
-    fn base_visible(
-        &mut self,
-        skip: usize,
-        limit: usize,
-    ) -> Vec<(String, Option<(usize, ToolHit)>)> {
+    fn base_visible(&mut self, skip: usize, limit: usize) -> Vec<(Row, Option<(usize, ToolHit)>)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -344,26 +615,68 @@ impl History {
 
     pub fn set_panel(&mut self, panel: String) {
         self.panel = Some(panel);
-        self.dirty = true;
+        self.invalidate();
     }
 
     pub fn push(&mut self, text: String) {
-        let rows = wrap_live(&text, self.columns);
-        self.bytes += text.len();
-        self.total_rows += rows.len();
-        if self.offset > 0 {
-            self.offset += rows.len();
-        } else {
-            self.dirty = true;
-        }
-        self.lines.push_back(Line {
+        let rows = links::rows(&text, wrap_live(&text, self.columns));
+        self.push_line(Line {
             text,
             rows,
             group: None,
+            paste: None,
         });
+    }
+
+    pub fn push_paste(&mut self, summary: &str, body: &str, color: bool) {
+        let text = summary.replace('\t', "    ");
+        let paste = Box::new(Paste {
+            target: format!("paste:{}", self.next_group).into(),
+            body: body.replace('\t', "    "),
+            open: false,
+            color,
+        });
+        self.next_group -= 1;
+        let rows = paste.rows(&text, self.columns);
+        self.push_line(Line {
+            text,
+            rows,
+            group: None,
+            paste: Some(paste),
+        });
+    }
+
+    pub fn toggle_paste(&mut self, target: &str) {
+        for line in self.lines.iter_mut().rev() {
+            let Some(paste) = &mut line.paste else {
+                continue;
+            };
+            if paste.target.as_ref() != target {
+                continue;
+            }
+            paste.open = !paste.open;
+            let old = line.rows.len();
+            line.rows = paste.rows(&line.text, self.columns);
+            self.total_rows = self.total_rows - old + line.rows.len();
+            self.offset = (self.offset + line.rows.len()).saturating_sub(old);
+            self.dirty = true;
+            break;
+        }
+        self.clamp_offset();
+    }
+
+    fn push_line(&mut self, line: Line) {
+        self.bytes += line.text.len() + line.paste.as_ref().map_or(0, |p| p.body.len());
+        self.total_rows += line.rows.len();
+        if self.offset > 0 {
+            self.offset += line.rows.len();
+        } else {
+            self.dirty = true;
+        }
+        self.lines.push_back(line);
         while self.lines.len() > MAX_LINES || self.bytes > MAX_BYTES {
             let line = self.lines.pop_front().unwrap();
-            self.bytes -= line.text.len();
+            self.bytes -= line.text.len() + line.paste.as_ref().map_or(0, |p| p.body.len());
             self.total_rows -= line.rows.len();
             if let Some(id) = line.group {
                 self.live_logs.retain(|(group, _)| *group != id);
@@ -398,6 +711,10 @@ impl History {
         self.offset = 0;
     }
 
+    pub fn is_scrolled(&self) -> bool {
+        self.offset > 0
+    }
+
     fn clamp_offset(&mut self) {
         let max = (self.total_rows + self.archive.rows + self.extra_rows())
             .saturating_sub(self.height.max(1));
@@ -407,39 +724,81 @@ impl History {
         }
     }
 
+    pub fn invalidate(&mut self) {
+        self.screen.clear();
+        self.dirty = true;
+    }
+
+    fn layout(&mut self, columns: usize, height: usize) {
+        if self.columns == columns && self.height == height {
+            return;
+        }
+        self.invalidate();
+        let mut top = (self.offset > 0).then_some(self.offset + self.height);
+        if self.columns != columns {
+            // Anchor at the logical line, not the number of wrapped rows below it.
+            let anchor = top.filter(|_| self.inline.is_none() && self.height > 0);
+            let saved = anchor
+                .and_then(|n| n.checked_sub(self.total_rows + 1))
+                .and_then(|below| self.archive.anchor(below, self.columns));
+            let mut live = anchor.and_then(|n| self.total_rows.checked_sub(n));
+            let scale = |wrap: usize| {
+                wrap * self.columns.saturating_sub(1) / columns.saturating_sub(1).max(1)
+            };
+            let mut from_start = None;
+            self.total_rows = 0;
+            for line in &mut self.lines {
+                let old_len = line.rows.len();
+                let copy = line.rows.first_mut().and_then(|r| r.copy.take());
+                line.rows = if let Some(paste) = &line.paste {
+                    paste.rows(&line.text, columns)
+                } else if line.group.is_some() {
+                    vec![clip_row(&line.text, columns).into()]
+                } else {
+                    links::rows(&line.text, wrap_live(&line.text, columns))
+                };
+                if let Some(row) = line.rows.first_mut() {
+                    row.copy = copy;
+                }
+                if let Some(skip) = live {
+                    live = skip.checked_sub(old_len);
+                    if live.is_none() {
+                        from_start = Some(self.total_rows + scale(skip).min(line.rows.len() - 1));
+                    }
+                }
+                self.total_rows += line.rows.len();
+            }
+            if let Some(start) = from_start {
+                top = Some(self.total_rows - start);
+            }
+            // Don't read more pages just because a narrower old view had more rows.
+            let needed = if saved.is_some() {
+                height
+            } else {
+                top.unwrap_or(height).max(height)
+            };
+            self.archive
+                .resize(columns, needed.saturating_sub(self.total_rows).max(1));
+            if let Some((page, line, wrap)) = saved
+                && let Some(n) = self.archive.locate(page, line, scale(wrap), columns)
+            {
+                top = Some(self.total_rows + n);
+            }
+            self.columns = columns;
+        }
+        if let Some(top) = top {
+            self.offset = top.saturating_sub(height);
+        }
+        self.height = height;
+    }
+
     pub fn paint(
         &mut self,
         writer: &mut impl Write,
         columns: usize,
         height: usize,
     ) -> io::Result<()> {
-        if self.columns != columns {
-            self.columns = columns;
-            self.total_rows = 0;
-            for line in &mut self.lines {
-                line.rows = if line.group.is_some() {
-                    vec![clip_row(&line.text, columns)]
-                } else {
-                    wrap_live(&line.text, columns)
-                };
-                self.total_rows += line.rows.len();
-            }
-            self.archive.resize(
-                columns,
-                (self.offset + height)
-                    .saturating_sub(self.total_rows)
-                    .max(1),
-            );
-            self.dirty = true;
-        }
-        if self.height != height {
-            if self.offset > 0 {
-                // Preserve the top while browsing history, without leaving unused rows at the end.
-                self.offset = (self.offset + self.height).saturating_sub(height);
-            }
-            self.height = height;
-            self.dirty = true;
-        }
+        self.layout(columns, height);
         if !self.dirty {
             return Ok(());
         }
@@ -476,12 +835,14 @@ impl History {
             let count = end.min(after).saturating_sub(start.max(marker));
             drawn.extend(panel.iter().rev().skip(first).take(count).map(|row| {
                 let label = clip_row(&row.text, columns);
-                let label = if self.inline_color && row.hit.is_none() && !row.color.is_empty() {
+                let label = if self.inline_color && row.color == super::console_ui::SHELL_STYLE {
+                    super::console_ui::shell_row(&label)
+                } else if self.inline_color && row.hit.is_none() && !row.color.is_empty() {
                     format!("{}{label}{RESET}", row.color)
                 } else {
                     label
                 };
-                (label, row.hit.map(|hit| (*id, hit)))
+                (label.into(), row.hit.map(|hit| (*id, hit)))
             }));
             let older = start.max(after);
             drawn
@@ -490,18 +851,46 @@ impl History {
             drawn = self.base_visible(start, height);
         }
         self.hits.clear();
-        for (i, (row, hit)) in drawn.iter().rev().enumerate() {
+        self.links.clear();
+        self.copies.clear();
+        // Keep the latest transcript adjacent to the fixed composer even when
+        // the transcript is shorter than its viewport.
+        let padding = height.saturating_sub(drawn.len());
+        for i in 0..padding {
+            if self.screen.get(i).is_some_and(String::is_empty) {
+                continue;
+            }
             write!(writer, "\x1b[{};1H\x1b[2K", i + 1)?;
-            self.write_themed(writer, row)?;
+        }
+        for (i, (row, hit)) in drawn.iter_mut().rev().enumerate() {
+            let screen_row = padding + i + 1;
+            if let Some(code) = &row.copy
+                && let Some((copied, _)) = &self.copied
+                && copied.ptr_eq(&Arc::downgrade(code))
+            {
+                row.text = row.text.replacen("[Copy]", "[Done]", 1);
+            }
+            if self.screen.get(screen_row - 1) != Some(&row.text) {
+                write!(writer, "\x1b[{screen_row};1H\x1b[2K")?;
+                self.write_themed(writer, &row.text)?;
+            }
+            if let Some(code) = &row.copy {
+                self.copies.push((screen_row, code.clone()));
+            }
+            if hit.is_none() {
+                self.links
+                    .extend(row.links.iter().cloned().map(|link| (screen_row, link)));
+            }
+            let row = &row.text;
             if let Some((group, hit)) = hit {
                 let width = row.strip_suffix(RESET).unwrap_or(row).width();
-                self.hits.push((i + 1, width, *group, *hit));
+                self.hits.push((screen_row, width, *group, *hit));
             }
         }
-        let visible = drawn.len();
-        for i in visible..height {
-            write!(writer, "\x1b[{};1H\x1b[2K", i + 1)?;
-        }
+        self.screen.clear();
+        self.screen.resize(padding, String::new());
+        self.screen
+            .extend(drawn.into_iter().rev().map(|(row, _)| row.text));
         self.dirty = false;
         Ok(())
     }
@@ -514,7 +903,7 @@ impl History {
         Ok(())
     }
 
-    fn write_themed(&self, writer: &mut impl Write, row: &str) -> io::Result<()> {
+    pub(super) fn write_themed(&self, writer: &mut impl Write, row: &str) -> io::Result<()> {
         if let Some(panel) = &self.panel
             && let Some(text) = row.strip_prefix(USER_PANEL)
         {
@@ -614,7 +1003,7 @@ mod tests {
             ..Default::default()
         };
         let raw = "- **bold** [docs](https://example.org)";
-        archive.pages.push(vec![
+        archive.pages.push(Page::Fixed(vec![
             SavedMessage {
                 text: "> **user**".into(),
                 is_user: true,
@@ -630,15 +1019,15 @@ mod tests {
                 is_user: false,
                 group: None,
             },
-        ]);
+        ]));
         let rows = archive.page_rows(0, 100);
-        assert!(rows[0].0.contains("**user**"));
+        assert!(rows[0].0.text.contains("**user**"));
         let live =
             crate::markdown::render_line(raw, &mut None, crate::markdown::Style { color: true });
         assert!(live.contains("\x1b[1mbold") && live.contains("\x1b[4;36mdocs"));
-        assert_eq!(rows[2].0, wrap(&live, 100)[0]);
-        assert!(rows[4].0.contains("**literal**"));
-        assert_eq!(rows[6].0, rows[2].0);
+        assert_eq!(rows[2].0.text, wrap(&live, 100)[0]);
+        assert!(rows[4].0.text.contains("**literal**"));
+        assert_eq!(rows[6].0.text, rows[2].0.text);
     }
 
     #[test]
@@ -673,6 +1062,230 @@ mod tests {
         history.paint(&mut out, 80, 2).unwrap();
         let frame = String::from_utf8(out).unwrap();
         assert!(frame.contains("one") && frame.contains("two") && !frame.contains("four"));
+    }
+
+    #[test]
+    fn reflow_keeps_the_top_line_with_live_and_restored_output_below_it() {
+        let mut history = History::new(80);
+        let message = |text: &str| SavedMessage {
+            text: text.into(),
+            group: None,
+            is_user: false,
+        };
+        history.restore(
+            vec![
+                vec![message(&"界".repeat(30))],
+                vec![message("earlier\nsaved anchor\nlater")],
+            ],
+            vec![],
+            false,
+        );
+        history.push("live anchor".into());
+        history.push("x".repeat(70));
+        history.push("tail".into());
+        let mut out = Vec::new();
+        history.paint(&mut out, 80, 2).unwrap();
+        history.scroll(1);
+        for (width, height) in [(80, 2), (16, 3), (80, 2)] {
+            history.paint(&mut out, width, height).unwrap();
+            assert!(
+                history.screen[0].starts_with("live anchor"),
+                "{:?}",
+                history.screen
+            );
+        }
+        history.scroll(5);
+        for (width, height) in [(80, 2), (16, 3), (80, 2)] {
+            history.paint(&mut out, width, height).unwrap();
+            assert!(
+                history.screen[0].starts_with("saved anchor"),
+                "{:?}",
+                history.screen
+            );
+        }
+        history.follow();
+        history.paint(&mut out, 16, 3).unwrap();
+        assert!(history.screen.last().unwrap().starts_with("tail"));
+    }
+
+    #[test]
+    fn reflow_keeps_a_soft_wrapped_saved_line_and_its_link_target() {
+        let mut history = History::new(11);
+        let url = "https://example.org/abcdefghijklmnop";
+        history.restore(
+            vec![vec![SavedMessage {
+                text: format!("before\n{url}\nafter"),
+                group: None,
+                is_user: false,
+            }]],
+            vec![],
+            false,
+        );
+        let mut out = Vec::new();
+        history.paint(&mut out, 11, 2).unwrap();
+        history.scroll(2);
+        for width in [11, 6, 11] {
+            history.paint(&mut out, width, 2).unwrap();
+            assert!(
+                history.screen[0].starts_with("abcde"),
+                "{:?}",
+                history.screen
+            );
+            assert_eq!(history.link_at(1, 1).as_deref(), Some(url));
+            out.clear();
+            history.paint(&mut out, width, 2).unwrap();
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn short_transcript_is_painted_next_to_the_composer() {
+        let mut history = History::new(80);
+        history.push("latest".into());
+        let mut out = Vec::new();
+        history.paint(&mut out, 80, 8).unwrap();
+        let frame = String::from_utf8(out).unwrap();
+        assert!(frame.contains("\x1b[8;1H\x1b[2Klatest"));
+        assert!(!frame.contains("\x1b[1;1H\x1b[2Klatest"));
+    }
+
+    #[test]
+    fn code_copy_keeps_raw_tabs_and_unchanged_rows_are_not_repainted() {
+        let mut history = History::new(40);
+        history.restore(
+            vec![vec![SavedMessage {
+                text: "```sh\n\techo 'hi'\n```".into(),
+                is_user: false,
+                group: None,
+            }]],
+            vec![],
+            true,
+        );
+        let mut out = Vec::new();
+        history.paint(&mut out, 40, 4).unwrap();
+        assert_eq!(history.code_at(3, 5).as_deref(), Some("\techo 'hi'\n"));
+        let code = history.code_at(3, 5).unwrap();
+        history.copied(&code);
+        history.paint(&mut out, 40, 4).unwrap();
+        assert!(history.screen[2].contains("[Done]"));
+        history.copied.as_mut().unwrap().1 -= std::time::Duration::from_secs(2);
+        assert!(history.expire_copy());
+        history.paint(&mut out, 40, 4).unwrap();
+        assert!(history.screen[2].contains("[Copy]"));
+        history.dirty = true;
+        out.clear();
+        history.paint(&mut out, 40, 4).unwrap();
+        assert!(out.is_empty());
+        history.invalidate();
+        history.paint(&mut out, 40, 4).unwrap();
+        assert!(!out.is_empty());
+    }
+    #[test]
+    fn resize_reuses_prose_but_reflows_tables() {
+        let mut archive = Archive {
+            color: true,
+            ..Archive::default()
+        };
+        archive.pages.push(Page::Fixed(
+            ["**body**", "| a | b |\n|---|---|\n| long text | 1 |"]
+                .into_iter()
+                .map(|s| SavedMessage {
+                    text: s.into(),
+                    is_user: false,
+                    group: None,
+                })
+                .collect(),
+        ));
+        archive.load_older(80);
+        let prose = archive.styled.0[0].text.clone();
+        let table = archive.styled.0[1].text.clone();
+        archive.resize(16, 1);
+        assert!(Arc::ptr_eq(&prose, &archive.styled.0[0].text));
+        assert!(!Arc::ptr_eq(&table, &archive.styled.0[1].text));
+    }
+
+    #[test]
+    fn evicted_page_rejects_modified_source_without_shifting_tool_targets() -> anyhow::Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let messages = (0..16)
+            .map(|i| json!({"role":"user","content":format!("p{i}")}))
+            .collect::<Vec<_>>();
+        let snapshot = json!({"workspace":dir.path(),"version":1,"messages":messages}).to_string();
+        std::fs::write(&path, &snapshot)?;
+        let saved = super::super::console_sessions::saved_dialogue(&path, dir.path())?;
+        let mut archive = Archive::inline(saved, true);
+        while archive.load_older(80) {}
+        let height = archive.sizes[1];
+        std::fs::write(&path, snapshot.replace("p10", "bad"))?;
+        let page = archive.page_rows(1, 80);
+        assert_eq!(page.len(), height);
+        assert!(page[0].0.text.contains("unavailable"));
+        assert!(
+            page.iter()
+                .all(|(row, id)| id.is_none() && row.copy.is_none())
+        );
+        assert!(
+            archive
+                .page_rows(2, 80)
+                .iter()
+                .any(|(row, _)| row.text.contains("p5"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_pages_release_raw_text_and_keep_tool_ids_on_revisit() -> anyhow::Result<()> {
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = crate::session_log::Writer::open(&path, dir.path())?;
+        let mut messages = Vec::new();
+        for n in 0..48 {
+            messages.extend([
+                json!({"role":"user","content":format!("prompt {n}")}),
+                json!({"role":"assistant","tool_calls":[{"id":format!("c{n}"),"function":{"name":"read","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":format!("c{n}"),"content":format!("result {n}")}),
+                json!({"role":"assistant","content":format!("```\nreply {n}\n```")}),
+            ]);
+        }
+        writer.commit(&messages, &Value::Null)?;
+        let saved = super::super::console_sessions::saved_dialogue(&path, dir.path())?;
+        let mut history = History::new(80);
+        history.restore_saved(saved, true);
+        let archive = &mut history.archive;
+        while archive.load_older(80) {}
+        assert_eq!(archive.pages.len(), 12);
+        assert!(
+            archive.pages[1..]
+                .iter()
+                .all(|p| matches!(p, Page::Indexed { .. }))
+        );
+        assert_eq!(archive.cached.len(), 2);
+        assert_eq!(archive.tools.len(), 48);
+        for width in [80, 36, 100] {
+            history.columns = width;
+            history.archive.resize(width, 1);
+            for id in [7, 47, 16, 4] {
+                let offset = history.marker_offset(id).unwrap();
+                let rows = history.archive.visible(offset, 1, width);
+                assert_eq!(rows[0].1, Some(id));
+                let events = history.archive.tools[id].events()?;
+                assert!(
+                    json!(events)
+                        .to_string()
+                        .contains(&format!("result {}", 47 - id))
+                );
+            }
+            assert_eq!(history.archive.tools.len(), 48);
+            assert!(history.archive.page_rows(1, width).iter().any(|(row, _)| {
+                row.copy
+                    .as_deref()
+                    .is_some_and(|text| text.trim() == "reply 40")
+            }));
+        }
+        Ok(())
     }
 
     #[test]

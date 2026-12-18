@@ -40,8 +40,6 @@
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 若 ChatGPT 在加载目录前拒绝续期，当前模型与连接不变。`/model MODEL_ID` 仍可离线保存模型，

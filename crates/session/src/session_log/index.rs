@@ -16,24 +16,81 @@ struct Messages<'a> {
 }
 
 impl Messages<'_> {
-    fn locate(mut self, source: &[u8]) -> Result<Vec<Span>> {
+    fn locate(mut self, source: &[u8], roles: &mut Roles, keep: usize) -> Result<Vec<Span>> {
+        roles
+            .users
+            .truncate(roles.users.partition_point(|&n| (n as usize) < keep));
+        roles
+            .tools
+            .truncate(roles.tools.partition_point(|&(n, _)| (n as usize) < keep));
         if let Some(first) = self.anchor {
             let base = (first.get().as_ptr() as usize)
                 .checked_sub(source.as_ptr() as usize)
                 .filter(|&n| n < source.len())
                 .context("invalid message anchor")?;
-            for span in &mut self.spans {
+            for (n, span) in self.spans.iter_mut().enumerate() {
                 let start = base + span.start as usize;
                 ensure!(
                     start + span.len as usize <= source.len(),
                     "invalid message range"
                 );
                 span.start = start.try_into()?;
+                let raw = &source[start..start + span.len as usize];
+                roles.push(raw, (keep + n).try_into()?);
             }
         }
         Ok(self.spans)
     }
 }
+#[derive(Default)]
+struct Roles {
+    users: Vec<u32>,
+    tools: Vec<(u32, u32)>,
+}
+
+// A negative filter only. The caller still matches the full ID on the validated row.
+fn tool_key(id: &str) -> u32 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(id.as_bytes());
+    hash.finish() as u32
+}
+
+impl Roles {
+    fn push(&mut self, bytes: &[u8], position: u32) {
+        #[derive(Deserialize)]
+        struct Role<'a> {
+            role: String,
+            #[serde(borrow)]
+            tool_call_id: Option<&'a RawValue>,
+        }
+        let Ok(raw) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        if !raw.contains(r#""user""#) && !raw.contains(r#""tool""#) && !raw.contains(r"\u") {
+            return;
+        }
+        if let Ok(row) = serde_json::from_str::<Role>(raw) {
+            match row.role.as_str() {
+                "user" => self.users.push(position),
+                "tool" => {
+                    let key = row.tool_call_id.and_then(|id| {
+                        let raw = id.get();
+                        if !raw.contains('\\') {
+                            return Some(tool_key(raw.strip_prefix('"')?.strip_suffix('"')?));
+                        }
+                        serde_json::from_str::<String>(raw)
+                            .ok()
+                            .map(|id| tool_key(&id))
+                    });
+                    self.tools.push((position, key.unwrap_or_default()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl<'de: 'a, 'a> Deserialize<'de> for Messages<'a> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Bounded;
@@ -159,8 +216,13 @@ fn fingerprint(bytes: &[u8]) -> [u8; 16] {
     Sha256::digest(bytes)[..16].try_into().unwrap()
 }
 
-fn append(spans: &mut Vec<Span>, source: &[u8], messages: Messages<'_>) -> Result<()> {
-    let messages = messages.locate(source)?;
+fn append(
+    spans: &mut Vec<Span>,
+    roles: &mut Roles,
+    source: &[u8],
+    messages: Messages<'_>,
+) -> Result<()> {
+    let messages = messages.locate(source, roles, spans.len())?;
     ensure!(
         spans.len() + messages.len() <= MAX_MESSAGES,
         "too many history messages"
@@ -188,6 +250,7 @@ pub struct Index {
     // from the original snapshot therefore precede all journal rows.
     snapshot_count: usize,
     spans: Vec<Span>,
+    roles: Roles,
     runs: Vec<(usize, uuid::Uuid)>,
     pub(crate) revision: Option<DisplayRevision>,
     pub question: Option<Value>,
@@ -227,6 +290,55 @@ impl Index {
     }
     pub fn len(&self) -> usize {
         self.spans.len()
+    }
+    // The interrupted question is a display-only row; never add it to the
+    // model history or let it shift persistent message IDs.
+    pub fn dialogue_len(&self) -> usize {
+        self.len() + usize::from(self.question.is_some())
+    }
+    pub fn dialogue_row(&self, position: usize) -> Result<Value> {
+        if position == self.len() {
+            return self
+                .question
+                .clone()
+                .context("missing interrupted question");
+        }
+        self.read(position)
+    }
+    /// Soft source byte budget. Readers finish at least one visible entry,
+    /// keeping tool calls and their results together across page boundaries.
+    pub const DIALOGUE_PAGE_BYTES: usize = 1024 * 1024;
+
+    pub fn record_bytes(&self, position: usize) -> Option<usize> {
+        self.spans.get(position).map(|s| s.len as usize)
+    }
+    pub fn user_positions(&self) -> &[u32] {
+        &self.roles.users
+    }
+    pub fn is_tool_output(&self, position: usize) -> bool {
+        u32::try_from(position)
+            .is_ok_and(|n| self.roles.tools.binary_search_by_key(&n, |t| t.0).is_ok())
+    }
+    pub fn matching_tool_results<'a>(
+        &'a self,
+        range: std::ops::Range<usize>,
+        ids: &'a [&str],
+    ) -> impl Iterator<Item = Result<Value>> + 'a {
+        let keys = ids.iter().map(|id| tool_key(id)).collect::<Vec<_>>();
+        let tools = &self.roles.tools;
+        let start = tools.partition_point(|&(pos, _)| (pos as usize) < range.start);
+        let end = tools.partition_point(|&(pos, _)| (pos as usize) < range.end);
+        tools[start.min(end)..end]
+            .iter()
+            .rev()
+            .filter(move |(_, key)| keys.contains(key))
+            .map(|&(position, _)| self.read(position as usize))
+            .filter(move |row| match row {
+                Ok(row) => row["tool_call_id"]
+                    .as_str()
+                    .is_some_and(|id| ids.contains(&id)),
+                Err(_) => true,
+            })
     }
     pub fn read(&self, position: usize) -> Result<Value> {
         let span = self
@@ -315,7 +427,8 @@ impl Index {
                 .context_folds
                 .map(|raw| fold_span(raw, &bytes, false));
             let mut undo = header.context_undo.map(|raw| fold_span(raw, &bytes, false));
-            let mut spans = header.messages.locate(&bytes)?;
+            let mut roles = Roles::default();
+            let mut spans = header.messages.locate(&bytes, &mut roles, 0)?;
             let mut snapshot_count = spans.len();
             let workspace_name = header.workspace;
             let mut runs = header.message_runs;
@@ -365,6 +478,7 @@ impl Index {
                             }
                             append(
                                 &mut spans,
+                                &mut roles,
                                 &data,
                                 patch.tail.context("missing commit tail")?,
                             )?;
@@ -413,6 +527,7 @@ impl Index {
                 metadata: state,
                 snapshot_count,
                 spans,
+                roles,
                 runs,
                 revision,
                 question,
@@ -467,6 +582,58 @@ mod tests {
         assert_ne!(initial.message_id(0), next.message_id(0));
         assert_eq!(next.read(0).unwrap()["content"], "second");
         assert_eq!(initial.read(0).unwrap()["content"], "first");
+    }
+
+    #[test]
+    fn user_positions_follow_replaced_and_deleted_suffixes() -> Result<()> {
+        let mut roles = Roles::default();
+        roles.push(br#"{"role":"u\u0073er"}"#, 0);
+        roles.push(br#"{"role":"tool","data":{"role":"user"}}"#, 1);
+        assert_eq!(roles.users, [0]);
+        assert_eq!(roles.tools, [(1, 0)]);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = super::super::Writer::open(&path, dir.path())?;
+        for (roles, expected) in [
+            ("utuu", vec![0, 2, 3]),
+            ("uttuu", vec![0, 3, 4]),
+            ("ut", vec![0]),
+            ("tu", vec![1]),
+        ] {
+            let rows: Vec<_> = roles
+                .chars()
+                .map(|c| {
+                    let role = if c == 'u' { "user" } else { "tool" };
+                    json!({"role": role, "content": "user"})
+                })
+                .collect();
+            writer.commit(&rows, &Value::Null)?;
+            let index = Index::build(&path, dir.path())?;
+            assert_eq!(index.user_positions(), expected);
+            for (i, role) in roles.chars().enumerate() {
+                assert_eq!(index.is_tool_output(i), role == 't');
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn answer_filter_rechecks_ids_and_tracks_replaced_journal_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = super::super::Writer::open(&path, dir.path())?;
+        let result = |id: &str| json!({"role":"tool","tool_call_id":id,"content":id});
+        writer.commit(&[result("old"), result("gone")], &Value::Null)?;
+        writer.commit(&[result("old"), result("new")], &Value::Null)?;
+        let mut index = Index::build(&path, dir.path())?;
+        assert_eq!(index.matching_tool_results(0..2, &["gone"]).count(), 0);
+        assert_eq!(index.matching_tool_results(0..1, &["new"]).count(), 0);
+        index.roles.tools[0].1 = tool_key("new"); // Simulate a hash collision.
+        let rows = index
+            .matching_tool_results(0..2, &["new"])
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(rows, [result("new")]);
+        Ok(())
     }
 
     #[test]
@@ -566,8 +733,13 @@ mod tests {
         let start = Instant::now();
         assert!(Arc::ptr_eq(&index, &Index::shared(&path, None)?));
         let reuse = start.elapsed();
+        let users = index.user_positions();
+        assert_eq!(users.len(), count.div_ceil(2));
+        assert!(users.iter().copied().eq((0..count as u32).step_by(2)));
+        let user_bytes = index.roles.users.capacity() * std::mem::size_of::<u32>();
         if count == MAX_MESSAGES {
             assert!(index.retained_span_bytes() <= 24 * MAX_MESSAGES);
+            assert!(user_bytes <= 2 * 1024 * 1024);
         }
         // Check sparse reads far outside the last page on a shared handle.
         // Keep this separate from cold indexing and same-thread reuse.
@@ -591,9 +763,10 @@ mod tests {
             readers.into_iter().map(|r| r.join().unwrap()).sum()
         })?;
         eprintln!(
-            "messages={count} write={write:?} first={first:?} reuse={reuse:?} retained_spans={} logical_read={read} logical_written={written} shared_reads_256_us={}",
+            "messages={count} write={write:?} first={first:?} reuse={reuse:?} retained_spans={} logical_read={read} logical_written={written} shared_reads_256_us={} user_positions={} user_index_bytes={user_bytes}",
             index.retained_span_bytes(),
-            start.elapsed().as_micros()
+            start.elapsed().as_micros(),
+            users.len()
         );
         Ok(())
     }

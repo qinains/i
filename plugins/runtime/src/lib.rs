@@ -23,9 +23,9 @@ pub fn entry(args: Vec<String>, version: &'static str) -> Result<()> {
         Some("--runtime") => main(args.into_iter().skip(1).collect()),
         #[cfg(unix)]
         Some("host" | "share" | "join") => main(args),
-        Some("install" | "setup" | "start" | "plugins" | "login" | "handoff" | "doctor") => {
-            main(args)
-        }
+        Some(
+            "install" | "setup" | "start" | "resume" | "plugins" | "login" | "handoff" | "doctor",
+        ) => main(args),
         _ if bare_console_args(&args)
             && io::stdin().is_terminal()
             && io::stdout().is_terminal() =>
@@ -36,13 +36,35 @@ pub fn entry(args: Vec<String>, version: &'static str) -> Result<()> {
     }
 }
 fn bare_console_args(args: &[String]) -> bool {
-    args.is_empty()
-        || matches!(args, [flag] if matches!(flag.as_str(), "--allow-unsandboxed-shell" | "--allow-all"))
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--allow-all" | "--allow-unsandboxed-shell" | "--ask" => (),
+            "--model" | "-m" | "--effort" => {
+                if args
+                    .next()
+                    .is_none_or(|v| v.is_empty() || v.starts_with('-'))
+                {
+                    return false;
+                }
+            }
+            s if s.starts_with("--model=") || s.starts_with("--effort=") => (),
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 #[test]
 fn bare_console_accepts_the_shell_flag_but_not_single_task_arguments() {
+    let opts = ["-m", "fixture", "--effort", "medium", "--allow-all"].map(str::to_owned);
+    assert!(bare_console_args(&opts));
+    assert!(!bare_console_args(&[
+        "--model".into(),
+        "m".into(),
+        "task".into()
+    ]));
     assert!(bare_console_args(&[]));
     assert!(bare_console_args(&["--allow-all".into()]));
     assert!(bare_console_args(&["--allow-unsandboxed-shell".into()]));
@@ -64,6 +86,15 @@ fn run(args: Vec<String>) -> Result<i32> {
     let command = args
         .first()
         .with_context(|| format!("usage: i-plugins console|init|setup|install|start|plugins|login|handoff|paths|logo|manifest|cache-report|provider-files; worker modules: {}",module_names().collect::<Vec<_>>().join("|")))?;
+    if command == "resume" {
+        if args.get(1).is_some_and(|s| s == "--help") {
+            println!(
+                "i resume ID|NAME [--model MODEL] [--effort LEVEL] [--allow-all] [--ask] [-C DIR]"
+            );
+            return Ok(0);
+        }
+        return deployment::run("start", &console::resume_args(&args[1..])?);
+    }
     if command == "handoff" {
         return handoff::cli(&args[1..]);
     }

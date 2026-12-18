@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{io::Read, time::Duration};
 
-pub(super) fn endpoint(config: &Value, backend: &[String]) -> (String, String) {
+pub(crate) fn endpoint(config: &Value, backend: &[String]) -> (String, String) {
     let protocol = option(backend, "--protocol")
         .or_else(|| config["protocol"].as_str().map(str::to_owned))
         .unwrap_or_else(|| "openai".to_owned());

@@ -5,7 +5,7 @@ use super::{
         Editor, EditorHits, Key, Keys, PROMPT, PointerAction, View, clicked_offset, continuation,
         glyph, view_with_hits,
     },
-    console_history::{History, USER_PANEL},
+    console_history::{Archive, History, USER_PANEL},
     console_tools::ToolLog,
     image_markers::{self, Marker},
     markdown, terminal_mode,
@@ -24,14 +24,23 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 mod input;
 mod layout;
+mod local_shell;
+mod media;
+mod notifications;
 mod output;
 mod picker;
 mod progress;
 mod render;
+mod search;
+pub(crate) use render::plain;
+mod tool_layout;
 mod tools;
 use layout::*;
 
 pub(super) enum Input {
+    Footer(crate::statusline::Bottom),
+    Upgrade,
+    Improve,
     Line(String),
     Picked(PickerKind, String),
     Attachments {
@@ -87,6 +96,7 @@ pub(super) enum ProgramStatus {
     Approval,
     Choice,
     Done,
+    Failed,
 }
 
 #[derive(Default)]
@@ -97,6 +107,8 @@ struct ProgramTitle {
     next_frame: usize,
     next_tick: Option<Instant>,
     static_only: bool,
+    hide_status: bool,
+    stop_animation: bool,
 }
 impl ProgramTitle {
     fn update(
@@ -107,6 +119,7 @@ impl ProgramTitle {
     ) -> Option<&'static str> {
         if self.status != status {
             self.status = status;
+            self.current = None;
             self.next_frame = 0;
             self.next_tick = None;
         }
@@ -115,9 +128,16 @@ impl ProgramTitle {
             ProgramStatus::Approval | ProgramStatus::Choice => {
                 (&ATTENTION_TITLES, TITLE_ATTENTION_INTERVAL)
             }
-            ProgramStatus::Idle | ProgramStatus::Done => (&["i"], Duration::ZERO),
+            ProgramStatus::Idle => (&["i"], Duration::ZERO),
+            ProgramStatus::Done => (&["✓ i"], Duration::ZERO),
+            ProgramStatus::Failed => (&["✕ i"], Duration::ZERO),
         };
-        let title = if animate && !self.static_only && frames.len() > 1 {
+        let title = if animate
+            && !self.static_only
+            && !self.stop_animation
+            && !self.hide_status
+            && frames.len() > 1
+        {
             if self.next_tick.is_some_and(|tick| now < tick) {
                 return None;
             }
@@ -183,6 +203,9 @@ impl Drop for Sink {
     }
 }
 pub(super) struct Ui {
+    local_shell: Option<local_shell::Job>,
+    media: Option<media::Capture>,
+    search: Option<mpsc::Receiver<search::Results>>,
     #[cfg(unix)]
     pub(super) publisher: std::sync::Weak<std::sync::Mutex<super::share::Host>>,
     mode: Option<terminal_mode::Mode>,
@@ -198,26 +221,34 @@ pub(super) struct Ui {
     editor: Editor,
     utf8: [Vec<u8>; 2],
     markdown: bool,
+    emoji: bool,
     panel: Option<String>,
-    last_theme_probe: Option<Instant>,
+    theme_probed: bool,
     unfocused: bool,
     markdown_fence: Option<String>,
+    markdown_code: Option<String>,
     markdown_line: Vec<u8>,
+    markdown_table: Vec<String>,
     markdown_style: markdown::Style,
     tail: String,
     drawn: View,
     dock: Option<Dock>,
     history: Option<History>,
+    inline_saved: Option<Box<Archive>>,
     size: (usize, usize),
     task_status: Option<String>,
     task_finished: bool,
     timings: Option<Vec<String>>,
-    footer: Option<Vec<String>>,
+    footer: Option<Vec<(crate::statusline::Bottom, String)>>,
+    footer_hits: FooterHits,
+    menu_hits: Option<(std::ops::Range<usize>, usize)>,
     picker: Option<ChoicePicker>,
+    back_to_bottom_row: Option<(usize, std::ops::RangeInclusive<usize>)>,
     terminal_progress: bool,
     last_progress_tick: Option<Instant>,
     program_status: ProgramStatus,
     program_title: ProgramTitle,
+    alerts: notifications::Alerts,
     images: Vec<(String, Vec<u8>)>,
     tools: ToolPanel,
     saved_tools: Option<(usize, ToolPanel)>,
@@ -232,6 +263,7 @@ struct Dock {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolHit {
+    CopyShell(usize),
     Group,
     Item(usize),
     Page(usize, usize),
@@ -244,6 +276,11 @@ pub(super) struct ToolRow {
 }
 #[derive(Default)]
 struct ToolPanel {
+    copy_status: Option<(usize, bool)>,
+    press: Option<(usize, usize)>,
+    pressed_link: Option<Arc<str>>,
+    search_rows: Vec<(usize, usize, Arc<str>)>,
+    selection: Option<render::Selection>,
     log: ToolLog,
     previous_turn: usize,
     current_step: u64,
@@ -262,11 +299,10 @@ struct ToolPanel {
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum MouseMode {
+    #[default]
     Auto,
     Interactive,
-    #[default]
     Selection,
-    Scrollback,
 }
 impl MouseMode {
     fn enabled(self, has_tools: bool) -> bool {
@@ -304,168 +340,15 @@ impl ToolPointer {
     }
 }
 
-impl ToolPanel {
-    fn rows(&self, width: usize, height: usize) -> Vec<ToolRow> {
-        let items = self.log.list_since(self.previous_turn);
-        if items.is_empty() || height == 0 {
-            return Vec::new();
-        }
-        let mut rows = vec![ToolRow {
-            text: format!(
-                "  {} {} {}tool {} · {}{}",
-                if self.open { "▼" } else { "▸" },
-                items.len(),
-                if self.archived { "saved " } else { "" },
-                if items.len() == 1 { "call" } else { "calls" },
-                if !self.mouse_mode.enabled(true) {
-                    "Esc for mouse · "
-                } else {
-                    ""
-                },
-                items[0].2
-            ),
-            hit: Some(ToolHit::Group),
-            color: DIM,
-        }];
-        if !self.open || height < 4 {
-            return rows;
-        }
-        let mut page_bar = None;
-        if let Some(id) = self.selected
-            && let Some((_, step, label)) = items.iter().find(|(number, _, _)| *number == id)
-            && let Some(details) = self.log.details(id, false)
-        {
-            let step_label = if *step > 0 {
-                format!("Step {step} · ")
-            } else {
-                String::new()
-            };
-            rows.push(ToolRow {
-                text: format!("    ▼ {step_label}{label}"),
-                hit: Some(ToolHit::Item(id)),
-                color: DIM,
-            });
-            let mut rendered = Vec::new();
-            let mut changes = false;
-            for text in details.lines().skip(1) {
-                if text.starts_with("  Changes:") {
-                    changes = true;
-                } else if text == "  Arguments:" {
-                    changes = false;
-                }
-                let color = if changes && text.as_bytes().get(16) == Some(&b'+') {
-                    "\x1b[32m"
-                } else if changes && text.as_bytes().get(16) == Some(&b'-') {
-                    "\x1b[31m"
-                } else {
-                    ""
-                };
-                wrap_tool_row(text, width, 2, color, &mut rendered);
-            }
-            let per_page = height - 3;
-            let pages = rendered.len().div_ceil(per_page).max(1);
-            let page = self.detail_page.min(pages - 1);
-            rows.extend(
-                rendered
-                    .into_iter()
-                    .skip(page * per_page)
-                    .take(height - 2 - usize::from(pages > 1)),
-            );
-            if pages > 1 {
-                page_bar = Some((page, pages));
-            }
-        } else {
-            let per_page = (height - 2).min(12);
-            let pages = items.len().div_ceil(per_page);
-            let page = self.list_page.min(pages - 1);
-            rows.extend(
-                items
-                    .into_iter()
-                    .rev()
-                    .skip(page * per_page)
-                    .take(per_page)
-                    .map(|(id, _, label)| ToolRow {
-                        text: format!("    ▸ {label}"),
-                        hit: Some(ToolHit::Item(id)),
-                        color: DIM,
-                    }),
-            );
-            if pages > 1 {
-                page_bar = Some((page, pages));
-            }
-        }
-        if let Some((page, pages)) = page_bar {
-            rows.push(page_row(page, pages));
-        }
-        rows
-    }
-    fn hit(&mut self, hit: ToolHit, column: usize) {
-        match hit {
-            ToolHit::Group => {
-                self.open = !self.open;
-            }
-            ToolHit::Item(id) => {
-                self.selected = (self.selected != Some(id)).then_some(id);
-                self.detail_page = 0;
-            }
-            ToolHit::Page(current, pages) => {
-                self.scroll(current, pages, if column <= 11 { -1 } else { 1 });
-            }
-        }
-    }
-    fn scroll(&mut self, current: usize, pages: usize, delta: i8) {
-        let page = if self.selected.is_some() {
-            &mut self.detail_page
-        } else {
-            &mut self.list_page
-        };
-        *page = current
-            .saturating_add_signed(isize::from(delta))
-            .min(pages.saturating_sub(1));
-    }
-}
-
-fn page_row(page: usize, pages: usize) -> ToolRow {
-    ToolRow {
-        text: format!("    < Prev | Next >  {}/{pages}", page + 1),
-        hit: Some(ToolHit::Page(page, pages)),
-        color: DIM,
-    }
-}
-
-fn wrap_tool_row(
-    text: &str,
-    width: usize,
-    indent: usize,
-    color: &'static str,
-    rows: &mut Vec<ToolRow>,
-) {
-    let padding = " ".repeat(indent);
-    let mut line = padding.clone();
-    let mut used = indent;
-    for cluster in text.graphemes(true) {
-        let (glyph, cells) = glyph(cluster);
-        if used + cells >= width && used > indent {
-            rows.push(ToolRow {
-                text: std::mem::replace(&mut line, padding.clone()),
-                hit: None,
-                color,
-            });
-            used = indent;
-        }
-        if used + cells < width {
-            used += cells;
-            line.push_str(&glyph);
-        }
-    }
-    rows.push(ToolRow {
-        text: line,
-        hit: None,
-        color,
-    });
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PickerKind {
+    Improve,
+    Preview,
+    Approval,
+    Search,
+    Config,
+    Inspect,
+    Usage,
     Session,
     Memory,
     Connection,
@@ -475,20 +358,76 @@ pub(super) enum PickerKind {
 impl PickerKind {
     fn hint(self) -> &'static str {
         match self {
+            Self::Preview => &crate::labels::PROMPT["hint"],
+            Self::Improve => &crate::labels::PROMPT["scope"],
             Self::Session => "Up/Down selects | Enter resumes | Esc cancels",
-            Self::Question => {
-                "↑/↓ Enter · A/B/C · B: details · or type a reply · Esc twice stops task"
-            }
-            Self::Memory | Self::Connection | Self::Tool => {
+            Self::Question => "↑/↓ Enter · A/B/C · B: details · or type a reply",
+            Self::Inspect | Self::Usage => "Up/Down scrolls | Enter / Esc closes",
+            Self::Search => "Up/Down selects | Enter opens in browser | Esc closes",
+            Self::Config => crate::labels::UI
+                .config
+                .get("hint")
+                .map(String::as_str)
+                .unwrap_or("←/→ scope | ↑/↓ select | Enter apply | Esc back / close"),
+            Self::Approval | Self::Memory | Self::Connection | Self::Tool => {
                 "Up/Down selects | Enter confirms | Esc closes"
             }
         }
     }
 }
 struct ChoicePicker {
+    protect_draft: bool,
     kind: PickerKind,
     options: Vec<(String, String)>,
     selected: usize,
+    saved_editor: Option<Editor>,
+}
+
+impl ChoicePicker {
+    fn hint(&self) -> &'static str {
+        if self.saved_editor.is_some() {
+            "手动输入 · Enter 提交原文 · Esc 返回选项"
+        } else {
+            self.kind.hint()
+        }
+    }
+
+    fn begin_reply(&mut self, editor: &mut Editor) -> bool {
+        if self.kind == PickerKind::Question && self.options[self.selected].1.is_empty() {
+            self.saved_editor = Some(std::mem::take(editor));
+        }
+        self.saved_editor.is_some()
+    }
+}
+
+fn transient_command(line: &str) -> bool {
+    let words: Vec<_> = line.split_whitespace().collect();
+    if matches!(words.as_slice(), ["/rewind"] | ["/rewind", "list"])
+        || matches!(words.as_slice(), ["/rewind", id] if *id != "apply")
+    {
+        return true;
+    }
+    matches!(
+        words.as_slice(),
+        ["/config"]
+            | ["/help"]
+            | ["/meter"]
+            | ["/cache"]
+            | ["/usage"]
+            | ["/context"]
+            | ["/context", "show"]
+            | ["/task"]
+            | ["/task", "show"]
+            | ["/goal"]
+            | ["/goal", "status"]
+            | ["/jobs"]
+            | ["/approval"]
+            | ["/approval", "status"]
+            | ["/raw", ..]
+            | ["/history", ..]
+            | ["/outputs", ..]
+            | ["/skills", ..]
+    )
 }
 
 pub(super) fn clip_row(label: &str, columns: usize) -> String {
@@ -503,31 +442,46 @@ pub(super) fn clip_row(label: &str, columns: usize) -> String {
         .map(|(text, _)| text)
         .collect()
 }
-fn footer_row(fields: &[String], columns: usize) -> String {
-    let mut line = String::new();
-    let mut used = 0;
-    for field in fields {
-        let width: usize = field.graphemes(true).map(|cluster| glyph(cluster).1).sum();
-        let separator_width = if line.is_empty() { 0 } else { 3 };
-        if used + separator_width + width >= columns {
-            if line.is_empty() {
-                return clip_row(field, columns);
+pub(super) const SHELL_STYLE: &str = "\x1b[0;36m";
+// Color after wrapping, so escape sequences never enter hit tests or copies.
+pub(super) fn shell_row(label: &str) -> String {
+    let mut result = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous = "";
+    for c in label.chars() {
+        let style = if escaped {
+            escaped = false;
+            previous
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+            SHELL_STYLE
+        } else if quote.is_some() {
+            if quote == Some(c) {
+                quote = None;
             }
-            if used + 2 < columns {
-                line.push_str(" …");
-            }
-            break;
+            "\x1b[32m"
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+            "\x1b[32m"
+        } else if matches!(c, '|' | '&' | ';' | '<' | '>') {
+            "\x1b[33m"
+        } else {
+            SHELL_STYLE
+        };
+        if style != previous {
+            result.push_str(style);
+            previous = style;
         }
-        if separator_width > 0 {
-            line.push_str(" · ");
-        }
-        line.push_str(field);
-        used += separator_width + width;
+        result.push(c);
     }
-    line
+    result.push_str(RESET);
+    result
 }
-
 fn paint_row(writer: &mut impl Write, label: &str, style: &str, fill: bool) -> io::Result<()> {
+    if style == SHELL_STYLE {
+        return write!(writer, "{}", shell_row(label));
+    }
     if style.is_empty() {
         return write!(writer, "{label}");
     }
@@ -536,7 +490,7 @@ fn paint_row(writer: &mut impl Write, label: &str, style: &str, fill: bool) -> i
 }
 
 impl Ui {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(screen: crate::statusline::ScreenMode) -> io::Result<Self> {
         let tty = io::stdin().is_terminal()
             && io::stdout().is_terminal()
             && io::stderr().is_terminal()
@@ -551,12 +505,24 @@ impl Ui {
             && match std::env::var("I_FIXED_COMPOSER").as_deref() {
                 Ok("0") => false,
                 Ok("1") => true,
-                _ => std::env::var("TERM_PROGRAM")
-                    .is_ok_and(|terminal| terminal.eq_ignore_ascii_case("zed")),
+                _ => match screen {
+                    crate::statusline::ScreenMode::Fullscreen => true,
+                    crate::statusline::ScreenMode::Inline => false,
+                    crate::statusline::ScreenMode::Auto => {
+                        std::env::var_os("ZELLIJ").is_none()
+                            && !matches!(
+                                std::env::var("TERM").as_deref(),
+                                Ok("unknown" | "cons25" | "vt100" | "vt52")
+                            )
+                    }
+                },
             };
         let (sender, output) = mpsc::sync_channel(128);
         let (tx, input) = mpsc::sync_channel(64);
         let mut ui = Self {
+            local_shell: None,
+            search: None,
+            media: None,
             mode,
             sender,
             output,
@@ -571,25 +537,33 @@ impl Ui {
             utf8: [Vec::new(), Vec::new()],
             markdown: std::env::var_os("NO_COLOR").is_none()
                 && std::env::var("TERM").as_deref() != Ok("dumb"),
+            emoji: true,
             panel: None,
-            last_theme_probe: None,
+            theme_probed: false,
             unfocused: false,
             markdown_fence: None,
+            markdown_code: None,
             markdown_line: Vec::new(),
+            markdown_table: Vec::new(),
             markdown_style: markdown::Style { color: true },
             tail: String::new(),
             drawn: View::default(),
             dock: None,
             history: fixed.then(|| History::new(editor_size().0)),
+            inline_saved: None,
             size: editor_size(),
             task_status: None,
             task_finished: false,
             timings: None,
             footer: None,
+            footer_hits: Default::default(),
+            menu_hits: None,
             picker: None,
+            back_to_bottom_row: None,
             terminal_progress: false,
             last_progress_tick: None,
             program_status: ProgramStatus::Idle,
+            alerts: Default::default(),
             program_title: ProgramTitle {
                 static_only: cfg!(windows)
                     || std::env::var_os("I_NO_TITLE_ANIMATION").is_some()
@@ -614,7 +588,7 @@ impl Ui {
             stderr.write_all(SAVE_WINDOW_TITLE)?;
             if ui.markdown {
                 stderr.write_all(b"\x1b]11;?\x07")?;
-                ui.last_theme_probe = Some(Instant::now());
+                ui.theme_probed = true;
             }
             stderr.flush()?;
         }
@@ -714,39 +688,80 @@ impl Ui {
         confirmed
     }
 
+    pub fn can_sync_history(&self) -> bool {
+        self.upgrade_idle()
+            && self.panel.is_none()
+            && self.tools.selection.is_none()
+            && !self
+                .history
+                .as_ref()
+                .is_some_and(|history| history.is_scrolled())
+    }
+
+    pub fn upgrade_idle(&self) -> bool {
+        self.is_interactive()
+            && !self.closed
+            && !self.unfocused
+            && self.editor.text.is_empty()
+            && self.images.is_empty()
+            && self.local_shell.is_none()
+            && self.picker.is_none()
+            && self.pending.is_empty()
+            && self.deferred_keys.is_empty()
+            && self.search.is_none()
+    }
     pub fn is_interactive(&self) -> bool {
         self.mode.is_some()
     }
-    pub fn set_workspace(&mut self, root: &std::path::Path) {
-        self.editor.workspace = Some(root.to_owned());
+    pub fn unfocused(&self) -> bool {
+        self.unfocused
     }
-
-    pub fn replace_input_history(&mut self, inputs: Vec<String>) {
-        self.editor.replace_history(inputs);
+    pub fn set_workspace(&mut self, root: &std::path::Path, cache: &std::path::Path) {
+        self.editor.usage = crate::command_catalog::Usage::load(cache);
+        self.editor.workspace = Some(root.to_owned());
     }
 
     pub fn restore_transcript(
         &mut self,
         session: &std::path::Path,
         workspace: &std::path::Path,
-    ) -> io::Result<bool> {
-        let Some(history) = &mut self.history else {
-            return Ok(false);
-        };
+    ) -> io::Result<()> {
+        if !self.is_interactive() {
+            return Ok(());
+        }
+        self.inline_saved = None;
         match super::console_sessions::saved_dialogue(session, workspace) {
             Ok(mut saved) => {
                 let inputs = std::mem::take(&mut saved.inputs);
-                history.restore_saved(saved, self.markdown);
-                self.replace_input_history(inputs);
-                self.draw()?;
+                self.editor.restore_inputs(inputs);
+                if let Some(history) = &mut self.history {
+                    history.restore_saved(saved, self.markdown);
+                    self.draw()?;
+                } else if !saved.pages.is_empty() {
+                    self.inline_saved = Some(Box::new(Archive::inline(saved, self.markdown)));
+                    self.show_inline_page()?;
+                }
             }
             Err(error) => {
-                history.restore(Vec::new(), Vec::new(), self.markdown);
-                self.replace_input_history(Vec::new());
+                if let Some(history) = &mut self.history {
+                    history.restore(Vec::new(), Vec::new(), self.markdown);
+                }
+                self.editor.restore_inputs(None);
                 self.note(&format!("[saved transcript unavailable: {error:#}]"))?;
             }
         }
-        Ok(true)
+        Ok(())
+    }
+    fn show_inline_page(&mut self) -> io::Result<()> {
+        if let Some(archive) = &mut self.inline_saved {
+            match archive.inline_page(self.size.0, self.panel.as_deref()) {
+                Some(page) => self.note(&format!(
+                    "[saved history · Page Up for earlier turns]\n{page}"
+                ))?,
+                None => self.note("[start of saved history]")?,
+            }
+        }
+        Ok(())
     }
     pub fn task_status(
         &mut self,
@@ -755,14 +770,15 @@ impl Ui {
         animate: bool,
     ) -> io::Result<()> {
         let progress = status.is_some() && animate;
-        let redraw = self.task_status != status || self.timings != timings;
+        let redraw = self.task_status != status || (!self.unfocused && self.timings != timings);
         if redraw {
             self.clear()?;
-            self.task_status = status;
-            self.timings = timings;
         }
+        self.task_status = status;
+        self.timings = timings;
         if self.terminal_progress != progress
             || (progress
+                && !self.unfocused
                 && self
                     .last_progress_tick
                     .is_none_or(|time| time.elapsed() >= Duration::from_secs(1)))
@@ -774,7 +790,7 @@ impl Ui {
         }
         Ok(())
     }
-    pub fn footer(&mut self, value: Vec<String>) -> io::Result<()> {
+    pub fn footer(&mut self, value: Vec<(crate::statusline::Bottom, String)>) -> io::Result<()> {
         let footer = (!value.is_empty()).then_some(value);
         if self.mode.is_some() && self.footer != footer {
             self.clear()?;
@@ -815,15 +831,31 @@ impl Ui {
         }
         Ok(self.draw()?)
     }
-    fn echo_submission(&mut self, visible: &str) -> io::Result<()> {
+    fn echo_submission(&mut self, visible: &str, pasted: Option<&str>) -> io::Result<()> {
         self.finish_tail()?;
         if self.task_finished
-            && (!visible.trim_start().starts_with('/')
+            && (!crate::console_editor::slash_command(visible.trim_start())
                 || visible.split_whitespace().next() == Some("/reflect"))
         {
             self.archive_turn_end()?;
             self.reset_tool_view();
         }
+        let visible = match pasted {
+            Some(body) if body.chars().count() <= 200 && body.split('\n').count() <= 6 => body,
+            Some(body) if self.history.is_some() => {
+                if self.markdown {
+                    self.text("\n")?;
+                }
+                if let Some(history) = &mut self.history {
+                    history.push_paste(visible, body, self.markdown);
+                }
+                if self.markdown {
+                    self.text("\n")?;
+                }
+                return Ok(());
+            }
+            _ => visible,
+        };
         if !self.markdown {
             for (index, line) in visible.split('\n').enumerate() {
                 let prefix = if index == 0 {
@@ -952,7 +984,7 @@ impl Drop for Ui {
             let _ = self.report_terminal_progress(false);
             let _ = io::stderr().write_all(b"\x1b]7501;state=clear\x1b\\\x1b[?1004l");
             if self.tools.tracking {
-                let _ = io::stderr().write_all(b"\x1b[?1006l\x1b[?1000l");
+                let _ = io::stderr().write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
             }
             let _ = io::stderr().write_all(b"\x1b]0;\x07");
             let _ = io::stderr().write_all(RESTORE_WINDOW_TITLE);
@@ -972,4 +1004,4 @@ impl Drop for Ui {
 }
 #[cfg(test)]
 #[path = "editor_tests.rs"]
-mod tests;
+pub(crate) mod tests;

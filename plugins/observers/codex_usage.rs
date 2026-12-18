@@ -44,13 +44,18 @@ impl Window {
 
 pub fn footer(windows: &[Window]) -> Option<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let labels: Vec<_> = windows
+    windows
         .iter()
         .filter(|window| window.valid() && window.resets_at.is_none_or(|reset| reset > now))
-        .take(2)
-        .map(|w| format!("{} {}% left", w.label(), w.remaining()))
-        .collect();
-    (!labels.is_empty()).then(|| format!("Codex {}", labels.join(" / ")))
+        .min_by_key(|w| w.remaining())
+        .map(|w| {
+            let period = if w.window_duration_mins == 10080 {
+                "7d".into()
+            } else {
+                w.label()
+            };
+            format!("{period} {}% left", w.remaining())
+        })
 }
 
 pub fn details(windows: &[Window]) -> String {
@@ -285,10 +290,7 @@ mod tests {
             "codex":{"secondary":{"usedPercent":17,"windowDurationMins":10080},"primary":{"usedPercent":36,"windowDurationMins":300}},
             "other":{"primary":{"usedPercent":100,"windowDurationMins":300}}
         }})).unwrap();
-        assert_eq!(
-            footer(&result).unwrap(),
-            "Codex 5h 64% left / weekly 83% left"
-        );
+        assert_eq!(footer(&result).unwrap(), "5h 64% left");
         assert!(windows(&json!({"rateLimits":{"limitId":"other"}})).is_err());
         assert!(windows(&json!({"rateLimits":{"primary":{"usedPercent":0}}})).is_err());
         assert!(

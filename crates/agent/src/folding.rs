@@ -3,8 +3,12 @@ use crate::history::checked_calls as tool_calls;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+mod evidence;
+mod working;
 
 const MAX_FOLDS: usize = 64;
+// Long tool-only turns have no user boundary for a prefix summary.
+const MAX_BATCH_FOLDS: usize = 1024;
 
 // Same conservative unit as the byte counter; never count a base64 URL as text.
 pub(super) fn weight(value: &Value, image: Option<u64>) -> Option<u64> {
@@ -70,6 +74,9 @@ pub(super) fn sizes(history: &[Value], args: &Value, image: Option<u64>) -> Resu
 
 #[derive(Clone, Default)]
 pub(super) struct Folds {
+    edit: Option<working::Edit>,
+    prior_edit: Option<Option<working::Edit>>,
+    pub(super) edit_rejected: Option<i_context_budget::rejection::Detail>,
     items: BTreeMap<usize, Fold>,
     unfolded: BTreeSet<usize>,
     replies: BTreeMap<usize, String>,
@@ -84,7 +91,10 @@ pub(super) struct Folds {
 
 fn image_url(part: &Value) -> Option<&str> {
     (part["type"] == "image_url")
-        .then(|| part["image_url"]["url"].as_str())
+        .then(|| {
+            let url = &part["image_url"]["url"];
+            url.as_str().or_else(|| url["_i_image_blob"].as_str())
+        })
         .flatten()
 }
 
@@ -386,6 +396,43 @@ fn trim_visibility<'a>(
 }
 
 impl Folds {
+    // A summary must not silently read evidence removed by a virtual edit.
+    // Keep the archive cut for signatures; summarize the visible prefix only.
+    pub(super) fn edited_prefix(&self, history: &[Value], cut: usize) -> Option<Vec<Value>> {
+        let edit = self.edit.as_ref()?;
+        if self.summarized_until(history) >= edit.end {
+            return None;
+        }
+        let mut rows = vec![history.first()?.clone()];
+        rows.extend(edit.render(history)?);
+        if cut > edit.end {
+            rows.extend_from_slice(&history[edit.end..cut]);
+        }
+        Some(rows)
+    }
+
+    pub(super) fn split_allowed(&self, history: &[Value], start: usize) -> bool {
+        let summarized = self.summarized_until(history);
+        summarized <= start && self.edit.as_ref().is_none_or(|edit| edit.end <= summarized)
+    }
+
+    pub(super) fn edit_pending(&self) -> bool {
+        self.prior_edit.is_some()
+    }
+
+    pub(super) fn accept_edit(&mut self) {
+        self.prior_edit = None;
+        self.edit_rejected = None;
+    }
+
+    pub(super) fn reject_edit(&mut self) -> bool {
+        let Some(previous) = self.prior_edit.take() else {
+            return false;
+        };
+        self.edit = previous;
+        self.edit_rejected = Some(i_context_budget::rejection::Detail::limit());
+        true
+    }
     fn summarized_until(&self, history: &[Value]) -> usize {
         self.summary
             .as_ref()
@@ -393,11 +440,55 @@ impl Folds {
             .map_or(0, |summary| summary.cut)
     }
 
+    pub(super) fn missing_image_signatures(&self, snapshot: &Value) -> bool {
+        (self.summary.is_none() && snapshot["prefix_summary"].is_object())
+            || snapshot["image_folds"]
+                .as_object()
+                .is_some_and(|m| m.len() > self.images.len())
+            || snapshot["attempt_folds"]
+                .as_object()
+                .is_some_and(|m| m.len() > self.attempts.len())
+    }
+
+    // Validate against the original representation before rebinding any
+    // signatures. Never bless a changed prefix just because its cut still fits.
+    pub(super) fn recover_signatures(
+        &mut self,
+        history: &[Value],
+        original: &[Value],
+        snapshot: Value,
+    ) {
+        let valid = Self::restore(original, snapshot);
+        if self.summary.is_none()
+            && let Some(old) = valid.summary
+        {
+            self.summary = compression::Summary::new(history, old.cut, old.note);
+        }
+        for id in valid.images.into_keys() {
+            if let Some((index, part)) = image_position(&id)
+                && let Some(url) = image_at(history, index, part)
+            {
+                self.images.insert(id, fingerprint(url));
+            }
+        }
+        for (start, mut fold) in valid.attempts {
+            if let Some((_, signature)) = attempt_signature(history, start, fold.end) {
+                fold.signature = signature;
+                if fold.valid(history, start) && !self.overlaps_attempt(start, fold.end) {
+                    self.attempts.insert(start, fold);
+                }
+            }
+        }
+    }
+
     pub(super) fn restore(history: &[Value], snapshot: Value) -> Self {
         let mut folds = Self::default();
         let Value::Object(mut entries) = snapshot else {
             return folds;
         };
+        if let Some(value) = entries.remove("working_edit") {
+            folds.edit = working::Edit::restore(history, value);
+        }
         if let Some(value) = entries.remove("prefix_summary") {
             folds.summary = serde_json::from_value::<Summary>(value)
                 .ok()
@@ -458,7 +549,7 @@ impl Folds {
                 }
             }
         }
-        for (index, row) in entries.into_iter().take(MAX_FOLDS) {
+        for (index, row) in entries.into_iter().take(MAX_BATCH_FOLDS) {
             let Ok(index) = index.parse() else { continue };
             let Ok(fold) = serde_json::from_value::<Fold>(row) else {
                 continue;
@@ -477,6 +568,9 @@ impl Folds {
 
     pub(super) fn snapshot(&self) -> Value {
         let mut value = json!(self.items);
+        if let Some(edit) = self.prior_edit.as_ref().unwrap_or(&self.edit) {
+            value["working_edit"] = json!(edit);
+        }
         if !self.replies.is_empty() {
             value["reply_folds"] = json!(self.replies);
         }
@@ -594,12 +688,21 @@ impl Folds {
     }
 
     pub(super) fn trim(&mut self, history: &[Value], target_bytes: usize) -> usize {
+        self.trim_batches(history, target_bytes, 2)
+    }
+
+    pub(super) fn trim_batches(
+        &mut self,
+        history: &[Value],
+        target_bytes: usize,
+        keep: usize,
+    ) -> usize {
         let cut = self.summarized_until(history);
         let mut visible = trim_visibility(&self.attempts, history, cut);
         let recent: BTreeSet<_> = (cut..history.len())
             .rev()
             .filter(|&i| batch(history, i).is_some() && visible(i))
-            .take(2)
+            .take(keep)
             .collect();
         let latest_user = history
             .iter()
@@ -609,7 +712,7 @@ impl Folds {
         let mut saved = 0usize;
         let mut folded = 0;
         for index in cut..history.len() {
-            if self.items.len() >= MAX_FOLDS || saved >= target_bytes {
+            if self.items.len() >= MAX_BATCH_FOLDS || saved >= target_bytes {
                 break;
             }
             if (index >= latest_user && recent.contains(&index))
@@ -622,6 +725,16 @@ impl Folds {
             let Some(batch) = batch(history, index) else {
                 continue;
             };
+            if keep < 2
+                && batch.calls.iter().any(|call| {
+                    matches!(
+                        call["function"]["name"].as_str(),
+                        Some("context_history" | "read_tool_output")
+                    )
+                })
+            {
+                continue;
+            }
             if let Some(bytes) = batch.foldable_bytes(note) {
                 self.items.insert(
                     index,
@@ -637,7 +750,41 @@ impl Folds {
         folded
     }
 
-    fn list(&self, history: &[Value], start: usize) -> Value {
+    pub(super) fn candidates(&self, history: &[Value]) -> Value {
+        let cut = self.summarized_until(history);
+        let mut visible = trim_visibility(&self.attempts, history, cut);
+        let latest_user = history
+            .iter()
+            .rposition(|m| m["role"] == "user")
+            .unwrap_or(0);
+        let mut recent = 0;
+        let mut best = Vec::new();
+        let note = " ".repeat(64);
+        for index in (cut..history.len()).rev() {
+            let Some(row) = batch(history, index) else {
+                continue;
+            };
+            if !visible(index) {
+                continue;
+            }
+            if index >= latest_user && recent < 2 {
+                recent += 1;
+                continue;
+            }
+            if self.items.contains_key(&index) || self.unfolded.contains(&index) {
+                continue;
+            }
+            if let Some(bytes) = row.foldable_bytes(&note) {
+                best.push((std::cmp::Reverse(bytes), index));
+                best.sort_unstable();
+                best.truncate(5);
+            }
+        }
+        let rows=best.into_iter().take(MAX_BATCH_FOLDS.saturating_sub(self.items.len())).map(|(std::cmp::Reverse(bytes),index)|json!({"batch":index,"estimated_bytes_saved":bytes,"first_result_index":index+1})).collect::<Vec<_>>();
+        json!({"note_bytes_assumed":64,"batches":rows})
+    }
+
+    fn list(&self, history: &[Value], start: usize, limit: usize) -> Value {
         let mut batches = history
             .iter()
             .enumerate()
@@ -645,10 +792,12 @@ impl Folds {
             .filter_map(|(index, _)| batch(history, index));
         let items: Vec<_> = batches
             .by_ref()
-            .take(8)
+            .take(limit)
             .map(|batch| {
                 let folded = self.items.get(&batch.index).is_some_and(|fold| batch.ids().eq(&fold.ids));
+                let max_note = batch.foldable_bytes("x").map_or(0, |n| n.min(512));
                 json!({"batch":batch.index,"first_result_index":batch.index+1,"tools":batch.calls.iter().take(6).map(|call|&call["function"]["name"]).collect::<Vec<_>>(),"tool_count":batch.results.len(),"folded":folded,
+                "max_note_bytes":max_note,
                 "result_bytes":batch.results.iter().filter_map(|r| r["content"].as_str()).map(str::len).sum::<usize>()})
             })
             .collect();
@@ -708,6 +857,38 @@ impl Folds {
             )?)
         };
         match args["action"].as_str() {
+            Some("edit" | "reset_edit") => {
+                if args["action"] == "edit" {
+                    // Keeping an index must not act as an implicit unfold of
+                    // archived tools, earlier attempts, summaries or images.
+                    let mut base = self.clone();
+                    base.edit = None;
+                    let summary = base
+                        .summary
+                        .as_ref()
+                        .filter(|s| s.valid(history))
+                        .map(|s| (s.cut, s.note.as_str()));
+                    let plan = base.plan(history, summary);
+                    for item in args["items"].as_array().into_iter().flatten() {
+                        if let Some(index) = item["index"].as_u64() {
+                            ensure!(
+                                !plan.covers(usize::try_from(index)?),
+                                "index {index} is folded; use the relevant unfold action first"
+                            );
+                        }
+                    }
+                    if let Some((cut, _)) = summary {
+                        ensure!(
+                            args["end"].as_u64().unwrap_or_default() > cut as u64,
+                            "end must extend beyond the active summary at {cut}"
+                        );
+                    }
+                }
+                let before = self.edit.clone();
+                let result = working::change(&mut self.edit, history, args)?;
+                self.prior_edit.get_or_insert(before);
+                Ok(result)
+            }
             Some("list_images") => {
                 ensure!(
                     fields
@@ -863,8 +1044,17 @@ impl Folds {
                 ensure!(
                     fields
                         .keys()
-                        .all(|key| matches!(key.as_str(), "action" | "start")),
-                    "expected action and optional start"
+                        .all(|key| matches!(key.as_str(), "action" | "start" | "limit")),
+                    "list accepts only action, optional start (next_start) and limit (1..8)"
+                );
+                let limit = if fields.contains_key("limit") {
+                    read_index("limit")?
+                } else {
+                    8
+                };
+                ensure!(
+                    (1..=8).contains(&limit),
+                    "list limit must be 1..8; paginate with next_start"
                 );
                 Ok(self.list(
                     history,
@@ -873,12 +1063,20 @@ impl Folds {
                     } else {
                         0
                     },
+                    limit,
                 ))
             }
             Some("fold") => {
-                ensure!(fields.len() == 3, "expected action, batch and note");
+                ensure!(
+                    fields.len() == 3
+                        && fields.contains_key("batch")
+                        && fields.contains_key("note"),
+                    "fold takes one batch, never start/end. Use {{\"action\":\"list\",\"limit\":4}}, then fold with batch from the list and a short note. For whole attempts use list_attempts before fold_attempt."
+                );
                 let index = read_index("batch")?;
-                let batch = batch(history, index).context("not a complete tool batch")?;
+                let batch = batch(history, index).context(
+                    "not a complete tool batch; use list's batch, not first_result_index",
+                )?;
                 let note = args["note"]
                     .as_str()
                     .context("fold requires a short summary note")?;
@@ -888,10 +1086,10 @@ impl Folds {
                 );
                 ensure!(
                     batch.foldable_bytes(note).is_some(),
-                    "fold requires a successful text batch and must reduce its size"
+                    "fold requires successful text and size savings; use list, skip max_note_bytes=0 and keep note within max_note_bytes"
                 );
                 ensure!(
-                    self.items.contains_key(&index) || self.items.len() < MAX_FOLDS,
+                    self.items.contains_key(&index) || self.items.len() < MAX_BATCH_FOLDS,
                     "fold limit reached; unfold a batch first"
                 );
                 self.items.insert(
@@ -1045,8 +1243,18 @@ impl Folds {
                 blocks.insert(0, json!({"type":"text","text":note}));
                 Value::Array(blocks)
             };
-            plan.0
-                .insert(1, (cut, vec![json!({"role":"user","content":content})]));
+            let mut rows = vec![json!({"role":"user","content":content})];
+            if let Some(start) = compression::split_start(history, cut) {
+                rows.push(history[start].clone());
+            }
+            plan.0.insert(1, (cut, rows));
+        }
+        if let Some(edit) = &self.edit
+            && summary.is_none_or(|(cut, _)| cut < edit.end)
+            && let Some(rows) = edit.render(history)
+        {
+            plan.0.retain(|start, _| *start >= edit.end);
+            plan.0.insert(1, (edit.end, rows));
         }
         let mut replacements: BTreeMap<usize, BTreeMap<usize, Value>> = BTreeMap::new();
         for (&(index, part), &detail) in &self.reopened_images {
@@ -1650,6 +1858,81 @@ mod tests {
             visible_bytes,
             median(false),
             median(true)
+        );
+    }
+
+    #[test]
+    fn list_pages_and_rejects_ambiguous_ranges_without_changes() {
+        let mut history = vec![json!({"role":"system","content":"rules"})];
+        for id in ["a", "b", "c", "d", "e"] {
+            history.push(json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}]}));
+            history.push(json!({"role":"tool","tool_call_id":id,"content":"x".repeat(if id=="a" {41} else {246})}));
+        }
+        let mut folds = Folds::default();
+        let list = json!({"action":"list","limit":4});
+        let first = folds.call(&history, &list).unwrap();
+        assert_eq!(first["batches"].as_array().unwrap().len(), 4);
+        assert_eq!(first["batches"][0]["max_note_bytes"], 0);
+        assert_eq!(first["batches"][1]["max_note_bytes"], 53);
+        history[2]["content"] = json!("x".repeat(400));
+        history[4]["content"] = json!("x".repeat(800));
+        let ranked = folds.candidates(&history);
+        assert_eq!(ranked["batches"][0]["batch"], 3);
+        assert_eq!(ranked["batches"][0]["estimated_bytes_saved"], 544);
+        history[2]["content"] = json!("x".repeat(41));
+        history[4]["content"] = json!("x".repeat(246));
+        assert_eq!(first["next_start"], 9);
+        let last = folds
+            .call(&history, &json!({"action":"list","start":9,"limit":4}))
+            .unwrap();
+        assert_eq!(last["batches"][0]["batch"], 9);
+        assert!(last["next_start"].is_null());
+        for bad in [json!(0), json!(9), json!(-1), json!("4")] {
+            assert!(
+                folds
+                    .call(&history, &json!({"action":"list","limit":bad}))
+                    .is_err()
+            );
+        }
+        let error = folds
+            .call(
+                &history,
+                &json!({"action":"fold","start":1,"end":2450,"note":"old"}),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("list_attempts"));
+        assert_eq!(folds.call(&history, &list).unwrap(), first);
+    }
+
+    #[test]
+    fn hard_limit_recovers_recent_output_without_hiding_errors_or_rereads() {
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"task"}),
+        ];
+        for n in 0..100 {
+            history.push(json!({"role":"assistant","tool_calls":[{"id":n.to_string(),"type":"function","function":{"name":"read","arguments":"{}"}}]}));
+            history.push(
+                json!({"role":"tool","tool_call_id":n.to_string(),"content":"x".repeat(4096)}),
+            );
+        }
+        let mut folds = Folds::default();
+        assert_eq!(folds.trim(&history, usize::MAX), 98);
+        let mut folds = Folds::restore(&history, folds.snapshot());
+        assert_eq!(folds.items.len(), 98);
+        assert_eq!(folds.trim_batches(&history, usize::MAX, 1), 1);
+        assert_eq!(folds.project(&history)[201], history[201]);
+        history[200]["tool_calls"][0]["function"]["name"] = json!("context_history");
+        assert_eq!(folds.trim_batches(&history, usize::MAX, 0), 0);
+        history[200]["tool_calls"][0]["function"]["name"] = json!("read");
+        history[201]["content"] = json!("ERROR:".repeat(1024));
+        assert_eq!(folds.trim_batches(&history, usize::MAX, 0), 0);
+        history[201]["content"] = json!("last".repeat(1024));
+        assert_eq!(folds.trim_batches(&history, usize::MAX, 0), 1);
+        assert!(crate::history::checked_history(json!(folds.project(&history))).is_ok());
+        assert_eq!(
+            read(&history, &json!({"index":201,"offset":4092})).unwrap()["text"],
+            "last"
         );
     }
 

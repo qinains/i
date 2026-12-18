@@ -8,6 +8,7 @@ pub(super) struct RetryableConnect {
     message: &'static str,
     pub kind: &'static str,
     pub refresh: bool,
+    pub uncertain: bool,
     pub retry_after: Duration,
 }
 impl RetryableConnect {
@@ -16,6 +17,7 @@ impl RetryableConnect {
             kind,
             message,
             refresh: false,
+            uncertain: false,
             retry_after: Duration::ZERO,
         }
     }
@@ -29,6 +31,48 @@ impl std::error::Error for RetryableConnect {}
 
 #[derive(Debug)]
 struct WorkerDiagnosticPhase(&'static str);
+
+#[test]
+fn failure_stages_are_consistent_without_granting_retry() {
+    use blockers::Kind::*;
+    for (phase, kind, stage) in [
+        ("authorization", BeforeSubmission, "before_model_submission"),
+        (
+            "request_preparation",
+            BeforeSubmission,
+            "before_model_submission",
+        ),
+        (
+            "response_transport",
+            SubmissionUnknown,
+            "submission_unknown",
+        ),
+        ("http_rejection", ProviderHttpError, "provider_rejected"),
+        (
+            "response_body",
+            ProviderInvalidResponse,
+            "response_incomplete_or_invalid",
+        ),
+        (
+            "response_decode",
+            ProviderInvalidResponse,
+            "response_incomplete_or_invalid",
+        ),
+        (
+            "response_stream_error",
+            ProviderInvalidResponse,
+            "response_incomplete_or_invalid",
+        ),
+    ] {
+        let err = anyhow::anyhow!("fixture").context(WorkerDiagnosticPhase(phase));
+        assert_eq!(completion_failure_kind(&err, true), kind);
+        assert_eq!(completion_failure_kind(&err, false), SubmissionUnknown);
+        assert!(!err.is::<RetryableConnect>());
+        let mut record = json!({});
+        record_failure(&mut record, "stage", &err, true);
+        assert_eq!(record["stage"], stage);
+    }
+}
 
 #[derive(Debug)]
 struct WorkerExit(ExitStatus);
@@ -72,9 +116,50 @@ impl std::fmt::Display for WorkerDiagnosticPhase {
     }
 }
 
+// Diagnostic labels are not evidence that a worker request is safe to replay.
+pub(super) fn record_failure(
+    record: &mut Value,
+    stage_key: &str,
+    error: &anyhow::Error,
+    managed_chatgpt: bool,
+) {
+    if diagnostic_phase(error).is_some()
+        || error.is::<WorkerExit>()
+        || error.is::<ContextRejection>()
+        || matches!(
+            blockers::terminal(error),
+            blockers::Kind::BeforeSubmission
+                | blockers::Kind::SubmissionUnknown
+                | blockers::Kind::ProviderHttpError
+                | blockers::Kind::ProviderInvalidResponse
+        )
+    {
+        record[stage_key] = json!(submission_stage(completion_failure_kind(
+            error,
+            managed_chatgpt
+        )));
+    }
+    if let Some(failure) = error.downcast_ref::<RetryableConnect>() {
+        record["failure_kind"] = json!(failure.kind);
+    }
+    if let Some(phase) = diagnostic_phase(error) {
+        record["diagnostic_phase"] = json!(phase);
+    }
+    if let Some(exit) = exit_details(error) {
+        record["worker_exit"] = exit;
+    }
+    if (diagnostic_phase(error).is_some() || error.is::<WorkerExit>())
+        && let Some(kind) = io_failure_kind(error)
+    {
+        record["worker_io_kind"] = json!(kind);
+    }
+}
+
 pub(super) fn diagnostic_phase(error: &anyhow::Error) -> Option<&'static str> {
     if let Some(failure) = error.downcast_ref::<RetryableConnect>() {
-        return Some(if failure.kind.starts_with("auth_") {
+        return Some(if failure.uncertain {
+            "response_transport"
+        } else if failure.kind.starts_with("auth_") {
             "authorization"
         } else {
             "connector"
@@ -95,16 +180,25 @@ impl std::error::Error for ContextRejection {}
 pub(super) struct Worker {
     snapshot: Option<share_sandbox::Snapshot>,
     child: GroupChild,
-    send: mpsc::Sender<Value>,
+    send: mpsc::Sender<(Value, Instant)>,
     receive: mpsc::Receiver<Result<Value>>,
     serial: u64,
 }
 
 type Environment = Vec<(OsString, Option<OsString>)>;
 
+#[derive(PartialEq, Eq)]
+struct LaunchKey {
+    exec: Value,
+    dir: PathBuf,
+    managed: Option<String>,
+    limit: usize,
+    environment: Environment,
+}
+
 #[derive(Default)]
 pub(super) struct ConnectionWorker {
-    idle: Mutex<Option<(Environment, Worker)>>,
+    idle: Mutex<Option<(LaunchKey, Worker)>>,
 }
 
 impl Worker {
@@ -154,29 +248,21 @@ impl Worker {
         let mut input = child.inner().stdin.take().context("missing stdin")?;
         let mut output = io::BufReader::new(child.inner().stdout.take().context("missing stdout")?);
         let error = child.inner().stderr.take().context("missing stderr")?;
-        let (send, requests) = mpsc::channel::<Value>();
+        let (send, requests) = mpsc::channel::<(Value, Instant)>();
         let (results, receive) = mpsc::channel();
         let errors = results.clone();
         thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = error
-                .take(limit as u64 + 1)
-                .read_to_end(&mut bytes)
-                .context(WorkerDiagnosticPhase("worker_stderr"));
+            // Only the lifetime byte count matters. Do not retain plugin logs.
+            let result = drain_stderr(error, limit).context(WorkerDiagnosticPhase("worker_stderr"));
             if let Err(error) = result {
                 let _ = errors.send(Err(error));
-            } else if bytes.len() > limit {
-                let _ = errors.send(
-                    Err(anyhow::anyhow!("worker stderr limit exceeded"))
-                        .context(WorkerDiagnosticPhase("worker_stderr")),
-                );
             }
         });
         thread::spawn(move || {
-            for request in requests {
+            for (request, deadline) in requests {
                 let result = (|| -> Result<Value> {
-                    let bytes = serde_json::to_vec(&request)?;
-                    ensure!(bytes.len() < 48 * 1024 * 1024, "worker input limit");
+                    let bytes = encode_request(&request, deadline)
+                        .context(WorkerDiagnosticPhase("worker_preflight"))?;
                     input
                         .write_all(&bytes)
                         .context(WorkerDiagnosticPhase("worker_ipc"))?;
@@ -218,57 +304,45 @@ impl Worker {
             serial: 0,
         })
     }
-    pub(super) fn call(&mut self, mut request: Value, timeout: Duration) -> Result<Value> {
-        self.call_inner(&mut request, timeout, None)
+    #[cfg(test)]
+    pub(super) fn call(&mut self, request: Value, timeout: Duration) -> Result<Value> {
+        self.call_inner(request, timeout, None)
     }
-    fn call_inner(
+    pub(super) fn call_inner(
         &mut self,
-        request: &mut Value,
+        mut request: Value,
         timeout: Duration,
-        cancelled: Option<&AtomicBool>,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Value> {
-        ensure!(
-            self.child.try_wait()?.is_none(),
-            "worker exited; request not sent"
-        );
-        ensure!(
-            self.receive.try_recv().is_err(),
-            "unsolicited worker output/error"
-        );
-        ensure!(
-            !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)),
-            "worker cancelled"
-        );
+        let deadline = Instant::now() + timeout;
+        ensure!(!cancelled.is_some_and(|check| check()), "worker cancelled");
+        self.ready(deadline)
+            .context(WorkerDiagnosticPhase("worker_preflight"))?;
         self.serial += 1;
         request["id"] = json!(self.serial);
         self.send
-            .send(request.take())
-            .context(WorkerDiagnosticPhase("worker_ipc"))?;
-        let mut reply = if let Some(flag) = cancelled {
-            let start = Instant::now();
-            loop {
-                ensure!(!flag.load(Ordering::Acquire), "worker cancelled");
-                let remaining = timeout
-                    .checked_sub(start.elapsed())
-                    .context("worker timeout")
-                    .context(WorkerDiagnosticPhase("worker_wait"))?;
-                match self
-                    .receive
-                    .recv_timeout(remaining.min(Duration::from_millis(50)))
-                {
-                    Ok(reply) => break reply?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(error) => {
-                        return Err(error)
-                            .context("worker disconnected")
-                            .context(WorkerDiagnosticPhase("worker_ipc"));
-                    }
+            .send((request, deadline))
+            .context(WorkerDiagnosticPhase("worker_preflight"))?;
+        let mut reply = loop {
+            ensure!(!cancelled.is_some_and(|check| check()), "worker cancelled");
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .context("worker timeout")
+                .context(WorkerDiagnosticPhase("worker_wait"))?;
+            let wait = if cancelled.is_some() {
+                remaining.min(Duration::from_millis(50))
+            } else {
+                remaining
+            };
+            match self.receive.recv_timeout(wait) {
+                Ok(reply) => break reply?,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => {
+                    return Err(error)
+                        .context("worker disconnected")
+                        .context(WorkerDiagnosticPhase("worker_ipc"));
                 }
             }
-        } else {
-            self.receive
-                .recv_timeout(timeout)
-                .context("worker timeout/disconnected")??
         };
         if reply["id"] != self.serial {
             return Err(anyhow::anyhow!("worker response ID mismatch"))
@@ -302,6 +376,15 @@ impl Worker {
                     )
                     .into());
                 }
+                Some("response_transport_uncertain") => {
+                    return Err(RetryableConnect {
+                        kind: "response_transport_uncertain",
+                        message: "response transport interrupted; request may have been submitted, duplicate model charges possible",
+                        refresh: false,
+                        uncertain: true,
+                        retry_after: Duration::ZERO,
+                    }.into());
+                }
                 Some("auth_refresh_not_applied")
                     if let Some(seconds @ 0..=300) = reply["retry_after_seconds"].as_u64() =>
                 {
@@ -309,6 +392,7 @@ impl Worker {
                         kind: "auth_refresh_not_applied",
                         message: "session refresh temporarily unavailable (no inference submitted)",
                         refresh: true,
+                        uncertain: false,
                         retry_after: Duration::from_secs(seconds),
                     }
                     .into());
@@ -346,7 +430,23 @@ impl Worker {
                     .context(WorkerDiagnosticPhase(phase))
                     .context(ContextRejection));
             }
-            return Err(error.context(WorkerDiagnosticPhase(phase)));
+            let error = error.context(WorkerDiagnosticPhase(phase));
+            if matches!(
+                phase,
+                "http_rejection" | "response_stream_error" | "response_decode"
+            ) && let Some(kind) = reply.get("history_rejection")
+                && let Ok(kind) =
+                    serde_json::from_value::<i_context_budget::rejection::Rejection>(kind.clone())
+            {
+                let detail = serde_json::from_value::<i_context_budget::rejection::Detail>(
+                    reply["history_detail"].take(),
+                )
+                .ok()
+                .filter(|d| d.kind == kind)
+                .unwrap_or_else(|| kind.into());
+                return Err(error.context(detail));
+            }
+            return Err(error);
         }
         if !reply["data"].is_object() {
             return Err(anyhow::anyhow!("worker data must be an object"))
@@ -354,13 +454,29 @@ impl Worker {
         }
         Ok(reply["data"].take())
     }
+    fn ready(&mut self, deadline: Instant) -> Result<()> {
+        ensure!(
+            Instant::now() < deadline,
+            "worker timeout; request not sent"
+        );
+        ensure!(
+            self.child.try_wait()?.is_none(),
+            "worker exited; request not sent"
+        );
+        match self.receive.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => Ok(()),
+            Err(mpsc::TryRecvError::Disconnected) => bail!("worker disconnected; request not sent"),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(_)) => bail!("unsolicited worker output; request not sent"),
+        }
+    }
     pub(super) async fn complete(
         exec: Value,
         dir: PathBuf,
         limit: usize,
         managed: Option<String>,
         reuse: Option<Arc<ConnectionWorker>>,
-        mut request: Value,
+        request: Value,
     ) -> Result<Value> {
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
@@ -372,22 +488,34 @@ impl Worker {
         let worker_cancel = Arc::clone(&cancel.0);
         tokio::task::spawn_blocking(move || {
             ensure!(!worker_cancel.load(Ordering::Acquire), "worker cancelled");
-            let command = Worker::command(&exec, &dir, managed.as_deref())?;
+            let command = Worker::command(&exec, &dir, managed.as_deref())
+                .context(WorkerDiagnosticPhase("worker_preflight"))?;
             // A /proxy change applies to the next request, even inside a multi-step task.
-            let environment = reuse.as_ref().map(|_| {
+            let key = reuse.as_ref().map(|_| {
                 let mut environment: Environment = command
                     .get_envs()
                     .map(|(key, value)| (key.to_owned(), value.map(OsString::from)))
                     .collect();
                 environment.sort_unstable();
-                environment
+                LaunchKey {
+                    exec,
+                    dir,
+                    managed,
+                    limit,
+                    environment,
+                }
             });
             let idle = reuse
                 .as_ref()
                 .and_then(|reuse| reuse.idle.lock().unwrap().take());
             let mut worker = match idle {
-                Some((previous, mut worker)) if environment.as_ref() == Some(&previous) => {
-                    if worker.child.try_wait()?.is_none() {
+                Some((previous, mut worker)) if key.as_ref() == Some(&previous) => {
+                    if worker
+                        .child
+                        .try_wait()
+                        .context(WorkerDiagnosticPhase("worker_preflight"))?
+                        .is_none()
+                    {
                         worker
                     } else {
                         Worker::launch(command, limit)?
@@ -396,9 +524,9 @@ impl Worker {
                 _ => Worker::launch(command, limit)?,
             };
             let mut result = worker.call_inner(
-                &mut request,
+                request,
                 Duration::from_secs(1800),
-                Some(&worker_cancel),
+                Some(&|| worker_cancel.load(Ordering::Acquire)),
             );
             if result.is_err()
                 && let Ok(Some(status)) = worker.child.try_wait()
@@ -407,15 +535,36 @@ impl Worker {
             }
             if result.is_ok()
                 && !worker_cancel.load(Ordering::Acquire)
-                && let (Some(reuse), Some(environment)) = (reuse, environment)
+                && let (Some(reuse), Some(key)) = (reuse, key)
             {
-                *reuse.idle.lock().unwrap() = Some((environment, worker));
+                // Reap a displaced process outside the pool lock.
+                let displaced = reuse.idle.lock().unwrap().replace((key, worker));
+                drop(displaced);
             }
             result
         })
         .await?
     }
 }
+fn drain_stderr(error: impl Read, limit: usize) -> Result<()> {
+    let mut reader = error.take((limit as u64).saturating_add(1));
+    let bytes = io::copy(&mut reader, &mut io::sink())?;
+    ensure!(bytes <= limit as u64, "worker stderr limit exceeded");
+    Ok(())
+}
+
+fn encode_request(request: &Value, deadline: Instant) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(request)?;
+    ensure!(bytes.len() < 48 * 1024 * 1024, "worker input limit");
+    // Serialization and queueing are part of the deadline. Once write_all
+    // starts even a broken pipe is not proof that no bytes were delivered.
+    ensure!(
+        Instant::now() < deadline,
+        "worker timeout; request not sent"
+    );
+    Ok(bytes)
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();

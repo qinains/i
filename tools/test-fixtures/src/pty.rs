@@ -84,10 +84,7 @@ pub fn run(binary: &str) {
             column: usize,
             ready: impl Fn(&str) -> bool,
         ) -> String {
-            let frame = self.pointer(drawn, label, column, "0", 'M', ready);
-            let released = self.send(format!("\x1b[<0;{column};10m").as_bytes());
-            assert!(!released.contains("\x1b[6n"), "{released}");
-            frame
+            self.pointer(drawn, label, column, "0", 'm', ready)
         }
         fn fixed_click(
             &mut self,
@@ -130,12 +127,13 @@ pub fn run(binary: &str) {
                 .and_then(|(_, movement)| movement.strip_suffix('A'))
                 .and_then(|n| n.parse::<usize>().ok())
                 .unwrap_or(0);
-            let cursor = 10 + before_column.matches("\r\n").count() - up;
-            self.expect(
-                format!("\x1b[<{button};{column};10{suffix}").as_bytes(),
-                |text| text.contains("\x1b[6n"),
-            );
-            self.expect(format!("\x1b[{cursor};3R").as_bytes(), ready)
+            let row = 29 + up - before_column.matches("\r\n").count();
+            let mut input = String::new();
+            if button == "0" {
+                input.push_str(&format!("\x1b[<0;{column};{row}M"));
+            }
+            input.push_str(&format!("\x1b[<{button};{column};{row}{suffix}"));
+            self.expect(input.as_bytes(), ready)
         }
     }
     let binary = Path::new(binary)
@@ -157,9 +155,10 @@ exit 0 ;;
 printf 'No tools needed.\n'
 exit 0 ;;
 *'Wait for model clock'*)
+printf '\036%s:tool-view:%s\036' "$I_APPROVAL_TOKEN" '{"type":"step","step":42}' >&2
 printf '\036%s:tool-done:90\036' "$I_APPROVAL_TOKEN" >&2
 printf '\036%s:model\036' "$I_APPROVAL_TOKEN" >&2
-sleep 4
+sleep 7
 printf '\036%s:model-done\036' "$I_APPROVAL_TOKEN" >&2
 printf 'Model clock finished.\n'
 exit 0 ;;
@@ -247,8 +246,10 @@ printf 'Saved choice.\n'
         .current_dir(root.path())
         .env("HOME", root.path())
         .env("TERM", "xterm-256color")
-        .env("TERM_PROGRAM", if fixed { "zed" } else { "pty-fixture" })
-        .env_remove("I_FIXED_COMPOSER")
+        .env("TERM_PROGRAM", "pty-fixture")
+        .env("I_OFFLINE_RATES", "1")
+        .env_remove("ZELLIJ")
+        .env("I_FIXED_COMPOSER", if fixed { "auto" } else { "0" })
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave));
@@ -273,7 +274,7 @@ printf 'Saved choice.\n'
     while !(startup
         .windows(b"\x1b[?2004h".len())
         .any(|bytes| bytes == b"\x1b[?2004h")
-        && String::from_utf8_lossy(&startup).contains("approval: auto")
+        && String::from_utf8_lossy(&startup).contains("[auto]")
         && startup.ends_with(if fixed {
             b"\x1b[29;3H"
         } else {
@@ -291,48 +292,52 @@ printf 'Saved choice.\n'
             dock_ready = true;
         }
     }
+    assert!(startup.windows(8).any(|bytes| bytes == b"\x1b[?1002h"));
     if fixed {
         assert!(startup.windows(8).any(|bytes| bytes == b"\x1b[?1049h"));
         assert!(!dock_ready);
         console.expect(b"Wait for model clock\r", |text| {
-            text.contains("[Waiting for model]") && text.contains("Turn 0s · Model 0s")
+            text.contains("Turn(42) 0s · Model 0s") && !text.contains("[Waiting for model]")
         });
         for seconds in [1, 2] {
             console.expect(b"", |text| {
-                text.contains(&format!("Turn {seconds}s"))
+                text.contains(&format!("Turn(42) {seconds}s"))
                     && text.contains(&format!("Model {seconds}s"))
             });
         }
+        let context = console.expect(b"/context\r", |text| {
+            text.contains("latest available snapshot") && text.contains("Context estimate")
+        });
+        assert!(!context.contains("finish the task and resolve queued work first"));
+        console.send(b"\x1b");
         console.expect(b"", |text| {
             text.contains("Model clock finished.")
-                && text.contains("[task finished]")
+                && text.contains("[Turn finished]")
                 && text.contains("Tool 90ms")
         });
         console.expect(b"Ask for text\r", |text| {
             text.contains("Which route?") && text.contains("Type your answer")
         });
         console.expect(b"custom route\r", |text| {
-            text.contains("Saved choice.") && text.contains("[task finished]")
+            text.contains("Saved choice.") && text.contains("[Turn finished]")
         });
         console.expect(b"Ask for details\r", |text| text.contains("> A. Short"));
         console.expect(b"B: quiet\r", |text| {
-            text.contains("Saved choice.") && text.contains("[task finished]")
+            text.contains("Saved choice.") && text.contains("[Turn finished]")
         });
         console.expect(b"Show scroll history\r", |text| {
-            text.contains("history line 60") && text.contains("[task finished]")
+            text.contains("history line 60") && text.contains("[Turn finished]")
         });
         console.expect(b"draft", |text| text.contains("> draft"));
-        console.expect(b"\x1b", |text| text.contains("\x1b[?1000h"));
         let frame = console.expect(b"\x1b[<64;2;1M", |text| {
-            text.contains("history line 57") && text.contains("\x1b[29;8H")
+            text.contains("history line 56")
+                && text.contains("\x1b[29;8H")
+                && text.contains("Back to bottom")
         });
         assert!(!frame.contains("history line 60"), "{frame}");
-        assert!(
-            !frame.contains("\x1b[29;1H") && frame.ends_with("\x1b[29;8H"),
-            "{frame}"
-        );
+        assert!(frame.ends_with("\x1b[29;8H"), "{frame}");
         console.expect(b"\x14", |text| text.contains("\x1b[?1000l"));
-        console.expect(b"\x1b[6~", |text| {
+        console.expect(b"\x1b[1;5F", |text| {
             text.contains("history line 60") && text.contains("\x1b[29;8H")
         });
         let store = fs::read_dir(root.path().join("data/workspaces"))
@@ -370,14 +375,14 @@ printf 'Saved choice.\n'
             "{resume}"
         );
         assert!(resume.contains("\x1b[2KSaved answer 12"), "{resume}");
-        console.expect(b"\x14", |text| text.contains("\x1b[?1000h"));
+        console.expect(b"\x14", |text| text.contains("\x1b[?1002h"));
         console.expect(b"\x1b[<64;2;1M", |text| {
             text.contains("Saved task 06") && text.contains("Saved answer 08")
         });
         console.expect(b"\x1b[5~", |text| text.contains("Saved task 01"));
         console.expect(b"\x1b[6~\x1b[6~", |text| text.contains("Saved answer 12"));
         let collapsed = console.expect(b"Show tool details\r", |text| {
-            text.contains("▸ 1 tool call") && text.contains("[task finished]")
+            text.contains("▸ 1 tool call") && text.contains("[Turn finished]")
         });
         let listed = console.fixed_click(&collapsed, "▸ 1 tool call", 3, |text| {
             text.contains("▸ #1 edit")
@@ -419,8 +424,8 @@ printf 'Saved choice.\n'
                 && text
                     .find("▸ #1 edit")
                     .zip(text.find("▸ #2 shell"))
-                    .zip(text.find("Archived answer"))
-                    .is_some_and(|((first, second), answer)| first < second && second < answer)
+                    // The unchanged answer row is not repainted.
+                    .is_some_and(|(first, second)| first < second)
         });
         console.fixed_click(&drawer, "▸ #1 edit", 5, |text| {
             text.contains("Changes: saved.txt")
@@ -472,8 +477,12 @@ printf 'Saved choice.\n'
         "workspace": fs::canonicalize(root.path()).unwrap(),
         "messages": [
             {"role":"system","content":"ignored system"},
+            {"role":"user","content":"earlier turn"},
+            {"role":"assistant","content":"earlier answer"},
+            {"role":"user","content":"second turn"},
+            {"role":"user","content":"third turn"},
             {"role":"user","content":"先检查状态"},
-            {"role":"assistant","content":"ignored assistant"},
+            {"role":"assistant","content":"restored assistant"},
             {"role":"user","content":[{"type":"text","text":"继续打包"},{"type":"image_url","image_url":"never recall an image"}]}
         ],
     }).to_string()).unwrap();
@@ -518,7 +527,10 @@ printf 'Saved choice.\n'
     let resumed = console.expect(b"\x1b[B\r", |text| {
         text.contains("next task uses this conversation")
     });
-    assert!(resumed.contains("session: build"), "{resumed}");
+    assert!(resumed.contains("build"), "{resumed}");
+    assert!(resumed.contains("restored assistant") && resumed.contains("先检查状态"));
+    assert!(!resumed.contains("ignored system") && !resumed.contains("earlier answer"));
+    console.expect(b"\x1b[5~", |text| text.contains("earlier answer"));
     assert!(
         resumed.contains("next task uses this conversation"),
         "{resumed}"
@@ -536,21 +548,24 @@ printf 'Saved choice.\n'
         history.contains("1. 继续打包") && !history.contains("never recall an image"),
         "{history}"
     );
+    console.send(b"\x1b");
     console.expect(b"/resume\r", |text| text.contains("Enter resumes"));
-    let cancelled = console.expect(b"\x1b", |text| text.contains("session selection cancelled"));
-    assert!(cancelled.contains("session: build"), "{cancelled}");
+    let cancelled = console.expect(b"\x1b", |text| text.contains("Session selection cancelled"));
+    assert!(cancelled.contains("build"), "{cancelled}");
     let missing = console.expect(b"/resume missing\r", |text| {
         text.contains("no saved session")
     });
-    assert!(missing.contains("session: build"), "{missing}");
+    assert!(missing.contains("build"), "{missing}");
     let renamed = console.expect("/rename 打包验证\r".as_bytes(), |text| {
-        text.contains("session: 打包验证") && text.contains("\x1b]0;打包验证\x07")
+        text.contains("打包验证") && text.contains("\x1b]0;打包验证\x07")
     });
-    assert!(renamed.contains("[session renamed: 打包验证]"), "{renamed}");
+    assert!(renamed.contains("[Session renamed: 打包验证]"), "{renamed}");
+    console.expect(b"/approval ask\r", |text| text.contains("[mode: ask;"));
     let fresh = console.expect(b"/new\r", |text| {
         text.contains("next task uses this conversation")
-            && text.contains("session: Session ")
+            && text.contains("Session ")
             && text.contains("\x1b]0;i\x07")
+            && text.contains("[auto]")
     });
     assert!(fresh.contains("[new session:"), "{fresh}");
     assert!(store.join("sessions/build.json").is_file());
@@ -560,7 +575,9 @@ printf 'Saved choice.\n'
         "{after_new}"
     );
     console.expect(b"/resume build\r", |text| {
-        text.contains("next task uses this conversation") && text.contains("\x1b]0;打包验证\x07")
+        text.contains("next task uses this conversation")
+            && text.contains("\x1b]0;打包验证\x07")
+            && text.contains("[ask]")
     });
     let menu = console.expect(b"/", |text| {
         text.contains("Show available commands") && text.contains("/approval")
@@ -622,21 +639,22 @@ printf 'Saved choice.\n'
             .expect(b"\r", |text| text.contains("Show available commands"))
             .contains("Show available commands")
     );
+    console.send(b"\x1b");
     console.expect(b"Ask and cancel\r", |text| {
         text.contains("Choose a route") && text.contains("kind=question")
     });
     console.expect(b"/jobs\r", |text| {
         text.contains("Waiting for your answer") && text.contains("queued")
     });
-    console.expect(b"\x1b\x1b", |text| text.contains("task interrupted by Esc"));
+    console.expect(b"\x1b\x1b", |text| text.contains("Turn interrupted by Esc"));
     console.expect(b"Ask and answer\r", |text| text.contains("Choose a route"));
     console.expect(b"\x1b[B", |text| text.contains("> B. Scenic"));
     console.expect(b"\r", |text| {
-        text.contains("Saved choice.") && text.contains("task finished")
+        text.contains("Saved choice.") && text.contains("Turn finished")
     });
     let compact = console.expect(b"Show tool details\r", |text| {
         text.rfind("#1 edit")
-            .zip(text.rfind("[task finished]"))
+            .zip(text.rfind("[Turn finished]"))
             .is_some_and(|(tools, finished)| tools < finished)
     });
     assert!(
@@ -644,11 +662,10 @@ printf 'Saved choice.\n'
         "{compact}"
     );
     assert!(
-        !compact.contains("\x1b[?1000h") && compact.contains("Esc for mouse"),
+        !compact.contains("\x1b[?1002l") && !compact.contains("Esc for mouse"),
         "{compact}"
     );
-    let active = console.expect(b"\x1b", |text| text.contains("\x1b[?1000h"));
-    let open = console.click(&active, "1 tool call", 7, |text| {
+    let open = console.click(&compact, "1 tool call", 7, |text| {
         text.contains("    ▸ #1 edit")
     });
     let first_page = console.click(&open, "    ▸ #1 edit", 9, |text| {
@@ -667,11 +684,8 @@ printf 'Saved choice.\n'
     console.pointer(&next_page, "Edited notes.txt", 15, "64", 'M', |text| {
         text.contains("Changes: notes.txt") && text.contains("1/2")
     });
-    console.expect(b"\x1b[<64;15;1M", |text| text.contains("\x1b[6n"));
-    console.expect(b"\x1b[30;3R", |text| {
-        text.contains("\x1b[?1000l") && text.contains("Esc for mouse")
-    });
-    console.expect(b"\x1b", |text| text.contains("\x1b[?1000h"));
+    let wheel = console.send(b"\x1b[<64;15;1M");
+    assert!(!wheel.contains("\x1b[?1002l") && !wheel.contains("Esc for mouse"));
     let details = console.expect(b"/tools 1\r", |text| {
         text.contains("Arguments:") && text.contains("Changes: notes.txt")
     });
@@ -688,32 +702,31 @@ printf 'Saved choice.\n'
         text.contains("Changes: notes.txt") && text.contains("Edited notes.txt")
     });
     let next_turn = console.expect(b"Finish without tools\r", |text| {
-        text.contains("No tools needed.") && text.contains("task finished")
+        text.contains("No tools needed.") && text.contains("Turn finished")
     });
     assert!(!next_turn.contains("[task:"), "{next_turn}");
-    assert!(!next_turn.contains("\x1b[?1000h"), "{next_turn}");
+    assert!(!next_turn.contains("\x1b[?1002h"), "{next_turn}");
     let current = next_turn.split_once("No tools needed.").unwrap().1;
     assert!(!current.contains("1 tool call"), "{current}");
     assert!(
         current.contains("Session ") && current.contains("Turn "),
         "{current}"
     );
-    console.expect(b"/statusline top turn session\r", |text| {
-        text.contains("[statusline updated]")
-            && text
-                .lines()
-                .any(|line| line.contains("Turn ") && line.contains(" · Session "))
+    console.expect(b"/config\r", |text| {
+        text.contains("Status line · above input") && text.contains("Appearance")
     });
-    console.expect(b"/statusline bottom project model\r", |text| {
-        text.contains("[statusline updated]") && text.contains("project:")
+    console.expect(b"\r", |text| {
+        text.contains("[x] Emoji icons") && text.contains("Screen mode: Auto")
     });
-    let prefs: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.path().join("config/statusline.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        prefs,
-        serde_json::json!({"top":["turn","session"],"bottom":["project","model"]})
-    );
+    console.expect(b"\x1b[B\x1b[B\r", |text| text.contains("> [ ] Emoji icons"));
+    console.expect(b"\x1b[A\r", |text| {
+        text.contains("> Restore appearance defaults") && text.contains("[x] Emoji icons")
+    });
+    console.expect(b"\x1b", |text| text.contains("Status line · above input"));
+    console.expect(b"\x1b", |text| {
+        text.rsplit_once("\x1b[0J")
+            .is_some_and(|(_, last)| !last.contains("Emoji icons") && last.contains("Session "))
+    });
     size.ws_row = 38;
     // Changing the PTY geometry triggers the console's resize path.
     assert_eq!(
@@ -723,7 +736,7 @@ printf 'Saved choice.\n'
     console.await_cursor_report();
     console.expect(b"\x1b[24;1R", |text| {
         text.rsplit_once("\x1b[35;1H").is_some_and(|(_, frame)| {
-            frame.contains("> ") && frame.contains("project:") && frame.ends_with("\x1b[1A\x1b[3G")
+            frame.contains("> ") && frame.contains("[auto]") && frame.ends_with("\x1b[1A\x1b[3G")
         })
     });
     size.ws_row = 30;
@@ -736,11 +749,13 @@ printf 'Saved choice.\n'
         text.contains("\x1b[27;1H") && text.ends_with("\x1b[1A\x1b[3G")
     });
     console.expect(b"abcd", |text| text.contains("> abcd"));
-    console.expect(b"\x14", |text| text.contains("\x1b[?1000h"));
-    console.expect(b"\x1b[<0;5;16M", |text| text.contains("\x1b[6n"));
-    console.expect(b"\x1b[16;7R", |text| text.contains("\x1b[5G"));
+    console.expect(b"\x14", |text| text.contains("\x1b[?1002l"));
+    console.expect(b"\x14", |text| text.contains("\x1b[?1002h"));
+    console.expect(b"\x1b[<0;5;29M\x1b[<0;5;29m", |text| {
+        text.contains("\x1b[5G")
+    });
     console.expect(b"X", |text| text.contains("> abXcd"));
-    console.send(b"\x15\x14");
+    console.send(b"\x15");
     if model_fixture.is_some() {
         console.expect(b"/model\r", |text| {
             text.contains("> 1  fixture-model  [no reference rate]  (current)")
@@ -748,31 +763,43 @@ printf 'Saved choice.\n'
         });
         console.expect(b"\x1b[B", |text| text.contains("> 2  gpt-6.2-sol"));
         console.expect(b"\r", |text| {
+            text.contains("Choose thinking effort for gpt-6.2-sol")
+        });
+        console.expect(b"\r", |text| {
             text.contains("gpt-6.2-sol") && !text.contains("Choose a model, or type")
         });
         let config_path = root.path().join("config/config.json");
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-        assert_eq!(saved["model"], "gpt-6.2-sol");
-        console.expect(b"/model list\r", |text| {
+        assert_eq!(saved["model"], "fixture-model");
+        let selections = fs::read_dir(root.path().join("config/session-models"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .collect::<Vec<_>>();
+        assert_eq!(selections.len(), 1);
+        let selected = fs::read(&selections[0]).unwrap();
+        let preference: serde_json::Value = serde_json::from_slice(&selected).unwrap();
+        assert_eq!(preference["model"], "gpt-6.2-sol");
+        console.expect(b"/model\r", |text| {
             text.contains("> 2  gpt-6.2-sol  [$2/10]  (current)")
         });
-        console.expect(b"\x1b", |text| text.contains("plugin operation cancelled"));
+        console.expect(b"\x1b", |text| text.contains("7501;state=idle"));
         let unchanged: serde_json::Value =
             serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
         assert_eq!(unchanged, saved);
+        assert_eq!(fs::read(&selections[0]).unwrap(), selected);
         console.expect(b"/login\r", |text| {
             text.contains("Choose a login provider") && text.contains("> 1  ChatGPT")
         });
-        console.expect(b"\x1b", |text| text.contains("plugin operation cancelled"));
+        console.expect(b"\x1b", |text| text.contains("7501;state=idle"));
     }
-    console.send(b"/exi\t");
-    assert!(console.child.try_wait().unwrap().is_none());
-    console.send(b"\r");
+    let disconnected = console.expect(b"\x03", |text| text.contains("i resume build"));
+    assert!(disconnected.contains("Previously interrupted work is not automatically replayed."));
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if let Some(status) = console.child.try_wait().unwrap() {
-            assert!(status.success());
+            assert_eq!(status.code(), Some(130));
             break;
         }
         assert!(Instant::now() < deadline, "console exit timed out");

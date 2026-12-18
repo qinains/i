@@ -35,6 +35,36 @@ pub(crate) fn checked_calls(message: &Value) -> Result<&[Value]> {
     }
     Ok(calls)
 }
+/// Repair only a model-facing copy. Never infer execution status or modify the journal.
+pub fn checked_working_history(rows: Vec<Value>) -> Result<Vec<Value>> {
+    let mut repaired = Vec::with_capacity(rows.len());
+    let mut pending = Vec::<String>::new();
+    let flush = |out: &mut Vec<Value>, pending: &mut Vec<String>| {
+        out.extend(pending.drain(..).map(|id|serde_json::json!({
+            "role":"tool","tool_call_id":id,
+            "content":"[harness] Missing tool result in working history. Execution status unknown; verify the effect before retrying."
+        })));
+    };
+    for row in rows {
+        if row["role"] == "tool" {
+            let id = field(&row, "tool_call_id")?;
+            let pos = pending
+                .iter()
+                .position(|p| p == id)
+                .context("orphan tool result")?;
+            pending.remove(pos);
+        } else {
+            flush(&mut repaired, &mut pending);
+            for call in checked_calls(&row)? {
+                pending.push(field(call, "id")?.to_owned());
+            }
+        }
+        repaired.push(row);
+    }
+    flush(&mut repaired, &mut pending);
+    checked_history(Value::Array(repaired))
+}
+
 pub fn checked_history(value: Value) -> Result<Vec<Value>> {
     let Value::Array(messages) = value else {
         anyhow::bail!("history must be an array")
@@ -77,7 +107,30 @@ pub fn validate_summary(summary: &str) -> Result<()> {
     );
     Ok(())
 }
+// A response can contain both a refusal and a tool call. Check the entire
+// selected response before rendering, saving or dispatching any of its parts.
+pub(crate) fn refused(response: &Value) -> bool {
+    let choice = &response["choices"][0];
+    let msg = &choice["message"];
+    let refused_parts = |parts: &Value| {
+        parts
+            .as_array()
+            .is_some_and(|items| items.iter().any(|p| p["type"] == "refusal"))
+    };
+    choice["finish_reason"] == "content_filter"
+        || choice["finish_reason"] == "refusal"
+        || !response["refusal"].is_null()
+        || !msg["refusal"].is_null()
+        || refused_parts(&msg["content"])
+        || msg["_responses_output"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["type"] == "message" && refused_parts(&item["content"]))
+        })
+}
+
 pub fn response_text(response: &Value) -> Result<String> {
+    ensure!(!refused(response), "provider declined the response");
     let choices = response["choices"]
         .as_array()
         .context("analysis returned no choices")?;

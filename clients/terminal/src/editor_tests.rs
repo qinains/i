@@ -8,20 +8,113 @@ fn input_row_fills_the_width_with_the_user_panel_color() {
 }
 
 #[test]
+fn arrow_keys_skip_staged_blocks_and_enter_expands_only_text() {
+    let mut ui = decoder();
+    ui.stage_image(vec![137, 80, 78, 71, 13, 10, 26, 10])
+        .unwrap();
+    ui.editor.paste("甲\n乙");
+    let end = ui.editor.cursor;
+    ui.editor.insert("中文");
+    let (sender, input) = mpsc::sync_channel(1);
+    ui.input = input;
+    for (keys, expected) in [
+        ("\x1b[D\x1b[D", end),
+        ("\x1b[D", "[Image #1]".len()),
+        ("\x1b[D", 0),
+        ("\x1b[C\x1b[C", end),
+        ("\x1b[D\r", "[Image #1]甲\n乙".len()),
+    ] {
+        sender
+            .send(RawInput::Bytes(keys.as_bytes().to_vec()))
+            .unwrap();
+        assert!(ui.next(Duration::ZERO).unwrap().is_none());
+        assert_eq!(ui.editor.cursor, expected);
+        assert_eq!(
+            ui.editor.paste_at_cursor().is_some(),
+            expected == "[Image #1]".len()
+        );
+    }
+    assert_eq!(ui.editor.text, "[Image #1]甲\n乙中文");
+    sender.send(RawInput::Bytes(b"\r".to_vec())).unwrap();
+    assert!(
+        matches!(ui.next(Duration::ZERO).unwrap(),Some(Input::Attachments{line,images,..}) if line=="甲\n乙中文" && images.len()==1)
+    );
+}
+
+#[test]
+fn literal_brackets_are_editable_and_nested_image_markers_remain_literal() {
+    let mut editor = Editor::default();
+    editor.insert("[说明]");
+    editor.edit(Key::Home);
+    assert!(editor.paste_at_cursor().is_none());
+    editor.edit(Key::End);
+    editor.edit(Key::Left);
+    assert_eq!(editor.cursor, "[说明".len());
+    editor.edit(Key::End);
+    editor.paste("literal\n[Image #1]");
+    let images = vec![("[Image #1]".to_string(), vec![])];
+    editor.place_cursor(editor.cursor - 2, &images);
+    assert_eq!(editor.cursor, "[说明]".len());
+    assert!(editor.expand_paste(&images).is_err());
+    assert_eq!(editor.submit(), "[说明]literal\n[Image #1]");
+}
+
+#[test]
 fn long_paste_is_a_compact_token_and_submits_full_text_with_caption() {
     let mut editor = Editor::default();
     let pasted = "中文\n".repeat(500);
     assert!(editor.paste(&pasted));
-    assert!(editor.text.contains("[Pasted Content"));
+    assert!(editor.text.contains(&crate::labels::UI.paste));
     assert!(editor.text.len() < 100);
     assert!(editor.insert(" explain this"));
     assert_eq!(editor.submit(), format!("{pasted} explain this"));
 }
 #[test]
+fn sent_paste_preview_toggles_without_resubmitting_or_changing_draft() {
+    let mut ui = decoder();
+    ui.size = editor_size();
+    ui.history = Some(History::new(100));
+    ui.tools.tracking = true;
+    for body in [
+        "一段\n短内容".to_string(),
+        format!("0123456789\n{}\nabcdefghij", "中间内容".repeat(60)),
+    ] {
+        assert!(ui.editor.paste(&body));
+        if body.len() > 200 {
+            assert!(ui.editor.text.ends_with("0123456789…abcdefghij]"));
+        }
+        ui.deferred_keys = ui.keys.feed(b"\r");
+        assert!(matches!(ui.next(Duration::ZERO).unwrap(),Some(Input::Line(line)) if line == body));
+    }
+    ui.editor.insert("draft");
+    for (i, open) in [false, true, false].into_iter().enumerate() {
+        let history = ui.history.as_mut().unwrap();
+        history.paint(&mut Vec::new(), 100, 20).unwrap();
+        let screen = history.screen.join("\n");
+        assert!(screen.contains("短内容"));
+        assert_eq!(screen.contains("中间内容"), open);
+        let row = history
+            .screen
+            .iter()
+            .position(|s| s.contains(&crate::labels::UI.paste))
+            .unwrap()
+            + 1;
+        if i == 2 {
+            break;
+        }
+        ui.deferred_keys = ui
+            .keys
+            .feed(format!("\x1b[<0;5;{row}M\x1b[<0;5;{row}m").as_bytes());
+        assert!(ui.next(Duration::ZERO).unwrap().is_none());
+        assert_eq!(ui.editor.text, "draft");
+    }
+}
+
+#[test]
 fn short_multiline_paste_folds_without_losing_lines() {
     let mut editor = Editor::default();
     editor.paste("one\ntwo");
-    assert!(editor.text.contains("Pasted Content"));
+    assert!(editor.text.contains(&crate::labels::UI.paste));
     assert_eq!(editor.submit(), "one\ntwo");
 }
 #[test]
@@ -183,11 +276,13 @@ fn share_completion_preserves_default_and_permission_choices() {
 #[test]
 fn subcommands_are_visible_without_a_space_and_support_multiple_words() {
     let mut editor = Editor::default();
-    for (name, _, args) in crate::console_editor::catalog("console") {
+    for entry in crate::command_catalog::visible(true) {
+        let name = &entry.name;
+        let args = entry.console_args();
         editor.approval_pending = matches!(name.as_str(), "/approve" | "/deny");
-        editor.insert(&name);
+        editor.insert(name);
         assert!(editor.completion_key(&Key::Tab));
-        assert_eq!(editor.text, name);
+        assert_eq!(&editor.text, name);
         let rows = editor.suggestions();
         for arg in args {
             assert!(rows.iter().any(|row| row.0 == format!("{name} {arg}")));
@@ -196,13 +291,126 @@ fn subcommands_are_visible_without_a_space_and_support_multiple_words() {
     }
     editor.approval_pending = false;
     editor.insert("/model effort me");
-    assert_eq!(editor.suggestions()[0].0, "/model effort medium");
+    assert!(editor.suggestions().is_empty());
     editor.submit();
     editor.insert("/share");
     assert!(editor.completion_key(&Key::Next));
     assert!(editor.completion_key(&Key::Enter));
     assert_eq!(editor.text, "/share view");
     assert!(!editor.completion_key(&Key::Enter));
+}
+
+#[test]
+fn enter_opens_panels_from_a_prefix_but_tab_only_completes() {
+    for (prefix, command) in [
+        ("/conf", "/config"),
+        ("/mo", "/model"),
+        ("/resu", "/resume"),
+        ("/cont", "/context"),
+        ("/his", "/history"),
+        ("/met", "/meter"),
+        ("/context sh", "/context show"),
+    ] {
+        for key in [Key::Enter, Key::Tab] {
+            let mut editor = Editor::default();
+            editor.insert(prefix);
+            assert_eq!(editor.completion_key(&key), key == Key::Tab, "{prefix}");
+            assert_eq!(editor.text, command);
+            assert!(!editor.completion_key(&Key::Enter));
+        }
+    }
+    let mut editor = Editor::default();
+    editor.insert("/");
+    let index = editor
+        .suggestions()
+        .iter()
+        .position(|row| row.0 == "/model")
+        .unwrap();
+    for _ in 0..index {
+        assert!(editor.completion_key(&Key::Next));
+    }
+    assert!(!editor.completion_key(&Key::Enter));
+    assert_eq!(editor.submit(), "/model");
+    for prefix in ["/exi", "/sha", "/context un", "/approval au", "/ne"] {
+        let mut editor = Editor::default();
+        editor.insert(prefix);
+        assert!(editor.completion_key(&Key::Enter), "{prefix}");
+    }
+}
+
+#[test]
+fn complete_panel_commands_submit_on_enter_and_tab_keeps_subcommands() {
+    for (name, subcommand) in [
+        ("/model", Some("/model status")),
+        ("/resume", None),
+        ("/context", Some("/context show")),
+        ("/history", None),
+    ] {
+        let mut editor = Editor::default();
+        editor.insert(name);
+        assert!(!editor.completion_key(&Key::Enter));
+        assert_eq!(editor.submit(), name);
+        editor.insert(name);
+        assert!(editor.completion_key(&Key::Tab));
+        if let Some(subcommand) = subcommand {
+            assert!(editor.suggestions().iter().any(|row| row.0 == subcommand));
+        }
+        assert!(!editor.completion_key(&Key::Enter));
+    }
+}
+
+#[test]
+fn all_console_commands_have_icons() {
+    for entry in crate::command_catalog::visible(true) {
+        let name = &entry.name;
+        assert!(
+            crate::console_editor::command_icon(name).is_some(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn command_icons_have_a_consistent_cell_width() {
+    use unicode_segmentation::UnicodeSegmentation;
+    for entry in crate::command_catalog::visible(true) {
+        let name = &entry.name;
+        let padded = crate::console_editor::padded_command_icon(name);
+        let width: usize = padded
+            .graphemes(true)
+            .map(|g| crate::console_editor::glyph(g).1)
+            .sum();
+        assert_eq!(width, 3, "{name}");
+        let icon = crate::console_editor::command_icon(name).unwrap();
+        assert_eq!(icon.chars().count(), 1, "{name}");
+    }
+}
+
+#[test]
+fn read_only_panels_do_not_consume_mutation_commands() {
+    for line in [
+        "/config",
+        "/context show",
+        "/history query",
+        "/meter",
+        "/goal status",
+        "/approval",
+        "/jobs",
+        "/rewind",
+        "/rewind some-id",
+    ] {
+        assert!(super::transient_command(line), "{line}");
+    }
+    for line in [
+        "/context undo",
+        "/approval ask",
+        "/goal resume",
+        "/task clear",
+        "/rewind apply some-id",
+        "hello /meter",
+    ] {
+        assert!(!super::transient_command(line), "{line}");
+    }
 }
 
 #[test]
@@ -225,10 +433,13 @@ fn mentions_complete_workspace_paths_without_reading_contents() {
 }
 
 #[test]
-fn bang_only_fills_a_local_command_before_submission() {
+fn bang_runs_once_by_default_and_background_requires_explicit_selection() {
     let mut editor = Editor::default();
     editor.insert("!");
     editor.paste("echo ok");
+    assert!(!editor.completion_key(&Key::Enter));
+    assert_eq!(editor.text, "!echo ok");
+    assert!(editor.completion_key(&Key::Next));
     assert!(editor.completion_key(&Key::Enter));
     assert_eq!(editor.text, "/bg run echo ok");
     assert!(!editor.completion_key(&Key::Enter));
@@ -294,7 +505,7 @@ fn raw_menu_enter_fills_then_requires_a_second_enter_to_submit() {
         .send(RawInput::Bytes(b"\x1b[200~/exit\n/help\x1b[201~".to_vec()))
         .unwrap();
     assert!(ui.next(Duration::ZERO).unwrap().is_none());
-    assert!(ui.editor.text.contains("Pasted Content"));
+    assert!(ui.editor.text.contains(&crate::labels::UI.paste));
 }
 #[test]
 fn chinese_backspace_and_delete_remove_whole_scalars() {
@@ -535,19 +746,22 @@ fn losing_focus_suspends_theme_queries_and_refocus_requests_a_fresh_color() {
     let mut ui = decoder();
     let (sender, input) = mpsc::sync_channel(1);
     ui.input = input;
-    ui.last_theme_probe = Some(Instant::now());
+    ui.theme_probed = true;
     sender.send(RawInput::Bytes(b"\x1b[O".to_vec())).unwrap();
     ui.next(Duration::ZERO).unwrap();
-    assert!(ui.unfocused && ui.last_theme_probe.is_some());
+    assert!(ui.unfocused && ui.theme_probed);
     sender.send(RawInput::Bytes(b"\x1b[I".to_vec())).unwrap();
     ui.next(Duration::ZERO).unwrap();
-    assert!(!ui.unfocused && ui.last_theme_probe.is_none());
+    assert!(!ui.unfocused && !ui.theme_probed);
 }
 
-fn decoder() -> Ui {
+pub(crate) fn decoder() -> Ui {
     let (sender, output) = mpsc::sync_channel(128);
     let (wake, input) = mpsc::sync_channel(1);
     Ui {
+        local_shell: None,
+        search: None,
+        media: None,
         #[cfg(unix)]
         publisher: Default::default(),
         mode: None,
@@ -563,26 +777,34 @@ fn decoder() -> Ui {
         editor: Editor::default(),
         utf8: [Vec::new(), Vec::new()],
         markdown: false,
+        emoji: true,
         panel: None,
-        last_theme_probe: None,
+        theme_probed: false,
         unfocused: false,
         markdown_fence: None,
+        markdown_code: None,
         markdown_line: Vec::new(),
+        markdown_table: Vec::new(),
         markdown_style: markdown::Style { color: false },
         tail: String::new(),
         drawn: View::default(),
         dock: None,
         history: None,
+        inline_saved: None,
         size: (80, 24),
         task_status: None,
         task_finished: false,
         timings: None,
         footer: None,
         picker: None,
+        back_to_bottom_row: None,
+        footer_hits: Default::default(),
+        menu_hits: None,
         terminal_progress: false,
         last_progress_tick: None,
         program_status: ProgramStatus::Idle,
         program_title: ProgramTitle::default(),
+        alerts: Default::default(),
         images: Vec::new(),
         tools: ToolPanel::default(),
         saved_tools: None,
@@ -590,9 +812,45 @@ fn decoder() -> Ui {
     }
 }
 #[test]
-fn native_selection_and_escape_confirmation_reset_on_typing() {
+fn drag_does_not_open_tools_and_escape_only_clears_the_selection() {
     let mut ui = decoder();
-    assert!(!ui.tools.mouse_mode.enabled(true));
+    ui.size = editor_size();
+    ui.history = Some(History::new(ui.size.0));
+    ui.history.as_mut().unwrap().screen = vec!["hello".into()];
+    ui.dock = Some(Dock {
+        output_row: 1,
+        frame_top: Some(2),
+        frame: Default::default(),
+    });
+    ui.tools.tracking = true;
+    ui.tools.hits.push((Some(ToolHit::Group), 20));
+    ui.deferred_keys = ui.keys.feed(b"\x1b[<0;1;2M\x1b[<32;4;2M");
+    ui.next(Duration::ZERO).unwrap();
+    assert!(ui.tools.selection.is_some());
+    assert!(!ui.tools.open);
+    ui.deferred_keys.push(Key::Escape);
+    assert!(ui.next(Duration::ZERO).unwrap().is_none());
+    assert!(ui.tools.selection.is_none());
+    assert!(!ui.escape_armed());
+    // Drag outside the content so this test never changes the real clipboard.
+    ui.deferred_keys = ui.keys.feed(b"\x1b[<0;1;2M\x1b[<32;4;2M\x1b[<0;4;2m");
+    ui.next(Duration::ZERO).unwrap();
+    assert!(ui.tools.selection.is_none());
+    assert!(!ui.tools.open);
+    ui.deferred_keys = ui.keys.feed(b"\x1b[<0;1;2M\x1b[<32;4;2M\x1b[O");
+    ui.next(Duration::ZERO).unwrap();
+    assert!(ui.tools.selection.is_none());
+    assert!(ui.tools.press.is_none());
+    ui.deferred_keys = ui.keys.feed(b"\x1b[<0;1;2M\x1b[<0;1;2m");
+    ui.next(Duration::ZERO).unwrap();
+    assert!(ui.tools.open);
+    ui.tools.tracking = false;
+}
+
+#[test]
+fn typing_keeps_clicks_enabled_and_disarms_escape_confirmation() {
+    let mut ui = decoder();
+    assert!(ui.tools.mouse_mode.enabled(true));
     ui.deferred_keys.push(Key::Escape);
     assert!(matches!(
         ui.next(Duration::ZERO).unwrap(),
@@ -602,12 +860,115 @@ fn native_selection_and_escape_confirmation_reset_on_typing() {
     assert!(!ui.confirm_escape());
     ui.deferred_keys.push(Key::Backspace);
     ui.next(Duration::ZERO).unwrap();
-    assert!(!ui.tools.mouse_mode.enabled(true));
+    assert!(ui.tools.mouse_mode.enabled(true));
     assert!(!ui.confirm_escape());
     ui.escape_confirm = Some(Instant::now() - Duration::from_secs(3));
     assert!(!ui.confirm_escape());
     assert!(ui.confirm_escape());
     assert!(!ui.escape_armed());
+}
+
+#[test]
+fn input_splits_tools_without_moving_late_results_or_resetting_steps() {
+    use serde_json::json;
+    let mut ui = decoder();
+    ui.history = Some(History::new(100));
+    ui.tool_events(
+        [
+            json!({"type":"step","step":7}),
+            json!({"type":"tool","id":"a","name":"read"}),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let first = ui.live_tool_group.unwrap();
+    ui.history.as_mut().unwrap().push("> second".into());
+    ui.mark_tool_input("second\nline\x1b", false).unwrap();
+    assert!(ui.live_tool_group.is_none());
+    ui.open_saved_tools(first).unwrap();
+    ui.tool_events(
+        [
+            json!({"type":"tool","id":"b","name":"read"}),
+            json!({"type":"tool_result","id":"a","text":"late result"}),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let second = ui.live_tool_group.unwrap();
+    assert_ne!(first, second);
+    let panel = &ui.saved_tools.as_ref().unwrap().1;
+    let rows = panel.rows(100, 4);
+    assert!(rows[1].text.contains("#1 "));
+    assert!(rows[2].text.contains("second line"));
+    assert!(!rows[2].text.contains('\x1b'));
+    assert!(panel.log.details(1, false).unwrap().contains("late result"));
+    let mut items = ui.tools.log.list_since(ui.tools.previous_turn);
+    assert_eq!(items.len(), 1);
+    let (id, step, _) = items.next().unwrap();
+    assert_eq!((id, step), (2, 7));
+    drop(items);
+    ui.tool_events(
+        [
+            json!({"type":"step","step":8}),
+            json!({"type":"tool","id":"c","name":"read"}),
+        ]
+        .into(),
+    )
+    .unwrap();
+    assert_eq!(ui.live_tool_group, Some(second));
+    assert_eq!(ui.tools.previous_turn, 1);
+    assert!(
+        ui.tools
+            .group_label(false)
+            .unwrap()
+            .contains("2 tool calls")
+    );
+    let steps: Vec<_> = ui
+        .tools
+        .log
+        .list_since(1)
+        .map(|(_, step, _)| step)
+        .collect();
+    assert_eq!(steps, [8, 7]);
+    ui.mark_tool_input("next", true).unwrap();
+    ui.interrupt_tools();
+    let log = ui
+        .history
+        .as_ref()
+        .unwrap()
+        .group_log(second)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        log.input_note.as_ref().unwrap().0,
+        crate::labels::UI.queued_input
+    );
+    assert!(log.details(3, false).unwrap().contains("Interrupted"));
+}
+
+#[test]
+fn tool_group_counts_evicted_calls_but_pages_only_retained_rows() {
+    let mut panel = ToolPanel {
+        open: true,
+        previous_turn: 10,
+        ..ToolPanel::default()
+    };
+    for n in 1..=70 {
+        panel
+            .log
+            .apply(serde_json::json!({"type":"tool","id":n,"name":"read","step":n}));
+    }
+    let rows = panel.rows(80, 5);
+    assert!(rows[0].text.contains("60 tool calls (last 48)"));
+    assert!(rows[1].text.contains("#23 "));
+    panel.selected = Some(70);
+    assert!(panel.rows(80, 5)[1].text.contains("Step 70 · #70 "));
+    let archived = ToolPanel {
+        archived: true,
+        log: panel.log.snapshot_since(65),
+        ..ToolPanel::default()
+    };
+    assert!(archived.rows(80, 5)[0].text.contains("5 saved tool calls"));
 }
 
 #[test]
@@ -625,8 +986,11 @@ fn expanded_tool_calls_follow_execution_order() {
     assert!(rows[0].text.contains("#3"));
     assert!(rows[1].text.contains("#1"));
     assert!(rows[2].text.contains("#2"));
-    panel.list_page = 1;
+    panel.hit(ToolHit::Group, 1);
+    panel.hit(ToolHit::Group, 1);
     assert!(panel.rows(80, 4)[1].text.contains("#3"));
+    panel.scroll(1, 2, -1);
+    assert!(panel.rows(80, 4)[1].text.contains("#1"));
 }
 #[test]
 fn tools_open_directly_and_details_keep_the_dispatch_step() {
@@ -666,10 +1030,24 @@ fn terminal_mouse_and_cursor_reports_are_not_editor_text() {
         [Key::Mouse {
             column: 8,
             row: 12,
-            action: PointerAction::Click
+            action: PointerAction::Press
         }]
     );
-    assert!(keys.feed(b"\x1b[<0;8;12m").is_empty());
+    assert_eq!(
+        keys.feed(b"\x1b[<32;9;12M\x1b[<0;9;12m"),
+        [
+            Key::Mouse {
+                column: 9,
+                row: 12,
+                action: PointerAction::Drag
+            },
+            Key::Mouse {
+                column: 9,
+                row: 12,
+                action: PointerAction::Click
+            }
+        ]
+    );
     assert_eq!(
         keys.feed(b"\x1b[<64;8;12M\x1b[<65;8;12M"),
         [
@@ -786,8 +1164,9 @@ fn title_spins_only_during_active_work_and_throttles_frames() {
         title.update(ProgramStatus::Approval, true, next),
         Some("! i")
     );
-    assert_eq!(title.update(ProgramStatus::Done, true, next), Some("i"));
-    assert_eq!(title.update(ProgramStatus::Idle, true, next), None);
+    assert_eq!(title.update(ProgramStatus::Done, true, next), Some("✓ i"));
+    assert_eq!(title.update(ProgramStatus::Failed, true, next), Some("✕ i"));
+    assert_eq!(title.update(ProgramStatus::Idle, true, next), Some("i"));
 }
 
 #[test]

@@ -9,6 +9,7 @@ use std::{
 pub struct NativeFs {
     root: PathBuf,
     restricted: bool,
+    external_reads: bool,
 }
 
 fn private_name(name: &std::ffi::OsStr) -> bool {
@@ -79,11 +80,23 @@ impl NativeFs {
         Ok(Self {
             root,
             restricted: false,
+            external_reads: false,
         })
     }
     pub fn restricted(mut self) -> Self {
         self.restricted = true;
+        self.external_reads = false;
         self
+    }
+    pub fn with_external_reads(mut self) -> Self {
+        self.external_reads = !self.restricted;
+        self
+    }
+    fn read_path(&self, path: &Path) -> Result<PathBuf> {
+        if self.external_reads && path.is_absolute() {
+            return Ok(path.to_owned());
+        }
+        self.path(path)
     }
     pub fn path(&self, relative: &Path) -> Result<PathBuf> {
         ensure!(
@@ -128,8 +141,32 @@ impl NativeFs {
     }
 }
 impl FileSystem for NativeFs {
+    fn resolve_path(&self, name: &str, allow_root: bool) -> Result<PathBuf> {
+        let path = Path::new(name);
+        if self.external_reads
+            && (path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir))
+        {
+            ensure!(!name.contains('\0'), "invalid path");
+            #[cfg(windows)]
+            ensure!(
+                !path.has_root()
+                    || matches!(path.components().next(),
+                    Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))),
+                "expected a local disk path"
+            );
+            return Ok(self.root.join(path));
+        }
+        crate::workspace::path::validate(name, allow_root)
+    }
     async fn read_file_limited(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
-        let file = fs::File::open(self.path(path)?)?;
+        let source = self.read_path(path)?;
+        if self.external_reads {
+            ensure!(source.metadata()?.is_file(), "expected a regular file");
+        }
+        let file = fs::File::open(source)?;
         ensure!(file.metadata()?.is_file(), "expected a regular file");
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
@@ -181,8 +218,11 @@ impl FileSystem for NativeFs {
     }
     async fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>> {
         let mut entries = Vec::new();
-        for entry in fs::read_dir(self.path(path)?)? {
+        for entry in fs::read_dir(self.read_path(path)?)? {
             let entry = entry?;
+            if self.external_reads && path.is_absolute() && entry.file_type()?.is_symlink() {
+                continue;
+            }
             if self.restricted
                 && (private_name(&entry.file_name()) || restricted_entry(&entry.metadata()?))
             {
@@ -198,7 +238,7 @@ impl FileSystem for NativeFs {
         Ok(entries)
     }
     async fn metadata(&self, path: &Path) -> Result<Option<FileMetadata>> {
-        match fs::metadata(self.path(path)?) {
+        match fs::metadata(self.read_path(path)?) {
             Ok(m) => Ok(Some(FileMetadata {
                 len: m.len(),
                 is_file: m.is_file(),

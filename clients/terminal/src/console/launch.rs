@@ -16,6 +16,7 @@ pub(super) fn validate_args(args: &[String]) -> Result<()> {
         "--session-name",
         "--api-key-env",
         "--model",
+        "--effort",
         "-m",
         "--base-url",
         "--protocol",

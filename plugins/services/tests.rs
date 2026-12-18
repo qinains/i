@@ -854,7 +854,19 @@ fn web_fetch_returns_bounded_untrusted_text() {
         )
         .unwrap(),
     );
-    assert_eq!(result["text"], "<h1>Page</h1>");
+    assert_eq!(result["text"], "Page");
+    assert_eq!(result["extracted"], true);
     assert_eq!(result["truncated"], false);
+    server.join().unwrap();
+    let (url, server) = web_server("<h1>Page</h1>", "text/html");
+    let raw = tool_output(
+        web::handle(
+            "tool",
+            json!({"name":"web_fetch","arguments":{"url":url,"raw":true}}),
+            &["--config".into(), config.to_string_lossy().into_owned()],
+        )
+        .unwrap(),
+    );
+    assert_eq!(raw["text"], "<h1>Page</h1>");
     server.join().unwrap();
 }

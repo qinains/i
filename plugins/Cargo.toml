@@ -28,7 +28,9 @@ ctrlc = { version = "3", features = ["termination"] }
 dunce = "1"
 fs2 = "0.4"
 globset = "=0.4.20"
+html5gum = { version = "0.7", default-features = false }
 # Keep the complete Unicode language; omit optional acceleration engines for size.
+unicode-segmentation = "1.13"
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 ureq = { version = "=3.4.2", default-features = false, features = ["native-tls", "socks-proxy"] }
 url = "2.5.9"

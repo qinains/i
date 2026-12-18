@@ -27,7 +27,9 @@ pub(super) fn inspect(
             }
         }
         match console_sessions::search_inputs(current_session, workspace, query, role) {
-            Ok(items) if items.is_empty() => ui.note("[no matching messages in this session]")?,
+            Ok(items) if items.is_empty() => {
+                ui.inspect("History", "[no matching messages in this session]")?
+            }
             Ok(items) => {
                 let mut lines = vec!["History (up to 20 results, newest first):".to_owned()];
                 lines.extend(
@@ -36,16 +38,16 @@ pub(super) fn inspect(
                         .enumerate()
                         .map(|(i, item)| format!("  {}. {item}", i + 1)),
                 );
-                ui.note(&lines.join("\n"))?;
+                ui.inspect("History", &lines.join("\n"))?;
             }
-            Err(error) => ui.note(&format!("[history unavailable: {error:#}]"))?,
+            Err(error) => ui.inspect("History", &format!("[history unavailable: {error:#}]"))?,
         }
         return Ok(true);
     }
     if command_name == Some("/outputs") {
         match console_sessions::archived_outputs(current_session, &command[1..]) {
-            Ok(output) => ui.note(&output)?,
-            Err(error) => ui.note(&format!("[outputs unavailable: {error:#}]"))?,
+            Ok(output) => ui.inspect("Outputs", &output)?,
+            Err(error) => ui.inspect("Outputs", &format!("[outputs unavailable: {error:#}]"))?,
         }
         return Ok(true);
     }
@@ -60,8 +62,8 @@ pub(super) fn inspect(
             all.unwrap_or(query).trim(),
             all.is_some(),
         ) {
-            Ok(output) => ui.note(&output)?,
-            Err(error) => ui.note(&format!("[skills unavailable: {error:#}]"))?,
+            Ok(output) => ui.inspect("Skills", &output)?,
+            Err(error) => ui.inspect("Skills", &format!("[skills unavailable: {error:#}]"))?,
         }
         return Ok(true);
     }
@@ -123,3 +125,61 @@ pub(super) fn tools(ui: &mut Ui, args: &[&str], occupied: bool) -> Result<()> {
 
     Ok(())
 }
+
+mod context;
+mod memory;
+mod session;
+
+pub(super) struct SessionCommands<'a> {
+    pub current_session: &'a Path,
+    pub workspace: &'a Path,
+    pub binary: &'a str,
+    pub active: bool,
+    pub queued: bool,
+    pub busy: bool,
+}
+impl SessionCommands<'_> {
+    pub fn dispatch(
+        &self,
+        ui: &mut Ui,
+        command: &[&str],
+        line: &str,
+        inbox: &Path,
+    ) -> Result<bool> {
+        let Self {
+            current_session,
+            workspace,
+            binary,
+            active,
+            busy,
+            ..
+        } = *self;
+        match command.first().copied() {
+            Some("/export") => {
+                session::export(ui, command, binary, workspace, current_session, active)?
+            }
+            Some("/task") => {
+                session::task_card(ui, line, binary, workspace, current_session, busy, inbox)?
+            }
+            Some("/copy" | "/raw") => session::markdown(ui, command, workspace, current_session)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+pub(super) fn help(ui: &mut Ui, approval: &AtomicBool) -> Result<()> {
+    let help = crate::command_catalog::visible(approval.load(Ordering::Acquire))
+        .map(|entry| format!("{}  {}", entry.name, entry.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ui.inspect("Help", &format!(
+        "Ctrl-V  Paste image · Esc twice  Stop or exit · Ctrl-C  Exit\nWhile busy: type to steer, /queue TEXT for a separate turn.\nApproval prompts: y/n · /approval ask restores prompts.\n\n{help}"
+    ))?;
+
+    Ok(())
+}
+pub(super) use memory::select as select_memory;
+
+pub(super) mod work;
+
+pub(super) mod usage;

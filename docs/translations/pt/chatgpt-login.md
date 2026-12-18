@@ -34,8 +34,6 @@ Use `/cancel` para fechar o menu. Você não pode alterar plugins ou conexões e
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 Altere as configurações somente quando não houver tarefas, aprovações ou itens em espera. As configurações são salvas por conexão, com um backup privado antes de serem gravadas. Cancelar a lista de modelos mantém a configuração inalterada. Mudar apenas o modelo redefine o esforço para o padrão do provedor, para que você não transfira as configurações de outro modelo. `auto` e `default` deixam o esforço sem especificação. Outros valores são `none`, `minimal`, `low`, `medium`, `high`, `xhigh` e `max`. Nem todos os modelos suportam todos os valores, e o catálogo pode não anunciar suas capacidades. Alterar a configuração não envia uma solicitação de geração cobrável. O provedor valida o suporte em solicitações subsequentes. A API Responses usa `reasoning.effort`; a API Chat Completions usa `reasoning_effort`. O Claude usa `output_config.effort` com pensamento adaptativo. `none` solicita que o pensamento seja desativado nos modelos que suportam esse modo. Não assuma que todos os modelos suportam um esforço maior ou a desativação do pensamento. Consulte [OpenAI reasoning](https://developers.openai.com/api/docs/guides/reasoning) e [Claude effort](https://platform.claude.com/docs/en/build-with-claude/effort).

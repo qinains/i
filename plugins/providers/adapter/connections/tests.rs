@@ -2,13 +2,13 @@ use super::*;
 #[test]
 fn usd_reference_preserves_selection_order_and_does_not_guess_prices() {
     let models = ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-sol-preview"].map(str::to_owned);
-    let list = model_list("chatgpt", &models);
+    let list = model_list("chatgpt", &models, &Default::default());
     assert!(list.contains(
             "1  gpt-6.1-terra  [$1/5]\n2  gpt-6.2-sol  [$2/10]\n3  gpt-6.2-sol-preview  [no reference rate]"
         ));
     assert!(list.contains(CHATGPT_RATES));
     assert_eq!(
-        model_list("claude", &models),
+        model_list("claude", &models, &Default::default()),
         "1  gpt-6.1-terra\n2  gpt-6.2-sol\n3  gpt-6.2-sol-preview"
     );
 }
@@ -281,9 +281,18 @@ fn reconnect_updates_only_the_installed_helper_binding_without_login_or_account_
         .unwrap();
     assert!(result.contains("No login or model request"));
     let after = super::super::model_settings::current(&paths, &[]).unwrap();
-    let mut expected = config;
+    let mut expected = config.clone();
     expected["provider"]["exec"][0] = json!(dunce::canonicalize(exe).unwrap());
     assert_eq!(after, expected);
+    state::atomic(&paths.config_dir.join("config.json"), &config).unwrap();
+    enable(&paths, "chatgpt", false).unwrap();
+    Menu::default()
+        .handle("/plugins enable chatgpt", &paths, &mut vec![], false)
+        .unwrap();
+    assert_eq!(
+        super::super::model_settings::current(&paths, &[]).unwrap(),
+        expected
+    );
     assert_eq!(
         fs::read(account.join("accounts.json")).unwrap(),
         b"synthetic-private-existing-state"
@@ -295,6 +304,9 @@ fn reconnect_updates_only_the_installed_helper_binding_without_login_or_account_
     );
 }
 fn archive(target: &str, extra: bool) -> Vec<u8> {
+    archive_with_build(target, extra, b"fixture")
+}
+fn archive_with_build(target: &str, extra: bool, payload: &[u8]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for name in [
         format!("bin/{}", executable("chatgpt")),
@@ -314,7 +326,7 @@ fn archive(target: &str, extra: bool) -> Vec<u8> {
             )
             .unwrap();
         } else {
-            zip.write_all(b"fixture").unwrap();
+            zip.write_all(payload).unwrap();
         }
     }
     if extra {
@@ -323,6 +335,59 @@ fn archive(target: &str, extra: bool) -> Vec<u8> {
         zip.write_all(b"bad").unwrap();
     }
     zip.finish().unwrap().into_inner()
+}
+#[test]
+fn local_upgrade_and_rollback_require_enable_and_preserve_account() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = paths(root.path());
+    let account = paths.data_dir.join("connections/accounts/previous");
+    fs::create_dir_all(&account).unwrap();
+    let account = dunce::canonicalize(account).unwrap();
+    let marker = account.join("accounts.json");
+    fs::write(&marker, b"synthetic").unwrap();
+    let mut expected = json!({"model":"retained","provider":{"completion":"plugin",
+        "managed_connection":"chatgpt","exec":[paths.data_dir.join("old"),"--data-dir",account,"worker"]},
+        "extra_body":{"reasoning":{"effort":"high"}}});
+    state::atomic(&paths.config_dir.join("config.json"), &expected).unwrap();
+    let mut hashes = Vec::new();
+    for build in ["first", "second", "first"] {
+        let file = root.path().join("test.zip");
+        fs::write(
+            &file,
+            archive_with_build(target().unwrap(), false, build.as_bytes()),
+        )
+        .unwrap();
+        let p = paths.clone();
+        let job = super::super::installation::Job::start("chatgpt".into(), move |progress| {
+            install_local(&p, "chatgpt", &file, progress)
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(super::super::installation::Event::Finished(result)) = job.poll() {
+                result.unwrap();
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state = selection(&paths).unwrap();
+        assert_eq!(state["chatgpt"]["enabled"], false);
+        hashes.push(state["chatgpt"]["sha256"].clone());
+        Menu::default()
+            .handle("/plugins enable chatgpt", &paths, &mut vec![], false)
+            .unwrap();
+        let exe = checked_exe(&paths, "chatgpt", true).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), build.as_bytes());
+        expected["provider"]["exec"][0] = json!(dunce::canonicalize(exe).unwrap());
+        assert_eq!(
+            super::super::model_settings::current(&paths, &[]).unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"synthetic");
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert_eq!(hashes[0], hashes[2]);
 }
 #[test]
 fn local_packages_use_the_same_validation_and_never_enable_automatically() {

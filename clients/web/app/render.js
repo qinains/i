@@ -1,4 +1,4 @@
-import {replyView} from './markdown.js';
+import {replyView,visibleReply} from './markdown.js';
 import {uiText} from './i18n.js';
 import {downloadBlob} from './download.js';
 import {modelBalanceError} from './model-errors.js';
@@ -13,7 +13,7 @@ function offerFullMessage(container,record){
     button.addEventListener('click',()=>downloadBlob(new Blob([record.text],{type:'text/plain;charset=utf-8'}),'i-message.txt'));
     container.append(button);
 }
-import {node,toolEntry,renderDiff} from './chat-ui.js';
+import {node,toolEntry,toolGroup,toolGroupTitle,renderDiff,toolArguments,toolResult} from './chat-ui.js';
 export {node};
 export function toolLabel(name,subject){
     return [name,typeof subject==='string'?subject.replace(/\s+/gu,' ').trim():''].filter(Boolean).join(' · ').slice(0,180).replace(/[\uD800-\uDBFF]$/u,'');
@@ -27,11 +27,12 @@ function folding(el,summary,record,render,onChange){
     });
 }
 function renderToolGroup(record,onChange){
-    const group=node('details','','line tool tool-group');
+    const {group,summary,contents}=toolGroup();
     const count=record.calls.length,latest=record.calls.at(-1);
-    const state=call=>call.pending?' (running)':call.interrupted?' (interrupted)':call.failed?' (failed)':'';
-    const summary=node('summary',`${count} tool ${count===1?'call':'calls'} · ${latest.label}${state(latest)}`);
-    const contents=node('div','','tool-entries');group.append(summary,contents);
+    const state=call=>call.pending?' (…)':call.interrupted?' ('+uiText('Interrupted')+')':call.failed?' ('+uiText('Failed')+')':'';
+    const step=record.step?uiText('Step {count}',{count:record.step})+' · ':'';
+    const failed=record.calls.filter(call=>call.failed).length;
+    summary.textContent=step+toolGroupTitle(count,latest.label+state(latest))+(failed?' · ⚠ '+failed:'');
     folding(group,summary,record,()=>{
         if(contents.childElementCount)return;
         for(const call of record.calls){
@@ -41,11 +42,9 @@ function renderToolGroup(record,onChange){
             folding(details,heading,call,()=>{
                 if(details.childElementCount>1)return;
                 if(call.diff)details.append(renderDiff(call.diff,uiText));
-                let args=call.arguments;
-                try{args=JSON.stringify(JSON.parse(args),null,2);}catch{}
-                details.append(node('h5','Arguments'),node('pre',args));
+                toolArguments(details,call.label.split(' · ')[0],call.arguments);
                 if(call.pending){details.append(node('p','Waiting for result…'));return;}
-                details.append(node('h5','Result'),node('pre',call.output??(call.interrupted?'Interrupted; no result recorded.':'No result recorded.')));
+                toolResult(details,call.output??(call.interrupted?'Interrupted; no result recorded.':'No result recorded.'),call,uiText);
                 if(call.truncated&&call.retained)details.append(node('p',call.retained));
             },onChange);
         }
@@ -64,6 +63,7 @@ export function renderModelBalanceError(text){
     return container;
 }
 export function renderMessage(record,{onChange=()=>{},onConfigure}={}) {
+    if(record.type==='assistant'&&!visibleReply(record.text))return document.createDocumentFragment();
     // Hide the transcript prefix, preserving any '>' the user typed themselves.
     if(record.type==='user'&&record.text.startsWith('> '))record={...record,text:record.text.slice(2)};
     if(record.type==='tool'&&record.calls?.length)return renderToolGroup(record,onChange);

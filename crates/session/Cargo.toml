@@ -13,6 +13,7 @@ i-context-budget = { path = "../context" }
 i-protocol = { path = "../protocol" }
 
 sha2 = "0.10"
+zstd = { version = "0.13", default-features = false }
 uuid = { version = "1", features = ["v4","serde"] }
 tempfile = "3"
 fs2 = "0.4"
@@ -21,4 +22,4 @@ base64 = "0.23"
 image = { version = "0.25.10", default-features = false, features = ["png","jpeg","webp","gif"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "fs"] }

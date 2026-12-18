@@ -192,6 +192,41 @@ pub struct LocalHost {
 }
 
 #[test]
+fn restart_replaces_stale_descriptor_without_reusing_authority() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("share");
+    let endpoint = directory.join("endpoint.json");
+    let first = LocalHost::bind(&directory)?;
+    let old = LocalClient::discover(&directory)?;
+    // Retain a link to the original inode to simulate stale discovery after a crash.
+    let stale = directory.join("stale");
+    fs::hard_link(&endpoint, &stale)?;
+    drop(first);
+    fs::hard_link(&stale, &endpoint)?;
+    assert!(
+        LocalClient::discover(&directory)?
+            .request(Request::Status)
+            .is_err()
+    );
+
+    let next = LocalHost::bind(&directory)?;
+    let current = LocalClient::discover(&directory)?;
+    assert_ne!(current.0.nonce, old.0.nonce);
+    assert_eq!(read_descriptor(&stale)?.nonce, old.0.nonce);
+    assert_eq!(fs::metadata(&endpoint)?.mode() & 0o077, 0);
+    let mut stale_client = old;
+    stale_client.0.socket = current.0.socket.clone();
+    assert!(stale_client.request(Request::Status).is_err());
+    assert!(matches!(
+        current.request(Request::Status)?,
+        Response::Status { .. }
+    ));
+    drop(next);
+    assert!(!endpoint.exists());
+    Ok(())
+}
+
+#[test]
 fn incomplete_attachment_does_not_block_status_or_shutdown() {
     use std::io::Write;
     let root = tempfile::tempdir().unwrap();
@@ -289,14 +324,18 @@ impl LocalHost {
             accept: Some(accept),
             _socket_dir: socket_dir,
         };
-        super::super::state::atomic(
-            &local.descriptor,
-            &serde_json::to_value(Descriptor {
+        // Publish a complete descriptor atomically, but don't wait for a disk
+        // barrier: the socket and its nonce are valid only for this process.
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(
+            &mut temp,
+            &Descriptor {
                 version: VERSION,
                 socket,
                 nonce,
-            })?,
+            },
         )?;
+        temp.persist(&local.descriptor).map_err(|err| err.error)?;
         Ok(local)
     }
 

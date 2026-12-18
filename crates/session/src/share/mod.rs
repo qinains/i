@@ -161,6 +161,15 @@ impl Host {
 
 struct HostLease(File);
 
+#[derive(Debug)]
+pub struct HostBusy;
+
+impl std::fmt::Display for HostBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session already has a share host")
+    }
+}
+
 impl Drop for HostLease {
     fn drop(&mut self) {
         // A concurrent fork can retain a duplicate until exec, delaying close-based unlock.
@@ -242,7 +251,12 @@ impl Host {
             options.mode(0o600);
         }
         let lease = options.open(lock_path)?;
-        fs2::FileExt::try_lock_exclusive(&lease).context("session already has a share host")?;
+        if let Err(error) = fs2::FileExt::try_lock_exclusive(&lease) {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(anyhow::Error::new(error).context(HostBusy));
+            }
+            return Err(error).context("lock share session");
+        }
         let lease = HostLease(lease);
         let (store, journal) = store::Store::load(path)?;
         let mut host = Self {

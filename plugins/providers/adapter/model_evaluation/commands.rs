@@ -224,6 +224,7 @@ impl Target {
                 ));
             }
             lines.push(activity::describe(&rows));
+            lines.extend(activity::shifts(&rows));
             if history {
                 lines.extend(activity::breakdown(&rows));
             }

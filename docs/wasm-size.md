@@ -1,7 +1,8 @@
 # Browser WASM size
 
 Default web builds use the existing `min-size` Cargo profile for both the agent
-and the plugin-package validator. It enables `opt-level = "z"`, fat LTO, one
+and the plugin-package validator. It enables `opt-level = "z"` (except
+`sha2`, optimized for session fingerprint throughput), fat LTO, one
 codegen unit, aborting panics and stripped symbols. Native default profiles and
 browser features are unchanged. `wasm-opt` is not required or downloaded by the
 normal build.

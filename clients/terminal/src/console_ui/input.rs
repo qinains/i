@@ -2,22 +2,25 @@ use super::*;
 
 impl Ui {
     pub fn next(&mut self, timeout: Duration) -> io::Result<Option<Input>> {
-        let timeout = if self.keys.escape_pending() || self.tools.awaiting.is_some() {
+        self.poll_local()?;
+        self.poll_search()?;
+        self.poll_media()?;
+        if self.history.as_mut().is_some_and(|h| h.expire_copy()) {
+            self.draw()?;
+        }
+        let timeout = if self.keys.escape_pending()
+            || self.tools.awaiting.is_some()
+            || self.media.is_some()
+        {
             timeout.min(Duration::from_millis(50))
         } else {
             timeout
         };
-        if self.mode.is_some()
-            && self.markdown
-            && !self.unfocused
-            && self
-                .last_theme_probe
-                .is_none_or(|last| self.panel.is_some() && last.elapsed() >= Duration::from_secs(2))
-        {
+        if self.mode.is_some() && self.markdown && !self.unfocused && !self.theme_probed {
             let mut stderr = io::stderr().lock();
             stderr.write_all(b"\x1b]11;?\x07")?;
             stderr.flush()?;
-            self.last_theme_probe = Some(Instant::now());
+            self.theme_probed = true;
         }
         if let Some(input) = self.pending.pop_front() {
             return Ok(Some(input));
@@ -45,7 +48,8 @@ impl Ui {
                     .as_ref()
                     .is_some_and(|pointer| pointer.requested.elapsed() > MOUSE_REPORT_TIMEOUT)
                 {
-                    self.pause_tool_mouse(MouseMode::Selection)?;
+                    // A missed cursor report invalidates one click, not mouse mode.
+                    self.tools.awaiting = None;
                 }
                 if self.keys.expire_escape() {
                     self.deferred_keys.push(Key::Escape);
@@ -63,6 +67,10 @@ impl Ui {
                 self.wake.queued.store(false, Ordering::Release);
                 return Ok(None);
             }
+            RawInput::Line(line) if line.starts_with('!') => {
+                self.note("[! commands require a local interactive terminal; nothing sent]")?;
+                return Ok(None);
+            }
             RawInput::Line(line) => return Ok(Some(Input::Line(line))),
             RawInput::Eof => {
                 self.closed = true;
@@ -77,10 +85,26 @@ impl Ui {
                         self.disarm_escape();
                     }
                     match key {
+                        Key::Upgrade if keys.is_empty() && decoded.is_empty() && bytes == [7] => {
+                            return Ok(Some(Input::Upgrade));
+                        }
+                        Key::Upgrade => {}
+                        Key::Improve
+                            if self.picker.is_none()
+                                && !self.editor.approval_pending
+                                && bytes == [16] =>
+                        {
+                            return Ok(Some(Input::Improve));
+                        }
+                        Key::Improve => {}
                         Key::ToggleToolMouse if self.mode.is_some() => {
+                            self.dismiss_selection();
                             if std::env::var_os("I_NO_MOUSE").is_none() {
                                 self.clear()?;
-                                self.tools.mouse_mode = if self.tools.tracking {
+                                self.tools.mouse_mode = if self.tools.mouse_mode != MouseMode::Auto
+                                {
+                                    MouseMode::Auto
+                                } else if self.tools.tracking {
                                     MouseMode::Selection
                                 } else {
                                     MouseMode::Interactive
@@ -97,6 +121,77 @@ impl Ui {
                             && row > 0
                             && editor_size() == self.size =>
                         {
+                            match action {
+                                PointerAction::Press => {
+                                    if self.dismiss_selection() {
+                                        self.draw()?;
+                                    }
+                                    self.tools.press = Some((row, column));
+                                    self.tools.pressed_link = self.link_at(row, column);
+                                    continue;
+                                }
+                                PointerAction::Drag => {
+                                    self.tools.pressed_link = None;
+                                    if matches!(
+                                        decoded.front(),
+                                        Some(Key::Mouse {
+                                            action: PointerAction::Drag,
+                                            ..
+                                        })
+                                    ) {
+                                        continue;
+                                    }
+                                    self.select_to((row, column), false)?;
+                                    continue;
+                                }
+                                PointerAction::Click => {
+                                    if self.history.is_none()
+                                        && self
+                                            .tools
+                                            .press
+                                            .take()
+                                            .is_some_and(|p| p != (row, column))
+                                    {
+                                        continue;
+                                    }
+                                    if self.select_to((row, column), true)? {
+                                        continue;
+                                    }
+                                    if let Some(url) = self.tools.pressed_link.take() {
+                                        if self.link_at(row, column).as_ref() == Some(&url) {
+                                            if url.starts_with("paste:") {
+                                                if let Some(history) = &mut self.history {
+                                                    history.toggle_paste(&url);
+                                                    self.draw()?;
+                                                }
+                                            } else if let Some(name) = url.strip_prefix("local:") {
+                                                let file =
+                                                    self.editor.workspace.as_deref().and_then(
+                                                        |root| {
+                                                            crate::file_link::resolve(root, name)
+                                                        },
+                                                    );
+                                                if !file.is_some_and(|uri| {
+                                                    crate::console::open_url(&uri).is_ok()
+                                                }) {
+                                                    self.inspect("File", "Cannot open file. Check that it exists inside this workspace.")?;
+                                                }
+                                            } else if crate::console::open_url(&url).is_err() {
+                                                self.inspect(
+                                                    "Link",
+                                                    "Could not open the default browser.",
+                                                )?;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                PointerAction::Scroll(_) => {
+                                    if self.dismiss_selection() {
+                                        self.draw()?;
+                                    }
+                                }
+                            }
                             if self.tools.awaiting.as_ref().is_none_or(|pointer| {
                                 pointer.requested.elapsed() > MOUSE_REPORT_TIMEOUT
                             }) {
@@ -112,9 +207,8 @@ impl Ui {
                                     hits: self.tools.hits.clone(),
                                     draw_generation: self.tools.draw_generation,
                                 });
-                                if self.history.is_some()
-                                    && let Some(top) =
-                                        self.dock.as_ref().and_then(|dock| dock.frame_top)
+                                if let Some(top) =
+                                    self.dock.as_ref().and_then(|dock| dock.frame_top)
                                 {
                                     decoded.push_front(Key::CursorRow(top + self.drawn.row));
                                 } else {
@@ -126,7 +220,7 @@ impl Ui {
                                 pointer.merge(self.tools.draw_generation, action, column, row);
                             }
                         }
-                        Key::Background(rgb) if self.last_theme_probe.is_some() => {
+                        Key::Background(rgb) if self.theme_probed => {
                             let panel = panel_for_background(rgb);
                             if self.panel.as_ref() != Some(&panel) {
                                 self.clear()?;
@@ -148,6 +242,68 @@ impl Ui {
                                     .checked_sub(pointer.caret_offset)
                                     .and_then(|first| pointer.row.checked_sub(first));
                                 let row = index.and_then(|index| pointer.hits.get(index)).copied();
+                                if pointer.action == PointerAction::Click
+                                    && pointer.draw_generation == self.tools.draw_generation
+                                    && let Some(y) = index
+                                    && !self.editor.approval_pending
+                                    && self.local_shell.is_none()
+                                    && self.search.is_none()
+                                {
+                                    let action = if let Some(picker) = &self.picker {
+                                        self.menu_hits
+                                            .as_ref()
+                                            .filter(|(rows, _)| rows.contains(&y))
+                                            .and_then(|(rows, first)| {
+                                                picker.options.get(first + (y - rows.start))
+                                            })
+                                            .filter(|(label, _)| {
+                                                pointer.column
+                                                    <= 2 + label
+                                                        .graphemes(true)
+                                                        .map(|c| glyph(c).1)
+                                                        .sum::<usize>()
+                                            })
+                                            .map(|(_, value)| {
+                                                Input::Picked(picker.kind, value.clone())
+                                            })
+                                    } else {
+                                        self.footer_hits.at(y, pointer.column).map(Input::Footer)
+                                    };
+                                    if let Some(action) = action {
+                                        self.pending.push_back(action);
+                                        continue;
+                                    }
+                                }
+                                if pointer.action == PointerAction::Click
+                                    && row.is_none()
+                                    && self.picker.is_none()
+                                    && pointer.draw_generation == self.tools.draw_generation
+                                    && let Some(code) = self
+                                        .history
+                                        .as_ref()
+                                        .and_then(|h| h.code_at(pointer.row, pointer.column))
+                                {
+                                    if crate::clipboard::write_markdown(&code).is_err() {
+                                        self.note("[clipboard unavailable]")?;
+                                    } else if let Some(history) = &mut self.history {
+                                        history.copied(&code);
+                                        self.draw()?;
+                                    }
+                                    continue;
+                                }
+                                if pointer.action == PointerAction::Click
+                                    && self.back_to_bottom_row.as_ref().is_some_and(
+                                        |(row, columns)| {
+                                            Some(*row) == index && columns.contains(&pointer.column)
+                                        },
+                                    )
+                                    && pointer.draw_generation == self.tools.draw_generation
+                                    && let Some(history) = &mut self.history
+                                {
+                                    history.follow();
+                                    self.draw()?;
+                                    continue;
+                                }
                                 if pointer.action == PointerAction::Click
                                     && row.is_none()
                                     && self.picker.is_none()
@@ -192,8 +348,7 @@ impl Ui {
                                         clicked_offset(edit_row, pointer.column - 1)
                                 {
                                     self.clear()?;
-                                    self.editor.cursor = offset;
-                                    self.editor.align_cursor();
+                                    self.editor.place_cursor(offset, &self.images);
                                     self.draw()?;
                                     continue;
                                 }
@@ -205,9 +360,7 @@ impl Ui {
                                         self.draw()?;
                                         continue;
                                     }
-                                    // Mouse reporting is global in a terminal. Give subsequent
-                                    // wheel events back to the terminal's own scrollback.
-                                    self.pause_tool_mouse(MouseMode::Scrollback)?;
+                                    // Native scrollback is an explicit Ctrl+T choice.
                                     continue;
                                 }
                                 let Some((hit, width)) = row else {
@@ -260,28 +413,109 @@ impl Ui {
                 let mut keys = keys.into_iter();
                 while let Some(key) = keys.next() {
                     if let Key::Focus(focused) = key {
+                        // Mouse-up may be delivered to a different window.
+                        self.dismiss_selection();
                         self.unfocused = !focused;
                         if focused {
-                            self.last_theme_probe = None;
+                            // A terminal or multiplexer can forget reporting across focus changes.
+                            self.tools.tracking = false;
+                            self.tools.awaiting = None;
+                            self.theme_probed = false;
                             self.acknowledge_completion()?;
                         }
                         continue;
                     }
+                    if self.dismiss_selection() && key == Key::Escape {
+                        self.disarm_escape();
+                        continue;
+                    }
+                    if key == Key::Escape && self.tools.mouse_mode == MouseMode::Selection {
+                        self.tools.mouse_mode = MouseMode::Auto;
+                        self.disarm_escape();
+                        continue;
+                    }
                     if key != Key::Escape {
                         self.disarm_escape();
-                        if self.tools.mouse_mode != MouseMode::Interactive {
-                            self.tools.mouse_mode = MouseMode::Selection;
-                        }
+                    }
+                    if key == Key::PageUp && self.picker.is_none() && self.inline_saved.is_some() {
+                        self.show_inline_page()?;
+                        continue;
                     }
                     if matches!(key, Key::PageUp | Key::PageDown)
+                        && self.picker.is_none()
                         && let Some(history) = &mut self.history
                     {
                         history.page(if key == Key::PageUp { 1 } else { -1 });
                         continue;
                     }
+                    if key == Key::Escape
+                        && matches!(
+                            self.picker_kind(),
+                            Some(PickerKind::Inspect | PickerKind::Search | PickerKind::Approval)
+                        )
+                    {
+                        self.close_picker()?;
+                        self.disarm_escape();
+                        continue;
+                    }
+                    if (key == Key::HistoryBottom && self.picker.is_none()
+                        || key == Key::Escape
+                            && self.picker.is_none()
+                            // Opening saved details may itself scroll the viewport.
+                            // Let the console close that panel before jumping to live output.
+                            && self.saved_tools.is_none()
+                            && self
+                                .history
+                                .as_ref()
+                                .is_some_and(|history| history.is_scrolled()))
+                        && let Some(history) = &mut self.history
+                    {
+                        history.follow();
+                        self.disarm_escape();
+                        self.draw()?;
+                        continue;
+                    }
                     self.acknowledge_completion()?;
                     if let Some(picker) = &mut self.picker {
+                        let writing = picker.saved_editor.is_some();
                         match key {
+                            Key::Tab if picker.kind == PickerKind::Config => continue,
+                            Key::Left | Key::Right if picker.kind == PickerKind::Config => {
+                                let action = if key == Key::Left {
+                                    "scope:prev"
+                                } else {
+                                    "scope"
+                                };
+                                self.pending
+                                    .push_back(Input::Picked(PickerKind::Config, action.into()));
+                                self.deferred_keys.extend(keys);
+                                break;
+                            }
+                            Key::Tab if picker.kind == PickerKind::Preview => {
+                                self.pending
+                                    .push_back(Input::Picked(PickerKind::Preview, "retry".into()));
+                                break;
+                            }
+                            Key::Escape if writing => {
+                                self.editor = picker.saved_editor.take().unwrap();
+                                self.disarm_escape();
+                                continue;
+                            }
+                            Key::Previous | Key::Next | Key::PageUp | Key::PageDown if writing => {
+                                continue;
+                            }
+                            Key::Clipboard if writing => continue,
+                            Key::Enter if writing => {
+                                if let Some(literal) = self.editor.literal_reply() {
+                                    self.pending
+                                        .push_back(Input::Picked(PickerKind::Question, literal));
+                                    self.deferred_keys.extend(keys);
+                                    break;
+                                }
+                                self.note("[enter a single-line reply, 1–2048 bytes]")?;
+                                continue;
+                            }
+                            Key::Enter if picker.begin_reply(&mut self.editor) => continue,
                             Key::Previous => {
                                 picker.selected = picker.selected.saturating_sub(1);
                                 continue;
@@ -291,38 +525,50 @@ impl Ui {
                                     (picker.selected + 1).min(picker.options.len() - 1);
                                 continue;
                             }
-                            Key::Enter if self.editor.text.is_empty() => {
+                            Key::PageUp | Key::PageDown => {
+                                picker.selected = if key == Key::PageUp {
+                                    picker.selected.saturating_sub(7)
+                                } else {
+                                    (picker.selected + 7).min(picker.options.len() - 1)
+                                };
+                                continue;
+                            }
+                            Key::Enter if self.editor.text.is_empty() || picker.protect_draft => {
+                                if picker.kind == PickerKind::Search {
+                                    let url = &picker.options[picker.selected].1;
+                                    if !url.is_empty() && crate::console::open_url(url).is_err() {
+                                        io::stderr().write_all(b"\x07")?;
+                                    }
+                                    continue;
+                                }
                                 self.pending.push_back(Input::Picked(
                                     picker.kind,
                                     picker.options[picker.selected].1.clone(),
                                 ));
                                 break;
                             }
+                            _ if matches!(
+                                picker.kind,
+                                PickerKind::Preview | PickerKind::Improve
+                            ) && !matches!(key, Key::Escape | Key::Cancel | Key::Eof) =>
+                            {
+                                continue;
+                            }
                             _ => {}
                         }
                     }
-                    if matches!(key, Key::Backspace | Key::Delete)
-                        && let Some((start, end)) = self
-                            .images
-                            .iter()
-                            .filter_map(|(token, _)| {
-                                self.editor
-                                    .text
-                                    .match_indices(token)
-                                    .find_map(|(start, _)| {
-                                        let end = start + token.len();
-                                        ((matches!(key, Key::Backspace)
-                                            && end == self.editor.cursor)
-                                            || (matches!(key, Key::Delete)
-                                                && start == self.editor.cursor))
-                                            .then_some((start, end))
-                                    })
-                            })
-                            .next()
-                    {
-                        self.editor.text.replace_range(start..end, "");
-                        self.editor.cursor = start;
-                        self.editor.align_cursor();
+                    if key == Key::Enter && self.picker.is_none() {
+                        match self.editor.expand_paste(&self.images) {
+                            Ok(true) => continue,
+                            Err(message) => {
+                                self.note(message)?;
+                                continue;
+                            }
+                            Ok(false) => {}
+                        }
+                    }
+                    if key == Key::Escape && self.media.take().is_some() {
+                        self.note("[Capture cancelled]")?;
                         continue;
                     }
                     if key == Key::Escape {
@@ -341,6 +587,14 @@ impl Ui {
                     if self.picker.is_none() && self.editor.completion_key(&key) {
                         continue;
                     }
+                    if key == Key::Enter
+                        && self.picker.is_none()
+                        && self.editor.text.starts_with('/')
+                        && !self.editor.hidden_local_command()
+                        && self.images.is_empty()
+                    {
+                        self.editor.usage.record(&self.editor.text);
+                    }
                     match key {
                         Key::Cancel => {
                             self.pending.clear();
@@ -352,18 +606,54 @@ impl Ui {
                             self.pending.push_back(Input::Eof);
                             break;
                         }
+                        Key::Enter if self.editor.hidden_local_command() => {
+                            self.note("[local command contains collapsed text; enter a visible single line instead]")?;
+                        }
+                        Key::Enter if self.editor.text.starts_with('!') => self.run_local()?,
+                        Key::Enter
+                            if matches!(
+                                self.editor.text.split_whitespace().next(),
+                                Some("/video" | "/camera")
+                            ) && self.picker.is_none() =>
+                        {
+                            self.start_media()?
+                        }
+                        Key::Enter
+                            if self.editor.text.split_whitespace().next() == Some("/search") =>
+                        {
+                            self.search_public()?
+                        }
                         Key::Enter => {
-                            if let Some(history) = &mut self.history {
+                            let transient = self.picker_kind() != Some(PickerKind::Question)
+                                && !self.editor.approval_pending
+                                && self.images.is_empty()
+                                && super::transient_command(&self.editor.text);
+                            if !transient
+                                && matches!(
+                                    self.picker_kind(),
+                                    Some(
+                                        PickerKind::Inspect
+                                            | PickerKind::Usage
+                                            | PickerKind::Search
+                                    )
+                                )
+                            {
+                                self.close_picker()?;
+                            }
+                            if !transient && let Some(history) = &mut self.history {
                                 history.follow();
                             }
                             let visible = self.editor.text.clone();
+                            let folded = self.editor.has_folded_paste();
                             let tokens = self
                                 .images
                                 .iter()
                                 .map(|(token, _)| token.as_str())
                                 .collect::<Vec<_>>();
                             let (caption, positions) = self.editor.submit_with_images(&tokens);
-                            self.echo_submission(&visible)?;
+                            if !transient {
+                                self.echo_submission(&visible, folded.then_some(caption.as_str()))?;
+                            }
                             let mut staged = self
                                 .images
                                 .drain(..)
@@ -395,12 +685,33 @@ impl Ui {
                             }
                         }
                         Key::Paste(text) => {
+                            #[cfg(target_os = "macos")]
+                            if self.picker.is_none()
+                                && !self.editor.approval_pending
+                                && !self.editor.text.trim_start().starts_with(['/', '!'])
+                                && let Some(result) = crate::clipboard::pasted_image(&text)
+                            {
+                                if let Err(error) = result
+                                    .and_then(|bytes| self.stage_image(bytes).map_err(Into::into))
+                                {
+                                    self.note(&format!(
+                                        "[image paste failed: {error}; copy again or use Ctrl-V]"
+                                    ))?;
+                                }
+                                continue;
+                            }
                             if !self.editor.paste(&text) {
                                 self.finish_tail()?;
                                 self.text("[input exceeds 64 KiB; paste rejected]\n")?;
                             }
                         }
-                        key => self.editor.edit(key),
+                        Key::Previous => {
+                            if let Err(error) = self.editor.extend_history() {
+                                self.note(&format!("[input history unavailable: {error:#}]"))?;
+                            }
+                            self.editor.edit(Key::Previous);
+                        }
+                        key => self.editor.edit_with_images(key, &self.images),
                     }
                 }
                 self.draw()?;

@@ -212,6 +212,7 @@ fn run_command(
         .args(&argv[1..])
         .env_remove("I_APPROVAL_TOKEN")
         .env_remove("I_CONSOLE_CANCEL_FILE")
+        .env_remove("I_CONSOLE_OWNER_LEASE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

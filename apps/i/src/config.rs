@@ -60,6 +60,8 @@ pub(super) struct ApiConfig {
     about = "i (lninl) — plugin-first agent (bundled: install/setup/start)"
 )]
 pub(super) struct Args {
+    #[arg(long, hide = true, value_parser = ["improve", "polish", "structure"], conflicts_with_all = ["session","session_name","images","task","provider_action","analyze"])]
+    pub(super) improve_draft: Option<String>,
     #[arg(long, hide = true)]
     pub(super) completion_key: Option<String>,
     #[arg(
@@ -99,6 +101,11 @@ pub(super) struct Args {
     pub(super) images: Vec<String>,
     #[arg(long, help = "Maximum generated tokens per model call")]
     pub(super) max_tokens: Option<usize>,
+    #[arg(
+        long,
+        help = "Thinking effort: auto, none, minimal, low, medium, high, xhigh, max (model dependent)"
+    )]
+    pub(super) effort: Option<String>,
     #[arg(short, long, help = "Model (or config.model / API_MODEL)")]
     pub(super) model: Option<String>,
     #[arg(long, help = "API base URL (or config.base_url / API_BASE_URL)")]
@@ -230,7 +237,7 @@ pub(super) struct Args {
     pub(super) allow_unsandboxed_shell: bool,
     #[arg(
         long,
-        help = "Pre-approve tool prompts (including unsandboxed Shell); denials and interrupted-batch recovery checks still apply"
+        help = "Pre-approve tool prompts (including unsandboxed Shell) and allow local reads outside the workspace; denials and interrupted-batch recovery checks still apply"
     )]
     pub(super) allow_all: bool,
     #[arg(long, default_value_t = usize::MAX)]

@@ -4,10 +4,20 @@ use serde_json::{Value, json};
 
 mod catalog;
 mod discovery;
-pub(crate) use catalog::remember;
 pub use catalog::report;
+pub(crate) use catalog::{remember, visible_models};
+pub fn prompt_models(
+    paths: &crate::paths::AppPaths,
+    config: &Value,
+    backend: &[String],
+) -> Vec<String> {
+    config_scope(config, backend)
+        .and_then(|scope| visible_models(paths, &scope))
+        .unwrap_or_default()
+}
 pub(crate) use discovery::deepseek_key;
 pub(crate) use discovery::direct_chat;
+pub(crate) use discovery::endpoint;
 pub use discovery::{apply_chat_thinking, config_scope, refresh, scope};
 
 fn facts(row: &Value) -> Value {
@@ -203,7 +213,7 @@ pub fn check(facts: &Value, effort: Option<&str>, images: bool, tools: bool) -> 
         ensure!(
             (e == "none" && facts["can_disable_thinking"] == true)
                 || supported.iter().any(|v| v == e),
-            "selected model does not support this effort; use /model effort auto"
+            "selected model does not support this effort; choose auto in /model"
         );
     }
     Ok(())

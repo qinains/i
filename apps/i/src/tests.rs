@@ -1,5 +1,109 @@
 use super::*;
 use tempfile::TempDir;
+
+#[test]
+#[ignore = "read-only check of an explicitly selected idle session"]
+fn inspect_working_set() -> Result<()> {
+    let path = PathBuf::from(std::env::var("I_TEST_SESSION")?);
+    let root = PathBuf::from(std::env::var("I_TEST_WORKSPACE")?);
+    let writer = i_session::session_log::Writer::open_for_turn(&path, &root)?;
+    let (history, folds) = recovered_session(writer.state(), &root)?;
+    let mut run = lean::Run::new();
+    run.restore_session_folds(&history, folds.clone(), |h| writer.outgoing(h))?;
+    let migrated = run.fold_snapshot();
+    assert_eq!(
+        folds["prefix_summary"]["cut"],
+        migrated["prefix_summary"]["cut"]
+    );
+    assert_eq!(
+        folds["image_folds"].as_object().map(|m| m.len()),
+        migrated["image_folds"].as_object().map(|m| m.len())
+    );
+    run.restore_session_folds(&history, migrated, |_| {
+        panic!("unexpected second migration")
+    })?;
+    let context = run.project(&history);
+    let temp = tempfile::tempdir()?;
+    let scratch = temp.path().join("copy.json");
+    let mut work = transcript::Transcript::open(&scratch, &history, || context.to_vec())?;
+    work.sync(&history)?;
+    work.accept(&history)?;
+    drop(work);
+    let restored = transcript::Transcript::open(&scratch, &history, || {
+        panic!("working snapshot was not reused")
+    })?;
+    ensure!(
+        restored.rows()[1..] == context[1..],
+        "working snapshot changed messages"
+    );
+    let outgoing = writer.outgoing(&context)?;
+    let full = writer.outgoing(&history)?;
+    let mut baseline = lean::Run::new();
+    baseline.restore_folds(&full, folds);
+    assert!(
+        baseline.project(&full) == outgoing,
+        "projection differed from eager restore"
+    );
+    eprintln!(
+        "archive rows={} bytes={} projected rows={} request history bytes={}",
+        history.len(),
+        serde_json::to_vec(&history)?.len(),
+        context.len(),
+        serde_json::to_vec(&outgoing)?.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn resume_keeps_folded_images_cold_and_checks_reopened_content() -> Result<()> {
+    use i_session::session_log::Writer;
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let path = root.join("session.json");
+    let url = "data:image/png;base64,ZXhhbXBsZQ==";
+    let rows = vec![
+        json!({"role":"system","content":"sys"}),
+        json!({"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]}),
+        json!({"role":"assistant","content":"done"}),
+        json!({"role":"user","content":"next"}),
+    ];
+    let mut run = lean::Run::new();
+    assert_eq!(run.trim_old_images(&rows, 1), 1);
+    run.commit_summary(&rows, 3, "prior task".into())?;
+    let legacy = run.fold_snapshot();
+    Writer::open(&path, root)?.commit(&rows, &legacy)?;
+    let mut writer = Writer::open_for_turn(&path, root)?;
+    let (refs, folds) = recovered_session(writer.state(), root)?;
+    assert!(refs[1]["content"][0]["image_url"]["url"]["_i_image_blob"].is_string());
+    run.restore_session_folds(&refs, folds, |h| writer.outgoing(h))?;
+    let migrated = run.fold_snapshot();
+    assert_eq!(migrated["prefix_summary"]["cut"], 3);
+    assert_eq!(migrated["image_folds"].as_object().unwrap().len(), 1);
+    assert_eq!(writer.outgoing(&refs)?.as_ref(), rows);
+    writer.commit(&refs, &migrated)?;
+    drop(writer);
+    let mut eager = lean::Run::new();
+    eager.restore_folds(&rows, migrated.clone());
+    assert_eq!(eager.fold_snapshot(), legacy);
+    let blob = root
+        .join("session.json.blobs")
+        .join(format!("{}.img", i_protocol::image_blob_id(url)));
+    fs::write(blob, "corrupt")?;
+    let writer = Writer::open_for_turn(&path, root)?;
+    let (mut refs, folds) = recovered_session(writer.state(), root)?;
+    run.restore_session_folds(&refs, folds, |_| panic!("unexpected expansion"))?;
+    let projected = run.project(&refs);
+    assert!(matches!(
+        writer.outgoing(&projected)?,
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert!(writer.outgoing(&refs).is_err());
+    refs[2]["content"] = json!("changed");
+    run.restore_folds(&refs, migrated);
+    assert!(run.fold_snapshot()["prefix_summary"].is_null());
+    Ok(())
+}
+
 #[test]
 fn auto_approval_flag_names_replace_yes() {
     for flag in ["--yolo", "--dangerously-skip-permissions"] {
@@ -325,6 +429,156 @@ fn failed_worker_operations_are_not_replayed_and_next_call_restarts() {
     assert_eq!(lines.len(), 2);
     assert_ne!(lines[0], lines[1]);
 }
+#[test]
+fn worker_queue_cancellation_keeps_the_active_call_and_skips_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plugins = load_plugins(None).unwrap();
+    plugins.dir = dir.path().into();
+    let code = r#"import json,sys,time,pathlib
+for line in sys.stdin:
+    e=json.loads(line)
+    if e['id']==1:
+        pathlib.Path('begun').touch()
+        time.sleep(1)
+    print(json.dumps({'id':e['id'],'data':{'n':e['id']}}),flush=True)"#;
+    let entry = json!({"exec":["python3","-c",code]});
+    thread::scope(|scope| {
+        let active = scope.spawn(|| plugins.call(&entry, "tool", json!({})));
+        let started = Instant::now();
+        while !dir.path().join("begun").exists() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let queued = Instant::now();
+        let err = plugins
+            .call_with_cancel(
+                &entry,
+                "tool",
+                json!({}),
+                Some(&|| queued.elapsed() >= Duration::from_millis(50)),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(queued.elapsed() < Duration::from_millis(750));
+        assert_eq!(active.join().unwrap().unwrap()["n"], 1);
+        assert_eq!(plugins.call(&entry, "tool", json!({})).unwrap()["n"], 2);
+    });
+}
+
+#[tokio::test]
+async fn worker_connection_reuse_requires_matching_launch_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let pool = Arc::new(worker::ConnectionWorker::default());
+    let code = "import json,sys\nfor line in sys.stdin:\n i=json.loads(line)['id']; print(json.dumps({'id':i,'data':{'n':i,'arg':sys.argv[1]}}),flush=True)";
+    for (arg, cwd, limit, expected) in [
+        ("a", "", 24000, 1),
+        ("a", "", 24000, 2),
+        ("b", "", 24000, 1),
+        ("b", "sub", 24000, 1),
+        ("b", "sub", 12000, 1),
+    ] {
+        let reply = Worker::complete(
+            json!(["python3", "-c", code, arg]),
+            dir.path().join(cwd),
+            limit,
+            None,
+            Some(pool.clone()),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, json!({"n":expected,"arg":arg}));
+    }
+}
+
+#[test]
+fn worker_cancellation_interrupts_pending_reply_without_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = "import sys,time\nfrom pathlib import Path\nsys.stdin.readline()\nPath('begun').touch()\ntime.sleep(10)";
+    let mut worker = Worker::start(&json!(["python3", "-c", code]), dir.path(), 1000).unwrap();
+    let start = Instant::now();
+    let err = worker
+        .call_inner(
+            json!({}),
+            Duration::from_secs(8),
+            Some(&|| dir.path().join("begun").exists()),
+        )
+        .unwrap_err();
+    drop(worker);
+    assert!(err.to_string().contains("cancelled"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn worker_expired_deadline_does_not_send_or_consume_an_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = r#"import json,sys
+for line in sys.stdin:
+    msg=json.loads(line)
+    print(json.dumps({'id':msg['id'],'data':msg}),flush=True)"#;
+    let mut worker = Worker::start(&json!(["python3", "-c", code]), dir.path(), 1000).unwrap();
+    let error = worker
+        .call(json!({"skip":true}), Duration::ZERO)
+        .unwrap_err();
+    assert_eq!(worker::diagnostic_phase(&error), Some("worker_preflight"));
+    for managed in [true, false] {
+        assert_eq!(
+            completion_failure_kind(&error, managed),
+            blockers::Kind::BeforeSubmission
+        );
+    }
+    assert!(!error.is::<worker::RetryableConnect>());
+    let result = worker
+        .call(json!({"next":true}), Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(result, json!({"id":1,"next":true}));
+}
+
+#[tokio::test]
+async fn worker_preflight_is_host_only_and_never_grants_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = r#"import json,sys
+msg=json.loads(sys.stdin.readline())
+print(json.dumps({'id':msg['id'],'error':'failed','diagnostic_phase':'worker_preflight'}),flush=True)"#;
+    for (exec, expected) in [
+        (json!([]), blockers::Kind::BeforeSubmission),
+        (
+            json!(["python3", "-c", code]),
+            blockers::Kind::SubmissionUnknown,
+        ),
+    ] {
+        let error = Worker::complete(exec, dir.path().into(), 1000, None, None, json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(completion_failure_kind(&error, true), expected);
+        assert!(!error.is::<worker::RetryableConnect>());
+    }
+}
+
+#[test]
+fn worker_stderr_limit_counts_across_requests_without_exposing_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = r#"import json,sys,time
+for line in sys.stdin:
+    msg=json.loads(line)
+    sys.stderr.write('private')
+    sys.stderr.flush()
+    if msg['id']==2:
+        time.sleep(10)
+    print(json.dumps({'id':msg['id'],'data':{}}),flush=True)"#;
+    let mut worker = Worker::start(&json!(["python3", "-c", code]), dir.path(), 7).unwrap();
+    let timeout = Duration::from_secs(3);
+    worker.call(json!({}), timeout).unwrap();
+    let error = worker.call(json!({}), timeout).unwrap_err();
+    assert_eq!(worker::diagnostic_phase(&error), Some("worker_stderr"));
+    assert_eq!(
+        completion_failure_kind(&error, true),
+        blockers::Kind::SubmissionUnknown
+    );
+    assert!(!format!("{error:#}").contains("private"));
+}
+
 #[test]
 fn worker_timeout_covers_blocked_stdin_and_kills_the_process() {
     let dir = tempfile::tempdir().unwrap();

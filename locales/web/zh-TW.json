@@ -208,6 +208,7 @@
   "Pending messages": "待傳送訊息",
   "Pending messages ({count})": "待傳送訊息（{count}）",
   "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "有 {count} 個工作階段的圖片遺失或損毀。已保留原始記錄，未開啟這些工作階段。",
+  "Sessions with missing or damaged history: {count}. Kept in storage, not opened.": "有 {count} 個工作階段的歷史記錄遺失或損毀。已保留原始記錄，未開啟這些工作階段。",
   "Queue message": "追加",
   "Queue paused": "佇列已暫停",
   "Sends after the current task": "目前任務結束後傳送",

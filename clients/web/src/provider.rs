@@ -13,6 +13,8 @@ pub struct ContextBudget {
     pub fold_old_outputs: Option<bool>,
     pub fold_old_replies: Option<bool>,
     pub auto_summary: Option<bool>,
+    #[serde(default)]
+    pub compaction: i_context_budget::compaction::Policy,
     pub compact_ratio: Option<f64>,
     #[serde(default)]
     pub pressure_percent: i_context_budget::PressureThresholds,
@@ -131,6 +133,7 @@ impl BrowserConfig {
                         .is_none_or(|value| (1..=1_000_000).contains(&value))
                     && budget.compact_ratio.is_none_or(|v| v > 0.0 && v < 1.0)
                     && budget.pressure_percent.valid()
+                    && budget.compaction.valid()
                     && budget.safety_ratio.is_none_or(|v| (0.0..1.0).contains(&v))
                     && budget.tool_output_ratio.is_none_or(|v| v > 0.0 && v < 1.0)
                     && self
@@ -295,12 +298,31 @@ impl BrowserConfig {
     }
 
     pub fn body_with_tools(&self, history: &[Value], extra: &[Value]) -> Result<Value> {
+        self.body_with_profile(history, extra, true)
+    }
+
+    pub(crate) fn body_with_profile(
+        &self,
+        history: &[Value],
+        extra: &[Value],
+        files_loaded: bool,
+    ) -> Result<Value> {
         self.validate()?;
-        let mut definitions = tool_schemas(Capabilities::BROWSER)
-            .as_array()
-            .context("invalid browser tool schemas")?
-            .clone();
+        let mut view = std::borrow::Cow::Borrowed(history);
+        i_protocol::working::Format::from_protocol(&self.protocol).project(&mut view);
+        let history = view.as_ref();
+        let Value::Array(schemas) = tool_schemas(Capabilities::BROWSER) else {
+            anyhow::bail!("invalid browser tool schemas");
+        };
+        // Discovery may only append schemas. Do not shift the existing
+        // harness/plugin prefix or change the discovery schema itself.
+        let (mut definitions, deferred): (Vec<_>, Vec<_>) = schemas
+            .into_iter()
+            .partition(|d| matches!(d["function"]["name"].as_str(), Some("read" | "write")));
         definitions.extend_from_slice(extra);
+        if files_loaded {
+            definitions.extend(deferred);
+        }
         if self.protocol == "anthropic" {
             return super::anthropic::body(self, history, &definitions);
         }

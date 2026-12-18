@@ -34,8 +34,6 @@ Menüyü kapatmak için `/cancel` komutunu kullanın. Bir görev sırasında ekl
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 Ayarları yalnızca hiçbir görev, onay veya bekleyen öğe olmadığında değiştirin. Ayarlar, yazmadan önce özel bir yedekleme ile bağlantı başına kaydedilir. Model listesini iptal etmek, yapılandırmayı değiştirmez. Sadece modeli değiştirmek, çabayı sağlayıcının varsayılan değerine geri döndürür, böylece başka bir modelin ayarlarını taşımazsınız. `auto` ve `default` çabayı belirtmez. Diğer değerler `none`, `minimal`, `low`, `medium`, `high`, `xhigh` ve `max` şeklindedir. Tüm modellerin tüm değerleri desteklemediğini ve kataloğun yeteneklerini belirtmediğini unutmayın. Ayarın değiştirilmesi, ödeme talep eden bir istek göndermez. Responses API `reasoning.effort`, Chat Completions API ise `reasoning_effort` kullanır. Claude, adaptif düşünme ile birlikte `output_config.effort` değerini kullanır. `none` değeri, bu mod desteği olan modellerde düşünmenin devre dışı bırakılmasını talep eder. Her modelin daha yüksek çaba veya düşünmeyi devre dışı bırakma yeteneği olduğunu varsaymayın. [OpenAI düşünme](https://developers.openai.com/api/docs/guides/reasoning) ve [Claude çabası](https://platform.claude.com/docs/en/build-with-claude/effort) bölümlerine bakın.

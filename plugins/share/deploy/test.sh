@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export SHARE_ROOT
+cargo build --release --locked --manifest-path relay/Cargo.toml --target-dir relay/target
 SHARE_ROOT=$(mktemp -d)
 cleanup() {
   if [[ -n ${manager:-} ]]; then
@@ -11,6 +12,10 @@ cleanup() {
   rm -rf "$SHARE_ROOT"
 }
 trap cleanup EXIT
+printf '2097152\n' > "$SHARE_ROOT/nr_open"
+bash deploy/render-unit.sh "$SHARE_ROOT/nr_open" | grep -Fx 'LimitNOFILE=2097152:2097152'
+printf '1024\n' > "$SHARE_ROOT/nr_open"
+if bash deploy/render-unit.sh "$SHARE_ROOT/nr_open" 2>/dev/null; then exit 1; fi
 mkdir -p "$SHARE_ROOT/releases/base"
 cp relay.mjs "$SHARE_ROOT/releases/base/"
 ln -s releases/base "$SHARE_ROOT/web"
@@ -53,7 +58,7 @@ for n in {1..100}; do
   sleep 0.05
 done
 [[ -s "$SHARE_ROOT/url" ]]
-export SHARE_BASE="$(cat "$SHARE_ROOT/url")/share/"
+export SHARE_BASE="$(cat "$SHARE_ROOT/url")/s/"
 sudo() {
   [[ "$*" == "-n systemctl restart i-share-web.service" ]] || return 1
   readlink web >> restarts
@@ -63,7 +68,7 @@ sudo() {
   touch restart
   for n in {1..150}; do
     if [[ -s url ]]; then
-      [[ "$(cat url)/share/" == "$SHARE_BASE" ]] || return 1
+      [[ "$(cat url)/s/" == "$SHARE_BASE" ]] || return 1
       if [[ -f web/mismatch ]]; then
         # Verify the candidate is serving distinct bytes before simulating
         # a stale in-memory asset relative to the staged viewer.

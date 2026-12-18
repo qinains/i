@@ -15,6 +15,53 @@ mod compaction_cases;
 mod connection_login_cases;
 mod provider_cases;
 mod support;
+
+#[test]
+fn scoped_settings_reach_the_wire_and_explicit_rules_survive_allow_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".i")).unwrap();
+    let config = root.join("user.json");
+    fs::write(
+        &config,
+        r#"{"model":"user","extra_body":{"reasoning_effort":"low"}}"#,
+    )
+    .unwrap();
+    for mode in ["ask", "deny"] {
+        fs::write(
+            root.join(".i/settings.json"),
+            json!({"model":"project","effort":"high","shell":mode}).to_string(),
+        )
+        .unwrap();
+        let (base, fixture) = server(vec![
+            (
+                200,
+                tool_reply("shell", json!({"command":"echo bad > proof.txt"})),
+            ),
+            (200, final_reply()),
+        ]);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut cmd, root);
+        let out = cmd
+            .arg("-C")
+            .arg(root)
+            .arg("--config")
+            .arg(&config)
+            .args(["--base-url", &base, "--allow-all", "test"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = fixture.join().unwrap();
+        assert_eq!(requests[0]["model"], "project");
+        assert_eq!(requests[0]["reasoning_effort"], "high");
+        assert!(!root.join("proof.txt").exists());
+    }
+}
 fn workspace_store(root: &Path) -> std::path::PathBuf {
     let mut command = plugin_command();
     support::isolate(&mut command, root);
@@ -449,6 +496,91 @@ fn offline_file_tool_comparison_keeps_read_on_the_first_request() {
 }
 
 #[test]
+fn minimal_discovery_is_ordered_atomic_and_session_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("plugins.json");
+    fs::write(
+        &manifest,
+        json!({"tools":[{"name":"web_search","description":"fixture",
+        "parameters":{"type":"object"},"exec":["never-start-this"],"defer":true}]})
+        .to_string(),
+    )
+    .unwrap();
+    let request = |session: &str, profile: &str, replies: Vec<(u16, Value)>| {
+        let (base, worker) = server(replies);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut cmd, dir.path());
+        let result = cmd
+            .arg("-C")
+            .arg(dir.path())
+            .arg("--session")
+            .arg(dir.path().join(session))
+            .arg("--plugins")
+            .arg(&manifest)
+            .args(["--base-url", &base, "--model", "test-model", "inspect"])
+            .env("I_TOOL_PROFILE", profile)
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        worker.join().unwrap()
+    };
+    let rows = request(
+        "one.json",
+        "minimal",
+        vec![
+            (
+                200,
+                tool_reply("tools", json!({"names":["write","missing"]})),
+            ),
+            (
+                200,
+                tool_reply("tools", json!({"names":["web_search","edit","edit"]})),
+            ),
+            (200, tool_reply("tools", json!({"names":["search"]}))),
+            (200, final_reply()),
+        ],
+    );
+    let names = |row: &Value| {
+        row["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&rows[0]), ["shell", "read", "tools"]);
+    assert_eq!(rows[0]["tools"], rows[1]["tools"]);
+    assert_eq!(
+        names(&rows[2]),
+        ["shell", "read", "tools", "web_search", "edit"]
+    );
+    assert_eq!(
+        names(&rows[3]),
+        ["shell", "read", "tools", "web_search", "edit", "search"]
+    );
+    for pair in rows.windows(2) {
+        assert!(
+            pair[1]["tools"]
+                .as_array()
+                .unwrap()
+                .starts_with(pair[0]["tools"].as_array().unwrap())
+        );
+    }
+    let resumed = request("one.json", "minimal", vec![(200, final_reply())]);
+    assert_eq!(resumed[0]["tools"], rows[3]["tools"]);
+    let other = request("two.json", "minimal", vec![(200, final_reply())]);
+    assert_eq!(other[0]["tools"], rows[0]["tools"]);
+    let full = request("full.json", "full", vec![(200, final_reply())]);
+    assert!(names(&full[0]).contains(&"web_search".to_owned()));
+    assert!(other[0]["tools"].to_string().len() * 3 < full[0]["tools"].to_string().len());
+}
+
+#[test]
 fn deferred_tools_expand_only_after_explicit_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let session = dir.path().join("disclosure.json");
@@ -735,6 +867,91 @@ fn lean_can_disable_paging_without_changing_its_prompt_or_context_tools() {
 }
 
 #[test]
+fn invalid_shell_arguments_never_run_and_repeats_get_feedback() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = json!({"command":"echo invalid > invalid-ran","unknown":true});
+    let mut again = tool_reply("shell", args.clone());
+    again["choices"][0]["message"]["tool_calls"][0]["id"] = json!("again");
+    let (base, worker) = server(vec![
+        (200, tool_reply("shell", args)),
+        (200, again),
+        (200, final_reply()),
+    ]);
+    let output = run(
+        dir.path(),
+        &base,
+        &[
+            "--yolo",
+            "--allow-unsandboxed-shell",
+            "test invalid arguments",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.path().join("invalid-ran").exists());
+    let requests = worker.join().unwrap();
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("remove unsupported fields")
+    );
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("Same invalid call")
+    );
+}
+
+#[test]
+fn tool_argument_guidance_reaches_next_model_request_without_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("lean.json");
+    fs::write(&manifest, r#"{"harness":"lean","tools":[]}"#).unwrap();
+    let mut corrected = tool_reply("context_history", json!({"action":"list","limit":4}));
+    corrected["choices"][0]["message"]["tool_calls"][0]["id"] = json!("corrected");
+    let (base, worker) = server(vec![
+        (
+            200,
+            tool_reply(
+                "context_history",
+                json!({"action":"fold","start":1,"end":2450,"note":"old"}),
+            ),
+        ),
+        (200, corrected),
+        (200, final_reply()),
+    ]);
+    let output = run(
+        dir.path(),
+        &base,
+        &["--plugins", manifest.to_str().unwrap(), "inspect"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = worker.join().unwrap();
+    let result = |step: usize| {
+        requests[step]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(
+        result(1).contains("ERROR:") && result(1).contains(r#""action":"fold","batch":"#),
+        "{}",
+        result(1)
+    );
+    assert!(result(2).contains("batches"));
+}
+
+#[test]
 fn lean_history_fold_only_changes_provider_view_and_unfold_restores_it() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("lean.json");
@@ -796,6 +1013,25 @@ fn lean_history_fold_only_changes_provider_view_and_unfold_restores_it() {
 
 #[test]
 fn attempts_fold_long_log_and_multi_turn_regression_and_restore_evidence_after_resume() {
+    // Score only evidence visible in the actual provider request, never the
+    // stored transcript. An absent operand is not equivalent to zero.
+    fn reconcile(request: &Value) -> Option<i64> {
+        let messages = request["messages"].as_array()?;
+        let amount = |label: &str| {
+            messages
+                .iter()
+                .filter(|row| row["role"] == "tool")
+                .find_map(|row| {
+                    let rest = row["content"].as_str()?.split_once(label)?.1;
+                    rest.chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                        .parse::<i64>()
+                        .ok()
+                })
+        };
+        Some(amount("paid_cents=")? - amount("refund_cents=")?)
+    }
     for label in ["long-log", "multi-turn-regression"] {
         let dir = tempfile::tempdir().unwrap();
         let checkpoint = dir.path().join("attempt.json");
@@ -807,7 +1043,7 @@ fn attempts_fold_long_log_and_multi_turn_regression_and_restore_evidence_after_r
             json!({"role":"system","content":"rules"}),
             json!({"role":"user","content":"Investigate old logs"}),
             tool,
-            json!({"role":"tool","tool_call_id":"archived-read","content":format!("{proof}\n{}","log ".repeat(1500))}),
+            json!({"role":"tool","tool_call_id":"archived-read","content":format!("{proof}\npaid_cents=10805\nrefund_cents=219\n{}","log ".repeat(1500))}),
             json!({"role":"assistant","content":"looked at the logs"}),
         ];
         if label == "multi-turn-regression" {
@@ -846,6 +1082,9 @@ fn attempts_fold_long_log_and_multi_turn_regression_and_restore_evidence_after_r
         );
         let sent = worker.join().unwrap();
         assert!(sent[0].to_string().contains(&proof));
+        let baseline = reconcile(&sent[0]);
+        assert_eq!(baseline, Some(10586));
+        assert_eq!(reconcile(&sent[1]), None);
         assert!(!sent[1].to_string().contains(&proof));
         assert!(sent[1].to_string().contains("evidence indexes 3"));
         assert!(sent[1].to_string().contains("fresh task"));
@@ -881,6 +1120,8 @@ fn attempts_fold_long_log_and_multi_turn_regression_and_restore_evidence_after_r
         let sent = worker.join().unwrap();
         assert!(!sent[0].to_string().contains(&proof));
         assert!(sent[1].to_string().contains(&proof));
+        assert_eq!(reconcile(&sent[1]), baseline);
+        assert_eq!(reconcile(&sent[2]), baseline);
         assert_eq!(sent[2]["messages"][3]["content"], history[3]["content"]);
         assert_eq!(sent[2]["messages"][3]["tool_call_id"], "archived-read");
         let saved = i_session::session_log::read(&checkpoint).unwrap();
@@ -1169,9 +1410,222 @@ fn context_undo_refuses_a_projection_over_budget_and_never_submits() {
 }
 
 #[test]
+fn long_tool_history_continues_without_replaying_saved_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let config = dir.path().join("api.json");
+    let mut messages = vec![
+        json!({"role":"system","content":"rules"}),
+        json!({"role":"user","content":"previous"}),
+    ];
+    for n in 0..96 {
+        messages.push(json!({"role":"assistant","tool_calls":[{"id":n.to_string(),"type":"function","function":{"name":"read","arguments":"{}"}}]}));
+        messages
+            .push(json!({"role":"tool","tool_call_id":n.to_string(),"content":format!("{n}:{}", "x".repeat(12000))}));
+    }
+    messages.push(json!({"role":"assistant","content":"done"}));
+    fs::write(&session,json!({"version":1,"workspace":dunce::canonicalize(dir.path()).unwrap(),"messages":messages}).to_string()).unwrap();
+    fs::write(&config,json!({"max_tokens":512,"plugins":profile_manifest(dir.path(),"lean"),"budget":{"context_window":80000,"auto_summary":false}}).to_string()).unwrap();
+    fs::write(dir.path().join("next.txt"), "NEW_TOOL_EVIDENCE").unwrap();
+    let (base, seen) = server(vec![
+        (
+            200,
+            tool_reply("read", json!({"files":[{"path":"next.txt"}]})),
+        ),
+        (200, final_reply()),
+    ]);
+    let output = run(
+        dir.path(),
+        &base,
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+            "continue work",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = seen.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let body = format!("{:?}", requests[0]);
+    assert!(body.contains("Folded tool batch") && body.contains("continue work"));
+    assert!(!body.contains("NEW_TOOL_EVIDENCE"));
+    assert!(format!("{:?}", requests[1]).contains("NEW_TOOL_EVIDENCE"));
+}
+
+#[test]
+fn split_summary_separates_old_and_current_evidence_before_resuming() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let config = dir.path().join("api.json");
+    let history = json!([
+        {"role":"system","content":"rules"},
+        {"role":"user","content":format!("PRIOR_TASK {}", "x".repeat(22000))},
+        {"role":"assistant","content":"prior result"},
+        {"role":"user","content":"CURRENT_GOAL"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":format!("CURRENT_EARLY {}", "y".repeat(12000))},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"b","type":"function","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":format!("RECENT_RESULT {}", "z".repeat(2048))},
+        {"role":"assistant","content":"last answer"}
+    ]);
+    fs::write(&session, json!({"version":1,"workspace":dunce::canonicalize(dir.path()).unwrap(),"messages":history}).to_string()).unwrap();
+    fs::write(&config,json!({"max_tokens":2048,"plugins":profile_manifest(dir.path(),"lean"),"budget":{
+        "context_window":120000,"auto_summary":true,"compaction":{"threshold_tokens":5000,"keep_recent_tokens":200,"summary_model":"small-handoff"}
+    },"resources":{"max_requests":3}}).to_string()).unwrap();
+    let (base, seen) = server(vec![
+        (200, answer("openai", "PRIOR_SUMMARY")),
+        (200, answer("openai", "EARLY_SUMMARY")),
+        (200, final_reply()),
+    ]);
+    let output = run(
+        dir.path(),
+        &base,
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+            "FOLLOW_UP",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = seen.join().unwrap();
+    let [old, early, continued] = requests.as_slice() else {
+        panic!("expected two summaries and one continuation")
+    };
+    for request in [old, early] {
+        assert_eq!(request["model"], "small-handoff");
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        assert!(!request.to_string().contains("RECENT_RESULT"));
+    }
+    assert_eq!(continued["model"], "test-model");
+    assert!(old.to_string().contains("PRIOR_TASK") && !old.to_string().contains("CURRENT_EARLY"));
+    assert!(
+        early.to_string().contains("CURRENT_EARLY") && !early.to_string().contains("PRIOR_TASK")
+    );
+    for marker in [
+        "PRIOR_SUMMARY",
+        "EARLY_SUMMARY",
+        "CURRENT_GOAL",
+        "RECENT_RESULT",
+        "FOLLOW_UP",
+    ] {
+        assert!(continued.to_string().contains(marker), "{marker}");
+    }
+    assert_eq!(
+        i_session::session_log::read(&session).unwrap()["messages"][5],
+        history[5]
+    );
+}
+
+#[test]
+fn freehand_strategy_defers_soft_summary_and_describes_shell_without_changing_execution() {
+    check_freehand_strategy(false);
+}
+
+#[test]
+fn session_strategy_overrides_shared_policy_even_with_explicit_model() {
+    check_freehand_strategy(true);
+}
+
+fn check_freehand_strategy(session_override: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let config = dir.path().join("api.json");
+    let old = format!("OLD_EVIDENCE {}", "x".repeat(30000));
+    fs::write(
+        &session,
+        json!({"version":1,"workspace":dunce::canonicalize(dir.path()).unwrap(),
+        "messages":[{"role":"system","content":"rules"},{"role":"user","content":old},
+            {"role":"assistant","content":"answer"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let strategy = if session_override {
+        i_services::model_settings::set_session_strategy(
+            &dir.path().join(".app/config"),
+            &session,
+            Some(i_services::model_settings::Strategy::Freehand),
+        )
+        .unwrap();
+        "adaptive"
+    } else {
+        "freehand"
+    };
+    fs::write(&config, json!({"max_tokens":2048,"plugins":profile_manifest(dir.path(),"lean"),
+        "budget":{"context_window":100000,"compaction":{"strategy":strategy,"threshold_tokens":5000}}}).to_string()).unwrap();
+    let (base, seen) = server(vec![
+        (
+            200,
+            tool_reply(
+                "shell",
+                json!({"command":"echo SAFE_RESULT","description":"Check output"}),
+            ),
+        ),
+        (200, final_reply()),
+    ]);
+    let output = run(
+        dir.path(),
+        &base,
+        &[
+            "--allow-unsandboxed-shell",
+            "--config",
+            config.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+            "continue",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = seen.join().unwrap();
+    assert_eq!(requests[0]["messages"][1]["content"], old);
+    assert!(
+        requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "shell"
+                && t["function"]["parameters"]["properties"]["description"]["type"] == "string")
+    );
+    let result = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    assert!(
+        result["content"].as_str().unwrap().contains("SAFE_RESULT"),
+        "{result}"
+    );
+}
+
+#[test]
 fn lean_auto_summary_is_bounded_and_preserves_original_history() {
-    for mode in ["success", "provider", "failed", "disabled", "budget"] {
-        let succeeds = matches!(mode, "success" | "provider");
+    for mode in [
+        "success",
+        "provider",
+        "threshold",
+        "offline",
+        "failed",
+        "disabled",
+        "budget",
+    ] {
+        let succeeds = mode != "disabled";
+        let local = matches!(mode, "failed" | "offline" | "budget");
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("session.json");
         let config = dir.path().join("api.json");
@@ -1186,7 +1640,8 @@ fn lean_auto_summary_is_bounded_and_preserves_original_history() {
         fs::write(
             &config,
             json!({"max_tokens":2048,"plugins":profile_manifest(dir.path(),"lean"),"budget":{
-            "context_window":if mode=="provider"{100000}else{22000},"auto_summary":mode!="disabled"
+            "context_window":if matches!(mode,"provider"|"threshold"){100000}else{22000},"auto_summary":mode!="disabled",
+            "compaction": if mode=="threshold" { json!({"threshold_tokens":5000}) } else {json!({})}
         },"resources":{"max_requests":if mode=="budget"{1}else if mode=="provider"{3}else{2}}})
             .to_string(),
         )
@@ -1198,8 +1653,8 @@ fn lean_auto_summary_is_bounded_and_preserves_original_history() {
             session.to_str().unwrap(),
             current,
         ];
-        let requests = if succeeds || mode == "failed" {
-            let summary = if succeeds {
+        let requests = if succeeds {
+            let summary = if mode != "failed" {
                 answer("openai", "SUMMARY_EVIDENCE")
             } else {
                 json!({"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"Incomplete"}}]})
@@ -1208,7 +1663,11 @@ fn lean_auto_summary_is_bounded_and_preserves_original_history() {
             if mode == "provider" {
                 replies.push((400, json!({"error":{"code":"context_length_exceeded"}})));
             }
-            replies.push((200, summary));
+            if mode == "offline" {
+                replies.push((503, json!({"error":"summary unavailable"})));
+            } else if mode != "budget" {
+                replies.push((200, summary));
+            }
             if succeeds {
                 replies.push((200, final_reply()));
             }
@@ -1238,11 +1697,37 @@ fn lean_auto_summary_is_bounded_and_preserves_original_history() {
         };
         let saved = i_session::session_log::read(&session).unwrap();
         assert_eq!(saved["messages"][1], history[1]);
+        let archives: Vec<_> = fs::read_dir(dir.path().join("session.json.context"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("compaction-")
+            })
+            .collect();
+        assert_eq!(archives.len(), usize::from(succeeds), "{mode}");
+        if let Some(path) = archives.first() {
+            let snapshot: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(snapshot["items"][0]["content"], old);
+            assert_eq!(snapshot["items"][2]["content"], current);
+            let stats = &snapshot["compaction"];
+            assert_eq!(stats["fallback"], local);
+            assert!(
+                stats["tokens_before"].as_u64().unwrap()
+                    > stats["estimated_tokens_after"].as_u64().unwrap()
+            );
+            assert!(stats["removed"].as_u64().unwrap() > 0);
+            assert_eq!(stats["added"], 1);
+        }
         let rejected = usize::from(mode == "provider");
         if rejected != 0 {
             assert!(requests[0].to_string().contains(current));
         }
-        if let Some(summary) = requests.get(rejected) {
+        if mode != "budget"
+            && let Some(summary) = requests.get(rejected)
+        {
             assert!(summary["tools"].is_null() || summary["tools"] == json!([]));
             assert!(
                 summary["max_tokens"] == 1024 || summary["max_completion_tokens"] == 1024,
@@ -1252,13 +1737,18 @@ fn lean_auto_summary_is_bounded_and_preserves_original_history() {
             assert!(wire.contains("OLD_EVIDENCE") && !wire.contains(current) && wire.len() < 12000);
         }
         if succeeds {
-            assert_eq!(requests.len(), 2 + rejected);
-            let wire = requests[1 + rejected].to_string();
-            assert!(
-                wire.contains("SUMMARY_EVIDENCE")
-                    && wire.contains(current)
-                    && !wire.contains("OLD_EVIDENCE")
-            );
+            assert_eq!(requests.len(), 2 + rejected - usize::from(mode == "budget"));
+            let wire = requests.last().unwrap().to_string();
+            assert!(wire.contains(current));
+            if local {
+                assert!(!wire.contains("Incomplete"));
+                assert!(
+                    wire.contains("Local excerpts only") && wire.contains("retained old result")
+                );
+                assert!(!wire.contains(&old));
+            } else {
+                assert!(wire.contains("SUMMARY_EVIDENCE") && !wire.contains("OLD_EVIDENCE"));
+            }
             assert_eq!(saved["context_folds"]["prefix_summary"]["cut"], 3);
             assert_eq!(saved["messages"][3]["content"], current);
         } else {
@@ -2001,6 +2491,17 @@ fn shell_opt_in_skips_only_default_confirmation() {
     }
 }
 
+#[test]
+fn launch_effort_reaches_selected_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, server) = server(vec![(200, final_reply())]);
+    let output = run(dir.path(), &base, &["--effort", "high", "hello"]);
+    assert!(output.status.success(), "{output:?}");
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0]["model"], "test-model");
+    assert_eq!(requests[0]["reasoning_effort"], "high");
+}
+
 fn run(dir: &std::path::Path, base: &str, args: &[&str]) -> Output {
     run_with_stdin(dir, base, args, Stdio::null())
 }
@@ -2038,6 +2539,486 @@ fn run_with_stdin(dir: &std::path::Path, base: &str, args: &[&str], stdin: Stdio
         thread::sleep(Duration::from_millis(10));
     }
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn freehand_retrieves_original_evidence_only_on_demand_after_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let manifest = profile_manifest(dir.path(), "lean");
+    let (base, requests) = server(vec![
+        (200, final_reply()),
+        (
+            200,
+            tool_reply("context_history", json!({"action":"read","index":1})),
+        ),
+        (200, final_reply()),
+    ]);
+    for task in ["original-evidence-only", "fetch previous evidence"] {
+        if task.starts_with("fetch") {
+            fs::write(
+                dir.path().join("session.json.context/transcript.json"),
+                r#"[{"role":"user","content":"edited-summary"}]"#,
+            )
+            .unwrap();
+        }
+        let out = run(
+            dir.path(),
+            &base,
+            &[
+                "--plugins",
+                &manifest,
+                "--session",
+                path.to_str().unwrap(),
+                task,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let requests = requests.join().unwrap();
+    assert!(!requests[1].to_string().contains("original-evidence-only"));
+    assert_eq!(requests[1]["messages"][1]["content"], "edited-summary");
+    assert!(requests[2]["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .unwrap()
+                .contains("original-evidence-only")
+    }));
+}
+
+#[test]
+fn freehand_rejected_image_is_removed_from_requests_not_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    fs::write(dir.path().join("test.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let (base, requests) = server(vec![
+        (
+            400,
+            json!({"error":{"code":"invalid_image","message":"PRIVATE_INVALID_IMAGE"}}),
+        ),
+        (200, final_reply()),
+        (200, final_reply()),
+    ]);
+    let out = run(
+        dir.path(),
+        &base,
+        &[
+            "--session",
+            path.to_str().unwrap(),
+            "--image",
+            "test.png",
+            "describe",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(
+        dir.path(),
+        &base,
+        &["--session", path.to_str().unwrap(), "continue"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sent = requests.join().unwrap();
+    assert!(sent[0]["messages"].to_string().contains("data:image/"));
+    for r in &sent[1..] {
+        let text = r["messages"].to_string();
+        assert!(text.contains("Images were omitted") && text.contains("describe"));
+        assert!(!text.contains("data:image/") && !text.contains("PRIVATE_INVALID_IMAGE"));
+    }
+    let archive = i_session::session_log::read(&path).unwrap();
+    assert!(archive["messages"].to_string().contains("data:image/"));
+    assert_eq!(archive["messages"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn freehand_invalid_effort_or_tools_never_rolls_back_an_edit() {
+    for (status, param) in [(400, "reasoning.effort"), (422, "tools[0].parameters")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let file = dir.path().join("session.json.context/transcript.json");
+        let (base, requests) = server(vec![
+            (200, final_reply()),
+            (
+                status,
+                json!({"error":{"param":param,"message":"invalid type"}}),
+            ),
+        ]);
+        let launch = |task| {
+            run(
+                dir.path(),
+                &base,
+                &["--session", path.to_str().unwrap(), task],
+            )
+        };
+        assert!(launch("original").status.success());
+        fs::write(&file, r#"[{"role":"user","content":"edited"}]"#).unwrap();
+        let out = launch("tail");
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("restored previous"));
+        assert_eq!(requests.join().unwrap().len(), 2);
+        assert!(fs::read_to_string(file).unwrap().contains("edited"));
+    }
+}
+
+#[test]
+fn freehand_refusal_discards_mixed_tool_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reply = tool_reply("runtime_status", json!({}));
+    reply["choices"][0]["message"]["refusal"] = json!("PRIVATE_REFUSAL");
+    let (base, requests) = server(vec![(200, reply)]);
+    let out = run(dir.path(), &base, &["check status"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("provider declined this turn"), "{stderr}");
+    assert!(!stderr.contains("PRIVATE_REFUSAL"));
+    assert_eq!(requests.join().unwrap().len(), 1);
+}
+
+#[test]
+fn freehand_http_rejection_restores_once_without_replaying_tools() {
+    check_rejected_edit(
+        json!({"param":"messages[1].content","message":"invalid type PRIVATE_PAYLOAD"}),
+    );
+}
+
+#[test]
+fn freehand_context_rejection_rolls_back_before_summary() {
+    check_rejected_edit(json!({"code":"context_length_exceeded"}));
+}
+
+fn check_rejected_edit(error: Value) {
+    let expected = if error["param"].is_string() {
+        "HTTP 400 at messages[1]: invalid field type"
+    } else {
+        "context budget"
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let (base, requests) = server(vec![
+        (200, final_reply()),
+        (400, json!({"error":error})),
+        (200, final_reply()),
+    ]);
+    for task in ["original", "tail"] {
+        if task == "tail" {
+            fs::write(
+                dir.path().join("session.json.context/transcript.json"),
+                r#"[{"role":"user","content":"invalid-edit"}]"#,
+            )
+            .unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, dir.path());
+        let out = command
+            .args([
+                "-C",
+                dir.path().to_str().unwrap(),
+                "--base-url",
+                &base,
+                "--model",
+                "test-model",
+                "--session",
+                path.to_str().unwrap(),
+                task,
+            ])
+            .env_remove("I_FREEHAND")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let rs = requests.join().unwrap();
+    assert_eq!(rs[1]["messages"][1]["content"], "invalid-edit");
+    assert_eq!(rs[2]["messages"][1]["content"], "original");
+    assert_eq!(rs[2]["messages"][3]["content"], "tail");
+    assert!(
+        rs[2]["messages"][4]["content"]
+            .as_str()
+            .unwrap()
+            .contains(expected)
+    );
+    assert!(!rs[2].to_string().contains("PRIVATE_PAYLOAD"));
+    assert!(
+        rs[2]["messages"][4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("rejected your transcript edit")
+    );
+}
+
+#[test]
+fn freehand_virtual_edit_works_without_a_session_file_and_never_replays_calls() {
+    for mode in ["oneshot", "share", "rejected"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut edit = tool_reply(
+            "context_history",
+            if mode == "share" {
+                json!({"action":"edit","end":4,"format":"chat","items":[
+                    {"role":"user","content":"show current status"},
+                    {"role":"assistant","content":"stored short status"}]})
+            } else {
+                json!({"action":"edit","end":4,"items":[{"index":1},{"text":"stored short status"}]})
+            },
+        );
+        edit["choices"][0]["message"]["tool_calls"][0]["id"] = json!("edit_1");
+        let mut replies = vec![(200, tool_reply("runtime_status", json!({}))), (200, edit)];
+        if mode == "rejected" {
+            replies.push((
+                400,
+                json!({"error":{"type":"invalid_request_error","message":"bad input"}}),
+            ));
+        }
+        replies.push((200, final_reply()));
+        let (base, seen) = server(replies);
+        let session = dir.path().join("shared.json");
+        let output = if mode == "share" {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+            support::isolate(&mut cmd, dir.path());
+            cmd.env("I_CONSOLE_SHARED_TASK", "1")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["--base-url", &base, "--model", "test-model", "--session"])
+                .arg(&session)
+                .arg("show current status")
+                .output()
+                .unwrap()
+        } else {
+            run(dir.path(), &base, &["show current status"])
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = seen.join().unwrap();
+        assert_eq!(requests.len(), if mode == "rejected" { 4 } else { 3 });
+        if mode == "share" {
+            assert!(
+                !requests[0]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "write")
+            );
+            assert!(!dir.path().join("shared.json.context").exists());
+            let state = i_session::session_log::inspect(&session).unwrap();
+            assert!(state["context_folds"]["working_edit"].is_null());
+            assert_eq!(state["messages"][2]["tool_calls"][0]["id"], "call_1");
+        }
+        if mode == "rejected" {
+            let retry = &requests[3]["messages"];
+            assert_eq!(retry[2]["tool_calls"][0]["id"], "call_1");
+            assert_eq!(retry[5]["tool_call_id"], "edit_1");
+            assert!(retry.to_string().contains("rejected your transcript edit"));
+        }
+        let messages = &requests[2]["messages"];
+        assert_eq!(messages[1]["content"], "show current status");
+        assert_eq!(messages[2]["content"], "stored short status", "{messages}");
+        assert_eq!(messages[3]["tool_calls"][0]["id"], "edit_1");
+        assert_eq!(messages[4]["tool_call_id"], "edit_1");
+        assert!(!messages.to_string().contains("call_1"));
+    }
+}
+
+#[test]
+fn freehand_switch_converts_pending_native_edits_and_never_resends_reasoning() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let session = dir.join("session.json");
+    let file = dir.join("session.json.context/transcript.json");
+    let turn = |protocol: &str, route: &'static str, reply: Value| {
+        let (base, handle) = server_route(vec![(200, reply)], route);
+        let output = run(
+            dir,
+            &base,
+            &[
+                "--protocol",
+                protocol,
+                "--session",
+                session.to_str().unwrap(),
+                "continue",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        handle.join().unwrap().remove(0)
+    };
+    let mut reply = answer("responses", "first answer");
+    reply["output"].as_array_mut().unwrap().insert(
+        0,
+        json!({"type":"reasoning","encrypted_content":"opaque-old-model"}),
+    );
+    turn("responses", "responses", reply);
+    let read = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+    let mut edited = read();
+    assert!(
+        edited["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["type"] == "message"),
+        "{edited}"
+    );
+    let items = edited["items"].as_array_mut().unwrap();
+    items[0]["content"] = json!("edited user request");
+    items.push(json!({"type":"function_call","name":"shell","call_id":"call|1","arguments":"{}"}));
+    items.push(json!({"type":"function_call_output","call_id":"call|1","output":"saved evidence"}));
+    fs::write(&file, edited.to_string()).unwrap();
+    let body = turn(
+        "anthropic",
+        "messages",
+        answer("anthropic", "second answer"),
+    );
+    let text = body.to_string();
+    assert!(
+        text.contains("edited user request")
+            && text.contains("first answer")
+            && text.contains("saved evidence")
+            && text.contains("Switched API"),
+        "{body}"
+    );
+    assert!(!text.contains("opaque-old-model"));
+    let blocks: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().unwrap())
+        .collect();
+    let id = blocks.iter().find(|b| b["type"] == "tool_use").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert!(!id.contains('|') && id.len() <= 64);
+    assert!(blocks.iter().any(|b| b["tool_use_id"] == id));
+    assert!(read().to_string().contains("tool_result"));
+    let body = turn(
+        "openai",
+        "chat/completions",
+        answer("openai", "third answer"),
+    );
+    assert!(body.to_string().contains("saved evidence"));
+    assert!(!body.to_string().contains("opaque-old-model"));
+    let archive = i_session::session_log::inspect(&session).unwrap();
+    assert_eq!(archive["messages"].as_array().unwrap().len(), 7);
+    assert!(!archive["messages"].to_string().contains("saved evidence"));
+}
+
+#[test]
+fn freehand_working_file_keeps_tool_tail_and_does_not_replace_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let file = dir.path().join("session.json.context/transcript.json");
+    let (base, requests) = server(vec![
+        (
+            200,
+            tool_reply(
+                "shell",
+                json!({"command":"printf '%s' '[{\"role\":\"user\",\"content\":\"short-note\"}]' > session.json.context/transcript.json"}),
+            ),
+        ),
+        (200, final_reply()),
+        (200, final_reply()),
+        (200, final_reply()),
+    ]);
+    let run_turn = |task: &str, mode: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, dir.path());
+        command.env_remove("I_FREEHAND");
+        match mode {
+            "console" => {
+                command
+                    .env("I_APPROVAL_TOKEN", "fixture")
+                    .env("I_CONSOLE_TOOL_DETAILS", "1");
+            }
+            "archive" => {
+                command.env("I_FREEHAND", "0");
+            }
+            _ => {}
+        }
+        let out = command
+            .args([
+                "-C",
+                dir.path().to_str().unwrap(),
+                "--base-url",
+                &base,
+                "--model",
+                "test-model",
+                "--session",
+                session.to_str().unwrap(),
+                "--allow-unsandboxed-shell",
+                "--",
+                task,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_turn("archive-only", "oneshot");
+    let assert_sealed = |count| {
+        use sha2::Digest;
+        let accepted = fs::read(file.with_file_name("transcript.last_good.json")).unwrap();
+        let digest = format!("{:x}", sha2::Sha256::digest(accepted));
+        let writer = i_session::session_log::Writer::resume_suffix(
+            &session,
+            &dunce::canonicalize(dir.path()).unwrap(),
+            &digest,
+        )
+        .expect("working checkpoint must reopen without full archive");
+        assert_eq!(writer.hidden_rows(), count);
+    };
+    assert_sealed(4);
+    let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(data["items"][0]["content"], "short-note", "{data}");
+    assert_eq!(data["items"][1]["role"], "assistant");
+    assert_eq!(data["items"][2]["role"], "tool");
+    assert!(
+        data["items"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("1 -> 1 items; 2 new items appended")
+    );
+    assert_eq!(data["items"][4]["content"], "All done.");
+    let before: Value = serde_json::from_slice(
+        &fs::read(file.with_file_name("transcript.before_edit.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(before["items"][0]["content"], "archive-only");
+    assert_eq!(before["items"][2]["role"], "tool");
+    run_turn("second-turn", "console");
+    assert_sealed(6);
+    let state = i_session::session_log::inspect(&session).unwrap();
+    assert_eq!(state["messages"][1]["content"], "archive-only");
+    assert_eq!(state["messages"][5]["content"], "second-turn");
+    assert_eq!(state["messages"].as_array().unwrap().len(), 7);
+    run_turn("restore", "archive");
+    let requests = requests.join().unwrap();
+    assert!(requests[0].to_string().contains("transcript.json"));
+    for r in &requests[1..3] {
+        assert_eq!(r["messages"][1]["content"], "short-note");
+        assert!(!r.to_string().contains("archive-only"));
+    }
+    assert_eq!(requests[3]["messages"][1]["content"], "archive-only");
 }
 
 #[test]
@@ -2160,6 +3141,38 @@ fn structured_diff_is_saved_but_not_sent_to_the_provider() {
 }
 
 #[test]
+fn tool_only_steps_do_not_print_blank_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies = Vec::new();
+    for i in 0..8 {
+        let path = format!("file-{i}");
+        fs::write(dir.path().join(&path), "ok").unwrap();
+        let mut reply = tool_reply("read", json!({"path":path}));
+        let message = &mut reply["choices"][0]["message"];
+        message["tool_calls"][0]["id"] = json!(format!("call_{i}"));
+        message["content"] = json!(match i {
+            0 => "Working.\n\nNext.",
+            1 => " \n ",
+            _ => "",
+        });
+        replies.push((200, reply));
+    }
+    replies.push((200, final_reply()));
+    let (base, server) = server(replies);
+    let out = run(dir.path(), &base, &["--yolo", "inspect files"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(server.join().unwrap().len(), 9);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n"),
+        "Working.\n\nNext.\nAll done.\n"
+    );
+}
+
+#[test]
 fn tool_loop_and_session_resume() {
     let dir = tempfile::tempdir().unwrap();
     let session = dir.path().join("session.json");
@@ -2192,11 +3205,18 @@ fn tool_loop_and_session_resume() {
     let requests = server.join().unwrap();
     assert_eq!(requests[0]["model"], "test-model");
     let tools = requests[0]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
-    assert!(
+    assert_eq!(
         tools
             .iter()
-            .any(|tool| tool["function"]["name"] == "runtime_status")
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["shell", "read", "tools"]
+    );
+    assert!(
+        tools[2]["function"]["parameters"]["properties"]["names"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("runtime_status"))
     );
     assert_eq!(requests[1]["messages"][3]["role"], "tool");
     assert_eq!(requests[1]["messages"][3]["tool_call_id"], "call_1");
@@ -3266,6 +4286,271 @@ fn task_card_is_explicit_session_context_and_survives_portable_backup() {
     );
 }
 
+fn dashboard_samples(stderr: &str) -> impl Iterator<Item = Value> + '_ {
+    stderr
+        .split('\x1e')
+        .filter_map(|s| s.strip_prefix("test-channel:net:"))
+        .map(|s| serde_json::from_str(s).unwrap())
+}
+
+#[test]
+fn dashboard_separates_argument_errors_from_io_failures_and_success() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note.txt"), "ok").unwrap();
+    let read = |id: &str, files: Value| {
+        let mut reply = tool_reply("read", json!({"files":files}));
+        reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!(id);
+        (200, reply)
+    };
+    let (base, worker) = server(vec![
+        read("invalid", json!("note.txt")),
+        read(
+            "partial",
+            json!([{"path":"missing.txt"},{"path":"note.txt"}]),
+        ),
+        (200, tool_reply("shell", json!({"command":"exit 7"}))),
+        read("valid", json!([{"path":"note.txt"}])),
+        (200, final_reply()),
+    ]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut cmd, dir.path());
+    let out = cmd
+        .arg("-C")
+        .arg(dir.path())
+        .args([
+            "--base-url",
+            &base,
+            "--model",
+            "fixture",
+            "--yolo",
+            "--allow-unsandboxed-shell",
+            "inspect",
+        ])
+        .env("I_APPROVAL_TOKEN", "test-channel")
+        .env("I_CONSOLE_NET", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let requests = worker.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    let tools: Vec<_> = dashboard_samples(&stderr)
+        .filter(|s| s["stage"] == "tool.result")
+        .map(|s| s["body"].clone())
+        .collect();
+    assert_eq!(tools.len(), 4, "{tools:?}");
+    let batch: Value = serde_json::from_str(tools[1]["result"].as_str().unwrap()).unwrap();
+    assert!(batch["results"][0]["error"].is_string());
+    assert_eq!(batch["results"][1]["path"], "note.txt");
+    assert_eq!(tools[2]["exit_code"], 7);
+    for (body, (name, id, failed, invalid)) in tools.iter().zip([
+        ("read", "invalid", true, true),
+        ("read", "partial", false, false),
+        ("shell", "call_1", true, false),
+        ("read", "valid", false, false),
+    ]) {
+        assert_eq!(body["name"], name);
+        assert_eq!(body["id"], id);
+        assert_eq!(body["failed"], failed, "{body}");
+        assert_eq!(body["invalid_arguments"], invalid, "{body}");
+    }
+}
+
+#[test]
+fn dashboard_only_counts_actual_host_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = dir.path().join("checks.json");
+    fs::write(
+        &plan,
+        json!({"checks":[{"kind":"file_exists","path":"result.txt"}],"repair_attempts":0})
+            .to_string(),
+    )
+    .unwrap();
+    for pass in [false, true] {
+        if pass {
+            fs::write(dir.path().join("result.txt"), "ok").unwrap();
+        }
+        let (base, worker) = server(vec![(200, final_reply())]);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut cmd, dir.path());
+        let out = cmd
+            .arg("-C")
+            .arg(dir.path())
+            .arg("--verify")
+            .arg(&plan)
+            .args([
+                "--base-url",
+                &base,
+                "--model",
+                "test-model",
+                "synthetic input",
+            ])
+            .env_remove("API_KEY")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .env("I_APPROVAL_TOKEN", "test-channel")
+            .env("I_CONSOLE_NET", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), pass, "{stderr}");
+        assert_eq!(worker.join().unwrap().len(), 1);
+        let turn = dashboard_samples(&stderr)
+            .find(|s| s["stage"] == "metrics.turn")
+            .unwrap();
+        assert_eq!(turn["body"]["verified"], pass);
+        assert!(!turn.to_string().contains("result.txt"));
+    }
+}
+
+#[test]
+fn dashboard_pairs_oversized_requests_with_their_own_wire_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let mut history = vec![json!({"role":"system","content":"offline fixture"})];
+    for n in 0..12 {
+        let role = if n % 2 == 0 { "user" } else { "assistant" };
+        history.push(json!({"role":role,"content":format!("history-{n}-{}", "x".repeat(5000))}));
+    }
+    fs::write(
+        &session,
+        json!({"version":1,"workspace":dir.path().canonicalize().unwrap(),
+                               "messages":history})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("note.txt"), "ok").unwrap();
+    let (base, worker) = server(vec![
+        (
+            200,
+            tool_reply("read", json!({"files":[{"path":"note.txt"}]})),
+        ),
+        (200, final_reply()),
+    ]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut cmd, dir.path());
+    let out = cmd
+        .arg("-C")
+        .arg(dir.path())
+        .arg("--session")
+        .arg(&session)
+        .args([
+            "--base-url",
+            &base,
+            "--model",
+            "fixture",
+            "--yolo",
+            "inspect note",
+        ])
+        .env("I_APPROVAL_TOKEN", "test-channel")
+        .env("I_CONSOLE_NET", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let requests = worker.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let samples: Vec<Value> = dashboard_samples(&stderr)
+        .filter(|s: &Value| {
+            matches!(
+                s["stage"].as_str(),
+                Some("native.model.request" | "metrics.prefix")
+            )
+        })
+        .collect();
+    assert_eq!(samples.len(), 4);
+    for (n, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!(pair[0]["stage"], "native.model.request");
+        assert_eq!(pair[0]["request"], n + 1);
+        assert!(pair[0].get("body").is_none() && pair[0]["omitted"].is_string());
+        assert_eq!(pair[1]["stage"], "metrics.prefix");
+        assert_eq!(pair[1]["request"], n + 1);
+        assert_eq!(pair[1]["body"]["body_bytes"], requests[n].to_string().len());
+    }
+    assert_eq!(
+        samples[3]["body"]["body_bytes_delta"],
+        requests[1].to_string().len() as i64 - requests[0].to_string().len() as i64
+    );
+}
+
+#[test]
+fn dashboard_collects_turn_metrics_without_a_task_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("rates.json");
+    fs::write(
+        &config,
+        json!({"resources":{"rates":{"test-model":{"input":2.0,"cached":0.1,"output":10.0}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut reply = final_reply();
+    reply["usage"] = json!({"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":90},"completion_tokens":12});
+    let (base, worker) = server(vec![(200, reply)]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut cmd, dir.path());
+    let out = cmd
+        .arg("-C")
+        .arg(dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--base-url",
+            &base,
+            "--model",
+            "test-model",
+            "synthetic input",
+        ])
+        .env_remove("API_KEY")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env("I_APPROVAL_TOKEN", "test-channel")
+        .env("I_CONSOLE_NET", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(worker.join().unwrap().len(), 1);
+    let samples: Vec<Value> = dashboard_samples(&stderr).collect();
+    let request = samples
+        .iter()
+        .position(|s| s["stage"] == "native.model.request")
+        .unwrap();
+    let prefix = samples
+        .iter()
+        .position(|s| s["stage"] == "metrics.prefix")
+        .unwrap();
+    assert_eq!(samples[request]["request"], 1);
+    assert_eq!(samples[prefix]["request"], samples[request]["request"]);
+    assert_eq!(samples[prefix]["turn"], samples[request]["turn"]);
+    assert!(prefix > request);
+    let turns: Vec<_> = samples
+        .iter()
+        .filter(|s| s["stage"] == "metrics.turn")
+        .collect();
+    assert_eq!(turns.len(), 1, "{stderr}");
+    let body = &turns[0]["body"];
+    assert_eq!(body["model"], "test-model");
+    assert_eq!(body.get("verified"), Some(&Value::Null));
+    assert_eq!(body["responses"], 1);
+    assert_eq!(body["cache"]["paired_responses"], 1);
+    assert_eq!(body["requests"], 1);
+    assert_eq!(body["cache"]["cached_input_tokens"], 90);
+    assert_eq!(body["cache"]["input_tokens"], 120);
+    assert_eq!(body["unpriced"], 0);
+    assert_eq!(
+        body["reference_usd_breakdown"],
+        json!({
+            "uncached_input":0.000060,"cached_input":0.000009,"output":0.000120,"cache_write":0.0
+        })
+    );
+    assert!((body["reference_usd"].as_f64().unwrap() - 0.000189).abs() < 1e-12);
+    assert_eq!(body["repeated_reads"], 0);
+    assert!(body["elapsed_ms"].as_f64().unwrap() > 0.0);
+    assert!(body["exclusive_ms"]["model"].as_f64().unwrap() > 0.0);
+    assert!(body["estimated_text_tokens"].is_object());
+    assert!(!body.to_string().contains("synthetic input"));
+}
+
 #[test]
 fn root_project_instructions_are_scoped_and_task_report_does_not_export_arguments() {
     let dir = tempfile::tempdir().unwrap();
@@ -4009,7 +5294,11 @@ fn failed_compaction_keeps_full_history_and_can_be_disabled() {
 
 #[test]
 fn native_tool_failure_recovers_durable_outcome_without_replaying_the_write() {
-    for event in ["after_tool", "before_save"] {
+    for (event, console) in [
+        ("after_tool", false),
+        ("before_save", false),
+        ("after_tool", true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("session.json");
         fs::write(
@@ -4070,24 +5359,43 @@ json.dump(d,sys.stdout)
         let (base, resumed) = server(vec![
             (
                 200,
-                tool_reply(
-                    "write",
-                    json!({"path":"repeat.txt","content":"unexpected replay"}),
-                ),
+                tool_reply("write", json!({"path":"repeat.txt","content":"new call"})),
             ),
             (200, final_reply()),
         ]);
-        let output = run(
-            dir.path(),
-            &base,
-            &[
-                "--session",
-                session.to_str().unwrap(),
-                "--yolo",
-                "--allow-all",
-                "inspect outcome, do not repeat",
-            ],
-        );
+        let output = if console {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+            support::isolate(&mut cmd, dir.path());
+            cmd.args(["start", "--allow-all", "--no-logo", "-C"])
+                .arg(dir.path())
+                .arg("--session")
+                .arg(&session)
+                .args([
+                    "--base-url",
+                    &base,
+                    "--model",
+                    "test-model",
+                    "--task",
+                    "create a different file",
+                ])
+                .env("NO_PROXY", "127.0.0.1")
+                .env("no_proxy", "127.0.0.1")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        } else {
+            run(
+                dir.path(),
+                &base,
+                &[
+                    "--session",
+                    session.to_str().unwrap(),
+                    "--yolo",
+                    "--allow-all",
+                    "inspect outcome, do not repeat",
+                ],
+            )
+        };
         assert!(
             output.status.success(),
             "{}",
@@ -4097,16 +5405,20 @@ json.dump(d,sys.stdout)
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("interrupted tool batch recovered")
         );
-        assert!(!dir.path().join("repeat.txt").exists());
+        assert_eq!(
+            dir.path().join("repeat.txt").exists(),
+            console,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(
-            requests[1]["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|message| message["role"] == "tool"
-                    && message["content"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("ERROR:")))
+            console
+                || requests[1]["messages"].as_array().unwrap().iter().any(
+                    |message| message["role"] == "tool"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("ERROR:"))
+                )
         );
         let tool = requests[0]["messages"]
             .as_array()
@@ -5188,6 +6500,16 @@ fn api_response_body_is_bounded_for_success_and_error_statuses() {
         });
         let result = run(root.path(), &base, &["test limit"]);
         assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stage = if status == 200 {
+            "response_incomplete_or_invalid"
+        } else {
+            "provider_rejected"
+        };
+        assert!(
+            stderr.contains(&format!("\"failure_stage\":\"{stage}\"")),
+            "{stderr}"
+        );
         assert!(
             String::from_utf8_lossy(&result.stderr).contains("API response exceeds 48 MiB"),
             "{}",

@@ -1,6 +1,6 @@
 import {normalizeEndpoint} from './transport.js';
-import {interruptToolViews,validateSession} from './state/records.js';
-import {SessionRevisionConflict} from './state/store.js';
+import {canDeferSession,interruptToolViews,validateSession} from './state/records.js';
+import {claimTurn,SessionRevisionConflict} from './state/store.js';
 import {isTemporaryWorkspace} from './workspaces.js';
 import {initializeTitle} from './titles.js';
 import {SessionScope,WorkspaceService} from './session-scope.js';
@@ -11,23 +11,130 @@ export class SessionController {
         this.Agent=Agent;this.store=store;this.hooks=hooks;this.context=context;
         this.records=new Map();this.agents=new Map();this.agentStarts=new Map();this.scopes=new Map();this.workspaces=new Map();
         this.nearLimit=new WeakSet();
+        this.deferred=new WeakSet();this.opening=new Map();
+        this.remote=new Map();this.writes=new Set();this.hints=new Map();this.syncAbort=new AbortController();
         this.queues=new Map();this.timers=new Map();this.failed=new Map();this.conflicts=new Map();this.closing=false;this.closingSessions=new Set();this.closes=new Map();this.closeResults=new Map();this.shutdownPromise=null;
-        context.effect(()=>()=>{this.closing=true;this.cancelAll();});
+        context.effect(()=>()=>{this.closing=true;this.syncAbort.abort();clearTimeout(this.syncTimer);this.cancelAll();});
     }
+    observeCommits(onChange,canRefresh=()=>true){
+        this.onCommit=onChange;this.canRefresh=canRefresh;
+        globalThis.addEventListener?.('focus',()=>this.checkHeads(),{signal:this.syncAbort.signal});
+        if(typeof BroadcastChannel!=='function'||this.channel)return;
+        const channel=this.channel=new BroadcastChannel('harness:session-commits');
+        this.context.effect(()=>()=>{channel.close();this.channel=null;});
+        channel.onmessage=({data})=>{
+            if(typeof data?.id!=='string'||!Number.isSafeInteger(data.revision))return;
+            this.hint(data.id,data.revision);
+        };
+    }
+    async checkHeads(){
+        if(!this.store.readSessionHead||this.closing||this.checking)return;
+        this.checking=true;
+        try{
+            for(const [id,current] of this.records){
+                if(this.closing)break;
+                if(isTemporaryWorkspace(current.workspaceId)||this.writes.has(id))continue;
+                const head=await this.store.readSessionHead(id);
+                if(head?.revision>current.revision)this.hint(id,head.revision);
+            }
+        }catch(error){this.hooks.error?.(error);}
+        finally{this.checking=false;}
+    }
+    hint(id,revision){
+        const head=this.records.get(id)??this.remote.get(id);
+        if(this.closing||!head||revision<=head.revision)return;
+        this.hints.set(id,Math.max(revision,this.hints.get(id)??0));
+        if(!this.syncTimer&&!this.syncing)void this.drainHints();
+    }
+    async drainHints(){
+        this.syncTimer=null;this.syncing=true;
+        for(const [id,revision] of [...this.hints]){
+            this.hints.delete(id);
+            if(this.closing)break;
+            try{
+                const changed=await this.refreshCommitted(id,revision,this.canRefresh,()=>{
+                    if(!this.failed.has(id)&&!this.closingSessions.has(id))this.hint(id,revision);
+                });
+                if(changed)this.onCommit?.(changed);
+            }catch(error){this.hooks.error?.(error);}
+        }
+        this.syncing=false;
+        if(!this.closing&&this.hints.size)this.syncTimer=setTimeout(()=>this.drainHints(),1500);
+    }
+    async watchOwner(id,head,sanitize){
+        // Wait without polling or holding a workspace lock. Once admitted,
+        // read again: another observer may already have recovered the journal.
+        const release=await claimTurn(id,this.syncAbort.signal);
+        try{
+            if(this.closing||this.remote.get(id)!==head||this.records.has(id))return;
+            const raw=await this.store.readSession(id);
+            if(!raw||raw.id!==id||raw.workspaceId!==head.workspaceId||raw.revision<head.revision||
+                raw.connectionId!==head.connectionId||raw.connectionIdentity!==head.connectionIdentity||
+                (raw.mode??'ask')!==(head.mode??'ask')||this.remote.get(id)!==head||this.closing)return;
+            await this.restore([raw],sanitize,[],id);
+            const restored=this.records.get(id);
+            if(restored){this.remote.delete(id);this.onCommit?.(restored);}
+        }finally{release();}
+    }
+    async refreshCommitted(id,revision,canRefresh=()=>true,retry=()=>{}){
+        const current=this.records.get(id),head=current??this.remote.get(id);
+        if(!current||revision<=head.revision||isTemporaryWorkspace(head.workspaceId))return;
+        const clean=()=>!this.closing&&!this.closingSessions.has(id)&&!this.writes.has(id)
+            &&!this.failed.has(id)&&!this.timers.has(id)&&!this.agentStarts.has(id)&&!this.opening.has(id)
+            &&this.records.get(id)===current&&(!current||this.deferred.has(current)||canDeferSession(current))
+            &&canRefresh(id);
+        if(!clean())return retry();
+        // A notification is only a hint. Never trust a payload from another tab
+        // for history, credentials, approvals, or the identity of a workspace.
+        const lazy=this.deferred.has(current)&&this.store.readSessionHead;
+        const raw=await (lazy||this.store.readWorkingSession||this.store.readSession)(id);
+        if(!raw||raw.id!==id||raw.workspaceId!==head.workspaceId||raw.revision<=head.revision||
+            !['idle','interrupted'].includes(raw.status)||raw.journal)return;
+        if(!clean())return retry();
+        if((raw.mode??'ask')!==(head.mode??'ask')||raw.connectionId!==head.connectionId||
+            raw.connectionIdentity!==head.connectionIdentity)return;
+        if(lazy){
+            if(!raw.deferable)return;
+            this.deferred.add(raw);this.records.set(id,raw);
+            return raw;
+        }
+        validateSession(raw);
+        const record=(await this.store.prepareSession?.(raw,128*1024*1024))?.record??raw;
+        if(record.history.length)this.Agent.validate_history(JSON.stringify(record.history));
+        if(!clean())return retry();
+        if(record.revision<=head.revision)return;
+        if(record.pendingMessages?.length)record.queuePaused=true;
+        const scope=this.scopes.get(id);
+        this.scopes.delete(id);this.agents.delete(id);
+        this.records.set(id,record);this.remote.delete(id);
+        if(scope)void scope.close().catch(error=>this.hooks.error?.(error));
+        return record;
+    }
+
     async save(record,options){
+        if(this.records.has(record.id)&&this.records.get(record.id)!==record&&!this.deferred.has(this.records.get(record.id)))
+            throw new SessionRevisionConflict();
+        if(this.deferred.has(record))throw new Error('Invalid saved session.');
+        // An explicit checkpoint already includes pending edits.
+        clearTimeout(this.timers.get(record.id));this.timers.delete(record.id);
         if(isTemporaryWorkspace(record.workspaceId)){record.updatedAt=Date.now();this.hooks.saving?.(record.id,'Temporary — not saved');return;}
         this.hooks.saving?.(record.id,'Saving…');
         const previous=this.queues.get(record.id) ?? Promise.resolve();
         const next=previous.catch(()=>{}).then(async()=>{
             if(this.conflicts.has(record.id))throw this.conflicts.get(record.id);
-            try{record.revision=await this.store.commitSession(structuredClone(record),record.revision,{...options,
+            // The store snapshots synchronously before its first await.
+            try{record.revision=await this.store.commitSession(record,record.revision,{...options,
                 onNearLimit:()=>this.nearLimit.add(record)});this.failed.delete(record.id);}
             catch(error){this.failed.set(record.id,error);if(error instanceof SessionRevisionConflict)this.conflicts.set(record.id,error);throw error;}
         });
         this.queues.set(record.id,next);
+        this.writes.add(record.id);
         try{await next;this.hooks.saving?.(record.id,this.queues.get(record.id)===next&&!this.timers.has(record.id)?
             (this.nearLimit.has(record)?'Saved · Session nearing 64 MiB':'Saved'):'Saving…');}
         catch(error){if(this.queues.get(record.id)===next)this.hooks.saving?.(record.id,'Save failed');this.hooks.error?.(error);throw error;}
+        finally{if(this.queues.get(record.id)===next)this.writes.delete(record.id);}
+        if(!this.writes.has(record.id)&&canDeferSession(record))
+            this.channel?.postMessage({id:record.id,revision:record.revision});
     }
     later(record){
         this.hooks.saving?.(record.id,'Saving…');clearTimeout(this.timers.get(record.id));
@@ -67,15 +174,48 @@ export class SessionController {
         }
         this.records.set(record.id,record);return record;
     }
-    async restore(records,sanitize=value=>value){
+    async openRecord(id){
+        const head=this.records.get(id);
+        if(!this.deferred.has(head))return head;
+        if(this.opening.has(id))return this.opening.get(id);
+        const pending=(async()=>{
+            const record=await (this.store.readWorkingSession??this.store.readSession)(id);
+            if(!record||record.id!==id||record.revision!==head.revision||record.workspaceId!==head.workspaceId||
+                !canDeferSession(record))
+                throw new SessionRevisionConflict();
+            if(this.closing||this.closingSessions.has(id)||this.records.get(id)!==head)throw new Error('Session is closing.');
+            await this.restore([record]);
+            return this.records.get(id);
+        })();
+        this.opening.set(id,pending);
+        try{return await pending;}finally{this.opening.delete(id);}
+    }
+    async restore(records,sanitize=value=>value,deferred=[],leasedId=null){
+        for(const head of deferred){
+            this.deferred.add(head);
+            this.records.set(head.id,head);
+        }
         let imageBudget=128*1024*1024;
         for(let record of records){
-            let stage='metadata';
+            let stage='metadata',release;
             try{
                 validateSession(record);
+                if(record.id!==leasedId&&(record.status==='running'||record.status==='approval'||record.journal)){
+                    release=await claimTurn(record.id);
+                    if(!release){
+                        const {workspaceId,revision,connectionId,connectionIdentity,mode}=record;
+                        const metadata={workspaceId,revision,connectionId,connectionIdentity,mode};
+                        this.remote.set(record.id,metadata);
+                        this.watchOwner(record.id,metadata,sanitize).catch(error=>{
+                            if(!this.closing)this.hooks.error?.(error);
+                        });
+                        continue;
+                    }
+                }
                 stage='attachments';
                 const prepared=await this.store.prepareSession?.(record,imageBudget);
                 if(prepared){record=prepared.record;imageBudget-=prepared.bytes;}
+                if(this.closing||this.closingSessions.has(record.id))continue;
                 if(typeof record.step==='string'){
                     const count=Number(/^\[step (\d+)\]$/u.exec(record.step)?.[1]);
                     if(Number.isSafeInteger(count))record.step=count;
@@ -112,6 +252,7 @@ export class SessionController {
                 }else if(migrate)await this.save(record);
                 this.records.set(record.id,record);
             }catch(error){this.records.delete(record.id);this.hooks.error?.(new Error(`A saved session is invalid or could not be recovered. It was retained in storage, not opened. (stage: ${stage})`));}
+            finally{release?.();}
         }
     }
     async agent(record){
@@ -127,6 +268,7 @@ export class SessionController {
         this.agents.set(record.id,agent);return agent;
     }
     scope(record){
+        if(this.deferred.has(record))throw new Error('Invalid saved session.');
         if(this.scopes.has(record.id))return this.scopes.get(record.id);
         if(this.closing||this.closingSessions.has(record.id))throw new Error('Session is closing.');
         if(!this.workspaces.has(record.workspaceId)){
@@ -137,7 +279,9 @@ export class SessionController {
         const outputArchive=!isTemporaryWorkspace(record.workspaceId)&&typeof this.store.outputAction==='function'
             ?request=>this.store.outputAction(record.id,request):null;
         const scope=new SessionScope(parent,{record,hooks:this.hooks,save:record=>this.save(record),flush:id=>this.flush(id),outputArchive,
-            isClosing:()=>this.closing||this.closingSessions.has(record.id),onReleased:()=>this.agents.delete(record.id)});
+            isClosing:()=>this.closing||this.closingSessions.has(record.id),onReleased:()=>{
+                if(this.scopes.get(record.id)===scope)this.agents.delete(record.id);
+            }});
         this.scopes.set(record.id,scope);return scope;
     }
     async configure(record,config,connectionId=''){
@@ -162,6 +306,7 @@ export class SessionController {
         this.closes.set(id,closing);return closing;
     }
     shutdown({timeoutMs=10000}={}){
+        this.syncAbort.abort();clearTimeout(this.syncTimer);
         if(this.shutdownPromise)return this.shutdownPromise;
         if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1)throw new Error('Invalid shutdown timeout.');
         this.closing=true;

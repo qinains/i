@@ -6,8 +6,28 @@ pub(super) fn local_context_limit() -> anyhow::Error {
     )
 }
 impl Api {
-    pub(super) async fn try_summary(&self, history: &[Value]) -> Result<bool> {
+    pub(super) fn compaction_settings(&self) -> Result<i_context_budget::compaction::Settings> {
+        let policy = self
+            .config
+            .budget
+            .get("compaction")
+            .cloned()
+            .map(serde_json::from_value::<i_context_budget::compaction::Policy>)
+            .transpose()?
+            .unwrap_or_default();
+        ensure!(policy.valid(), "invalid compaction budgets");
+        let mut settings = policy.resolve(&self.protocol, &self.model);
+        settings.strategy = self.turn.context_strategy.or(settings.strategy);
+        Ok(settings)
+    }
+
+    pub(super) async fn try_summary(
+        &self,
+        history: &[Value],
+        working: Option<&transcript::Transcript>,
+    ) -> Result<bool> {
         if self.turn.private_turn
+            || working.is_some_and(|work| work.deferred())
             || self.turn.private_context.is_some()
             || self.config.provider_operations
             || self.plugins.handles("compact_plan")
@@ -17,7 +37,7 @@ impl Api {
                 .plugins
                 .tool_policy
                 .denies("context_history", &json!({"action":"read"}))
-            || !self.turn.task_usage.lock().unwrap().has_request_slots(2)
+            || !self.turn.task_usage.lock().unwrap().has_request_slots(1)
         {
             return Ok(false);
         }
@@ -31,7 +51,7 @@ impl Api {
         let cuts = self.turn.lean_run.lock().unwrap().summary_cuts(
             history,
             capacity,
-            before["image_tokens_per_part"].as_u64().unwrap_or(8192),
+            self.compaction_settings()?.recent,
         );
         let placeholder = compression::summary_placeholder();
         for cut in cuts {
@@ -47,31 +67,75 @@ impl Api {
                 continue;
             }
             let limit = usize::try_from(capacity / 2).unwrap_or(usize::MAX);
-            let request = self
+            let requests = self
                 .turn
                 .lean_run
                 .lock()
                 .unwrap()
-                .begin_summary(history, cut, limit);
-            if self.budget(&request, 0, true)?["fits"] != true {
+                .summary_requests(history, cut, limit);
+            let mut local = !self
+                .turn
+                .task_usage
+                .lock()
+                .unwrap()
+                .has_request_slots(requests.len() as u64 + 1);
+            if local && before["fits"] == true {
                 return Ok(false);
             }
-            eprintln!("[context: summarizing older history once; original records are kept]");
-            let response = match self.complete_fitted(&request, true, None, true).await {
-                Ok(response) => response,
-                Err(error)
-                    if error.downcast_ref::<blockers::Kind>()
-                        == Some(&blockers::Kind::Cancelled) =>
-                {
-                    return Err(error);
+            let mut parts = Vec::new();
+            for request in requests {
+                if local || self.budget(&request, 0, true)?["fits"] != true {
+                    local = true;
+                    break;
                 }
-                Err(_) => {
-                    eprintln!("[context: summary request failed; original history unchanged]");
-                    return Ok(false);
-                }
-            };
-            let Some(note) = compression::response(&response) else {
-                eprintln!("[context: summary was not usable; original history unchanged]");
+                eprintln!("[Context: summarizing history; original records are kept]");
+                match self.complete_fitted(&request, true, None, true).await {
+                    Ok(response) => {
+                        let Some(note) = compression::response(&response) else {
+                            if response["choices"][0]["finish_reason"] == "length"
+                                && response["choices"][0]["message"]["refusal"].is_null()
+                            {
+                                local = true;
+                                break;
+                            }
+                            return Ok(false);
+                        };
+                        parts.push(note);
+                    }
+                    Err(error) => {
+                        let kind = blockers::terminal(&error);
+                        if kind == blockers::Kind::Cancelled {
+                            return Err(error);
+                        }
+                        eprintln!(
+                            "[Context: summary request failed ({}); original history unchanged]",
+                            kind.code()
+                        );
+                        if !matches!(
+                            kind,
+                            blockers::Kind::ProviderInvalidResponse
+                                | blockers::Kind::ProviderHttpError
+                                | blockers::Kind::SubmissionUnknown
+                                | blockers::Kind::ContextLimit
+                        ) || !self.turn.task_usage.lock().unwrap().has_request_slots(1)
+                        {
+                            return Ok(false);
+                        }
+                        local = true;
+                        break;
+                    }
+                };
+            }
+            if local {
+                parts = vec![
+                    self.turn
+                        .lean_run
+                        .lock()
+                        .unwrap()
+                        .local_handoff(history, cut),
+                ];
+            }
+            let Some(note) = compression::combine_sections(parts) else {
                 return Ok(false);
             };
             let after = {
@@ -79,20 +143,47 @@ impl Api {
                 self.budget(&run.summary_view(history, cut, &note), 0, false)?
             };
             if after["fits"] == true
-                && after["content_estimate_tokens"]
-                    .as_u64()
-                    .is_some_and(|tokens| tokens < baseline)
+                && let Some(tokens) = after["content_estimate_tokens"].as_u64()
+                && tokens < baseline
             {
+                if let Some(work) = working {
+                    let view = self
+                        .turn
+                        .lean_run
+                        .lock()
+                        .unwrap()
+                        .summary_view(history, cut, &note);
+                    if let Err(error) = work.archive_compaction(&view, baseline, tokens, local) {
+                        if !storage_wait::local() || !storage_wait::full(&error) {
+                            return Err(error);
+                        }
+                        storage_wait::release();
+                        self.turn
+                            .disk_failure
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!(
+                            "[Local storage: disk full; skipped compaction to preserve the original context.]"
+                        );
+                        return Ok(false);
+                    }
+                }
                 self.turn
                     .lean_run
                     .lock()
                     .unwrap()
                     .commit_summary(history, cut, note)?;
                 self.update_context(&after);
-                eprintln!("[context: older history summarized in the request only]");
+                if local {
+                    eprintln!(
+                        "[Context: using local excerpts for model {} (capacity {capacity}); originals available via context_history]",
+                        self.model
+                    );
+                } else {
+                    eprintln!("[Context: older history summarized in the request only]");
+                }
                 return Ok(true);
             }
-            eprintln!("[context: summary does not fit; original history unchanged]");
+            eprintln!("[Context: summary does not fit; original history unchanged]");
             return Ok(false);
         }
         Ok(false)
@@ -139,6 +230,28 @@ impl Api {
             )?;
         }
         let mut budget = self.budget(&self.lean_context(history), 0, false)?;
+        if budget["fits"] == false && self.turn.lean_run.lock().unwrap().reject_edit() {
+            budget = self.budget(&self.lean_context(history), 0, false)?;
+        }
+        let configured_folding = [
+            "compact_ratio",
+            "fold_old_outputs",
+            "fold_old_inputs",
+            "fold_old_replies",
+            "auto_summary",
+        ]
+        .iter()
+        .any(|key| self.config.budget.get(key).is_some());
+        use i_context_budget::compaction::Strategy;
+        let defer_folding = match self.compaction_settings()?.strategy {
+            Some(Strategy::Freehand) => true,
+            Some(Strategy::Adaptive) => false,
+            None => self.turn.working_instruction.lock().unwrap().is_some() && !configured_folding,
+        };
+        if defer_folding && budget["fits"] != false {
+            self.update_context(&budget);
+            return Ok((false, true));
+        }
         let mut folded = 0;
         let allow_folds = !self.plugins.handles("compact_plan");
         let can_read = self.plugins.harness_tool("context_history")
@@ -191,7 +304,7 @@ impl Api {
             }
             if *count > 0 {
                 eprintln!(
-                    "[context: folded {count} older {label}; original text remains available]"
+                    "[Context: folded {count} older {label}; original text remains available]"
                 );
             }
         }
@@ -223,10 +336,38 @@ impl Api {
                 }
                 if images > 0 {
                     eprintln!(
-                        "[context: folded {images} earlier image(s); originals remain available]"
+                        "[Context: folded {images} earlier image(s); originals remain available]"
                     );
                 }
             }
+        }
+        if allow_folds && can_read && budget["fold_old_outputs"] == true {
+            for keep_latest in [true, false] {
+                if budget["fits"] != false {
+                    break;
+                }
+                let count = self.apply_fold(history, &mut budget, |run| {
+                    run.trim_recent_output(history, keep_latest)
+                })?;
+                if count > 0 {
+                    folded += count;
+                    eprintln!(
+                        "[Context: folded {count} recent tool batch(es) to fit; originals available via context_history]"
+                    );
+                }
+            }
+        }
+        // A hint about editing the transcript must not displace requested evidence.
+        if budget["fits"] == false
+            && self
+                .turn
+                .working_instruction
+                .lock()
+                .unwrap()
+                .take()
+                .is_some()
+        {
+            budget = self.budget(&self.lean_context(history), 0, false)?;
         }
         self.update_context(&budget);
         {
@@ -346,6 +487,13 @@ impl Api {
             console_frame(&frame);
         }
         drop(totals);
+        if env::var_os("I_CONSOLE_NET").is_some() {
+            let context = self.turn.lean_run.lock().unwrap().context.clone();
+            net_sample(
+                "metrics.usage",
+                &json!({"usage":usage,"tokens":tokens,"reference_usd":cost,"context":context}),
+            );
+        }
         ticket.settle(cost, tokens)
     }
 
@@ -358,10 +506,19 @@ impl Api {
         if !summary {
             let mut previous = self.turn.last_request_shape.lock().unwrap();
             let prefix = shape.compare(previous.as_ref());
+            net_sample("metrics.prefix", &prefix);
             self.turn.task_usage.lock().unwrap().observe_prefix(prefix);
             *previous = Some(shape.clone());
         }
         self.turn.meter.wire_request(stage, shape, summary);
+    }
+
+    pub(super) fn working_format(&self) -> i_protocol::working::Format {
+        if self.plugins.managed_context() || self.plugins.uses_responses_hook() {
+            i_protocol::working::Format::Responses
+        } else {
+            i_protocol::working::Format::from_protocol(&self.protocol)
+        }
     }
 
     pub(super) fn lean_context<'a>(&self, history: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
@@ -371,6 +528,15 @@ impl Api {
             .lock()
             .unwrap()
             .request_view_for(history, self.model_facts["supports_vision"] != false);
+        if let Some(instruction) = self.turn.working_instruction.lock().unwrap().as_ref()
+            && let Some(system) = view.first().and_then(|row| row["content"].as_str())
+            && !system.ends_with(instruction)
+        {
+            let content = format!("{system}\n{instruction}");
+            view.to_mut()[0]["content"] = json!(content);
+        }
+        self.turn.repairs.lock().unwrap().apply(&mut view);
+        self.working_format().project(&mut view);
         if let Some(notes) = &self.turn.private_context
             && view
                 .first()
@@ -394,6 +560,9 @@ impl Api {
         output_limit: usize,
     ) -> Result<Value> {
         ensure!(args.is_object(), "tool arguments must be an object");
+        if name == "tools" {
+            return self.plugins.load_tools(args);
+        }
         let mut run = self.turn.lean_run.lock().unwrap();
         let value = if name == blockers::TOOL {
             ensure!(
@@ -402,6 +571,16 @@ impl Api {
             );
             run.blockers.model_report(args)?
         } else if name == "runtime_status" {
+            if args["optional_tools"] == true {
+                ensure!(
+                    args.as_object().unwrap().len() == 1,
+                    "use optional_tools:true alone"
+                );
+                self.plugins.enable_optional()?;
+                return Ok(
+                    json!({"output":"Optional plugin tools loaded for this turn. Normal approvals still apply."}),
+                );
+            }
             ensure!(
                 lean::valid_status_flags(args, self.plugins.defer_file_tools),
                 "expected no arguments, meter:true or file_tools:true in a deferred console"
@@ -423,6 +602,12 @@ impl Api {
                 )
             }
         } else if name == "context_history" {
+            if matches!(args["action"].as_str(), Some("edit" | "reset_edit")) {
+                ensure!(
+                    self.plugins.virtual_context,
+                    "virtual edits are unavailable here; use the working file when offered"
+                );
+            }
             if self.model_facts["supports_vision"] == false {
                 ensure!(
                     args["action"] != "unfold_image"
@@ -456,7 +641,24 @@ impl Api {
                 }
             } else {
                 let backup = run.projection_backup(args);
-                let mut page = run.context_history(history, args)?;
+                // Edited rows are model input, not evidence. Resolve historical
+                // reads against the authoritative archive only on demand.
+                let mut page = if matches!(args["action"].as_str(), Some("read" | "search"))
+                    && self.turn.archive_folds.get().is_some()
+                    && let Some(path) = session
+                {
+                    let state = i_session::session_log::inspect(path)?;
+                    ensure!(
+                        i_session::session_log::belongs_to(&state, &self.plugins.root),
+                        "session workspace mismatch"
+                    );
+                    lean::Run::new().context_history(
+                        state["messages"].as_array().context("missing archive")?,
+                        args,
+                    )?
+                } else {
+                    run.context_history(history, args)?
+                };
                 if let Some(backup) = backup {
                     drop(run);
                     let checked = self.budget(&self.lean_context(history), 0, false);

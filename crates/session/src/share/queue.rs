@@ -6,21 +6,16 @@ impl Host {
     }
 
     pub(super) fn submit_from(&mut self, input: Input, control: bool) -> Result<Receipt> {
-        if let Some(id) = &input.model {
-            ensure!(
-                self.shared_input() && input.intent == Intent::FollowUp && self.models.contains(id),
-                "unavailable model"
-            );
-        }
-        if let Some(data) = &input.png {
-            use base64::Engine;
-            ensure!(
-                self.shared_input() && input.intent == Intent::FollowUp && data.len() <= 360000,
-                "invalid attachment"
-            );
-            let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
-            ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG");
-        }
+        ensure!(
+            !input.id.is_nil()
+                && !input.text.trim().is_empty()
+                && input.text.len() <= MAX_INPUT_BYTES,
+            "invalid submission"
+        );
+        ensure!(
+            input.png.as_ref().is_none_or(|data| data.len() <= 360000),
+            "invalid attachment"
+        );
         ensure!(
             !input.text.trim_start().starts_with('/')
                 && !input
@@ -29,6 +24,8 @@ impl Host {
                     .any(|c| c.is_control() && !matches!(c, '\n' | '\t')),
             "only plain text is accepted"
         );
+        // An exact retry only reads a receipt. After a rebind the available
+        // models and attachment permissions may differ from the original host.
         if let Some((_, digest, receipt)) = self.journal.recent.iter().find(|row| row.0 == input.id)
         {
             ensure!(
@@ -49,12 +46,21 @@ impl Host {
             );
             return Ok(entry.receipt);
         }
-        ensure!(
-            !input.id.is_nil()
-                && !input.text.trim().is_empty()
-                && input.text.len() <= MAX_INPUT_BYTES,
-            "invalid submission"
-        );
+        if let Some(id) = &input.model {
+            ensure!(
+                self.shared_input() && input.intent == Intent::FollowUp && self.models.contains(id),
+                "unavailable model"
+            );
+        }
+        if let Some(data) = &input.png {
+            use base64::Engine;
+            ensure!(
+                self.shared_input() && input.intent == Intent::FollowUp,
+                "invalid attachment"
+            );
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+            ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG");
+        }
         if let Intent::Steer { turn } = input.intent {
             ensure!(self.active_turn() == Some(turn), "stale turn");
         }

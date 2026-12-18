@@ -1,8 +1,24 @@
 i.lninl.com {
-    redir /share /share/ 308
-    @share path /share/* /r/*
-    handle @share {
-        reverse_proxy 127.0.0.1:7467
+    @private path /s/* /s /share /share/ /r/*
+    log_skip @private
+    @old path /share /share/ /s
+    redir @old /s/ 308
+    handle_path /s/* {
+        root * /opt/i-share-prod/viewer
+        header {
+            Cache-Control "private, no-cache"
+            Referrer-Policy "no-referrer"
+            X-Content-Type-Options "nosniff"
+            Cross-Origin-Opener-Policy "same-origin"
+            Cross-Origin-Resource-Policy "same-origin"
+            Content-Security-Policy "default-src 'none'; script-src 'self'; connect-src 'self' wss://connect.lninl.com; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+        }
+        @module path *.mjs
+        header @module Content-Type text/javascript
+        file_server
+    }
+    handle /r/* {
+        respond 404
     }
     handle {
         # Connect to the Pages origin, never back to our own public DNS.

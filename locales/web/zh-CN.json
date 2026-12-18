@@ -208,6 +208,7 @@
   "Pending messages": "待发送消息",
   "Pending messages ({count})": "待发送消息（{count}）",
   "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "有 {count} 个会话的图片缺失或损坏。已保留原始记录，未打开这些会话。",
+  "Sessions with missing or damaged history: {count}. Kept in storage, not opened.": "有 {count} 个会话的历史记录缺失或损坏。已保留原始记录，未打开这些会话。",
   "Queue message": "追加",
   "Queue paused": "队列已暂停",
   "Sends after the current task": "当前任务完成后按序发送",

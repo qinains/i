@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readResponses} from '../responses-sse.js';
+test('only pre-output validation errors are candidates for history repair',async()=>{
+    const start=event('response.created',{response:{id:'r',object:'response',status:'in_progress'}});
+    const chunk=event('response.output_item.added',{output_index:0,item:{type:'function_call',name:'read',arguments:'',call_id:'c',id:'f'}});
+    const failure=event('response.failed',{response:{id:'r',error:{code:'validation_error',message:'no tool output found for function call'}}});
+    for(const prefix of [start,start+chunk]){
+        let error;
+        await assert.rejects(readResponses(reader(prefix+failure),{onValidation:d=>{error=d;}}),/stream failed/);
+        assert.equal(error?.code,prefix===start?'validation_error':undefined);
+    }
+});
 const event=(type,rest={})=>`event: ${type}\ndata: ${JSON.stringify({type,...rest})}\n\n`;
 const reader=value=>new ReadableStream({start(controller){for(const byte of new TextEncoder().encode(value))controller.enqueue(Uint8Array.of(byte));controller.close();}}).getReader();
 function stream({name='write',status='completed',text=false}={}) {

@@ -11,6 +11,8 @@ pub use i_policy as policy;
 use lifecycle::Phase;
 pub mod question;
 pub mod recovery;
+mod tool_feedback;
+pub use tool_feedback::{classified_tool_failure, tool_failure};
 pub mod session_export;
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
 pub mod session_ops;
@@ -93,6 +95,10 @@ async fn run_steps<H: AgentHost>(
         let response = host.complete(messages).await?;
         host.emit(Phase::ModelCompleted.event())?;
         ensure!(!host.cancelled(), blockers::Kind::Cancelled);
+        ensure!(
+            !history::refused(&response),
+            "provider declined this turn; response discarded and no tools executed"
+        );
         let mut message = response["choices"][0]["message"].clone();
         ensure!(message.is_object(), "API response has no assistant message");
         message["role"] = json!("assistant");
@@ -105,7 +111,9 @@ async fn run_steps<H: AgentHost>(
         let checking = calls.is_empty() && reason == "stop" && host.verifies_completion();
         if checking {
             message["_i_verification_status"] = json!("pending");
-        } else if let Some(content) = message["content"].as_str() {
+        } else if let Some(content) = message["content"].as_str()
+            && i_protocol::visible_dialogue(content, 0)
+        {
             host.emit(json!({"type":"assistant","text":content}))?;
         }
         messages.push(message);
@@ -137,7 +145,9 @@ async fn run_steps<H: AgentHost>(
                         proposal["_i_verification_status"] = json!("passed");
                         let content = proposal["content"].as_str().map(str::to_owned);
                         host.checkpoint(messages).await?;
-                        if let Some(content) = content {
+                        if let Some(content) =
+                            content.filter(|text| i_protocol::visible_dialogue(text, 0))
+                        {
                             host.emit(json!({"type":"assistant","text":content}))?;
                         }
                     }
@@ -238,6 +248,7 @@ pub fn display_tool_call(id: &Value, name: &str, arguments: &str) -> Value {
     }
     #[derive(serde::Deserialize)]
     struct Hint {
+        description: Option<String>,
         command: Option<String>,
         path: Option<String>,
         files: Option<Vec<File>>,
@@ -246,7 +257,9 @@ pub fn display_tool_call(id: &Value, name: &str, arguments: &str) -> Value {
     let hint = serde_json::from_str::<Hint>(arguments)
         .ok()
         .and_then(|hint| {
-            hint.command
+            hint.description
+                .filter(|s| name == "shell" && !s.trim().is_empty())
+                .or(hint.command)
                 .or(hint.path)
                 .or_else(|| hint.files.and_then(|files| files.into_iter().next()?.path))
                 .or(hint.query)
@@ -265,6 +278,18 @@ pub fn display_tool_call(id: &Value, name: &str, arguments: &str) -> Value {
         }
     }
     json!({"type":"tool","id":id,"name":name,"subject":subject,"arguments":clip(arguments, TOOL_DISPLAY_BYTES)})
+}
+
+#[test]
+fn shell_description_is_display_only() {
+    let args = r#"{"command":"echo 1","description":"Check   output"}"#;
+    let event = display_tool_call(&json!(1), "shell", args);
+    assert_eq!(event["subject"], "Check output");
+    assert_eq!(event["arguments"], args);
+    assert_eq!(
+        display_tool_call(&json!(1), "shell", r#"{"command":"pwd"}"#)["subject"],
+        "pwd"
+    );
 }
 
 pub fn tool_display(output: &str, diff: Value) -> Value {

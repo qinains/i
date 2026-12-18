@@ -1,5 +1,7 @@
 pub mod accounting;
+pub mod compaction;
 pub mod prefix;
+pub mod rejection;
 pub mod request_audit;
 pub mod weight;
 

@@ -2,7 +2,7 @@ use super::{
     Events, GoalAction, GoalStatus, Input, Intent, Request, Response,
     local::{LocalClient, LocalHost},
 };
-use crate::console_ui::{Input as Key, Ui};
+use crate::console_ui::{Input as Key, PickerKind, Ui};
 use anyhow::{Result, bail};
 use std::{
     path::{Path, PathBuf},
@@ -16,8 +16,120 @@ pub(crate) fn directory(store: &Path, session: &Path) -> Option<PathBuf> {
         .then(|| store.join(format!(".share-{name}")))
 }
 
-pub(crate) fn bind(ui: &mut Ui, store: &Path, session: &Path) -> Result<Option<LocalHost>> {
-    ui.publisher = Default::default();
+pub(crate) enum Destination {
+    Owner(Option<LocalHost>),
+    Guest(LocalClient, Response),
+}
+
+// Discovery and binding must finish before changing the current publisher or bridge.
+pub(crate) fn prepare(
+    ui: &Ui,
+    store: &Path,
+    session: &Path,
+    workspace: &Path,
+    allow_attach: bool,
+) -> Result<Destination> {
+    let path = (ui.is_interactive() && allow_attach)
+        .then(|| directory(store, session))
+        .flatten();
+    let next = discover_or_bind(path.as_deref(), || bind(ui, store, session))?;
+    if let Destination::Owner(Some(host)) = &next {
+        host.state()?
+            .attach_history(session.to_owned(), workspace.to_owned());
+    }
+    Ok(next)
+}
+
+fn discover_or_bind(
+    path: Option<&Path>,
+    bind: impl FnOnce() -> Result<Option<LocalHost>>,
+) -> Result<Destination> {
+    let Some(path) = path else {
+        return bind().map(Destination::Owner);
+    };
+    let discover = || {
+        let client = LocalClient::discover(path).ok()?;
+        let status @ Response::Status { .. } = client.request(Request::Status).ok()? else {
+            return None;
+        };
+        Some(Destination::Guest(client, status))
+    };
+    let started = std::time::Instant::now();
+    if let Some(guest) = discover() {
+        return Ok(guest);
+    }
+    match bind() {
+        Err(error) if error.is::<super::HostBusy>() => {
+            // A concurrent owner takes its lease before publishing the socket.
+            // Retry only discovery, never ownership or a task submission.
+            for ms in [0, 10, 20, 40, 80, 160, 200] {
+                if started.elapsed() + Duration::from_millis(ms) > Duration::from_millis(600) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(ms));
+                if let Some(guest) = discover() {
+                    return Ok(guest);
+                }
+            }
+            Err(error)
+        }
+        result => result.map(Destination::Owner),
+    }
+}
+
+#[test]
+fn concurrent_session_open_discovers_owner_without_replaying_input() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("share");
+    let endpoint = path.join("endpoint.json");
+    let pending = path.join("pending");
+    let _host = LocalHost::bind(&path)?;
+    std::fs::rename(&endpoint, &pending)?;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        let clients: Vec<_> = (0..3)
+            .map(|_| {
+                let ready = send.clone();
+                let path = &path;
+                scope.spawn(move || -> Result<()> {
+                    let destination = discover_or_bind(Some(path), || {
+                        let result = LocalHost::bind(path);
+                        ready.send(())?;
+                        result.map(Some)
+                    })?;
+                    assert!(matches!(
+                        destination,
+                        Destination::Guest(
+                            _,
+                            Response::Status {
+                                active_turn: None,
+                                ..
+                            }
+                        )
+                    ));
+                    Ok(())
+                })
+            })
+            .collect();
+        for _ in &clients {
+            receive.recv_timeout(Duration::from_secs(3))?;
+        }
+        std::fs::rename(&pending, &endpoint)?;
+        for client in clients {
+            client.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+    assert!(!path.join("submissions.json").exists());
+    // A launch carrying a task must not silently become a guest.
+    assert!(
+        matches!(discover_or_bind(None, || LocalHost::bind(&path).map(Some)),
+        Err(error) if error.is::<super::HostBusy>())
+    );
+    Ok(())
+}
+
+fn bind(ui: &Ui, store: &Path, session: &Path) -> Result<Option<LocalHost>> {
     let background = super::commands::background();
     if !ui.is_interactive() && !background {
         return Ok(None);
@@ -31,26 +143,73 @@ pub(crate) fn bind(ui: &mut Ui, store: &Path, session: &Path) -> Result<Option<L
     let (store, session) = (store.to_owned(), session.to_owned());
     host.state()?
         .goal_reader(move || crate::console::goal::shared_status(&store, &session));
-    ui.publisher = host.publisher();
     Ok(Some(host))
 }
 
-fn show_question(prompt: Option<serde_json::Value>, ui: &mut Ui) -> Result<Option<uuid::Uuid>> {
-    let Some(q) = prompt else {
-        return Ok(None);
-    };
-    let mut label = format!("? {}", q["spec"]["question"].as_str().unwrap_or_default());
-    if let Some(items) = q["spec"]["options"].as_array() {
-        for (i, item) in items.iter().enumerate() {
-            label.push_str(&format!(
-                "\n  {}. {}",
-                (b'A' + i as u8) as char,
-                item.as_str().unwrap_or_default()
-            ));
+#[derive(Default)]
+struct Questions {
+    id: Option<uuid::Uuid>,
+    draft: crate::console_editor::Editor,
+}
+
+impl Questions {
+    fn update(&mut self, prompt: Option<serde_json::Value>, ui: &mut Ui) -> Result<()> {
+        let id = prompt
+            .as_ref()
+            .map(|q| serde_json::from_value(q["id"].clone()))
+            .transpose()?;
+        if self.id == id {
+            return Ok(());
         }
+        ui.dismiss_question()?;
+        if self.id.is_some() {
+            ui.swap_editor(&mut self.draft);
+            self.draft = Default::default();
+        }
+        self.id = id;
+        if let Some(q) = prompt {
+            ui.swap_editor(&mut self.draft);
+            ui.present_question(&q["spec"], "/answer B: details · /answer TEXT")?;
+        }
+        Ok(())
     }
-    ui.choice_note(&format!("{label}\n/answer B: details · /answer TEXT"))?;
-    Ok(Some(serde_json::from_value(q["id"].clone())?))
+
+    fn answer(
+        &mut self,
+        ui: &mut Ui,
+        text: String,
+        send: impl FnOnce(Request) -> Result<Response>,
+    ) -> Result<()> {
+        let Some(id) = self.id else {
+            ui.note("[no pending question]")?;
+            return Ok(());
+        };
+        match send(Request::Answer { id, text }) {
+            Ok(Response::AnswerAccepted) => {
+                self.update(None, ui)?;
+                ui.note("[answer accepted]")?;
+            }
+            Ok(_) => ui.note("[invalid or stale answer]")?,
+            Err(_) => ui.note("[answer delivery unknown; not retried]")?,
+        }
+        Ok(())
+    }
+}
+
+fn display_activity(ui: &mut Ui, active_turn: Option<u64>, waiting: bool) -> Result<()> {
+    ui.sync_activity(active_turn.is_some(), false, waiting)?;
+    ui.refresh_program_title(true)?;
+    ui.task_status(
+        Some(match super::Phase::of(active_turn, waiting, false) {
+            super::Phase::Idle => "[Local · idle]".into(),
+            super::Phase::Question => "[Local · waiting for your answer]".into(),
+            _ => format!("[Local · Turn {} · running]", active_turn.unwrap()),
+        }),
+        None,
+        false,
+    )?;
+
+    Ok(())
 }
 
 fn submit_once(
@@ -101,6 +260,24 @@ fn goal_label(goal: GoalStatus) -> String {
 
 pub(crate) fn attach(
     client: LocalClient,
+    status: Response,
+    ui: &mut Ui,
+    session: &Path,
+    workspace: &Path,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let mut previous = Default::default();
+    ui.swap_editor(&mut previous);
+    let result = attach_inner(client, status, ui, session, workspace, cancelled);
+    let cleanup = ui.dismiss_question();
+    ui.swap_editor(&mut previous);
+    cleanup?;
+    result
+}
+
+fn attach_inner(
+    client: LocalClient,
+    status: Response,
     ui: &mut Ui,
     session: &Path,
     workspace: &Path,
@@ -110,14 +287,16 @@ pub(crate) fn attach(
         mut cursor,
         mut active_turn,
         question: prompt,
-    } = client.request(Request::Status)?
+    } = status
     else {
         bail!("host unavailable")
     };
     ui.reset_tools()?;
     ui.restore_transcript(session, workspace)?;
     ui.note("[Local · shared session · text or /queue TEXT · Esc or /leave detaches]")?;
-    let mut question = show_question(prompt, ui)?;
+    let mut questions = Questions::default();
+    questions.update(prompt, ui)?;
+    display_activity(ui, active_turn, questions.id.is_some())?;
     let mut goal_ticket = None;
     let (resume, requests) = std::sync::mpsc::channel();
     let (reply, pages) = std::sync::mpsc::channel();
@@ -138,7 +317,15 @@ pub(crate) fn attach(
     resume.send(Request::Events { cursor })?;
     while !cancelled.load(Ordering::Acquire) {
         let response = match pages.try_recv() {
-            Ok(response) => Some(response?),
+            Ok(Ok(Response::HostInfo { stopping: true, .. })) => {
+                ui.note("[Local session host closed]")?;
+                break;
+            }
+            Ok(Err(error)) => {
+                ui.note("[Local session disconnected; check history before resending]")?;
+                return Err(error);
+            }
+            Ok(Ok(response)) => Some(response),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => bail!("share event reader stopped"),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
         };
@@ -160,7 +347,7 @@ pub(crate) fn attach(
                     active_turn = turn;
                     ui.reset_tools()?;
                     ui.restore_transcript(session, workspace)?;
-                    question = show_question(prompt, ui)?;
+                    questions.update(prompt, ui)?;
                 }
                 Events::Page {
                     events,
@@ -171,7 +358,7 @@ pub(crate) fn attach(
                         match std::sync::Arc::unwrap_or_clone(event.payload) {
                             HostEvent::ApprovalChanged | HostEvent::Meter { .. } => {}
                             HostEvent::Question { question: prompt } => {
-                                question = show_question(prompt, ui)?
+                                questions.update(prompt, ui)?
                             }
                             HostEvent::Started { start, text } => {
                                 active_turn = Some(start);
@@ -179,13 +366,16 @@ pub(crate) fn attach(
                                 ui.note(&format!("> {}", text.replace('\x1b', "")))?;
                             }
                             HostEvent::User { user } => {
-                                ui.note(&format!("> {}", user.replace('\x1b', "")))?
+                                ui.note(&format!("> {}", user.replace('\x1b', "")))?;
+                                ui.mark_tool_input(&user, false)?;
                             }
                             HostEvent::Output { stdout } => ui.remote_output(Some(&stdout))?,
                             HostEvent::OutputEnd => ui.remote_output(None)?,
                             HostEvent::Tool { tool } => ui.tool_events([tool].into())?,
                             HostEvent::Finished { finished } => {
                                 active_turn = None;
+                                questions.update(None, ui)?;
+                                ui.turn_outcome(finished == 0)?;
                                 if finished == 0 {
                                     ui.finish_tool_turn()?;
                                 } else {
@@ -204,23 +394,28 @@ pub(crate) fn attach(
                     cursor = end;
                 }
             }
-            ui.task_status(
-                Some(
-                    match super::Phase::of(active_turn, question.is_some(), false) {
-                        super::Phase::Idle => "[Local · idle]".into(),
-                        super::Phase::Question => "[Local · waiting for your answer]".into(),
-                        _ => format!("[Local · Turn {} · running]", active_turn.unwrap()),
-                    },
-                ),
-                None,
-                false,
-            )?;
+            display_activity(ui, active_turn, questions.id.is_some())?;
             resume.send(Request::Wait { cursor })?;
         }
         // The event reader wakes the UI; the timeout only covers resize/signals.
         match ui.next(Duration::from_secs(1))? {
             Some(Key::Escape | Key::Cancel | Key::Eof) => break,
+            Some(Key::Picked(PickerKind::Question, value)) => {
+                questions.answer(ui, value, |request| client.request(request))?;
+            }
             Some(Key::Line(line)) => {
+                if let Some(text) = line.strip_prefix("/answer ") {
+                    questions.answer(ui, text.into(), |request| client.request(request))?;
+                    continue;
+                }
+                if line.trim() == "/answer" {
+                    ui.note("[usage: /answer TEXT]")?;
+                    continue;
+                }
+                if questions.id.is_some() && !line.trim_start().starts_with('/') {
+                    questions.answer(ui, line, |request| client.request(request))?;
+                    continue;
+                }
                 if matches!(line.trim(), "/leave" | "/exit") {
                     break;
                 }
@@ -287,21 +482,6 @@ pub(crate) fn attach(
                     }
                     continue;
                 }
-                if let Some(text) = line.strip_prefix("/answer ") {
-                    if let Some(id) = question {
-                        match client.request(Request::Answer {
-                            id,
-                            text: text.into(),
-                        }) {
-                            Ok(Response::AnswerAccepted) => ui.note("[answer accepted]")?,
-                            Ok(_) => ui.note("[invalid or stale answer]")?,
-                            Err(_) => ui.note("[answer delivery unknown; not retried]")?,
-                        }
-                    } else {
-                        ui.note("[no pending question]")?;
-                    }
-                    continue;
-                }
                 let (intent, text) = match line.strip_prefix("/queue ") {
                     Some(text) => (Intent::FollowUp, text),
                     None => (
@@ -349,6 +529,36 @@ pub(crate) fn attach(
 mod tests {
     use super::*;
     use crate::share::{Delivery, Receipt};
+
+    #[test]
+    fn question_snapshot_preserves_draft_and_never_resubmits_stale_answers() {
+        let mut ui = crate::console_ui::tests::decoder();
+        let mut questions = Questions::default();
+        let id = uuid::Uuid::new_v4();
+        let prompt = serde_json::json!({"id":id,"spec":{"question":"Choose","options":["A","B"]}});
+        let mut editor = crate::console_editor::Editor::default();
+        editor.text = "original".into();
+        ui.swap_editor(&mut editor);
+        questions.update(Some(prompt.clone()), &mut ui).unwrap();
+        editor.text = "partial reply".into();
+        ui.swap_editor(&mut editor);
+        questions.update(Some(prompt), &mut ui).unwrap();
+        ui.swap_editor(&mut editor);
+        assert_eq!(editor.text, "partial reply");
+        questions
+            .answer(&mut ui, "/answer B".into(), |req| {
+                assert!(
+                    matches!(req,Request::Answer{id:target,text} if target==id && text=="/answer B")
+                );
+                Ok(Response::AnswerAccepted)
+            })
+            .unwrap();
+        questions
+            .answer(&mut ui, "2".into(), |_| panic!("stale answer sent"))
+            .unwrap();
+        ui.swap_editor(&mut editor);
+        assert_eq!(editor.text, "original");
+    }
 
     #[test]
     fn lost_ack_only_checks_the_original_id() {

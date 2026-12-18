@@ -5,12 +5,15 @@ use i_services::{
 };
 use i_session::{image_markers, output_archive, session_log, session_meter, state, steering};
 mod clipboard;
+mod command_catalog;
 pub mod console;
 mod console_editor;
 mod console_history;
 mod console_sessions;
 mod console_tools;
 mod console_ui;
+mod file_link;
+mod labels;
 mod markdown;
 pub mod readline;
 pub mod share;

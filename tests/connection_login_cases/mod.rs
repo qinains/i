@@ -28,6 +28,9 @@ fn setup(root: &Path, deny: bool) -> std::path::PathBuf {
     config.join("config.json")
 }
 fn console(root: &Path, input: &[u8]) -> Output {
+    session_console(root, input, None)
+}
+fn session_console(root: &Path, input: &[u8], name: Option<&str>) -> Output {
     let mut cmd = plugin_command();
     support::isolate(&mut cmd, root);
     let mut child = cmd
@@ -39,6 +42,7 @@ fn console(root: &Path, input: &[u8]) -> Output {
             "-C",
             root.to_str().unwrap(),
         ])
+        .args(name.map(|name| format!("--session-name={name}")))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -66,8 +70,6 @@ fn console(root: &Path, input: &[u8]) -> Output {
     let mut stdin = child.stdin.take().unwrap();
     let prefix = if input.starts_with(b"/login chatgpt\n") {
         Some(b"/login chatgpt\n".as_slice())
-    } else if input.starts_with(b"/model list\n") {
-        Some(b"/model list\n".as_slice())
     } else if input.starts_with(b"/model\n") {
         Some(b"/model\n".as_slice())
     } else {
@@ -247,6 +249,91 @@ fn temporary_refresh_stops_at_the_configured_retry_limit() {
 }
 
 #[cfg(feature = "bundled")]
+fn meter(output: &Output) -> Value {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("[task resources: ")?.strip_suffix(']'))
+        .unwrap_or_else(|| panic!("no task resources: {stderr}"));
+    serde_json::from_str(line).unwrap()
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn local_retry_confirmation_resumes_only_the_interrupted_request() {
+    let root = tempfile::tempdir().unwrap();
+    let config = setup(root.path(), false);
+    assert!(
+        console(root.path(), b"/login chatgpt\n1\n/exit\n")
+            .status
+            .success()
+    );
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings.as_object_mut().unwrap().remove("network_retries");
+    settings["managed_attempt_limit"] = json!(4);
+    fs::write(&config, settings.to_string()).unwrap();
+    let path = root.path().join(".app/data/connect-failure-once");
+    for (answer, success) in [(0, false), (1, true)] {
+        fs::write(
+            &path,
+            "response_transport_uncertain\nresponse_transport_uncertain",
+        )
+        .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, root.path());
+        let mut child = command
+            .arg("-C")
+            .arg(root.path())
+            .arg("--config")
+            .arg(&config)
+            .arg("one request")
+            .env("I_APPROVAL_TOKEN", "fixture")
+            .env("I_CONSOLE_QUESTIONS", "1")
+            .env("I_CONSOLE_TOOL_DETAILS", "1")
+            .env("I_CONSOLE_LIVE_RETRY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"choice":answer})).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(err.matches(":question:").count(), 1, "{err}");
+        assert_eq!(output.status.success(), success, "{err}");
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn network_switch_does_not_reset_the_uncertain_replay_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let config = setup(root.path(), false);
+    assert!(
+        console(root.path(), b"/login chatgpt\n1\n/exit\n")
+            .status
+            .success()
+    );
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings.as_object_mut().unwrap().remove("network_retries");
+    settings["managed_attempt_limit"] = json!(6);
+    fs::write(config, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let data = root.path().join(".app/data");
+    let path = data.join("connect-failure-once");
+    fs::write(&path, "response_transport_uncertain\nconnect_interrupted\nresponse_transport_uncertain\nnot_expected").unwrap();
+    let output = console(root.path(), b"one logical request\n/exit\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    let resources = meter(&output);
+    let net = &resources["network"];
+    assert_eq!(net["managed_worker_attempts"], 3, "{stderr}");
+    assert_eq!(net["uncertain_retries"], 1);
+    assert_eq!(net["safe_retries"], 1);
+    assert_eq!(net["attempts"][2]["stage"], "submission_unknown");
+    assert_eq!(fs::read_to_string(path).unwrap(), "not_expected");
+}
+
+#[cfg(feature = "bundled")]
 #[test]
 fn bounded_managed_attempts_retry_safe_errors_only_and_record_each_attempt() {
     let root = tempfile::tempdir().unwrap();
@@ -258,14 +345,6 @@ fn bounded_managed_attempts_retry_safe_errors_only_and_record_each_attempt() {
     settings["network_retries"] = json!(4);
     fs::write(&config, serde_json::to_vec(&settings).unwrap()).unwrap();
     let data = root.path().join(".app/data");
-    let meter = |output: &Output| -> Value {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let line = stderr
-            .lines()
-            .find_map(|line| line.strip_prefix("[task resources: ")?.strip_suffix(']'))
-            .unwrap_or_else(|| panic!("no task resources: {stderr}"));
-        serde_json::from_str(line).unwrap()
-    };
 
     fs::write(data.join("connect-failure-once"), "connect_interrupted").unwrap();
     let output = console(root.path(), b"safe failure\n/exit\n");
@@ -286,6 +365,24 @@ fn bounded_managed_attempts_retry_safe_errors_only_and_record_each_attempt() {
     assert_eq!(network["attempts"][1]["stage"], "worker_reply_received");
     assert!(!data.join("replayed-history.json").exists());
 
+    fs::write(
+        data.join("connect-failure-once"),
+        "response_transport_uncertain",
+    )
+    .unwrap();
+    let output = console(root.path(), b"recover after network switch\n/exit\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let network = &meter(&output)["network"];
+    assert_eq!(network["managed_worker_attempts"], 2);
+    assert_eq!(network["safe_retries"], 0);
+    assert_eq!(network["uncertain_retries"], 1);
+    assert_eq!(network["attempts"][0]["stage"], "submission_unknown");
+    assert!(!data.join("replayed-history.json").exists());
+
     let failures = data.join("refresh-failures");
     fs::write(&failures, "5").unwrap();
     let output = console(root.path(), b"stop at the hard attempt cap\n/exit\n");
@@ -304,15 +401,48 @@ fn bounded_managed_attempts_retry_safe_errors_only_and_record_each_attempt() {
     .unwrap();
     let output = console(root.path(), b"do not retry unknown submission\n/exit\n");
     assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("provider_invalid_response"));
     let unknown = meter(&output);
     assert_eq!(unknown["diagnostic_phase"], "response_body");
-    assert!(unknown["failure_stage"].is_null());
+    assert_eq!(unknown["failure_stage"], "response_incomplete_or_invalid");
     let network = &unknown["network"];
     assert_eq!(network["managed_worker_attempts"], 1);
     assert_eq!(network["safe_retries"], 0);
-    assert_eq!(network["attempts"][0]["stage"], "submission_unknown");
+    assert_eq!(network["attempts"][0]["stage"], unknown["failure_stage"]);
     assert_eq!(network["attempts"][0]["diagnostic_phase"], "response_body");
     assert!(data.join("replayed-history.json").is_file());
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn bounded_managed_attempts_preserve_earlier_submission_uncertainty() {
+    let root = tempfile::tempdir().unwrap();
+    let config = setup(root.path(), false);
+    let login = console(root.path(), b"/login chatgpt\n1\n/exit\n");
+    assert!(login.status.success());
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["managed_attempt_limit"] = json!(2);
+    settings["network_retries"] = json!(4);
+    fs::write(config, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let data = root.path().join(".app/data");
+    let sequence = data.join("connect-failure-once");
+    fs::write(
+        &sequence,
+        "response_transport_uncertain\nconnect_interrupted\nnot_expected",
+    )
+    .unwrap();
+    let output = console(root.path(), b"disconnect on the last attempt\n/exit\n");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let resources = meter(&output);
+    assert_eq!(resources["network"]["managed_worker_attempts"], 2);
+    assert_eq!(
+        resources["network"]["attempts"][1]["stage"],
+        "before_model_submission"
+    );
+    assert_eq!(resources["failure_stage"], "submission_unknown");
+    assert!(!stderr.contains("inference was not submitted"));
+    assert_eq!(fs::read_to_string(&sequence).unwrap(), "not_expected");
 }
 
 #[cfg(feature = "bundled")]
@@ -611,7 +741,7 @@ fn resume_loads_saved_history_and_new_starts_fresh_without_deleting_it() {
         "{resumed}"
     );
     assert!(
-        resumed.contains("1. saved question") && resumed.contains("session renamed: 构建验证"),
+        resumed.contains("1. saved question") && resumed.contains("Session renamed: 构建验证"),
         "{resumed}"
     );
     assert!(String::from_utf8_lossy(&second.stdout).contains("fixture connection reply"));
@@ -804,9 +934,10 @@ fn model_menu_uses_existing_login_and_effort_reaches_the_connection_worker() {
         json!({"model":"fixture-model","effort":"high"}).to_string(),
     )
     .unwrap();
-    let output = console(
+    let output = session_console(
         root.path(),
-        b"/model\n1\n/model effort high\nhello\n/exit\n",
+        b"/model\n1\nauto\n/model fixture-model high\nhello\n/exit\n",
+        Some("alpha"),
     );
     assert!(
         output.status.success(),
@@ -819,9 +950,24 @@ fn model_menu_uses_existing_login_and_effort_reaches_the_connection_worker() {
         String::from_utf8_lossy(&output.stderr)
     );
     let after: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert_eq!(after["provider"], before["provider"]);
-    assert_eq!(after["extra_body"]["reasoning"]["effort"], "high");
-    let output = console(root.path(), b"/model status\n/model effort auto\n/exit\n");
+    assert_eq!(after, before);
+    let other = session_console(root.path(), b"/model status\n/exit\n", Some("beta"));
+    assert!(String::from_utf8_lossy(&other.stderr).contains("Thinking effort: auto"));
+    let cancelled = console(root.path(), b"/model\n1\n/cancel\n/exit\n");
+    assert!(cancelled.status.success());
+    assert!(
+        String::from_utf8_lossy(&cancelled.stderr)
+            .contains("Choose thinking effort for fixture-model")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
+        after
+    );
+    let output = session_console(
+        root.path(),
+        b"/model status\n/model fixture-model auto\n/exit\n",
+        Some("alpha"),
+    );
     assert!(String::from_utf8_lossy(&output.stderr).contains("Thinking effort: high"));
     let after: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert!(after["extra_body"].get("reasoning").is_none());
@@ -839,7 +985,7 @@ fn rejected_catalog_refresh_preserves_connection_and_allows_explicit_model_selec
     );
     let before = fs::read(&file).unwrap();
     fs::write(root.path().join(".app/data/deny-models"), "").unwrap();
-    let output = console(root.path(), b"/model list\n/exit\n");
+    let output = console(root.path(), b"/model\n/exit\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
@@ -848,7 +994,7 @@ fn rejected_catalog_refresh_preserves_connection_and_allows_explicit_model_selec
     );
     assert!(stderr.contains("Use /model MODEL_ID"), "{stderr}");
     assert_eq!(fs::read(&file).unwrap(), before);
-    let output = console(root.path(), b"/model gpt-6.2-sol\n/exit\n");
+    let output = session_console(root.path(), b"/model gpt-6.2-sol\n/exit\n", Some("alpha"));
     assert!(
         output.status.success(),
         "{}",
@@ -856,8 +1002,9 @@ fn rejected_catalog_refresh_preserves_connection_and_allows_explicit_model_selec
     );
     let before: Value = serde_json::from_slice(&before).unwrap();
     let after: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert_eq!(after["model"], "gpt-6.2-sol");
-    assert_eq!(after["provider"], before["provider"]);
+    assert_eq!(after, before);
+    let resumed = session_console(root.path(), b"/model status\n/exit\n", Some("alpha"));
+    assert!(String::from_utf8_lossy(&resumed.stderr).contains("Model: gpt-6.2-sol"));
     assert!(output.stdout.is_empty());
 }
 #[test]

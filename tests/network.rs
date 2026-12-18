@@ -94,6 +94,11 @@ fn run_observed(
     retry: Option<std::sync::mpsc::Sender<()>>,
 ) -> Output {
     let proxy_env = config.as_object_mut().unwrap().remove("_test_proxy_env");
+    let live = config
+        .as_object_mut()
+        .unwrap()
+        .remove("_test_live_retry")
+        .is_some();
     config["base_url"] = json!(base);
     config["model"] = json!("fixture");
     config["api_key_env"] = json!("I_TEST_UNSET_KEY");
@@ -101,6 +106,12 @@ fn run_observed(
     fs::write(&path, config.to_string()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
     support::isolate(&mut command, root);
+    if live {
+        command.env("I_CONSOLE_CANCEL_FILE", root.join("cancel"));
+        command
+            .env("I_CONSOLE_LIVE_RETRY", "1")
+            .env("I_APPROVAL_TOKEN", "fixture");
+    }
     if let Some(proxy) = proxy_env {
         command.env("ALL_PROXY", proxy.as_str().unwrap());
     }
@@ -130,10 +141,15 @@ fn run_observed(
         let mut reader = BufReader::new(err);
         loop {
             let mut line = Vec::new();
-            if reader.read_until(b'\n', &mut line).unwrap() == 0 {
+            if reader
+                .read_until(if live { 0x1e } else { b'\n' }, &mut line)
+                .unwrap()
+                == 0
+            {
                 break;
             }
-            if String::from_utf8_lossy(&line).contains("connection setup retry")
+            if (line.starts_with(b"fixture:retry:")
+                || String::from_utf8_lossy(&line).contains("connection setup retry"))
                 && let Some(sender) = &retry
             {
                 let _ = sender.send(());
@@ -217,6 +233,9 @@ fn disconnect_after_tool_preserves_checkpoint_without_replaying_request_or_tool(
         stderr.contains("the model request was not repeated"),
         "{stderr}"
     );
+    assert!(stderr.contains("\"failure_stage\":\"response_incomplete_or_invalid\""));
+    assert!(stderr.contains("provider_invalid_response"));
+    assert!(!stderr.contains("worker_io_kind"));
     let saved = i_session::session_log::read(&root.path().join(".i/sessions/net.json")).unwrap();
     assert_eq!(
         saved["messages"]
@@ -407,6 +426,44 @@ fn empty_proxy_overrides_environment() {
 }
 #[test]
 fn connection_refused_then_restored_resumes_automatically() {
+    check_reconnect(false);
+}
+#[test]
+fn cancelling_live_backoff_clears_the_countdown_without_retrying() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let (retry, observed) = std::sync::mpsc::channel();
+    let cancel = root.path().join("cancel");
+    let watcher = thread::spawn(move || {
+        observed.recv_timeout(Duration::from_secs(10)).unwrap();
+        fs::write(cancel, b"").unwrap();
+    });
+    let output = run_observed(
+        root.path(),
+        &format!("http://{address}"),
+        json!({"network_retries":3,"_test_live_retry":true}),
+        Some(retry),
+    );
+    watcher.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("cancelled"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("\x1efixture:retry:").count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("\x1efixture:retry-done\x1e").count(),
+        1,
+        "{stderr}"
+    );
+}
+#[test]
+fn live_reconnect_has_one_countdown_and_no_transcript_log() {
+    check_reconnect(true);
+}
+fn check_reconnect(live: bool) {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -421,10 +478,14 @@ fn connection_refused_then_restored_resumes_automatically() {
         request(&mut stream);
         reply(&mut stream, 200, &answer(), "");
     });
+    let mut config = json!({"network_retries":1});
+    if live {
+        config["_test_live_retry"] = json!(true);
+    }
     let output = run_observed(
         root.path(),
         &format!("http://{address}"),
-        json!({"network_retries":1}),
+        config,
         Some(retry),
     );
     server.join().unwrap();
@@ -433,7 +494,15 @@ fn connection_refused_then_restored_resumes_automatically() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("connection setup retry 1/1"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if live {
+        assert_eq!(stderr.matches("\x1efixture:retry:").count(), 1, "{stderr}");
+        assert!(stderr.contains(":connection_setup:1\x1e"), "{stderr}");
+        assert_eq!(stderr.matches("\x1efixture:retry-done\x1e").count(), 1);
+        assert!(!stderr.contains("connection setup retry"));
+    } else {
+        assert_eq!(stderr.matches("connection setup retry 1/1").count(), 1);
+    }
 }
 #[test]
 fn malformed_complete_json_response_is_not_retried_or_executed() {

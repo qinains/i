@@ -53,7 +53,7 @@ const downloads=['downloads/cors-helper.json',...Object.values(corsDownloads)];
 const pluginAssets=[...await walk('plugin-pkg/'), 'plugins/worker.js', promptPackage];
 const lazyPaths=new Set([...localePacks,...localizedManifests,...downloads,...pluginAssets.filter(path=>path!=='plugin-pkg/builtin-prompts.js'),
     'LICENSE.txt','THIRD_PARTY_LICENSES.txt','module-lexer.LICENSE','module-lexer.NOTICE','plugins/vendor/NOTICE']);
-const corePaths=['index.html','commands.json','chat-ui.css',...modules,...await walk('state/'),...await walk('plugins/'),
+const corePaths=['index.html','improve.html','commands.json','improve.json','improve-labels.json','chat-ui.css',...modules,...await walk('state/'),...await walk('plugins/'),
     'plugin-pkg/builtin-prompts.js','style.css','manifest.webmanifest','icons/icon.svg','icons/wordmark.svg','icons/icon-192.png','icons/icon-512.png'];
 const {version,precache,lazy,worker,manifest:assetList}=await inventory(root,pkg,corePaths,lazyPaths);
 await writeFile(new URL('service-worker.js',root),worker);

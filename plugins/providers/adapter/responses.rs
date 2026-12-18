@@ -2,54 +2,9 @@ use super::text;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-pub(crate) fn input(history: &Value) -> Result<Value> {
-    let mut items = Vec::new();
-    for message in history.as_array().context("missing history")? {
-        if let Some(output) = message.get("_responses_output") {
-            items.extend(output.as_array().context("invalid replay state")?.clone());
-            continue;
-        }
-        let role = text(message, "role")?;
-        if role == "tool" {
-            items.push(
-                json!({"type":"function_call_output","call_id":message["tool_call_id"],"output":message["content"]}),
-            );
-            continue;
-        }
-        let mut content = message["content"].clone();
-        if let Some(parts) = content.as_array() {
-            content = Value::Array(
-                parts
-                    .iter()
-                    .map(|part| {
-                        Ok(match text(part, "type")? {
-                            "text" => json!({"type":"input_text","text":part["text"]}),
-                            "file" => json!({"type":"input_image","file_id":text(part,"file_id")?}),
-                            "image_url" => {
-                                let mut result = json!({"type":"input_image","image_url":part["image_url"]["url"]});
-                                if let Some(detail) = part["image_url"].get("detail") {
-                                    result["detail"] = detail.clone();
-                                }
-                                result
-                            }
-                            _ => bail!("unsupported input content part"),
-                        })
-                    })
-                    .collect::<Result<_>>()?,
-            );
-        }
-        if !content.is_null() && content != "" && content != json!([]) {
-            items.push(json!({"role":role,"content":content}));
-        }
-        if let Some(calls) = message["tool_calls"].as_array() {
-            for call in calls {
-                items.push(json!({"type":"function_call","call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"]}));
-            }
-        }
-    }
-    Ok(json!(items))
-}
+pub(crate) use i_protocol::working::responses_input as input;
 pub(crate) fn normalize(response: &Value) -> Result<Value> {
+    ensure!(response["refusal"].is_null(), "provider declined this turn");
     ensure!(
         response["status"] == "completed",
         "Responses not completed: {} {} {}",

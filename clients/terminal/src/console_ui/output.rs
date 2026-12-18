@@ -66,17 +66,16 @@ impl Ui {
         while let Some(index) = self.markdown_line.iter().position(|byte| *byte == b'\n') {
             let line = String::from_utf8_lossy(&self.markdown_line[..index]).into_owned();
             self.markdown_line.drain(..=index);
-            let rendered = markdown::render_line(
-                line.strip_suffix('\r').unwrap_or(&line),
-                &mut self.markdown_fence,
-                self.markdown_style,
-            );
-            if self.mode.is_some() {
-                self.text(&rendered)?;
-                self.text("\n")?;
-            } else {
-                writeln!(io::stdout(), "{rendered}")?;
+            let line = line.strip_suffix('\r').unwrap_or(&line);
+            if self.markdown_fence.is_none() && markdown::table_row(line).is_some() {
+                self.markdown_table.push(line.to_owned());
+                if self.markdown_table.iter().map(String::len).sum::<usize>() > 1_000_000 {
+                    self.flush_markdown_table()?;
+                }
+                continue;
             }
+            self.flush_markdown_table()?;
+            self.markdown_row(line, true)?;
         }
         if self.markdown_line.len() > 1_000_000 {
             self.flush_markdown_line()?;
@@ -89,10 +88,44 @@ impl Ui {
         }
         let line = String::from_utf8_lossy(&self.markdown_line).into_owned();
         self.markdown_line.clear();
-        let rendered = markdown::render_line(&line, &mut self.markdown_fence, self.markdown_style);
+        if self.markdown_fence.is_none() && markdown::table_row(&line).is_some() {
+            self.markdown_table.push(line);
+            return Ok(());
+        }
+        self.flush_markdown_table()?;
+        self.markdown_row(&line, false)
+    }
+    fn markdown_row(&mut self, line: &str, newline: bool) -> io::Result<()> {
+        let inside = self.markdown_fence.is_some();
+        let mut rendered =
+            markdown::render_line(line, &mut self.markdown_fence, self.markdown_style);
+        let mut copy = None;
+        if self.history.is_some() {
+            if !inside && self.markdown_fence.is_some() {
+                self.markdown_code = Some(String::new());
+            } else if inside && self.markdown_fence.is_none() {
+                copy = self.markdown_code.take().filter(|s| !s.is_empty());
+                if copy.is_some() {
+                    rendered.push_str(" [Copy]");
+                }
+            } else if let Some(code) = &mut self.markdown_code {
+                code.push_str(line);
+                code.push('\n');
+                if code.len() > 512 * 1024 {
+                    self.markdown_code = None;
+                }
+            }
+        }
         if self.mode.is_some() {
             self.text(&rendered)?;
-            self.finish_tail()?;
+            if newline {
+                self.text("\n")?;
+            } else {
+                self.finish_tail()?;
+            }
+            if let (Some(history), Some(code)) = (&mut self.history, copy) {
+                history.mark_copy(code.into());
+            }
         } else {
             writeln!(io::stdout(), "{rendered}")?;
         }
@@ -100,7 +133,23 @@ impl Ui {
     }
     pub(super) fn end_markdown(&mut self) -> io::Result<()> {
         self.flush_markdown_line()?;
+        self.flush_markdown_table()?;
         self.markdown_fence = None;
+        self.markdown_code = None;
+        Ok(())
+    }
+    fn flush_markdown_table(&mut self) -> io::Result<()> {
+        if self.markdown_table.is_empty() {
+            return Ok(());
+        }
+        let text = std::mem::take(&mut self.markdown_table).join("\n");
+        let rendered = markdown::render_width(&text, self.markdown_style, self.size.0);
+        if self.mode.is_some() {
+            self.text(&rendered)?;
+            self.text("\n")?;
+        } else {
+            writeln!(io::stdout(), "{rendered}")?;
+        }
         Ok(())
     }
     pub(super) fn decode(&mut self, stream: usize, bytes: &[u8], end: bool) -> io::Result<()> {

@@ -9,6 +9,7 @@ import {promisify} from 'node:util';
 import {test} from 'node:test';
 import {attemptCheckpoint, suites} from './eval_lean_cases.mjs';
 import {rates,samples,verifyMeter} from '../tests/fixtures/provider-meter.mjs';
+import {trackedReads} from '../tests/fixtures/tracked-reads.mjs';
 import {readTaskUsage,reportSummary} from './eval_lean_summary.mjs';
 import {checkSqlFixture,sqlTool} from './eval_lean_sql.mjs';
 import * as abc from './eval_lean_abc.mjs';
@@ -66,6 +67,43 @@ const call=(name,args,id)=>({choices:[{finish_reason:'tool_calls',message:{role:
     {id,type:'function',function:{name,arguments:JSON.stringify(args)}},
 ]}}]});
 const finish=answer=>({choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(answer)}}]});
+
+test('minimal and full disclosure retrieve the same evidence without changing write policy',{skip:!native},async t=>{
+    const root=await realpath(await mkdtemp(join(tmpdir(),'i-injection-')));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    await writeFile(join(root,'fixture.txt'),'evidence-761');
+    await writeFile(join(root,'config.json'),JSON.stringify({tool_policy:{deny:[{tool:'write'}]}}));
+    const requests=[];
+    const server=createServer(async(req,res)=>{
+        let body='';
+        for await(const chunk of req)body+=chunk;
+        const row=JSON.parse(body);
+        requests.push(row);
+        const names=row.tools.map(tool=>tool.function.name);
+        const result=!names.includes('search')?call('tools',{names:['search','write']},'load'):
+            !row.messages.some(m=>m.tool_call_id==='find')?call('search',{pattern:'evidence-',path:'.'},'find'):
+            !row.messages.some(m=>m.tool_call_id==='deny')?call('write',{path:'fixture.txt',content:'changed'},'deny'):
+            finish('done');
+        res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(result));
+    });
+    await new Promise(done=>server.listen(0,'127.0.0.1',done));
+    t.after(()=>{server.closeAllConnections();server.close();});
+    for (const profile of ['full','minimal']){
+        requests.length=0;
+        const start=performance.now();
+        await exec(resolve(native),['-C',root,'--config',join(root,'config.json'),'--allow-all',
+            '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--protocol','openai',
+            '--model','offline-fixture','inspect'],{cwd:root,env:{HOME:root,PATH:process.env.PATH,
+            NO_PROXY:'127.0.0.1',I_TOOL_PROFILE:profile},timeout:15000});
+        assert.equal(requests.length,profile==='minimal'?4:3);
+        const messages=requests.at(-1).messages;
+        assert.match(messages.find(m=>m.tool_call_id==='find').content,/evidence-761/);
+        assert.match(messages.find(m=>m.tool_call_id==='deny').content,/denied/i);
+        assert.equal(await readFile(join(root,'fixture.txt'),'utf8'),'evidence-761');
+        t.diagnostic(JSON.stringify({profile,requests:requests.length,ms:Math.round(performance.now()-start),
+            schema_bytes:requests.map(r=>Buffer.byteLength(JSON.stringify(r.tools)))}));
+    }
+});
 
 test('concurrent goal writers elect one objective; only explicit resume submits again',{skip:!native},async t=>{
     const root=await realpath(await mkdtemp(join(tmpdir(),'i-goal-')));
@@ -379,6 +417,12 @@ async function runFixture(t, task, reply, configure=async()=>{}, starts=1, selec
     }
     return {requests,reports};
 }
+
+test('tracked reads send deltas only inside their original task',{skip:!native},async t=>{
+    const {task,reply}=trackedReads();
+    const {requests}=await runFixture(t,task,reply,undefined,2);
+    assert.equal(requests.length,7);
+});
 
 test('last request warning preserves the previous HTTP prefix under a six-request cap',{skip:!native},async t=>{
     const config=JSON.stringify({resources:{max_requests:6}});

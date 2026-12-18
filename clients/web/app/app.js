@@ -1,3 +1,4 @@
+import {originals,replaceWorking} from './state/history-evidence.js';
 import {meterDetails} from './meter.js';
 import {goalCommand} from './goal.js';
 import {downloadBlob,publishArchive} from './download.js';
@@ -31,6 +32,7 @@ import {mountHandoffs} from './handoff-ui.js';
 import {mountPrivateMemory} from './private-memory.js';
 import {editMessage,removeMessage} from './pending.js';
 import {theme} from './theme.js';
+import {openEditor} from './improve.js';
 import {corsDownloads} from './cors-downloads.js';
 
 const $=id=>document.getElementById(id);
@@ -84,7 +86,7 @@ function renderFiles(){
     $('recover-workspace-files').hidden=isTemporaryWorkspace(record.workspaceId)||
         listedFiles.some(file=>!file.directory&&!file.path.startsWith('/tmp/'))||
         ![...controller.records.values()].some(session=>session.workspaceId===record.workspaceId&&
-            session.history.some(message=>message.role==='tool'&&typeof message.content==='string'&&message.content.startsWith('Wrote ')));
+            (controller.deferred.has(session)?session.hasWrites:session.history.some(message=>message.role==='tool'&&typeof message.content==='string'&&message.content.startsWith('Wrote '))));
     const selected=listedFiles.find(file=>file.path===state.selected&&!file.directory);
     $('file-details').hidden=!selected;
     if(selected){
@@ -142,7 +144,12 @@ function renderTabs(){
         tab.type='button';tab.role='tab';tab.dataset.sessionId=id;tab.setAttribute('aria-selected',String(id===activeId));
         tab.title=`${workspaces.get(item.workspaceId)?.name} · ${item.titleText??item.name}. Double-click to rename.`;
         tab.addEventListener('click',safe(()=>selectSession(id)));
-        tab.addEventListener('dblclick',safe(async()=>{if(tasks.runningId===id)return;const name=prompt(uiText('Conversation name:'),item.name);if(name){item.name=displayName(name);item.titleText=item.name;item.titleSource='manual';await controller.save(item);renderTabs();}}));
+        tab.addEventListener('dblclick',safe(async()=>{
+            const record=await controller.openRecord(id);
+            if(!record||tasks.runningId===id)return;
+            const name=prompt(uiText('Conversation name:'),record.name);
+            if(name){record.name=displayName(name);record.titleText=record.name;record.titleSource='manual';await controller.save(record);renderTabs();}
+        }));
         const close=node('button','','tab-close');close.type='button';close.setAttribute('aria-label',uiText('Close {name}',{name:item.name}));close.title=close.getAttribute('aria-label');close.disabled=tasks.runningId===id;
         const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');
         for(const [name,value]of Object.entries({width:'12',height:'12',viewBox:'0 0 16 16','aria-hidden':'true'}))icon.setAttribute(name,value);
@@ -311,9 +318,14 @@ async function refresh(signal){
     $('download-list').hidden=!downloads.get(record.id)?.size;
     },signal);
 }
+let selection=0;
 async function selectSession(id){
-    const next=controller.records.get(id);if(!next)throw appError('Conversation not found.');
+    const request=++selection;
+    const next=await controller.openRecord(id);
+    if(request!==selection)return;
+    if(!next)throw appError('Conversation not found.');
     const previous=active();if(previous){previous.draft=$('input').value;previous.scroll=$('output').scrollTop;await controller.flush(previous.id);}
+    if(request!==selection)return;
     activeId=id;if(!ui.openedSessionIds.includes(id))ui.openedSessionIds.push(id);
     preview?.selectWorkspace(next.workspaceId);
     $('input').value=next.draft;composerUi?.refresh();renderTerminal();renderTabs();await persistUi();await refresh();updateControls();
@@ -365,7 +377,15 @@ function onEvent(id,event){
             if(stream.reasoningLine){delete stream.reasoningLine.pending;if(event.type==='stream_error')stream.reasoningLine.text+=' [incomplete]';}
             stream.requestId=null;if(event.type==='stream_error')stream.text=null;
         }
-        controller.later(record);if(id===activeId){renderTerminal(true);renderStreamStatus();}return;
+        // Checkpoint the first visible text before reporting "Saved". A slow
+        // stream must not turn a debounce into a write per token.
+        const now=performance.now();
+        if(event.type==='stream_end'||event.type==='stream_error'||
+            (stream.line && (stream.savedAt==null || now-stream.savedAt>=15000))){
+            stream.savedAt=now;
+            controller.later(record);
+        }
+        if(id===activeId){renderTerminal(true);renderStreamStatus();}return;
     }
     if(event.type==='assistant'&&streams.get(id)?.text===event.text){streams.delete(id);return;}
     if(event.type==='step'){record.step=event.step;if(event.step===1)delete record.resourceMeter;if(id===activeId)renderStep(record);return;}
@@ -389,10 +409,10 @@ function onEvent(id,event){
         if(event.name==='ask_user')return;
         const args=redact(event.arguments),label=toolLabel(redact(event.name),redact(event.subject??''));
         let group=record.transcript.at(-1);
-        if(!group?.calls||group.calls.length>=64){
-            group={type:'tool',text:label,calls:[]};record.transcript.push(group);
+        if(!group?.calls||group.step!==record.step||group.calls.length>=64){
+            group={type:'tool',step:record.step,text:label,calls:[]};record.transcript.push(group);
         }
-        group.calls.push({id:event.id,label,arguments:args,pending:true});
+        group.calls.push({id:event.id,label,arguments:args,pending:true,started:Date.now()});
         group.text=label;controller.later(record);if(id===activeId)renderTerminal(true);return;
     }
     if(event.type==='tool_result'&&event.id!=null&&event.name!=='ask_user'){
@@ -400,8 +420,10 @@ function onEvent(id,event){
         const call=group?.calls.findLast(call=>call.pending&&call.id===event.id);
         if(call){
             const display=event.display??{};
+            if(Number.isFinite(call.started)) call.elapsed_ms=Math.max(0,Date.now()-call.started);
+            delete call.started;
             call.output=redact(display.output??event.text??'');call.pending=false;
-            call.failed=call.output.startsWith('ERROR:');call.truncated=display.truncated===true;
+            call.failed=display.failed===true||event.failed===true||call.output.startsWith('ERROR:');call.truncated=display.truncated===true;
             if(call.truncated){
                 const archive=/\[Tool output ([a-z\d-]{1,96}):/iu.exec(event.text??'')?.[1];
                 if(archive)call.retained=`Continue with /outputs ${archive}`;
@@ -451,7 +473,7 @@ async function submit(text){
                 if(!page)throw appError('Evidence not found.');
                 selected.push([id,page.text+(page.next_offset==null?'':'\n[excerpt: more bytes omitted]')]);
             }
-            const history=privateContext?[{_i_private_context_used:true}]:record.history
+            const history=privateContext?[{_i_private_context_used:true}]:(await originals(record)).history
                 .filter(message=>['user','assistant'].includes(message.role)&&!message._i_tool_images)
                 .map(({role,content})=>({role,content:Array.isArray(content)?content.map(({type,text})=>({type,text:typeof text==='string'?text:undefined})):content}));
             $('session-export-text').textContent=redact(controller.Agent.session_export(JSON.stringify(history),JSON.stringify(selected)));
@@ -468,7 +490,7 @@ async function submit(text){
             if(command==='/fork'){
                 if(args[0]==='--worktree')throw appError('Git worktree forks are available only in the native console.');
                 if(args.length>1||args.length&&(!/^\d+$/u.test(args[0])||Number(args[0])>0xffffffff))throw appError('Usage: /fork [USER_MESSAGE_INDEX]');
-                return {branch:await controller.fork(record,args.length?Number(args[0]):undefined,redact)};
+                return {branch:await controller.fork(await originals(record),args.length?Number(args[0]):undefined,redact)};
             }
             if(command==='/context'){
                 if(args.length>1||args.length&&!['show','undo'].includes(args[0]))throw appError('Usage: /context [show|undo]');
@@ -476,14 +498,16 @@ async function submit(text){
                     if(!record.contextUndo)throw appError('No previous context projection.');
                     if(record.journal)throw appError('Resolve the interrupted tool batch first.');
                     const agent=await controller.configure(record,agentConfiguration(),selectedConnection);
-                    const history=JSON.stringify(record.history),candidate=JSON.stringify(record.contextUndo.folds??null);
+                    const source=await originals(record);
+                    const history=JSON.stringify(source.history),candidate=JSON.stringify(record.contextUndo.folds??null);
                     agent.validate_projection(history,candidate);
                     const previous=record.contextFolds,undo=record.contextUndo;
                     record.contextFolds=undo.folds;delete record.contextUndo;
-                    try{await controller.save(record);}catch(error){record.contextFolds=previous;record.contextUndo=undo;throw error;}
+                    try{await replaceWorking(record,source,()=>controller.save(record));}catch(error){record.contextFolds=previous;record.contextUndo=undo;throw error;}
                     agent.import_context(history,candidate);
                 }
-                const report=JSON.parse(controller.Agent.inspect_context(JSON.stringify(record.history),JSON.stringify(record.contextFolds??null),!!record.contextUndo));
+                const source=await originals(record);
+                const report=JSON.parse(controller.Agent.inspect_context(JSON.stringify(source.history),JSON.stringify(source.contextFolds??null),!!record.contextUndo,JSON.stringify(record.contextUndo?.folds??null)));
                 return {text:JSON.stringify(report,null,2)};
             }
             const rows=record.fileChanges??[];
@@ -538,7 +562,7 @@ async function submit(text){
             throw appError('Usage: /history [QUERY]');
         if(record.composerBlocks?.length)throw appError('Remove attachments before using /history.');
         $('input').value='';$('input').dispatchEvent(new Event('input',{bubbles:true}));commandMenu?.hide();
-        const matches=searchUserInputs(record.history,query,role);
+        const matches=searchUserInputs((await originals(record)).history,query,role);
         append(record,matches.length?['History (up to 20 results, newest first):',...matches.map((line,i)=>`  ${i+1}. ${line}`)].join('\n'):
             'No matching messages in this session.');
         return;
@@ -757,7 +781,7 @@ function updateProfiles(){
 function saveConfig(){
     if(tasks.runningId||testController||localPluginController||updateLocked)throw appError('Finish the active request first.');
     const config=bindContextBudget({...currentConfiguration(),...parseHarnessControls($('harness-controls').value)});validateConfig(config);
-    if(!pendingPluginConnection&&(config.api_key!==applied.api_key||config.custom_headers!==applied.custom_headers) && [...controller.records.values()].some(record=>record.connectionId===selectedConnection&&record.history.some(message=>message.role==='user')) && !confirm(uiText('Changing this account or tenant may send existing conversation history to a different recipient. Apply this credential change?')))return;
+    if(!pendingPluginConnection&&(config.api_key!==applied.api_key||config.custom_headers!==applied.custom_headers) && [...controller.records.values()].some(record=>record.connectionId===selectedConnection&&(controller.deferred.has(record)||record.history.some(message=>message.role==='user'))) && !confirm(uiText('Changing this account or tenant may send existing conversation history to a different recipient. Apply this credential change?')))return;
     const remember=$('remember-config').checked;
     const nextId=pendingPluginConnection||(remember
         ? (selectedConnection&&getProfileNames(localStorage).includes(selectedConnection)?selectedConnection:crypto.randomUUID())
@@ -872,10 +896,13 @@ function bind(){
         record.connectionId=selectedConnection;record.connectionIdentity='';await controller.save(record);
         setText('config-status','Connection attached. No request was sent.');
     }));
+    const improve=safe(()=>openEditor($('input'),active(),active,applied,uiLanguage,selectedConnection));
+    $('btn-improve').addEventListener('click',improve);
+    $('input').addEventListener('keydown',event=>{if(!event.isComposing&&event.ctrlKey&&event.key==='p'){event.preventDefault();improve();}});
     $('input-line').addEventListener('submit',event=>{event.preventDefault();if(!event.isComposing)safe(()=>submit($('input').value))();});
     $('input').addEventListener('keydown',event=>{if(event.key==='Tab'&&event.shiftKey&&!event.isComposing&&!event.repeat&&$('command-menu')?.hidden){event.preventDefault();if($('execution-mode').disabled)return;safe(async()=>{const mode=active().mode==='auto'?'ask':'auto';if(mode==='auto'&&!confirm(uiText('Automatically approve file changes in this conversation? Shell remains disabled. Pending approvals still require your decision.')))return;await changeMode(mode);})();}});
     $('input').addEventListener('input',()=>{const record=active();if(record){record.draft=$('input').value;controller.later(record);}updateComposerAction();});
-    $('output').addEventListener('scroll',()=>{const record=active();if(record){record.scroll=$('output').scrollTop;controller.later(record);}});
+    $('output').addEventListener('scroll',()=>{const record=active();if(record)record.scroll=$('output').scrollTop;});
     $('btn-new-session').addEventListener('click',safe(()=>newSession()));
     $('btn-clear').addEventListener('click',safe(async()=>{if(tasks.runningId===activeId)return;const record=active();record.transcript=[];await controller.save(record);renderTerminal();}));
     $('btn-reset').addEventListener('click',safe(async()=>{if(tasks.runningId)return;if(!confirm(uiText('Reset this conversation context and clear archived tool output? Workspace files are retained.')))return;const record=active(),agent=await controller.agent(record);agent.new_session();record.history=JSON.parse(agent.export_history());record.connectionIdentity='';record.journal=null;record.contextFolds=null;await controller.save(record,{clearOutputs:true});append(record,uiText('Conversation context reset. Workspace files retained.'));}));
@@ -1021,7 +1048,7 @@ async function main(){
         runtime.catch(()=>{}); // Startup reports this error when it reaches the runtime.
         await loadLanguage(language).then(()=>setUiLanguage(language),()=>setUiLanguage('en'));
         restoreConfiguration(DEFAULT_CONFIGURATION);
-        await opfsOpenWorkspace('default');store=await openStateStore();const saved=await store.load();workspaces=new Map(saved.workspaces.map(record=>[record.id,record]));
+        await opfsOpenWorkspace('default');store=await openStateStore();const saved=await store.load({lazy:true});workspaces=new Map(saved.workspaces.map(record=>[record.id,record]));
         if(!workspaces.has('default')){const record={id:'default',name:'Default',createdAt:Date.now(),storageKind:'persistent'};await store.createWorkspace(record);workspaces.set('default',record);}
         if(!saved.ui?.legacyMigration){
             try{const migration=legacyWorkspace(localStorage);if(migration){
@@ -1042,18 +1069,26 @@ async function main(){
         const BrowserAgent=await runtime;
         application=createBrowserApplication({Agent:BrowserAgent,store,openPluginStore,inspectPackage:inspectPluginPackage,hooks:{event:onEvent,approve:(id,description,options)=>tasks.approve(id,description,options),question:(id,spec)=>tasks.ask(id,spec),download:publish,error:report,committed:record=>{if(updateTitle(record,'compact',redact(compactTitleFromHistory(record.history))))renderTabs();},saving:(id,state)=>{saveStates.set(id,state);if(id===activeId){setText('save-status',state);updateUnsentControl();}}}});
         controller=application.controller;
+        controller.observeCommits(record=>{
+            if(!ready)return;
+            if(record.id===activeId){
+                $('input').value=record.draft;composerUi?.refresh();renderTerminal();updateControls();
+            }
+            renderTabs();renderWorkspaces();
+        },id=>ready&&tasks.runningId!==id&&(id!==activeId||!$('input').value));
         for(const warning of connections.warnings)report(appError(warning));
         if(selected){selectedConnection=selected.id;applied={...selected.settings};restoreConfiguration(applied);$('remember-config').checked=true;$('model-name').textContent=applied.model;}
         await controller.restore(saved.sessions.filter(record=>workspaces.has(record.workspaceId)),(text,record)=>{
             const bound=connections.records.find(connection=>connection.id===record.connectionId)?.settings;
             return [bound?.api_key,bound?.relay_token].filter(Boolean).reduce((text,key)=>text.split(key).join('[redacted]'),redact(text));
-        });
+        },saved.deferred.filter(record=>workspaces.has(record.workspaceId)));
         updateProfiles();if(saved.ui)ui={...ui,...saved.ui,panels:{...ui.panels,...saved.ui.panels}};
         ui.openedSessionIds=(ui.openedSessionIds??[]).filter(id=>controller.records.has(id));renderWorkspaces();
-        const chosen=controller.records.get(ui.activeSessionId)??[...controller.records.values()][0];
+        const chosen=controller.records.get(ui.activeSessionId)??[...controller.records.values()].find(record=>!controller.deferred.has(record));
         if(chosen){await selectSession(chosen.id);}else{await newSession('default');append(active(),uiText('Welcome to the browser workspace. Files and conversations are saved locally. Shell is disabled. Type /help for commands.'));}
         await controller.flush();ready=true;
         if(saved.invalidImages)report(appError('Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.',{count:new Intl.NumberFormat(uiLanguage).format(saved.invalidImages)}));
+        if(saved.invalidPages)report(appError('Sessions with missing or damaged history: {count}. Kept in storage, not opened.',{count:new Intl.NumberFormat(uiLanguage).format(saved.invalidPages)}));
         $('file-panel').hidden=!ui.panels.files;$('btn-files').setAttribute('aria-expanded',String(!!ui.panels.files));updateControls();
         const params=new URLSearchParams(location.search);
         if(pairing){openPluginPairing(pairing);pairing=null;}

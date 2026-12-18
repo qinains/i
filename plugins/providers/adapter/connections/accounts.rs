@@ -312,13 +312,29 @@ pub(super) fn activate(
     Ok(())
 }
 
+pub(super) fn enable_selected(paths: &AppPaths, backend: &[String], id: &str) -> Result<String> {
+    enable(paths, id, true)?;
+    if super::super::model_settings::current(paths, backend)
+        .is_ok_and(|config| config["provider"]["managed_connection"] == id)
+    {
+        reconnect(paths, backend, id).with_context(|| {
+            format!("Plugin enabled; run /plugins reconnect {id} to check its binding")
+        })?;
+        return Ok(format!(
+            "Enabled {}. Reconnected existing account; no login or model request sent.",
+            title(id)
+        ));
+    }
+    Ok(format!("Enabled {}. Use /login {id}", title(id)))
+}
+
 pub(super) fn reconnect(paths: &AppPaths, backend: &[String], id: &str) -> Result<()> {
     let file = option(backend, "--config")
         .map(PathBuf::from)
         .unwrap_or_else(|| paths.config_dir.join("config.json"));
     ensure!(!file.is_symlink(), "Configuration cannot be a symlink");
     let _guard = state::Lock::acquire(&file.with_extension("lock"))?;
-    let mut config = super::super::model_settings::current(paths, backend)?;
+    let mut config = super::super::model_settings::base(paths, backend)?;
     ensure!(
         config["provider"]["managed_connection"] == id,
         "Reconnect only updates the currently selected managed connection; use /login to select another account"
@@ -356,7 +372,7 @@ pub fn check_connection(paths: &AppPaths, provider: &Value) -> Result<()> {
                 && args[0].as_str().map(Path::new) == Some(exe.as_path())
                 && args[1] == "--data-dir"
                 && args[3] == "worker",
-            "Installed plugin changed; run /login again to reconnect"
+            "Installed plugin changed; run /plugins reconnect {id} to keep the current account"
         );
         let directory = Path::new(
             args[2]

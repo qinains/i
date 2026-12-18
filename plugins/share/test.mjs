@@ -1,4 +1,5 @@
 import WS from "ws";
+import "./mqtt-test.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
@@ -68,7 +69,7 @@ import { linkSync, readFileSync, statSync, symlinkSync, unlinkSync, readdirSync 
 
 test("STUN discovery shares probes, recovers on demand and tolerates one lost response", async () => {
   let time = 0, calls = 0;
-  const state = stunDiscovery(() => ++calls === 2, () => time);
+  const state = stunDiscovery((host,port) => { assert.equal(host,"ice.test.lninl.com"); assert.equal(port,3479); return ++calls === 2; }, () => time);
   await Promise.all([state.refresh(),state.refresh()]);
   assert.equal(calls,1);
   assert.deepEqual(state.servers,[]);
@@ -333,7 +334,7 @@ test("saved suffix rebuilds a missing anchor from the full snapshot", () => {
 test("join recovers a gap across pages without mixing interrupted reads or replaying input", t => {
   const cwd = mkdtempSync(tmpdir() + "/i-share-history-");
   t.after(() => rmSync(cwd, {recursive:true,force:true}));
-  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs", "labels.mjs", "stun.mjs"])
+  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs", "labels.mjs", "stun.mjs", "ice-discovery.mjs"])
     copyFileSync(new URL(name,import.meta.url),resolve(cwd,name));
   writeFileSync(resolve(cwd,"wire.mjs"), `
     export const iceServers=[];
@@ -368,7 +369,7 @@ test("join recovers a gap across pages without mixing interrupted reads or repla
 test("CLI consumes a goal control ticket exactly once; disconnect invalidates it",t=>{
   const cwd = mkdtempSync(tmpdir() + "/i-share-goal-");
   t.after(() => rmSync(cwd, {recursive:true,force:true}));
-  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs", "labels.mjs", "stun.mjs"])
+  for (const name of ["main.mjs", "replay.mjs", "privacy.mjs", "audit.mjs", "devices.mjs", "labels.mjs", "stun.mjs", "ice-discovery.mjs"])
     copyFileSync(new URL(name,import.meta.url),resolve(cwd,name));
   writeFileSync(resolve(cwd,"wire.mjs"), `
     export const iceServers=[];
@@ -554,19 +555,22 @@ test(
     // Exercise the same archive sent by CI, outside the source dependency tree.
     const release = mkdtempSync(tmpdir() + "/i-share-release-");
     t.after(() => rmSync(release, {recursive:true,force:true}));
-    const archive = execFileSync("bash", [resolve(import.meta.dirname, "deploy/archive.sh")]);
+    const archive = execFileSync("bash", [resolve(import.meta.dirname, "deploy/archive.sh")],{maxBuffer:16*1024*1024});
     execFileSync("tar", ["-xzf", "-", "-C", release], {input:archive});
     env.I_SHARE_URL = (await launch(process.execPath, resolve(release, "relay.mjs"))).line;
-    for (const name of ["viewer.json","relay.mjs","health.mjs","main.mjs","node_modules/ws/package.json"]) {
-      const response = await fetch(env.I_SHARE_URL + "/share/" + name);
+    for (const name of ["viewer.json","relay.mjs","i-share-relay","health.mjs","main.mjs","node_modules/ws/package.json"]) {
+      const response = await fetch(env.I_SHARE_URL + "/s/" + name);
       assert.equal(response.status, 404, name);
     }
     mkdirSync(env.I_CONFIG_DIR, { recursive: true });
     env.I_SHARE_MODELS = "mock-alt";
-    writeFileSync(env.I_CONFIG_DIR + "/share-origin", env.I_SHARE_URL + "/share/\n");
+    writeFileSync(env.I_CONFIG_DIR + "/share-origin", env.I_SHARE_URL + "/s/\n");
+    for (const path of ["/share", "/share/", "/share/transport.mjs"]) {
+      assert.equal((await fetch(env.I_SHARE_URL + path, {redirect:"manual"})).status, 404, path);
+    }
     for (const origin of ["null", "https://foreign.invalid"]) {
       const ws = new WS(env.I_SHARE_URL.replace(/^http/, "ws") + "/r/" + crypto.randomUUID() + "/guest", { origin });
-      await assert.rejects(once(ws, "open"), /response: 401/);
+      await assert.rejects(once(ws, "open"), /response: 403/);
     }
     await t.test("host-side peer failure reconnects just that guest without replaying commands",
       {timeout:6000},async child=>{
@@ -601,7 +605,7 @@ test(
         assert.deepEqual(received,[["after"],["after"]]);
         assert.deepEqual(seen,["interrupt"]);
       });
-    const asset = env.I_SHARE_URL + "/share/transport.mjs";
+    const asset = env.I_SHARE_URL + "/s/transport.mjs";
     const tag = (await fetch(asset)).headers.get("etag");
     assert.ok(tag);
     assert.equal((await fetch(asset,{headers:{"if-none-match":tag}})).status,304);
@@ -617,7 +621,7 @@ test(
     assert.match(host("status"), /"background":true/);
     assert.equal(host("wait").trim(), "idle");
     const link = (await launch(exe, "share", "demo", "write")).line;
-    assert.equal(new URL(link).pathname, "/share/");
+    assert.equal(new URL(link).pathname, "/s/");
     const temporary = await launch(
       exe,
       "share",
@@ -703,6 +707,20 @@ test(
       });
       assert.deepEqual(rows,[1,0,"1-old","1+<img>","done"]);
     });
+    await t.test("Share separates steps and user input, preserving late failures", async () => {
+      const groups=await page.evaluate(async()=>{
+        const {renderer}=await import("./render.mjs");
+        const {render}=renderer({tr:key=>key==="Failed"?"失败":key,canControl:()=>false});
+        const target=document.createElement("section");
+        const call=(id,step)=>render(target,{tool:{type:"tool",name:"read",id,step,arguments:{}}});
+        call("a",1);call("b",1);call("c",2);
+        render(target,{user:"next"});
+        call("d",2);
+        render(target,{tool:{type:"tool_result",id:"a",text:"ERROR: invalid path"}});
+        return [...target.children].map(el=>[el.querySelectorAll(".tool-entry").length,el.textContent.includes("失败")]);
+      });
+      assert.deepEqual(groups,[[2,true],[0,false],[0,false],[0,false]]);
+    });
     await t.test("Share renders streamed and restored Markdown and copies source", async () => {
       const raw = "**hello** [link](https://example.org)\n\n<img src=x>";
       const result = await page.evaluate(async text => {
@@ -729,8 +747,9 @@ test(
     t.diagnostic(await page.locator("small").innerText());
     await page.locator("small").click();
     assert.match(await page.locator("#netRows").innerText(),/Binary/);
+    if(engine===chromium) assert.match(await page.locator("#netRows").innerText(),/MQTT · 1 · RTC [1-9]/);
     await page.click("#netClose");
-    assert.equal(page.url(), new URL("/share/", link).href);
+    assert.equal(page.url(), new URL("/s/", link).href);
     assert.deepEqual(await page.evaluate(() => Object.keys(history.state)), ["projectId"]);
     const reader = await browser.newPage({ locale: "zh-CN" });
     const relayOnly = () => {
@@ -738,7 +757,8 @@ test(
       window.WebSocket = class extends WebSocket {
         constructor(...args) {
           super(...args);
-          window.socket = this;
+          if(args[1]==='mqtt') window.signalSocket=this;
+          else window.socket = this;
         }
       };
     };
@@ -841,6 +861,39 @@ test(
     await pair(reader, view);
     await reader.getByText("Relay · 只读").waitFor({ timeout: 4000 });
     assert.ok(await reader.locator("#message").isDisabled());
+    assert.ok(await reader.locator("#live-camera").isHidden());
+    await t.test("viewer without MQTT capability still pairs on the encrypted data socket",async()=>{
+      const tab=await browser.newPage({locale:"en-US"});
+      try {
+        await tab.addInitScript(relayOnly);
+        await tab.route("**/wire.mjs",async route=>{
+          const response=await route.fetch();
+          const source=await response.text();
+          const body=source.replace("if(packet.mqtt===true && !bus)", "if(false)");
+          assert.notEqual(body,source);
+          await route.fulfill({response,body});
+        });
+        await tab.goto(view);
+        await pair(tab,view);
+        await tab.getByText("Relay · Read only").waitFor({timeout:5000});
+        assert.ok(await tab.locator("#message").isDisabled());
+        assert.ok(await tab.evaluate(()=>!window.signalSocket));
+      } finally {await tab.close();}
+    });
+    await t.test("MQTT outage resyncs without disconnecting the read-only data socket",async()=>{
+      await reader.waitForFunction(()=>window.signalSocket?.readyState===1,null,{timeout:4000});
+      await reader.evaluate(()=>{
+        window.original=window.socket;
+        window.oldSignal=window.signalSocket;
+        window.oldSignal.close();
+      });
+      await reader.waitForFunction(()=>window.signalSocket!==window.oldSignal && window.signalSocket.readyState===1,null,{timeout:5000});
+      await reader.locator('small').click();
+      await reader.waitForFunction(()=>document.querySelector('#netRows').textContent.includes('MQTT · 1'),null,{timeout:5000});
+      await reader.click('#netClose');
+      assert.ok(await reader.evaluate(()=>window.socket===window.original && window.socket.readyState===1));
+      assert.ok(await reader.locator('#message').isDisabled());
+    });
     if (engine !== webkit) await t.test("relay upgrades to a live direct channel",async()=>{
       const context = await browser.newContext({locale:"en-US"});
       const recovery = await context.newPage();
@@ -981,7 +1034,11 @@ test(
       status() { retry.broadcast({ submissionId, text: "second" }); },
       receive(msg) { if (msg.submissionId === submissionId) duplicate.resolve(msg); },
     });
-    assert.equal((await duplicate.promise).notice, "Queued #2");
+    const replay = await duplicate.promise;
+    assert.equal(replay.notice, "#2 finished");
+    assert.equal(replay.receipt.sequence, 2);
+    assert.equal(replay.receipt.delivery.completed.status, 0);
+    assert.equal(count, 2);
     assert.equal(await page.evaluate(secret => JSON.stringify(sessionStorage).includes(secret), new URL(link).hash.slice(38)),
       false, "session storage should not contain a full invitation");
     await page.evaluate(({id, room}) => {
@@ -1231,6 +1288,23 @@ test(
     owner.setDefaultTimeout(7500);
     try {
       await owner.getByText("Relay · 可控制").waitFor();
+      await owner.evaluate(()=>{
+        navigator.mediaDevices.getUserMedia=async options=>{
+          if(options.audio)throw Error('unexpected audio');
+          const canvas=document.createElement('canvas');
+          window.videoFixture=canvas.captureStream(10);
+          const timer=setInterval(()=>{
+            canvas.getContext('2d').fillRect(0,0,100,100);
+            if(!window.videoFixture.active)clearInterval(timer);
+          },100);
+          return window.videoFixture;
+        };
+      });
+      await owner.click('#live-camera');
+      await owner.locator('dialog:has(video) button').first().click();
+      await owner.locator('#preview').waitFor();
+      assert.equal(await owner.evaluate(()=>window.videoFixture.active),false);
+      await owner.click('#image');
       await owner.fill("#message", "/");
       assert.deepEqual(await owner.locator("#command-menu strong").allTextContents(),["/goal","/context"]);
       await owner.press("#message", "ArrowDown");
@@ -1396,7 +1470,7 @@ test(
       });
       mobile.setDefaultTimeout(5000);
       await mobile.addInitScript(relayOnly);
-      await mobile.goto(new URL("/share/", view).href);
+      await mobile.goto(new URL("/s/", view).href);
       await mobile.getByText("Join a shared session").waitFor();
       const initialTone = await mobile.evaluate(() =>
         matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");

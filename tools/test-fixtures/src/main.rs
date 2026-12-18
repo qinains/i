@@ -224,8 +224,20 @@ fn main() {
                             continue;
                         }
                     }
-                    if let Ok(kind) = fs::read_to_string(owner.join("connect-failure-once")) {
-                        fs::remove_file(owner.join("connect-failure-once")).unwrap();
+                    let fault = owner.join("connect-failure-once");
+                    if let Ok(sequence) = fs::read_to_string(&fault) {
+                        let kind = if let Some((kind, rest)) = sequence.split_once('\n') {
+                            fs::write(&fault, rest).unwrap();
+                            kind
+                        } else {
+                            fs::remove_file(&fault).unwrap();
+                            sequence.as_str()
+                        };
+                        if let Ok(previous) =
+                            fs::read_to_string(owner.join("replayed-history.json"))
+                        {
+                            assert_eq!(request["data"]["history"].to_string(), previous);
+                        }
                         fs::write(
                             owner.join("replayed-history.json"),
                             request["data"]["history"].to_string(),

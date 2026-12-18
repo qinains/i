@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 WorkingDirectory=/opt/i-share/web
-ExecStart=/usr/bin/node relay.mjs
+ExecStart=/opt/i-share/web/i-share-relay
 Environment=PORT=7467
 DynamicUser=yes
 Restart=on-failure
@@ -15,7 +15,7 @@ ProtectHome=yes
 ProtectSystem=strict
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
-LimitNOFILE=2048
+LimitNOFILE=1048576:1048576
 MemoryMax=256M
 
 [Install]

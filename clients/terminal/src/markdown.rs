@@ -41,13 +41,36 @@ pub(crate) fn inline(text: &str, style: Style) -> String {
     out
 }
 
+pub(crate) fn link_end(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn emphasis(text: &str, style: Style) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some((before, after)) = rest.split_once("](") {
-        let Some((url, tail)) = after.split_once(')') else {
+        let Some(end) = link_end(after) else {
             break;
         };
+        let tail = &after[end + 1..];
+        let target = &after[..end];
+        let url = target
+            .split_once(" \"")
+            .filter(|(_, t)| t.ends_with('"'))
+            .map_or(target, |(u, _)| u);
+        let url = url
+            .strip_prefix('<')
+            .and_then(|u| u.strip_suffix('>'))
+            .unwrap_or(url);
         if let Some((prefix, label)) = before.rsplit_once('[')
             && !label.is_empty()
             && (url.starts_with("https://") || url.starts_with("http://"))
@@ -150,39 +173,40 @@ fn bullet(trimmed: &str) -> Option<(usize, &str)> {
     Some((indent, rest.strip_prefix(' ')?))
 }
 
-fn table_row(line: &str) -> Option<Vec<&str>> {
+pub(crate) fn table_row(line: &str) -> Option<Vec<&str>> {
     let trimmed = line.trim();
-    if !trimmed.starts_with('|') || !trimmed.ends_with('|') || trimmed.len() < 2 {
+    if !trimmed.contains('|') {
         return None;
     }
-    Some(
-        trimmed[1..trimmed.len() - 1]
-            .split('|')
-            .map(str::trim)
-            .collect(),
-    )
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    let mut code = false;
+    for (index, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '`' {
+            code = !code;
+        } else if ch == '|' && !code {
+            cells.push(trimmed[start..index].trim());
+            start = index + 1;
+        }
+    }
+    cells.push(trimmed[start..].trim());
+    (cells.len() > 1 || line.trim().starts_with('|')).then_some(cells)
 }
 
 /// True when the row is the `|---|:--:|` separator of a table.
-fn table_rule(cells: &[&str]) -> bool {
+pub(crate) fn table_rule(cells: &[&str]) -> bool {
     !cells.is_empty()
         && cells.iter().all(|cell| {
             let cell = cell.trim_start_matches(':').trim_end_matches(':');
             !cell.is_empty() && cell.chars().all(|c| c == '-')
         })
-}
-
-fn render_row(cells: &[&str], style: Style, header: bool) -> String {
-    let text = cells
-        .iter()
-        .map(|cell| inline(cell, style))
-        .collect::<Vec<_>>()
-        .join(" │ ");
-    if header {
-        paint(&text, "1", style.color)
-    } else {
-        text
-    }
 }
 
 /// Render one line. `fence` carries the open code-fence marker across calls.
@@ -217,47 +241,182 @@ pub(crate) fn render_line(line: &str, fence: &mut Option<String>, style: Style) 
         let marker = if style.color { "•" } else { "-" };
         return format!("{}{} {}", " ".repeat(indent), marker, inline(text, style));
     }
-    if let Some(cells) = table_row(line) {
-        if table_rule(&cells) {
-            return String::new();
-        }
-        return render_row(&cells, style, false);
-    }
     inline(line, style)
 }
 
-/// Render a complete block, used by tests and non-streaming callers.
+/// Render a complete block, used for restored transcript pages.
 #[cfg(test)]
 pub(crate) fn render(text: &str, style: Style) -> String {
+    render_width(text, style, usize::MAX)
+}
+
+pub(crate) fn render_width(text: &str, style: Style, max_width: usize) -> String {
+    render_document(text, style, max_width, None)
+}
+type Copies = std::collections::HashMap<usize, std::sync::Arc<str>>;
+pub(crate) fn render_with_copies(
+    text: &str,
+    style: Style,
+    max_width: usize,
+    copies: &mut Copies,
+) -> String {
+    render_document(text, style, max_width, Some(copies))
+}
+fn render_document(
+    text: &str,
+    style: Style,
+    max_width: usize,
+    mut copies: Option<&mut Copies>,
+) -> String {
+    let mut code = String::new();
     let mut fence = None;
     let mut out: Vec<String> = Vec::new();
-    let mut table: Vec<Vec<&str>> = Vec::new();
+    let mut table: Vec<&str> = Vec::new();
     for line in text.lines() {
-        if fence.is_none()
-            && let Some(cells) = table_row(line)
-        {
-            table.push(cells);
+        if fence.is_none() && table_row(line).is_some() {
+            table.push(line);
             continue;
         }
         if !table.is_empty() {
-            out.extend(flush_table(&table, style));
+            out.extend(flush_table(&table, style, max_width));
             table.clear();
         }
-        out.push(render_line(line, &mut fence, style));
+        let inside = fence.is_some();
+        let mut rendered = render_line(line, &mut fence, style);
+        if let Some(copies) = copies.as_mut()
+            && inside
+        {
+            if fence.is_some() {
+                code.push_str(line);
+                code.push('\n');
+            } else if !code.is_empty() {
+                rendered.push_str(" [Copy]");
+                copies.insert(out.len(), std::mem::take(&mut code).into());
+            }
+        }
+        out.push(rendered);
     }
-    out.extend(flush_table(&table, style));
+    out.extend(flush_table(&table, style, max_width));
     out.join("\n")
 }
 
 /// Tables need a lookahead pass: the row after the header decides the styling.
-#[cfg(test)]
-fn flush_table(rows: &[Vec<&str>], style: Style) -> Vec<String> {
+fn flush_table(lines: &[&str], style: Style, max_width: usize) -> Vec<String> {
+    let rows: Vec<_> = lines.iter().filter_map(|line| table_row(line)).collect();
     let has_rule = rows.get(1).is_some_and(|cells| table_rule(cells));
-    rows.iter()
+    if !has_rule {
+        return lines.iter().map(|line| inline(line, style)).collect();
+    }
+    let columns = rows[0].len();
+    let mut widths = vec![0; columns];
+    for row in rows
+        .iter()
         .enumerate()
-        .filter(|(index, cells)| !(*index == 1 && has_rule && table_rule(cells)))
-        .map(|(index, cells)| render_row(cells, style, has_rule && index == 0))
-        .collect()
+        .filter(|(index, _)| *index != 1)
+        .map(|(_, row)| row)
+    {
+        for (index, cell) in row.iter().take(columns).enumerate() {
+            let plain = inline(cell, Style { color: false });
+            widths[index] =
+                widths[index].max(unicode_width::UnicodeWidthStr::width(plain.as_str()));
+        }
+    }
+    let available = max_width.saturating_sub(columns.saturating_sub(1) * 3);
+    while widths.iter().sum::<usize>() > available {
+        let Some((index, &width)) = widths.iter().enumerate().max_by_key(|(_, width)| *width)
+        else {
+            break;
+        };
+        if width <= 4 {
+            break;
+        }
+        widths[index] -= 1;
+    }
+    let mut result = Vec::new();
+    for (index, cells) in rows.iter().enumerate().filter(|(index, _)| *index != 1) {
+        let wrapped: Vec<Vec<String>> = (0..columns)
+            .map(|column| {
+                let raw = cells.get(column).copied().unwrap_or("");
+                wrap_cell(&inline(raw, Style { color: false }), widths[column].max(1))
+            })
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for line in 0..height {
+            let text = (0..columns)
+                .map(|column| {
+                    let part = wrapped[column].get(line).map(String::as_str).unwrap_or("");
+                    let padding =
+                        widths[column].saturating_sub(unicode_width::UnicodeWidthStr::width(part));
+                    let rule = rows[1].get(column).copied().unwrap_or("");
+                    let numeric = rows
+                        .iter()
+                        .skip(2)
+                        .filter_map(|row| row.get(column))
+                        .filter(|cell| !cell.trim().is_empty())
+                        .all(|cell| {
+                            cell.trim().chars().all(|c| {
+                                c.is_ascii_digit()
+                                    || matches!(c, '.' | '%' | '-' | '+' | '/' | ',' | '$')
+                            })
+                        });
+                    let right = rule.ends_with(':') && !rule.starts_with(':')
+                        || !rule.starts_with(':')
+                            && !rule.ends_with(':')
+                            && numeric
+                            && rows.len() > 2;
+                    let center = rule.starts_with(':') && rule.ends_with(':');
+                    let left_pad = if right {
+                        padding
+                    } else if center {
+                        padding / 2
+                    } else {
+                        0
+                    };
+                    format!(
+                        "{}{}{}",
+                        " ".repeat(left_pad),
+                        part,
+                        " ".repeat(padding - left_pad)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("   ");
+            result.push(if index == 0 {
+                paint(&text, "1;33", style.color)
+            } else {
+                text
+            });
+        }
+        if index == 0 {
+            result.push(paint(
+                &widths
+                    .iter()
+                    .map(|width| "─".repeat(*width))
+                    .collect::<Vec<_>>()
+                    .join("   "),
+                "2",
+                style.color,
+            ));
+        }
+    }
+    result
+}
+
+fn wrap_cell(text: &str, width: usize) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let size = UnicodeWidthStr::width(grapheme);
+        if used > 0 && used + size > width {
+            lines.push(String::new());
+            used = 0;
+        }
+        lines.last_mut().unwrap().push_str(grapheme);
+        used += size;
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -319,11 +478,37 @@ mod tests {
     fn tables_bold_the_header_row_only() {
         assert_eq!(
             render("| a | b |\n|---|---|\n| 1 | 2 |", PLAIN),
-            "a │ b\n1 │ 2"
+            "a   b\n─   ─\n1   2"
         );
         let output = render("| a | b |\n|---|---|\n| 1 | 2 |", colored());
-        assert!(output.starts_with("\x1b[1ma │ b\x1b[0m"));
+        assert!(output.starts_with("\x1b[1;33ma   b\x1b[0m"));
         assert!(!output.contains("--"));
+    }
+
+    #[test]
+    fn tables_without_outer_pipes_align_wide_characters() {
+        assert_eq!(
+            render("名称 | 状态\n--- | ---\n模型 | running\nx | 已完成", PLAIN),
+            "名称   状态   \n────   ───────\n模型   running\nx      已完成 "
+        );
+        assert_eq!(render("x | y\nnot a table", PLAIN), "x | y\nnot a table");
+    }
+
+    #[test]
+    fn narrow_tables_wrap_and_numeric_columns_align_right() {
+        use unicode_width::UnicodeWidthStr;
+        let output = render_width(
+            "Name | Count\n--- | ---:\n长文本内容 | 12\nx | 3",
+            PLAIN,
+            14,
+        );
+        assert!(
+            output
+                .lines()
+                .all(|line| UnicodeWidthStr::width(line) <= 14)
+        );
+        assert!(output.lines().any(|line| line.ends_with("   3")));
+        assert!(output.contains("长文本"));
     }
 
     #[test]

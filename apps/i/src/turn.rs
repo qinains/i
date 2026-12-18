@@ -1,11 +1,17 @@
 use super::*;
 
 pub(super) struct TurnState {
+    pub(super) context_strategy: Option<i_context_budget::compaction::Strategy>,
+    pub(super) repairs: Mutex<i_context_budget::rejection::Repairs>,
+    pub(super) disk_failure: std::sync::atomic::AtomicBool,
     pub(super) cache_scope: Option<String>,
     pub(super) share_budget: share_budget::Budget,
     pub(super) task_usage: Mutex<task_usage::TaskUsage>,
     pub(super) last_request_shape: Mutex<Option<i_context_budget::request_audit::Shape>>,
     pub(super) network: Mutex<NetworkMetrics>,
+    pub(super) verification: Mutex<Option<bool>>,
+    pub(super) archive_folds: std::sync::OnceLock<Value>,
+    pub(super) working_instruction: Mutex<Option<String>>,
     pub(super) lean_run: Mutex<lean::Run>,
     pub(super) private_context: Option<String>,
     pub(super) private_turn: bool,
@@ -47,6 +53,13 @@ impl TurnState {
             )?;
         }
         Ok(Self {
+            context_strategy: match (config_dir(), session) {
+                (Some(dir), Some(path)) if !private_turn => {
+                    i_services::model_settings::session_strategy(&dir, path)?
+                }
+                _ => None,
+            },
+            disk_failure: Default::default(),
             cache_scope: session
                 .filter(|_| !private_turn && private_context.is_none())
                 .map(|path| {
@@ -57,6 +70,9 @@ impl TurnState {
                     format!("{:x}", hash.finalize())
                 }),
             share_budget,
+            archive_folds: Default::default(),
+            repairs: Default::default(),
+            working_instruction: Default::default(),
             lean_run: Mutex::new(lean::Run::new()),
             private_context,
             private_turn,
@@ -64,6 +80,7 @@ impl TurnState {
             task_usage: Mutex::new(usage),
             last_request_shape: Mutex::new(None),
             network: Mutex::new(NetworkMetrics::new(config.managed_attempt_limit)),
+            verification: Mutex::new(None),
             cancel_file,
         })
     }
@@ -106,22 +123,13 @@ impl Api {
             let resources = usage.resources();
             if resources["requests"].as_u64().unwrap_or(0) > 0 {
                 let mut resources = resources;
-                if let Some(error) = result
-                    .as_ref()
-                    .err()
-                    .and_then(|error| error.downcast_ref::<worker::RetryableConnect>())
-                {
-                    resources["failure_stage"] = json!("before_model_submission");
-                    resources["failure_kind"] = json!(error.kind);
-                }
-                if let Some(phase) = result.as_ref().err().and_then(worker::diagnostic_phase) {
-                    resources["diagnostic_phase"] = json!(phase);
-                }
-                if let Some(exit) = result.as_ref().err().and_then(worker::exit_details) {
-                    resources["worker_exit"] = exit;
-                }
-                if let Some(kind) = result.as_ref().err().and_then(worker::io_failure_kind) {
-                    resources["worker_io_kind"] = json!(kind);
+                if let Err(error) = &result {
+                    worker::record_failure(
+                        &mut resources,
+                        "failure_stage",
+                        error,
+                        self.plugins.managed_context(),
+                    );
                 }
                 resources["network"] = self.turn.network.lock().unwrap().snapshot();
                 eprintln!("[task resources: {resources}]");
@@ -181,6 +189,35 @@ impl Api {
             } else {
                 eprintln!("[task report: {}]", path.display());
             }
+        }
+        if env::var_os("I_CONSOLE_NET").is_some() && !self.turn.private_turn {
+            let usage = self.turn.task_usage.lock().unwrap().snapshot();
+            let resources = &usage["resources"];
+            let timing = self.turn.meter.snapshot();
+            net_sample(
+                "metrics.turn",
+                &json!({
+                    "model":self.model,
+                    "failed":result.is_err() || interrupted_request,
+                    "verified":*self.turn.verification.lock().unwrap(),
+                    "responses":usage["responses"],
+                    "cache_read_discount_usd":resources["cache_read_discount_usd"],
+                    "requests":resources["requests"],
+                    "reference_usd":resources["estimated_usd"],
+                    "reference_usd_breakdown":resources["estimated_usd_breakdown"],
+                    "unpriced":resources["unpriced_requests"],
+                    "folds":resources["fold_stats"],
+                    "model_input_span":resources["model_input_span"],
+                    "prefix_stats":resources["prefix_stats"],
+                    "zero_reads":resources["model"]["cache_zero_reads"],
+                    "zero_after_append":resources["model"]["cache_zero_after_append"],
+                    "elapsed_ms":timing["elapsed_ms"],
+                    "exclusive_ms":timing["exclusive_ms"],
+                    "estimated_text_tokens":timing["request_composition"]["estimated_text_tokens"],
+                    "repeated_reads":timing["tool"]["repeated_read_patterns"],
+                    "cache":usage["cache_hit"]
+                }),
+            );
         }
         if console_tools_enabled()
             && result.as_ref().err().and_then(worker::diagnostic_phase)

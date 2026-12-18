@@ -155,6 +155,37 @@ The CLI starts one native runner per task. The foreground console or background
 Share host can outlive that runner. A Web guest connected to Share is a client,
 not another browser-local WASM runner.
 
+### Console event boundaries
+
+The native loop in `clients/terminal/src/console/mod.rs` sequences worker
+events, session handoff and UI effects. Keep these decisions outside the loop:
+
+| Change | Owner | Invariant |
+| --- | --- | --- |
+| Worker lifetime | `console/lifecycle.rs`, `console/process.rs` | One worker at a time. Retire once, retain exit status. EOF drains queued work; explicit exit waits only for the active turn. |
+| Input | `console/events.rs`, `console/queue.rs` | Route approval, exit, steering and follow-up separately. Preserve the durable steering inbox and keep held drafts out of automatic dispatch. |
+| Commands | `console/commands.rs`, `console/commands/` | Scope command handlers to their dependencies. Context/rewind, memory, task cards/export, quota and jobs do not own the loop. |
+| Questions | `console/dialogue.rs` | Claim the displayed prompt once by identity, not text. Release the mutex before resolving a competing Share reply or writing to the worker. |
+| Session selection | `console/sessions.rs`, `share/console.rs` | Resolve a host or validate a guest snapshot before stopping the old bridge. A bind error keeps the old publisher and bridge. |
+| Share events | `console/shared_events.rs` | Consume a Control ticket at the turn boundary. Do not retain the Share state guard across approval pipe writes. |
+| Approval | `console/policy.rs`, `plugins/services/approval.rs` | Launch flags resolve the initial mode. At dispatch, reread the live file; a shared auto grant applies to one Control submission only. A mode write clears it. |
+| Turn feedback | `console/activity.rs` | Queue acknowledgements match IDs. Snapshot meters without holding worker locks across UI writes. |
+| Inspection | `console/inspection.rs` | Both normal and reflection turns use the same capture policy. Only expose samples for the active session. |
+| Preferences | `console/settings.rs`, `plugins/observers/settings.rs` | Menu navigation is transient. Persist validated options in the existing statusline.json format, separately from rendering. |
+
+Both the local loop and the attached terminal in `share/console.rs` project
+events through `console_ui/picker.rs` and `console_ui/progress.rs`.
+Question IDs and transport acknowledgements belong to Share, not the picker.
+Only status transitions trigger alerts; title animation and redraws are not
+events. The Web wire format and the model loop do not depend on these UI types.
+
+Regression checks: run `cargo test --locked -p i-terminal --lib` for state
+transitions. Run `python3 scripts/check_console.py target/release/i` against
+a fresh release binary for end-to-end checks, including a failed session bind
+followed by submission over the original offline Share bridge.
+
+### Native runner boundaries
+
 | Responsibility | Code | Boundary |
 | --- | --- | --- |
 | CLI options, boot and wiring | `apps/i/src/main.rs`, `config.rs`, `commands.rs`, `runner.rs` | Parse arguments, dispatch offline commands before opening a provider, then assemble and run a conversation |
@@ -257,7 +288,9 @@ it cannot recover authoritative user intent or exact provider cache hits.
 
 The managed connection retry budget is per logical request. The optional
 physical worker limit covers the entire task, including cancelled attempts.
-Unknown submissions do not enter the connection retry loop. See [network
+Only explicit retry classifications enter the connection retry loop. The
+managed transport-uncertain exception can incur another charge and reserves
+another request; diagnostic strings alone never authorize replay. See [network
 recovery](network.md) for limits and exceptions.
 
 The console shares one read-only index per thread/revision between dialogue,
@@ -268,6 +301,28 @@ after an interrupted append, even when the next commit looks unchanged.
 Regression cases exit a child without unwinding mid-tool, inject StorageFull
 between checksum and payload, reject a corrupt complete frame, and race
 eight guests with duplicate submissions. No test fills the user's volume.
+
+The CLI and Share project the same display-only question via the index's
+`dialogue_len` and `dialogue_row`. The console uses separate position lists for
+prompt recall and deferred tool results. The Share reader retains its own
+snapshot lifetime for remote cursors. The local dashboard reads the bounded
+event feed instead of reopening the session. Its HTML, CSS, metrics, view
+and stream are embedded at compile time; assets need no extra HTTP routes.
+
+Slash command labels, hints, icons and platform availability live in
+`clients/web/app/commands.json`. The terminal's `command_catalog.rs` parses
+the embedded catalog once. Each (platform, command) pair is unique; disjoint
+platforms can have different descriptions for the same name, as with
+`/resume`. Help and completion share the approval visibility filter; catalog
+visibility itself never grants permission. The editor owns selection and the
+renderer uses one candidate list for both selection and display.
+
+In the terminal, tool layout produces rows
+without mutating the panel; input transitions are in `console_ui/tools.rs`.
+The fixed renderer patches changed rows and freezes the visible selection
+until dismissal. Worker calls share a single deadline and receive loop;
+external tool calls and managed connections check cancellation while waiting.
+An errored worker is discarded rather than reused for another operation.
 
 Native request budgeting reuses prefix digests, byte estimates and image counts
 only while exact rows and image policy agree (4096 rows, 2 MiB weight ceiling).
@@ -350,6 +405,7 @@ cargo test -p i -p i-plugins -p i-terminal -p i-services -p i-session -p i-tools
 cargo test -p i --test architecture --test application --test native_application --test agent --test session_lock --test analysis_cli --test tool_efficiency
 cargo check --target wasm32-unknown-unknown --no-default-features --features wasm --lib
 cargo build --bin i
+cargo build --release --locked --manifest-path plugins/share/relay/Cargo.toml --target-dir plugins/share/relay/target
 I_SHARE_TEST_BINARY=target/debug/i node --test plugins/share/test.mjs
 ```
 
@@ -403,7 +459,11 @@ model token. Each fixture's peak RSS measures the isolated test executable
 read the last 32. The decoder uses one borrowed anchor per array and
 builds the 24-byte spans directly. The benchmark checks the retained
 span allocation and reports 256 sparse reads across four threads in
-`shared_reads_256_us`. See [verification](verification.md) for peak RSS
+`shared_reads_256_us`. The alternating-role fixture checks every user
+position in order and reports the count (`user_positions`) and allocated
+vector capacity in bytes (`user_index_bytes`), separate from spans and
+process RSS. At one million messages the 500,000 user offsets must fit in
+2 MiB. See [verification](verification.md) for peak RSS
 and cold-start comparisons. This tests
 display pagination, not materializing a million messages for inference.
 With 260 commits including journal rotations the writer reported

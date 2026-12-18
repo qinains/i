@@ -91,7 +91,8 @@ pub async fn exchange(
     request: http::Request<Vec<u8>>,
     remaining: Duration,
 ) -> Reply {
-    execute(client, reqwest::Request::try_from(request)?, remaining).await
+    let request = reqwest::Request::try_from(request).context(blockers::Kind::BeforeSubmission)?;
+    execute(client, request, remaining).await
 }
 
 async fn execute(
@@ -99,10 +100,55 @@ async fn execute(
     mut reqwest_request: reqwest::Request,
     remaining: Duration,
 ) -> Reply {
-    ensure!(!remaining.is_zero(), "model request deadline exceeded");
+    if remaining.is_zero() {
+        return Err(anyhow::Error::new(blockers::Kind::BeforeSubmission)
+            .context("model request deadline exceeded"));
+    }
     *reqwest_request.timeout_mut() = Some(remaining);
-    let response = client.execute(reqwest_request).await?;
-    read_response(response).await
+    let response = client.execute(reqwest_request).await.map_err(|err| {
+        let kind = if err.is_connect() || err.is_builder() {
+            blockers::Kind::BeforeSubmission
+        } else {
+            blockers::Kind::SubmissionUnknown
+        };
+        anyhow::Error::new(err).context(kind)
+    })?;
+    let status = response.status();
+    let kind = if status.is_success() {
+        blockers::Kind::ProviderInvalidResponse
+    } else {
+        blockers::Kind::ProviderHttpError
+    };
+    read_response(response).await.map_err(|err| {
+        let message = format!(
+            "HTTP {status}; response body unavailable: {err}; the model request was not repeated"
+        );
+        err.context(kind).context(message)
+    })
+}
+
+pub(super) async fn backoff(
+    meter: &crate::task_meter::Meter,
+    delay: Duration,
+    stage: &str,
+    attempt: u32,
+    message: String,
+) {
+    let seconds = delay.as_secs();
+    if env::var_os("I_CONSOLE_LIVE_RETRY").is_none() || env::var("I_APPROVAL_TOKEN").is_err() {
+        eprintln!("[{message} in {seconds}s]");
+    }
+    // Cancellation can drop the sleep future before its normal return.
+    struct RetryFrame;
+    impl Drop for RetryFrame {
+        fn drop(&mut self) {
+            console_frame(":retry-done");
+        }
+    }
+    console_frame(&format!(":retry:{seconds}:{stage}:{attempt}"));
+    let _frame = RetryFrame;
+    let _span = meter.span("backoff");
+    tokio::time::sleep(delay).await;
 }
 
 pub async fn send(
@@ -114,18 +160,22 @@ pub async fn send(
 ) -> Reply {
     let deadline = Instant::now() + Duration::from_secs(180);
     // Convert once so retries share immutable body bytes, including large inline images.
-    let request = reqwest::Request::try_from(request)?;
+    let request = reqwest::Request::try_from(request).context(blockers::Kind::BeforeSubmission)?;
     use std::hash::BuildHasher;
     let jitter = std::collections::hash_map::RandomState::new();
 
     for attempt in 0..=retries {
         let remaining = deadline
             .checked_duration_since(Instant::now())
+            .context(blockers::Kind::BeforeSubmission)
             .context("model reconnect deadline exceeded")?;
 
         let result = execute(
             client,
-            request.try_clone().context("non-reusable request body")?,
+            request
+                .try_clone()
+                .context(blockers::Kind::BeforeSubmission)
+                .context("non-reusable request body")?,
             remaining,
         )
         .await;
@@ -133,6 +183,14 @@ pub async fn send(
 
         match &result {
             Ok(_) => return result,
+            Err(error)
+                if matches!(
+                    blockers::terminal(error),
+                    blockers::Kind::ProviderHttpError | blockers::Kind::ProviderInvalidResponse
+                ) =>
+            {
+                return result;
+            }
             Err(error) if !transient(error) => return result,
             Err(error)
                 if !error
@@ -149,14 +207,15 @@ pub async fn send(
             return result.context("model request failed; reconnect exhausted");
         }
 
-        let (retry, seconds) = (attempt + 1, delay.as_secs());
-        eprintln!("[connection setup retry {retry}/{retries} in {seconds}s; Esc cancels]");
-        console_frame(&format!(":retry:{seconds}"));
-        {
-            let _span = meter.span("backoff");
-            tokio::time::sleep(delay).await;
-        }
-        console_frame(":retry-done");
+        let retry = attempt + 1;
+        backoff(
+            meter,
+            delay,
+            "connection_setup",
+            retry.into(),
+            format!("connection setup retry {retry}/{retries}"),
+        )
+        .await;
         on_retry()?;
     }
 
@@ -211,9 +270,9 @@ mod tests {
         )
         .await;
         task.abort();
-        assert!(
-            result.is_err(),
-            "remaining request budget must not be ignored"
+        assert_eq!(
+            blockers::terminal(&result.err().unwrap()),
+            blockers::Kind::SubmissionUnknown
         );
     }
 
@@ -274,7 +333,54 @@ mod tests {
         )
         .await;
         task.await.unwrap();
-        assert!(response.is_err());
+        assert_eq!(
+            blockers::terminal(&response.err().unwrap()),
+            blockers::Kind::ProviderInvalidResponse
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_rejection_and_connection_refusal_have_distinct_outcomes() {
+        let (url, task) = endpoint(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\n{",
+            Duration::ZERO,
+        )
+        .await;
+        let client = client(Some("")).unwrap();
+        let request = http::Request::post(url).body(vec![]).unwrap();
+        let err = send(
+            &client,
+            request,
+            2,
+            &crate::task_meter::Meter::default(),
+            || panic!("do not repeat rejected requests"),
+        )
+        .await
+        .err()
+        .unwrap();
+        task.await.unwrap();
+        assert_eq!(blockers::terminal(&err), blockers::Kind::ProviderHttpError);
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let request = http::Request::post(format!("http://{}/", socket.local_addr().unwrap()))
+            .body(vec![])
+            .unwrap();
+        // A bound, non-listening socket may drop SYNs instead of refusing.
+        // Expire connection setup before the whole-request deadline.
+        let direct = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        let err = exchange(&direct, request, Duration::from_secs(2))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            blockers::terminal(&err),
+            blockers::Kind::BeforeSubmission,
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

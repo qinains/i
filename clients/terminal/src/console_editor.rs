@@ -8,11 +8,37 @@ use unicode_width::UnicodeWidthStr;
 pub(super) const LIMIT: usize = 64 * 1024;
 pub(super) const HISTORY_LIMIT: usize = 50;
 pub(super) const PROMPT: &str = "> ";
+fn paste_preview(text: &str) -> String {
+    let flat = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('[', "［")
+        .replace(']', "］");
+    let mut parts = flat.graphemes(true);
+    let mut preview = parts.by_ref().take(10).collect::<String>();
+    let tail = parts.by_ref().rev().take(10).collect::<Vec<_>>();
+    if parts.next().is_some() {
+        preview.push('…');
+    }
+    preview.extend(tail.into_iter().rev());
+    preview
+}
+pub(super) fn command_icon(name: &str) -> Option<&'static str> {
+    crate::command_catalog::console(name).map(|entry| entry.icon.as_str())
+}
+pub(super) fn padded_command_icon(name: &str) -> String {
+    let icon = command_icon(name).unwrap_or("•");
+    let width: usize = icon.graphemes(true).map(|part| glyph(part).1).sum();
+    format!("{icon}{}", " ".repeat(3usize.saturating_sub(width)))
+}
 pub(super) fn continuation(columns: usize) -> &'static str {
     if columns >= 5 { "  " } else { "" }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum PointerAction {
+    Press,
+    Drag,
     Click,
     Scroll(i8),
 }
@@ -22,6 +48,8 @@ pub(super) enum Key {
     Paste(String),
     Clipboard,
     ToggleToolMouse,
+    Upgrade,
+    Improve,
     Tab,
     Escape,
     Focus(bool),
@@ -44,6 +72,7 @@ pub(super) enum Key {
     Next,
     PageUp,
     PageDown,
+    HistoryBottom,
     Enter,
     Eof,
     Cancel,
@@ -55,7 +84,6 @@ pub(super) struct Keys {
     paste: Option<Vec<u8>>,
     overflow: bool,
     escape_at: Option<Instant>,
-    left_button_down: bool,
 }
 impl Keys {
     pub fn feed(&mut self, input: &[u8]) -> Vec<Key> {
@@ -126,13 +154,14 @@ impl Keys {
                     b"\x1b[B" => Some(Key::Next),
                     b"\x1b[5~" => Some(Key::PageUp),
                     b"\x1b[6~" => Some(Key::PageDown),
+                    b"\x1b[1;5F" | b"\x1b[4;5~" | b"\x1b[8;5~" => Some(Key::HistoryBottom),
                     b"\x1b[I" => Some(Key::Focus(true)),
                     b"\x1b[O" => Some(Key::Focus(false)),
                     b"\x1b[200~" => {
                         self.paste = Some(Vec::new());
                         None
                     }
-                    bytes => pointer_key(bytes, &mut self.left_button_down),
+                    bytes => pointer_key(bytes),
                 };
                 keys.extend(key);
                 self.bytes.clear();
@@ -152,6 +181,8 @@ impl Keys {
                     6 => Some(Key::Right),
                     21 => Some(Key::Clear),
                     20 => Some(Key::ToggleToolMouse),
+                    7 => Some(Key::Upgrade),
+                    16 => Some(Key::Improve),
                     22 => Some(Key::Clipboard),
                     11 => Some(Key::Kill),
                     32..=126 => Some(Key::Text(char::from(byte).to_string())),
@@ -207,10 +238,11 @@ fn background_report(bytes: &[u8]) -> Option<[u8; 3]> {
     parts.next().is_none().then_some(rgb)
 }
 
-fn pointer_key(bytes: &[u8], left_button_down: &mut bool) -> Option<Key> {
+fn pointer_key(bytes: &[u8]) -> Option<Key> {
     let seq = std::str::from_utf8(bytes.strip_prefix(b"\x1b[")?).ok()?;
     if let Some((mouse, action)) = [
-        ("<0;", 'M', PointerAction::Click),
+        ("<0;", 'M', PointerAction::Press),
+        ("<32;", 'M', PointerAction::Drag),
         ("<0;", 'm', PointerAction::Click),
         ("<64;", 'M', PointerAction::Scroll(-1)),
         ("<65;", 'M', PointerAction::Scroll(1)),
@@ -221,13 +253,6 @@ fn pointer_key(bytes: &[u8], left_button_down: &mut bool) -> Option<Key> {
     }) {
         let (column, row) = mouse.split_once(';')?;
         let (column, row) = (column.parse().ok()?, row.parse().ok()?);
-        if action == PointerAction::Click {
-            let press = seq.ends_with('M');
-            let was_down = std::mem::replace(left_button_down, press);
-            if !press && was_down {
-                return None;
-            }
-        }
         return Some(Key::Mouse {
             column,
             row,
@@ -245,61 +270,57 @@ pub(super) struct Editor {
     pub text: String,
     pub cursor: usize,
     history: VecDeque<String>,
+    older: Option<super::console_sessions::SavedInputs>,
+    pub history_pending: bool,
     selected: Option<usize>,
     draft: String,
     completion_selected: usize,
+    pub usage: crate::command_catalog::Usage,
     completion_dismissed: bool,
     pub approval_pending: bool,
     pub workspace: Option<std::path::PathBuf>,
     paths: std::cell::RefCell<Option<(String, Vec<String>)>>,
     pastes: Vec<(String, String)>,
 }
-static CATALOG: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../web/app/commands.json"))
-        .expect("valid shared slash command catalog")
-});
-fn argument_row(name: &str, value: &str, description: &str) -> (String, String) {
-    let hint = CATALOG
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["name"] == name)
-        .and_then(|entry| entry["argumentHints"][value].as_str())
-        .unwrap_or(description);
-    (format!("{name} {value}"), hint.into())
+// A second slash in the first token identifies a path, not a command.
+// Never probe the filesystem or split the question off the pasted text.
+pub(crate) fn slash_command(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    let token = rest.split(char::is_whitespace).next().unwrap_or_default();
+    token.starts_with('/') || !token.contains('/')
 }
-pub(super) fn catalog(platform: &str) -> Vec<(String, String, Vec<String>)> {
-    CATALOG
-        .as_array()
-        .expect("command catalog array")
-        .iter()
-        .filter(|entry| {
-            entry["platforms"]
-                .as_array()
-                .is_some_and(|values| values.iter().any(|value| value == platform))
-        })
-        .map(|entry| {
-            (
-                entry["name"].as_str().unwrap().into(),
-                entry["description"].as_str().unwrap().into(),
-                entry
-                    .get("consoleArguments")
-                    .filter(|_| platform == "console")
-                    .unwrap_or(&entry["arguments"])
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .collect(),
-            )
-        })
-        .collect()
-}
+
 impl Editor {
-    pub fn replace_history(&mut self, inputs: Vec<String>) {
-        self.history = inputs.into();
+    pub fn restore_inputs(&mut self, older: Option<super::console_sessions::SavedInputs>) {
+        self.history.clear();
+        self.history_pending = false;
         self.selected = None;
         self.draft.clear();
+        self.older = older;
+    }
+    pub fn extend_history(&mut self) -> anyhow::Result<()> {
+        self.history_pending = false;
+        if self.history.len() >= HISTORY_LIMIT
+            || (!self.history.is_empty() && self.selected != Some(0))
+        {
+            return Ok(());
+        }
+        if let Some(older) = &mut self.older {
+            if let Some(text) = older.previous(self.history.front().map(String::as_str))? {
+                self.history.push_front(text);
+                if let Some(selected) = &mut self.selected {
+                    *selected += 1;
+                }
+            } else {
+                self.history_pending = older.has_more();
+            }
+            if !older.has_more() {
+                self.older = None;
+            }
+        }
+        Ok(())
     }
     fn path_suggestions(&self) -> Vec<(String, String)> {
         let Some((before, query)) = self.text.rsplit_once('@') else {
@@ -383,7 +404,7 @@ impl Editor {
         {
             return Vec::new();
         }
-        if !self.text.starts_with('/') {
+        if !slash_command(&self.text) {
             if self.approval_pending {
                 return Vec::new();
             }
@@ -392,6 +413,10 @@ impl Editor {
             {
                 let command = command.trim_start();
                 return vec![
+                    (
+                        self.text.clone(),
+                        "Run locally once (unsandboxed) · Esc closes · not sent to AI".into(),
+                    ),
                     (
                         format!("/bg run {command}"),
                         "Local shell, unsandboxed · fill only".into(),
@@ -404,61 +429,35 @@ impl Editor {
             }
             return self.path_suggestions();
         }
-        let entries = catalog("console");
-        if let Some((name, argument)) = self.text.split_once(' ') {
-            return entries
-                .into_iter()
-                .filter(|entry| entry.0 == name)
-                .flat_map(|entry| {
-                    entry
-                        .2
-                        .into_iter()
-                        .filter(|value| value.starts_with(argument))
-                        .map(move |value| argument_row(name, &value, &entry.1))
-                })
-                .collect();
-        }
-        entries
-            .into_iter()
-            .filter(|entry| {
-                entry.0.starts_with(&self.text)
-                    && (self.approval_pending || !["/approve", "/deny"].contains(&entry.0.as_str()))
-            })
-            .flat_map(|(name, description, args)| {
-                let exact = self.text == name;
-                let base = (name.clone(), description.clone());
-                std::iter::once(base).chain(
-                    args.into_iter()
-                        .filter(move |_| exact)
-                        .map(move |arg| argument_row(&name, &arg, &description)),
-                )
-            })
-            .collect()
+        crate::command_catalog::suggestions(&self.text, self.approval_pending, &self.usage)
     }
-    pub fn completion_index(&self) -> usize {
-        self.completion_selected
-            .min(self.suggestions().len().saturating_sub(1))
+    pub fn completion_index(&self, count: usize) -> usize {
+        self.completion_selected.min(count.saturating_sub(1))
     }
     pub fn completion_key(&mut self, key: &Key) -> bool {
         if matches!(key, Key::Escape) {
             self.completion_dismissed = true;
             return true;
         }
+        if !matches!(key, Key::Previous | Key::Next | Key::Tab | Key::Enter) {
+            return false;
+        }
         let suggestions = self.suggestions();
         if suggestions.is_empty() {
             return false;
         }
+        let index = self.completion_index(suggestions.len());
         match key {
             Key::Previous => {
-                self.completion_selected =
-                    (self.completion_index() + suggestions.len() - 1) % suggestions.len()
+                self.completion_selected = (index + suggestions.len() - 1) % suggestions.len()
             }
-            Key::Next => {
-                self.completion_selected = (self.completion_index() + 1) % suggestions.len()
-            }
+            Key::Next => self.completion_selected = (index + 1) % suggestions.len(),
             Key::Tab | Key::Enter => {
-                let selected = suggestions[self.completion_index()].0.clone();
-                if !self.text.starts_with('/') {
+                let selected = suggestions[index].0.clone();
+                if self.text.starts_with('!') && selected == self.text {
+                    return !matches!(key, Key::Enter);
+                }
+                if !slash_command(&self.text) {
                     let next = if self.text.starts_with('!') {
                         selected
                     } else {
@@ -479,9 +478,8 @@ impl Editor {
                     }
                     return true;
                 }
-                let has_arguments = catalog("console")
-                    .iter()
-                    .any(|entry| entry.0 == selected && !entry.2.is_empty());
+                let has_arguments = crate::command_catalog::console(&selected)
+                    .is_some_and(|entry| !entry.console_args().is_empty());
                 if matches!(key, Key::Enter) && selected == self.text {
                     return false;
                 }
@@ -489,6 +487,9 @@ impl Editor {
                 self.cursor = self.text.len();
                 self.completion_selected = 0;
                 self.completion_dismissed = !has_arguments;
+                if matches!(key, Key::Enter) && crate::command_catalog::opens_panel(&self.text) {
+                    return false;
+                }
             }
             _ => return false,
         }
@@ -500,11 +501,22 @@ impl Editor {
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect();
         let inserted = if clean.chars().count() >= 1000 || clean.contains('\n') {
-            let token = format!(
-                "[Pasted Content #{} {} chars]",
-                self.pastes.len() + 1,
-                clean.chars().count()
-            );
+            let count = clean.chars().count();
+            let preview = paste_preview(&clean);
+            let mut number = self.pastes.len() + 1;
+            let token = loop {
+                let labels = &*crate::labels::UI;
+                let candidate = format!(
+                    "[{} #{number} {count} {}: {preview}]",
+                    labels.paste, labels.chars
+                );
+                if !self.text.contains(&candidate)
+                    && !self.pastes.iter().any(|(t, _)| t == &candidate)
+                {
+                    break candidate;
+                }
+                number += 1;
+            };
             self.pastes.push((token.clone(), clean));
             if self.insert(&token) {
                 true
@@ -519,6 +531,29 @@ impl Editor {
             !(inserted && self.text.starts_with('!') && self.pastes.is_empty());
         inserted
     }
+    pub fn has_folded_paste(&self) -> bool {
+        self.pastes
+            .iter()
+            .any(|(token, _)| self.text.contains(token))
+    }
+    pub fn hidden_local_command(&self) -> bool {
+        !self.pastes.is_empty() && self.expanded(&self.text).starts_with('!')
+    }
+
+    pub fn draft_text(&self) -> String {
+        self.expanded(&self.text)
+    }
+
+    pub fn replace_draft(&mut self, text: &str) {
+        self.pastes.clear();
+        self.text = text.to_owned();
+        self.cursor = self.text.len();
+        self.selected = None;
+        self.completion_dismissed = true;
+        self.history_pending = false;
+        self.draft.clear();
+    }
+
     fn expanded(&self, visible: &str) -> String {
         let mut result = String::new();
         let mut offset = 0;
@@ -543,6 +578,7 @@ impl Editor {
         result
     }
     pub fn insert(&mut self, text: &str) -> bool {
+        self.history_pending = false;
         let text: String = text
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -569,27 +605,88 @@ impl Editor {
         }
     }
 
+    fn blocks<'a>(&'a self, images: &'a [(String, Vec<u8>)]) -> impl Iterator<Item = &'a str> {
+        self.pastes
+            .iter()
+            .map(|(token, _)| token.as_str())
+            .chain(images.iter().map(|(token, _)| token.as_str()))
+    }
+
+    pub fn place_cursor(&mut self, offset: usize, images: &[(String, Vec<u8>)]) {
+        let start = self.blocks(images).find_map(|token| {
+            self.text
+                .match_indices(token)
+                .find_map(|(i, _)| (i < offset && offset < i + token.len()).then_some(i))
+        });
+        self.cursor = start.unwrap_or(offset);
+        self.align_cursor();
+    }
+
+    // Only the opening bracket expands: Enter immediately after pasting still submits.
+    pub fn paste_at_cursor(&self) -> Option<usize> {
+        let tail = self.text.get(self.cursor..)?;
+        self.pastes
+            .iter()
+            .position(|(token, _)| tail.starts_with(token))
+    }
+
+    pub fn expand_paste(&mut self, images: &[(String, Vec<u8>)]) -> Result<bool, &'static str> {
+        let Some(index) = self.paste_at_cursor() else {
+            return Ok(false);
+        };
+        let (token, body) = &self.pastes[index];
+        let mut expanded = self.text.clone();
+        expanded.replace_range(self.cursor..self.cursor + token.len(), body);
+        // A literal marker in the pasted body must never bind another attachment.
+        if self.blocks(images).any(|t| {
+            expanded.matches(t).count() != self.text.matches(t).count() - usize::from(t == token)
+        }) {
+            return Err("[Paste contains a matching attachment marker; kept folded]");
+        }
+        self.cursor += body.len();
+        self.text = expanded;
+        self.pastes.remove(index);
+        self.align_cursor();
+        self.completion_dismissed = true;
+        Ok(true)
+    }
+
     pub fn edit(&mut self, key: Key) {
+        self.edit_with_images(key, &[]);
+    }
+
+    pub fn edit_with_images(&mut self, key: Key, images: &[(String, Vec<u8>)]) {
+        if self.history_pending && matches!(key, Key::Previous) {
+            return;
+        }
+        self.history_pending = false;
         self.completion_dismissed = false;
         self.completion_selected = 0;
-        if matches!(key, Key::Backspace | Key::Delete)
-            && let Some((start, end)) = self
-                .pastes
-                .iter()
-                .filter_map(|(token, _)| {
-                    self.text.match_indices(token).find_map(|(start, _)| {
-                        let end = start + token.len();
-                        ((matches!(key, Key::Backspace) && end == self.cursor)
-                            || (matches!(key, Key::Delete) && start == self.cursor))
-                            .then_some((start, end))
-                    })
-                })
-                .next()
-        {
-            self.text.replace_range(start..end, "");
-            self.cursor = start;
-            self.align_cursor();
-            return;
+        if matches!(key, Key::Left | Key::Right | Key::Backspace | Key::Delete) {
+            let backward = matches!(key, Key::Left | Key::Backspace);
+            let block = self.blocks(images).find_map(|token| {
+                if backward {
+                    self.text[..self.cursor]
+                        .ends_with(token)
+                        .then(|| self.cursor - token.len()..self.cursor)
+                } else {
+                    self.text[self.cursor..]
+                        .starts_with(token)
+                        .then(|| self.cursor..self.cursor + token.len())
+                }
+            });
+            if let Some(range) = block {
+                match key {
+                    Key::Left => self.cursor = range.start,
+                    Key::Right => self.cursor = range.end,
+                    _ => {
+                        self.cursor = range.start;
+                        self.text.replace_range(range, "");
+                    }
+                }
+                self.align_cursor();
+                return;
+            }
         }
         let previous = || {
             GraphemeCursor::new(self.cursor, self.text.len(), true)
@@ -652,6 +749,12 @@ impl Editor {
     pub fn submit(&mut self) -> String {
         self.submit_with_images(&[]).0
     }
+    pub fn literal_reply(&self) -> Option<String> {
+        let expanded = self.expanded(&self.text);
+        let text = expanded.trim();
+        (!text.is_empty() && text.len() <= 2048 && !text.chars().any(char::is_control))
+            .then(|| format!("/answer {text}"))
+    }
     pub fn submit_with_images(
         &mut self,
         tokens: &[&str],
@@ -693,11 +796,15 @@ impl Editor {
         self.text.clear();
         self.pastes.clear();
         if !text.trim().is_empty()
+            && !text.starts_with('!')
             && !["y", "n", "/approve", "/deny"].contains(&text.to_lowercase().as_str())
             && !matches!(
                 text.split_whitespace().next(),
                 Some(
                     "/mode"
+                        | "/search"
+                        | "/video"
+                        | "/camera"
                         | "/approval"
                         | "/bg"
                         | "/goal"

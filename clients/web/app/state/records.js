@@ -1,3 +1,8 @@
+// Recovery and attachment budgets must be resolved at startup, not on click.
+export function canDeferSession(row){
+    return row.status==='idle'&&!row.journal&&!row.pendingMessages?.length&&
+        !row.composerBlocks?.length&&!row.draft&&!!row.titleSource;
+}
 export function validateSession(record){
     if(!record || typeof record.id!=='string' || typeof record.workspaceId!=='string' || typeof record.name!=='string'
         || typeof record.connectionId!=='string' || typeof record.connectionIdentity!=='string' || typeof record.draft!=='string'

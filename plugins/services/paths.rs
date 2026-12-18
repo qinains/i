@@ -32,7 +32,30 @@ pub struct AppPaths {
     pub cache_dir: PathBuf,
     pub runtime_dir: PathBuf,
 }
+pub fn preferred_language() -> Option<String> {
+    env::var("I_LANG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| AppPaths::desktop().ok()?.language().ok().flatten())
+}
+
 impl AppPaths {
+    pub fn language(&self) -> Result<Option<String>> {
+        let file = self.config_dir.join("language.json");
+        ensure!(!file.is_symlink(), "Invalid language file");
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        Ok(serde_json::from_slice(&state::read_bounded(&file, 128)?)?)
+    }
+
+    pub fn set_language(&self, language: Option<&str>) -> Result<()> {
+        fs::create_dir_all(&self.config_dir)?;
+        let _lock = state::Lock::acquire(&self.config_dir.join("language.lock"))?;
+        let file = self.config_dir.join("language.json");
+        ensure!(!file.is_symlink(), "Invalid language file");
+        state::atomic(&file, &json!(language))
+    }
     pub fn existing_workspace(&self, root: &Path) -> Result<Option<PathBuf>> {
         if !self.data_dir.try_exists()? {
             return Ok(None);

@@ -13,6 +13,11 @@ import { auditLog, audited } from "./audit.mjs";
 import { stunDiscovery } from "./stun.mjs";
 
 const [, , action, dir, mode] = process.argv;
+let startupPhase = "host";
+function startupFailure() {
+  if (startupPhase && process.env.I_SHARE_PIPE === "1")
+    console.log("startup-error:" + startupPhase);
+}
 function discoveryOrigin() {
   let origin = process.env.I_SHARE_URL;
   if (!origin) {
@@ -29,12 +34,12 @@ function discoveryOrigin() {
   if (
     url.username ||
     url.password ||
-    !["/", "/share", "/share/"].includes(url.pathname) ||
+    !["/", "/s", "/s/"].includes(url.pathname) ||
     url.search ||
     url.hash
   )
-    throw Error("Expected a Share origin or /share/ URL without credentials, query or fragment");
-  return url.origin + (url.pathname === "/" ? "" : "/share");
+    throw Error("Expected a Share origin or /s/ URL without credentials, query or fragment");
+  return url.origin + "/s";
 }
 if (process.env.I_SHARE_STUN && process.env.I_SHARE_STUN !== "off") {
   const entries = [...new Set(process.env.I_SHARE_STUN.split(",").map(s => s.trim()))];
@@ -45,10 +50,11 @@ if (process.env.I_SHARE_STUN && process.env.I_SHARE_STUN !== "off") {
     iceServers.push({ urls });
   }
 }
-async function rtc(servers, trickle) {
+async function rtc(servers, trickle, relayOnly=false) {
   const { RTCPeerConnection } = await import("werift");
   return new RTCPeerConnection({
     iceServers: servers,
+    iceTransportPolicy: relayOnly ? "relay" : "all",
     iceGatheringCompletion: trickle ? "standard" : "blocking",
     iceUseDefaultStunServer: false,
     iceUseIpv6: true,
@@ -86,8 +92,9 @@ function local({ nonce, socket }, request) {
     client.on("close", () => reject(Error("IPC disconnected")));
   });
 }
-function closed() {
-  console.error("Share disconnected.");
+function closed(reason) {
+  startupFailure();
+  console.error(reason === "turnQuota" ? words.turnQuota[1] : "Share disconnected.");
   process.exit(1);
 }
 function receiptNotice({ sequence, delivery }) {
@@ -259,9 +266,14 @@ async function serve() {
   )
     throw Error("Unavailable host or mode");
   let { cursor, question } = await ask({ method: "status" });
+  startupPhase = "origin";
   const origin = discoveryOrigin();
-  const discovery = !process.env.I_SHARE_STUN && new URL(origin).origin === "https://i.lninl.com"
-    ? stunDiscovery() : null;
+  startupPhase = "invite";
+  const site = new URL(origin).origin;
+  const discovery = process.env.I_SHARE_STUN ? null
+    : site === "https://i.test.lninl.com" ? stunDiscovery()
+    : site === "https://i.lninl.com" ? stunDiscovery(undefined, undefined, {host:"ice.lninl.com",port:3478})
+    : null;
   discovery?.refresh();
   let link =
     origin +
@@ -305,6 +317,7 @@ async function serve() {
   const offered = new WeakMap();
   const lastControl = new WeakMap();
   const profiles = new WeakMap(), recent = new Map();
+  const announcedQueue = new Set();
   const workspace = basename(dirname(dir));
   // Keep the workspace path and the invitation secret off the profile wire.
   const profileId = createHash("sha256").update("share-profile:" +
@@ -324,6 +337,7 @@ async function serve() {
     audit(id.slice(0,20), direct ? "link_join" : "quick_join", "accepted");
     return true;
   } : approvals(link, persistent, audit);
+  startupPhase = "gateway";
   const session = await connect({
     link,
     hosting: true,
@@ -334,6 +348,7 @@ async function serve() {
       return authorize(...args);
     },
     keepAlive: persistent || direct,
+    quotaNotice() { console.error(words.turnQuota[1]); },
     presence(delta) {
       invitation?.presence(delta);
       if (process.env.I_SHARE_PIPE === "1" && process.env.I_SHARE_PRESENCE === "1")
@@ -346,6 +361,7 @@ async function serve() {
     status() {
       clearTimeout(startup);
       if (!announced) {
+        startupPhase = null;
         console.log(link);
         if (!quick && process.env.I_SHARE_PIPE !== "1")
           console.error("Verify the fingerprint on the guest, then enter /share trust CODE here.");
@@ -549,18 +565,17 @@ async function serve() {
           model: msg.model,
         },
       });
-      if (result.type === "receipt") {
+      if (result.type !== "receipt")
+        return send({submissionId, accepted:false, notice:"Rejected by host"});
+      const {receipt} = result;
+      const notice = receiptNotice(receipt);
+      if (receipt.delivery === "queued" && !announcedQueue.has(receipt.sequence)) {
+        announcedQueue.add(receipt.sequence);
+        if (announcedQueue.size > 128) announcedQueue.delete(announcedQueue.values().next().value);
         const name = profiles.get(send) || displayName(msg.nickname);
-        if (name) session.broadcast({notice: "Queued #" + result.receipt.sequence, nickname: maskText(name)});
+        if (name) session.broadcast({notice, nickname: maskText(name)});
       }
-      send({
-        submissionId,
-        accepted: result.type === "receipt",
-        notice:
-          result.type === "receipt"
-            ? "Queued #" + result.receipt.sequence
-            : "Rejected by host",
-      });
+      send({submissionId, accepted:true, receipt, notice});
     },
   });
   if (!persistent && !direct) setTimeout(() => process.exit(0), 3600000);
@@ -758,6 +773,7 @@ try {
   else if (action === "join") await join();
   else throw Error("Expected serve-paired or join");
 } catch {
+  startupFailure();
   console.error("Share startup failed. Check invite, host and relay.");
   process.exit(1);
 }

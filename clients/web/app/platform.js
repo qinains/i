@@ -160,7 +160,7 @@ function redactRequestError(text, values) {
     const pattern=secrets.map(value=>value.replace(/[.*+?^${}()|[\]\\]/gu,'\\$&')).join('|');
     return text.replace(new RegExp(pattern,'gu'),'[redacted]');
 }
-export async function fetchModel(url, body, key, controller, options = {}, onEvent = () => {}) {
+function prepareModel(url, body, key, options) {
     if (new TextEncoder().encode(body).length > HTTP_LIMIT) throw new Error('Request exceeds 48 MiB');
     const request = JSON.parse(body),stream=request.stream===true;
     const requestId = globalThis.crypto.randomUUID();
@@ -190,13 +190,26 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
         headers['x-harness-relay-token'] = options.relayToken;
         url = relay.href;
     }
+    return {url,body,request,stream,requestId,local,headers,protocol,extra};
+}
+export async function fetchModel(url, body, key, controller, options = {}, onEvent = () => {}) {
+    let prepared;
+    try { prepared=prepareModel(url,body,key,options); }
+    catch(error) {
+        throw Object.assign(new Error(String(error?.message??error)),{failureKind:'before_model_submission'});
+    }
+    const {request,stream,requestId,local,headers,protocol,extra}=prepared;
     const notify = (type,text = '',progress = {}) => onEvent({type,request_id:requestId,text,...progress});
     const longRunning=local||options.transport==='relay';
     const deadline=modelDeadline(controller.signal??controller,{idleMs:longRunning?1800000:180000,totalMs:longRunning?3600000:1800000}),signal=deadline.signal;
-    let reader,httpStatus;
+    let reader,httpStatus,rejectionBody,validation,failureKind='before_model_submission';
     try {
         if (stream) notify('stream_start');
-        const response = await fetch(url, {method: 'POST', headers, body, signal, redirect: 'error', credentials: 'omit',...(local?{referrerPolicy:'no-referrer'}:{})});
+        signal.throwIfAborted();
+        failureKind='model_submission_unknown';
+        const response = await fetch(prepared.url, {method: 'POST', headers, body:prepared.body, signal, redirect: 'error', credentials: 'omit',...(local?{referrerPolicy:'no-referrer'}:{})});
+        failureKind=response.ok?'provider_invalid_response':'provider_http_error';
+        if(!response.ok)httpStatus=response.status;
         if (!response.body) throw new Error('Empty model response');
         const raw=response.body.getReader();
         deadline.touch();
@@ -204,13 +217,13 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
         if (response.ok && stream) {
             if (!response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) throw new Error('Expected SSE; disable Stream to retry manually.');
             const parse=protocol==='anthropic'?readAnthropicMessage:protocol==='responses'?readResponses:readChatCompletion;
-            const result = await parse(reader,{signal,allowedTools:protocol!=='openai'?(request.tools??[]).map(tool=>tool.name):[],onDelta:text => {if(!options.deferAnswer)notify('assistant_delta',text);},onReasoning:text=>notify('reasoning_delta',text),onProgress:progress=>notify('stream_progress','',progress)});
+            const result = await parse(reader,{signal,onValidation:fields=>{validation=fields;},allowedTools:protocol!=='openai'?(request.tools??[]).map(tool=>tool.name):[],onDelta:text => {if(!options.deferAnswer)notify('assistant_delta',text);},onReasoning:text=>notify('reasoning_delta',text),onProgress:progress=>notify('stream_progress','',progress)});
             signal.throwIfAborted();
             notify('stream_end');
             return JSON.stringify(result);
         }
         const text = await readText(reader,signal);
-        if (!response.ok) {httpStatus=response.status;throw new Error(text);}
+        if (!response.ok) {rejectionBody=text;throw new Error(text);}
         return text;
     } catch (error) {
         if (stream) notify('stream_error');
@@ -219,9 +232,20 @@ export async function fetchModel(url, body, key, controller, options = {}, onEve
         let detail=redactRequestError(String(cause?.message??cause),[key,options.relayToken,...Object.values(extra)]);
         if(httpStatus!==undefined&&!signal.aborted)detail=`API ${httpStatus}: ${detail.slice(0,2000)}`;
         if (!signal.aborted&&cause instanceof TypeError) detail += ' (Network request failed; check connectivity, endpoint and CORS in developer tools.)';
-        const failure=new Error(detail);
-        if(!signal.aborted&&(httpStatus===400||httpStatus===422)){
-            try{if(JSON.parse(error.message)?.error?.code==='context_length_exceeded')failure.contextRejected=true;}catch{}
+        const failure=Object.assign(new Error(detail),{failureKind,httpStatus});
+        if(!signal.aborted&&rejectionBody!==undefined&&(httpStatus===400||httpStatus===422)){
+            try{
+                const parsed=JSON.parse(rejectionBody);
+                if(parsed?.error?.code==='context_length_exceeded')failure.contextRejected=true;
+                else if(rejectionBody.length<=16384)validation=parsed?.error??parsed;
+            }catch{}
+        }
+        if(!signal.aborted&&validation){
+            const diagnostic={};
+            for(const k of ['message','code','param']){
+                if(typeof validation[k]==='string'&&validation[k].length<=16384)diagnostic[k]=redactRequestError(validation[k],[key,options.relayToken,...Object.values(extra)]);
+            }
+            Object.defineProperty(failure,'historyDiagnostic',{value:JSON.stringify(diagnostic)});
         }
         throw failure;
     } finally { deadline.dispose();reader?.releaseLock(); }

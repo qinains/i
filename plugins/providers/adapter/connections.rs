@@ -19,7 +19,9 @@ pub use accounts::{active_chatgpt_email, budget_identity, check_connection, diag
 mod cli;
 pub use cli::run_cli;
 mod models;
+mod rates;
 pub(crate) use models::managed_catalog;
+pub(crate) use models::model_ids;
 pub use models::share_models;
 use models::*;
 #[cfg(test)]
@@ -109,6 +111,7 @@ fn enable(paths: &AppPaths, id: &str, enabled: bool) -> Result<()> {
 }
 enum Pending {
     SwitchModel(Vec<String>, String),
+    SwitchEffort(String, Vec<String>),
     LocalConfirm(String, PathBuf),
     Plugin,
     Login(Vec<(usize, &'static str)>),
@@ -138,6 +141,25 @@ impl Menu {
     pub fn picker(&self, paths: &AppPaths, backend: &[String]) -> Option<ConnectionPicker> {
         let (models, provider, switching) = match self.pending.as_ref()? {
             Pending::SwitchModel(models, provider) => (models, provider, true),
+            Pending::SwitchEffort(model, levels) => {
+                return Some(ConnectionPicker {
+                    heading: format!("Choose thinking effort for {model}"),
+                    options: levels
+                        .iter()
+                        .map(|level| {
+                            (
+                                if level == "auto" {
+                                    "auto — provider default".into()
+                                } else {
+                                    level.clone()
+                                },
+                                level.clone(),
+                            )
+                        })
+                        .collect(),
+                    selected: 0,
+                });
+            }
             Pending::Model(provider, models, _) => (models, provider, false),
             Pending::Login(entries) => {
                 return Some(ConnectionPicker {
@@ -175,15 +197,17 @@ impl Menu {
         } else {
             "Signed in. Choose a model, or type its number or ID.".to_owned()
         };
+        let rates = rates::Snapshot::read(paths);
         if provider == "chatgpt" {
             heading.push_str(&format!(
-                "\n{}\nRate snapshot (2026-12-08): {CHATGPT_RATES}",
-                model_pricing_note()
+                "\n{}\nRate snapshot ({}): {CHATGPT_RATES}",
+                model_pricing_note(),
+                rates.label()
             ));
         }
         Some(ConnectionPicker {
             heading,
-            options: model_rows(provider, models)
+            options: model_rows(provider, models, &rates)
                 .into_iter()
                 .enumerate()
                 .map(|(index, mut label)| {
@@ -207,6 +231,28 @@ impl Menu {
 
     pub fn awaits_choice(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn loading_models(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.phase == "models" && job.directory.is_none())
+    }
+
+    pub fn switching_model(&self) -> bool {
+        self.loading_models()
+            || matches!(
+                self.pending,
+                Some(Pending::SwitchModel(..) | Pending::SwitchEffort(..))
+            )
+    }
+
+    pub fn cancel_model_switch(&mut self) {
+        if self.switching_model() {
+            self.job = None;
+            self.catalog_scope = None;
+            self.pending = None;
+        }
     }
 
     pub fn working(&self) -> bool {
@@ -274,7 +320,7 @@ impl Menu {
         }
         if job.phase == "models" && job.directory.is_none() {
             let models = model_ids(&value);
-            let list = model_list(&job.id, &models);
+            let list = model_list(&job.id, &models, &rates::Snapshot::read(paths));
             self.pending = Some(Pending::SwitchModel(models, job.id.clone()));
             return Ok(Some(format!(
                 "Choose a model number or type its ID; /cancel preserves settings.\n{list}"
@@ -300,7 +346,7 @@ impl Menu {
             ));
         }
         let models = model_ids(&value);
-        let list = model_list(&job.id, &models);
+        let list = model_list(&job.id, &models, &rates::Snapshot::read(paths));
         self.pending = Some(Pending::Model(job.id.clone(), models, directory));
         Ok(Some(format!(
             "Signed in. Select a model number or enter its ID (no model request is sent):\n{list}\n/cancel preserves your current connection."
@@ -317,6 +363,10 @@ impl Menu {
             return Ok(Some(message));
         }
         let args: Vec<_> = line.split_whitespace().collect();
+        if line.trim() == "/cancel" && self.switching_model() {
+            self.cancel_model_switch();
+            return Ok(Some("[Model selection cancelled]".into()));
+        }
         if self.evaluation.as_ref().is_some_and(|job| job.manual()) {
             match line.trim() {
                 "/cancel" | "/exit" => {
@@ -406,7 +456,7 @@ impl Menu {
                     &args[1..],
                 );
             }
-            if matches!(args.as_slice(), [_] | [_, "list"]) {
+            if matches!(args.as_slice(), [_] | [_, "refresh"]) {
                 let status = super::model_settings::status(paths, backend)?;
                 let config = super::model_settings::current(paths, backend)?;
                 if let Some(id) = config["provider"]["managed_connection"]
@@ -414,21 +464,33 @@ impl Menu {
                     .filter(|id| IDS.contains(id))
                 {
                     check_connection(paths, &config["provider"])?;
+                    let scope = super::model_caps::config_scope(&config, backend);
+                    if id == "chatgpt" {
+                        rates::refresh(paths);
+                    }
+                    if args.len() == 1
+                        && let Some(models) = scope
+                            .as_deref()
+                            .and_then(|key| super::model_caps::visible_models(paths, key))
+                    {
+                        let list = model_list(id, &models, &rates::Snapshot::read(paths));
+                        self.pending = Some(Pending::SwitchModel(models, id.to_owned()));
+                        return Ok(Some(format!(
+                            "{status}\nChoose a model number or type its ID. Cached · /model refresh to reload\n{list}"
+                        )));
+                    }
                     let data = PathBuf::from(
                         config["provider"]["exec"][2]
                             .as_str()
                             .context("Invalid managed credential directory")?,
                     );
-                    self.catalog_scope =
-                        super::model_caps::config_scope(&config, backend).map(|scope| {
-                            let flags = ["--config", "--base-url", "--protocol"]
-                                .into_iter()
-                                .filter_map(|flag| {
-                                    option(backend, flag).map(|v| format!("{flag}={v}"))
-                                })
-                                .collect();
-                            (scope, flags)
-                        });
+                    self.catalog_scope = scope.map(|scope| {
+                        let flags = ["--config", "--base-url", "--protocol"]
+                            .into_iter()
+                            .filter_map(|flag| option(backend, flag).map(|v| format!("{flag}={v}")))
+                            .collect();
+                        (scope, flags)
+                    });
                     self.job = Some(super::connection_job::Job::catalog(
                         paths,
                         id.to_owned(),
@@ -487,7 +549,32 @@ impl Menu {
                 } else {
                     input.to_owned()
                 };
-                return super::model_settings::change(paths, backend, Some(&model), None).map(Some);
+                let config = super::model_settings::current(paths, backend)?;
+                let facts =
+                    super::model_caps::for_config(&config, backend, std::slice::from_ref(&model))?;
+                let mut levels = vec!["auto".to_owned()];
+                if let Some(supported) = facts[&model]["supported_reasoning_efforts"].as_array() {
+                    for level in supported.iter().filter_map(Value::as_str) {
+                        if !levels.iter().any(|entry| entry == level) && level != "default" {
+                            levels.push(level.to_owned());
+                        }
+                    }
+                }
+                let prompt = format!(
+                    "Choose thinking effort for {model}: {}. /cancel preserves settings.",
+                    levels.join(", ")
+                );
+                self.pending = Some(Pending::SwitchEffort(model, levels));
+                return Ok(Some(prompt));
+            }
+            Some(Pending::SwitchEffort(model, levels)) => {
+                let effort = line.trim();
+                if !levels.iter().any(|level| level == effort) {
+                    self.pending = Some(Pending::SwitchEffort(model, levels));
+                    return Ok(Some("Choose a listed thinking effort or /cancel.".into()));
+                }
+                return super::model_settings::change(paths, backend, Some(&model), Some(effort))
+                    .map(Some);
             }
             Some(Pending::LocalConfirm(id, file)) => {
                 if !matches!(line.trim(), "y" | "Y" | "yes") {
@@ -568,8 +655,7 @@ impl Menu {
             if login {
                 login_id = Some(id.to_owned());
             } else if selection(paths)?.get(id).is_some() {
-                enable(paths, id, true)?;
-                return Ok(Some(format!("Enabled {}. Use /login {id}", title(id))));
+                return enable_selected(paths, backend, id).map(Some);
             } else {
                 self.pending = Some(Pending::Confirm(id.into()));
                 return Ok(Some(format!(
@@ -589,7 +675,10 @@ impl Menu {
                 }
                 [_, "enable", id] | [_, "disable", id] => {
                     valid(id)?;
-                    enable(paths, id, args[1] == "enable")?;
+                    if args[1] == "enable" {
+                        return enable_selected(paths, backend, id).map(Some);
+                    }
+                    enable(paths, id, false)?;
                     return Ok(Some(format!("{} {}", title(id), args[1])));
                 }
                 [_, "reconnect", id] => {

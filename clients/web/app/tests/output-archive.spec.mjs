@@ -83,7 +83,7 @@ test('history images are saved once per session and output search pages by UTF-8
         await store.commitSession(record,1);
         const restored=await store.readSession(record.id);
         const persisted=await new Promise((resolve,reject)=>{
-            const request=indexedDB.open('harness_state',4);
+            const request=indexedDB.open('harness_state');
             request.onerror=()=>reject(request.error);
             request.onsuccess=()=>{
                 const db=request.result,tx=db.transaction(['sessions','history_images']);
@@ -117,7 +117,7 @@ test('history images are saved once per session and output search pages by UTF-8
     expect(data.span.text).toBe('证据 found end');
 });
 
-for(const oldVersion of [1,2,3])test(`upgrading a v${oldVersion} browser session preserves history and isolates archive batches`, async ({page,browserName})=>{
+for(const oldVersion of [1,2,3,4,5])test(`upgrading a v${oldVersion} browser session preserves history and isolates archive batches`, async ({page,browserName})=>{
     await page.goto('/commands.json');
     const result=await page.evaluate(async({oldVersion,browserName})=>{
         const row={id:'saved',workspaceId:'default',name:'Saved',connectionId:'',connectionIdentity:'',
@@ -131,6 +131,7 @@ for(const oldVersion of [1,2,3])test(`upgrading a v${oldVersion} browser session
                 sessions.createIndex('workspaceId','workspaceId');
                 sessions.add(row);
                 db.createObjectStore('ui',{keyPath:'key'});
+                if(oldVersion>=5)db.createObjectStore('session_pages');
                 if(oldVersion>=2){
                     const outputs=db.createObjectStore('outputs',{keyPath:['sessionId','id']});
                     outputs.createIndex('sessionId','sessionId');
@@ -138,9 +139,13 @@ for(const oldVersion of [1,2,3])test(`upgrading a v${oldVersion} browser session
                     const stored=browserName==='webkit'?{payload}:{blob:new Blob([payload])};
                     const legacy={sessionId:row.id,id:'a-b-2',tool:'read',bytes:6,original_bytes:6,createdAt:0,order:0};
                     outputs.add({...legacy,...stored});
-                    if(oldVersion===3){
+                    if(oldVersion>=3){
                         const metadata=db.createObjectStore('output_metadata',{keyPath:['sessionId','id']});
                         metadata.createIndex('sessionId','sessionId');metadata.add(legacy);
+                    }
+                    if(oldVersion>=4){
+                        const images=db.createObjectStore('history_images',{keyPath:['sessionId','hash']});
+                        images.createIndex('sessionId','sessionId');
                     }
                 }
             };

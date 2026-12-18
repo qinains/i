@@ -11,7 +11,7 @@ use std::{
 };
 
 mod history;
-pub type ModelCatalog = fn() -> Result<(String, Vec<String>, serde_json::Value)>;
+pub type ModelCatalog = fn(Option<&Path>) -> Result<(String, Vec<String>, serde_json::Value)>;
 pub struct SessionHost {
     pub(super) catalog: Option<ModelCatalog>,
     history: Mutex<history::History>,
@@ -58,6 +58,19 @@ impl SessionHost {
         self.stopping.load(Ordering::Acquire)
     }
 
+    // Close admission under the dispatch lock, after checking for late follow-ups.
+    pub fn stop_for_upgrade(&self) -> Result<bool> {
+        let mut state = self.state()?;
+        if self.is_stopping() || state.active_turn().is_some() || state.has_queued(Intent::FollowUp)
+        {
+            return Ok(false);
+        }
+        self.stopping.store(true, Ordering::Release);
+        state.stop_when_idle = true;
+        state.wake.notify_all();
+        Ok(true)
+    }
+
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
         if let Ok(mut state) = self.state.lock() {
@@ -75,7 +88,8 @@ impl SessionHost {
             pages.expire_idle(std::time::Instant::now());
         }
         let mut host = self.state()?;
-        ensure!(!self.is_stopping(), "share host stopped");
+        let owner_wait = access == Access::Owner && matches!(request, Request::Wait { .. });
+        ensure!(!self.is_stopping() || owner_wait, "share host stopped");
         host.last_contact = std::time::Instant::now();
         if matches!(
             request,
@@ -145,7 +159,7 @@ impl SessionHost {
             let response = match self
                 .catalog
                 .context("no model catalog")
-                .and_then(|load| load())
+                .and_then(|load| load(source.as_ref().map(|(path, _)| path.as_path())))
             {
                 Ok((current, models, mut caps)) => {
                     if let Some(input) = source
@@ -230,16 +244,27 @@ impl SessionHost {
                 .map_err(|_| anyhow::anyhow!("share host stopped"))?
                 .0;
         }
-        let changed = matches!(
+        // Don't replace unread events with a shutdown acknowledgement.
+        if owner_wait
+            && self.is_stopping()
+            && matches!(&request, Request::Wait { cursor } if *cursor == host.cursor())
+        {
+            return Ok(Response::HostInfo {
+                background: host.background,
+                stopping: true,
+            });
+        }
+        let sequence = host.journal.last_sequence;
+        let notify = matches!(
             request,
-            Request::Submit { .. }
-                | Request::Answer { .. }
+            Request::Answer { .. }
                 | Request::Decide { .. }
                 | Request::Interrupt { .. }
                 | Request::StopHost
         );
         let response = host.request(access, request);
-        if changed
+        // Exact retries return the original receipt without scheduling work.
+        if (notify || sequence != host.journal.last_sequence)
             && !matches!(response, Response::Rejected { .. })
             && let Some(wake) = &host.console_wake
         {
@@ -386,6 +411,30 @@ mod tests {
         owner.begin("private", true, None).unwrap();
         owner.finish(0, &dir.path().join("inbox.json")).unwrap();
         assert_eq!(before, owner.state().unwrap().cursor());
+    }
+
+    #[test]
+    fn stopping_owner_acknowledges_only_caught_up_local_waiters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = SessionHost::open(dir.path(), None)?;
+        let start = owner.state()?.cursor();
+        owner.state()?.emit(HostEvent::OutputEnd)?;
+        let cursor = owner.state()?.cursor();
+        owner.shutdown();
+        assert!(matches!(
+            owner.dispatch(Access::Owner, Request::Wait { cursor: start })?,
+            Response::Events { page: super::super::Events::Page { events, .. } } if events.len() == 1
+        ));
+        assert!(matches!(
+            owner.dispatch(Access::Owner, Request::Wait { cursor })?,
+            Response::HostInfo { stopping: true, .. }
+        ));
+        assert!(
+            owner
+                .dispatch(Access::Control, Request::Wait { cursor })
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

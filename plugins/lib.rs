@@ -87,6 +87,7 @@ mod observers {
     pub mod brand;
     pub mod codex_usage;
     mod design;
+    mod settings;
     pub mod statusline;
     pub mod task_meter;
 }
@@ -154,6 +155,21 @@ pub fn build_version(version: &str) -> String {
 }
 pub fn model_proxy() -> Result<Option<String>> {
     proxy::model()
+}
+pub fn public_search(source: &str, query: &str) -> Result<Value> {
+    let paths = paths::AppPaths::desktop()?;
+    let file = paths.config_dir.join("web.json");
+    let args = if source == "configured" && file.try_exists()? {
+        vec!["--config".to_owned(), file.to_string_lossy().into_owned()]
+    } else {
+        vec![]
+    };
+    let value = web::handle(
+        "tool",
+        serde_json::json!({"name":"web_search","arguments":{"source":source,"query":query}}),
+        &args,
+    )?;
+    Ok(serde_json::from_str(text(&value, "output")?)?)
 }
 pub fn apply_connection_proxy(command: &mut std::process::Command, id: &str) -> Result<()> {
     proxy::apply_connection(command, id)

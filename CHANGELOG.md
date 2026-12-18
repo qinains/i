@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.1.5 - 2026-12-18
+
+- Add per-field user, project and session settings, including model, reasoning
+  effort, compaction, prompt improvement, resource caps and tool restrictions.
+- Localize terminal timers and improve keyboard navigation, draft editing,
+  tool inspection, session recovery and upgrade handoff.
+- Separate editable working context from the original session journal,
+  with reversible history folds and incremental persistence.
+- Add live request inspection and clearer recovery prompts for interrupted
+  model requests whose submission status is unknown.
+
 - Add durable task handoffs with acceptance and result receipts, plus a native
   adapter interface and a read-only Codex reference adapter.
 

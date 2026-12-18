@@ -7,7 +7,7 @@ export function validInvite(value) {
       !u.username &&
       !u.password &&
       !u.search &&
-      ["/", "/share/"].includes(u.pathname) &&
+      ["/", "/s/"].includes(u.pathname) &&
       u.pathname === location.pathname &&
       /^#[a-f0-9-]{36}\.[\w-]{43}$/.test(u.hash)
     );

@@ -34,8 +34,6 @@ Verwenden Sie `/cancel`, um das Menü zu schließen. Sie können keine Plugins o
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 Ändern Sie die Einstellungen nur, wenn keine Aufgaben, Genehmigungen oder ausstehenden Elemente vorhanden sind. Die Einstellungen werden pro Verbindung gespeichert, wobei vor dem Schreiben ein privater Backup erstellt wird. Das Löschen der Modellliste ändert die Konfiguration nicht. Das Umschalten nur des Modells setzt den Aufwand auf den Standard des Anbieters zurück, sodass Sie die Einstellungen eines anderen Modells nicht übernehmen. `auto` und `default` lassen den Aufwand unbestimmt. Andere Werte sind `none`, `minimal`, `low`, `medium`, `high`, `xhigh` und `max`. Nicht alle Modelle unterstützen jeden Wert, und der Katalog bewirbt möglicherweise nicht ihre Fähigkeiten. Das Ändern der Einstellung sendet keine Rechnung für eine Generierung. Der Anbieter prüft die Unterstützung bei nachfolgenden Anfragen. Die Responses API verwendet `reasoning.effort`, die Chat Completions API verwendet `reasoning_effort`. Claude verwendet `output_config.effort` mit adaptiver Denkweise. `none` fordert, dass die Denkweise bei Modellen deaktiviert wird, die diese Funktion unterstützen. Nehmen Sie nicht an, dass jedes Modell eine höhere Anstrengung oder das Deaktivieren der Denkweise unterstützt. Sehen Sie sich [OpenAI reasoning](https://developers.openai.com/api/docs/guides/reasoning) und [Claude effort](https://platform.claude.com/docs/en/build-with-claude/effort) an.

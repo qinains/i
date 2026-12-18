@@ -66,7 +66,7 @@ fn digest(bytes: &[u8]) -> String {
 
 fn store(session: &Path, url: &str) -> Result<String> {
     ensure!(url.len() <= ITEM_MAX, "image payload too large");
-    let hash = digest(url.as_bytes());
+    let hash = i_protocol::image_blob_id(url);
     let path = dir(session, true)?.context("session blob directory missing")?;
     let file = path.join(format!("{hash}.img"));
     match fs::symlink_metadata(&file) {
@@ -177,6 +177,15 @@ fn resolve(session: &Path, hash: &str) -> Result<String> {
 }
 
 pub(super) fn convert(session: &Path, value: &mut Value, write: bool) -> Result<()> {
+    convert_known(session, value, write, &Default::default())
+}
+
+pub(super) fn convert_known(
+    session: &Path,
+    value: &mut Value,
+    write: bool,
+    known: &std::collections::BTreeSet<String>,
+) -> Result<()> {
     fn visit(value: &mut Value, action: &mut impl FnMut(&mut Value) -> Result<()>) -> Result<()> {
         if value["type"] == "image_url"
             && let Some(url) = value.pointer_mut("/image_url/url")
@@ -219,7 +228,8 @@ pub(super) fn convert(session: &Path, value: &mut Value, write: bool) -> Result<
                 *url = json!({"_i_image_blob": store(session,text)?});
             } else {
                 ensure!(
-                    url.get("_i_image_blob").is_none(),
+                    url.get("_i_image_blob")
+                        .is_none_or(|v| v.as_str().is_some_and(|id| known.contains(id))),
                     "unexpected session image reference"
                 );
             }
@@ -227,6 +237,10 @@ pub(super) fn convert(session: &Path, value: &mut Value, write: bool) -> Result<
             let hash = reference
                 .as_str()
                 .context("invalid session image reference")?;
+            ensure!(
+                known.is_empty() || known.contains(hash),
+                "unknown session image"
+            );
             if !resolved.contains_key(hash) {
                 resolved.insert(hash.to_owned(), resolve(session, hash)?);
             }

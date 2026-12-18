@@ -1,5 +1,6 @@
 use super::*;
 pub(super) struct Task {
+    pub(super) followup_id: Option<u64>,
     pub(super) goal_budget: Option<uuid::Uuid>,
     pub(super) verification: Option<tempfile::NamedTempFile>,
     pub(super) terminal: bool,
@@ -63,6 +64,7 @@ impl MemoryDraft {
 impl From<String> for Task {
     fn from(text: String) -> Self {
         Self {
+            followup_id: None,
             goal_budget: None,
             verification: None,
             terminal: false,
@@ -123,7 +125,7 @@ pub(super) fn image_task(
     args: &[String],
 ) -> Result<Task> {
     ensure!(
-        !text.trim_start().starts_with('/'),
+        !crate::console_editor::slash_command(text.trim_start()),
         "Attachments cannot be sent with slash commands"
     );
     ensure!(
@@ -162,6 +164,7 @@ pub(super) fn image_task(
         files.push((file, relative));
     }
     Ok(Task {
+        followup_id: None,
         goal_budget: None,
         verification: None,
         terminal: false,

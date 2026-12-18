@@ -1,7 +1,16 @@
 use super::*;
 mod connection;
-#[cfg(test)]
 pub(super) use connection::completion_failure_kind;
+
+pub(super) fn submission_stage(kind: blockers::Kind) -> &'static str {
+    use blockers::Kind::*;
+    match kind {
+        BeforeSubmission => "before_model_submission",
+        ProviderInvalidResponse => "response_incomplete_or_invalid",
+        ProviderHttpError | ContextLimit => "provider_rejected",
+        _ => "submission_unknown",
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct RejectedPayloadBytes(pub(super) usize);
@@ -14,8 +23,10 @@ impl std::fmt::Display for RejectedPayloadBytes {
 pub(super) struct NetworkMetrics {
     worker_attempts: u64,
     safe_retries: u64,
+    pub(super) uncertain_retries: u64,
     worker_elapsed: Duration,
     last_safe_failure: Option<&'static str>,
+    last_uncertain_failure: Option<&'static str>,
     attempt_limit: Option<u8>,
     in_flight: bool,
     attempts: Vec<Value>,
@@ -32,9 +43,27 @@ enum RetryDecision {
 struct RetryBudget {
     retries: u32,
     refreshes: u8,
+    transport_replayed: bool,
 }
 
 impl RetryBudget {
+    fn logical_result(&self, result: Result<Value>) -> Result<Value> {
+        // A later connector failure says nothing about the first POST.
+        result.map_err(|error| {
+            if self.transport_replayed
+                && completion_failure_kind(&error, true) == blockers::Kind::BeforeSubmission
+            {
+                error.context(blockers::Kind::SubmissionUnknown)
+            } else {
+                error
+            }
+        })
+    }
+
+    fn allow_transport(&self, uncertain: bool, configured: Option<u8>) -> bool {
+        !uncertain || !self.transport_replayed || configured.is_some()
+    }
+
     fn decide(
         &self,
         refresh: Option<bool>,
@@ -71,7 +100,12 @@ fn retry_limits_are_independent_and_unknown_submission_stops() {
     let budget = RetryBudget {
         retries: 4,
         refreshes: 3,
+        transport_replayed: true,
     };
+    assert!(RetryBudget::default().allow_transport(true, None));
+    assert!(!budget.allow_transport(true, None));
+    assert!(budget.allow_transport(false, None));
+    assert!(budget.allow_transport(true, Some(5)));
     assert_eq!(budget.decide(None, None, true), Stop);
     assert_eq!(budget.decide(Some(false), Some(0), true), Stop);
     assert_eq!(budget.decide(Some(false), None, true), Retry);
@@ -116,12 +150,17 @@ impl NetworkMetrics {
         &mut self,
         elapsed: Duration,
         result: &Result<Value>,
-        safe_failure: Option<&worker::RetryableConnect>,
+        retryable_failure: Option<&worker::RetryableConnect>,
+        managed_chatgpt: bool,
     ) {
         self.worker_elapsed += elapsed;
         self.in_flight = false;
-        if let Some(failure) = safe_failure {
-            self.last_safe_failure = Some(failure.kind);
+        if let Some(failure) = retryable_failure {
+            if failure.uncertain {
+                self.last_uncertain_failure = Some(failure.kind);
+            } else {
+                self.last_safe_failure = Some(failure.kind);
+            }
         }
         if let Some(record) = self.attempts.last_mut() {
             record["elapsed_ms"] = json!(elapsed.as_millis());
@@ -130,20 +169,10 @@ impl NetworkMetrics {
             } else {
                 "failed"
             });
-            if let Some(failure) = safe_failure {
-                record["stage"] = json!("before_model_submission");
-                record["failure_kind"] = json!(failure.kind);
-            } else if result.is_ok() {
+            if let Err(error) = result {
+                worker::record_failure(record, "stage", error, managed_chatgpt);
+            } else {
                 record["stage"] = json!("worker_reply_received");
-            }
-            if let Some(phase) = result.as_ref().err().and_then(worker::diagnostic_phase) {
-                record["diagnostic_phase"] = json!(phase);
-            }
-            if let Some(exit) = result.as_ref().err().and_then(worker::exit_details) {
-                record["worker_exit"] = exit;
-            }
-            if let Some(kind) = result.as_ref().err().and_then(worker::io_failure_kind) {
-                record["worker_io_kind"] = json!(kind);
             }
         }
     }
@@ -158,8 +187,9 @@ impl NetworkMetrics {
     }
 
     pub(super) fn snapshot(&self) -> Value {
-        json!({"managed_worker_attempts":self.worker_attempts,"safe_retries":self.safe_retries,
+        json!({"managed_worker_attempts":self.worker_attempts,"safe_retries":self.safe_retries,"uncertain_retries":self.uncertain_retries,
             "managed_worker_elapsed_ms":self.worker_elapsed.as_millis(),"last_safe_failure_kind":self.last_safe_failure,
+            "last_uncertain_failure_kind":self.last_uncertain_failure,
             "managed_attempt_limit":self.attempt_limit,
             "attempts":self.attempt_limit.map(|_| &self.attempts)})
     }
@@ -172,9 +202,27 @@ pub(super) fn reconnect_with_jitter(attempt: u32, entropy: u64) -> Duration {
     let spread = cap / 5;
     Duration::from_secs(cap - (entropy % (spread + 1)))
 }
+pub(super) fn console_cancelled(path: &Path) -> bool {
+    if path.exists() {
+        return true;
+    }
+    let Some(owner) = env::var_os("I_CONSOLE_OWNER_LEASE") else {
+        return false;
+    };
+    // Only contention proves the launching console still owns this turn.
+    // Shared probes cannot block each other after the exclusive lock is lost.
+    let Ok(lease) = std::fs::File::open(owner) else {
+        return true;
+    };
+    !matches!(
+        lease.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
 pub(super) async fn wait_for_console_cancel(path: Option<&Path>) {
     if let Some(path) = path {
-        while !path.exists() {
+        while !console_cancelled(path) {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     } else {
@@ -188,6 +236,16 @@ impl Api {
                 .context("context budget exhausted; no request sent. Use a larger window or start a new session with a focused handoff."));
         }
         self.complete_fitted(history, compact, None, false).await
+    }
+
+    pub(super) fn request_model(&self, bounded_summary: bool) -> &str {
+        if bounded_summary {
+            self.config.budget["compaction"]["summary_model"]
+                .as_str()
+                .unwrap_or(&self.model)
+        } else {
+            &self.model
+        }
     }
 
     pub(super) async fn complete_fitted(
@@ -208,12 +266,17 @@ impl Api {
         {
             let mut usage = self.turn.task_usage.lock().unwrap();
             if bounded_summary {
-                usage.begin_summary()?;
+                usage.begin_summary_for(&self.config.resources, self.request_model(true))?;
             } else {
                 usage.begin_request()?;
             }
             console_frame(&usage.resource_frame());
         }
+        let outgoing = match self.session_writer.lock().unwrap().as_ref() {
+            Some(writer) => writer.outgoing(history)?,
+            None => std::borrow::Cow::Borrowed(history),
+        };
+        let history = outgoing.as_ref();
         let _span = self.turn.meter.span("model");
         self.turn.meter.model_input(history);
         if self.plugins.provider["completion"] == "plugin" {
@@ -226,7 +289,15 @@ impl Api {
         } else {
             self.max_tokens
         };
-        let prepared = self.prepare(history, compact, None, max_tokens).await?;
+        let prepared = self
+            .prepare_for(
+                history,
+                compact,
+                None,
+                max_tokens,
+                self.request_model(bounded_summary),
+            )
+            .await?;
         ensure!(
             prepared["body"].is_object(),
             "provider body must be an object"
@@ -254,14 +325,23 @@ impl Api {
                 return Err(anyhow::Error::new(blockers::Kind::ContextLimit)
                     .context("provider request did not shrink after folding; not resent"));
             }
-            eprintln!("[context: provider rejected the request; retrying once with less history]");
+            eprintln!("[Context: provider rejected the request; retrying once with less history]");
         }
+        let ticket = self.turn.share_budget.reserve()?;
+        net_sample(
+            if bounded_summary {
+                "native.summary.request"
+            } else {
+                "native.model.request"
+            },
+            &body,
+        );
+        // The request sample advances the dashboard cursor for this audit.
         self.observe_request_shape(
             "native_http_body",
             i_context_budget::request_audit::Shape::from_encoded_body(&body, payload.len()),
             bounded_summary,
         );
-        let ticket = self.turn.share_budget.reserve()?;
         let response = self
             .send(
                 &plan,
@@ -277,6 +357,14 @@ impl Api {
                     error
                 }
             })?;
+        net_sample(
+            if bounded_summary {
+                "native.summary.response"
+            } else {
+                "native.model.response"
+            },
+            &response,
+        );
         self.observe_usage(&response["usage"], &Value::Null, ticket)?;
         let data = self.plugins.emit(
             "after_response",
@@ -302,9 +390,20 @@ impl Api {
         management: Option<(&Value, &Workspace)>,
         max_tokens: usize,
     ) -> Result<Value> {
-        let mut input = json!({"base_url":self.url,"model":self.model,"history":provider_history(history),
-            "max_tokens":max_tokens,"tools":self.plugins.builtins(),"compact":compact,
-            "plugin_tools":self.plugins.definitions,
+        self.prepare_for(history, compact, management, max_tokens, &self.model)
+            .await
+    }
+    async fn prepare_for(
+        &self,
+        history: &[Value],
+        compact: bool,
+        management: Option<(&Value, &Workspace)>,
+        max_tokens: usize,
+        model: &str,
+    ) -> Result<Value> {
+        let mut input = json!({"base_url":self.url,"model":model,"history":provider_history(history),
+            "max_tokens":max_tokens,"tools":self.plugins.presented(),"compact":compact,
+            "plugin_tools":self.plugins.disclosed(&self.plugins.definitions),
             "use_max_tokens":self.config.use_max_tokens,"extra_body":self.config.extra_body,
             "allow_operations":self.config.provider_operations,"allow_cleanup":self.config.provider_cleanup,"action":management.map(|(action, _)| action)});
         if self.config.provider_operations {
@@ -442,11 +541,31 @@ impl Api {
                 None => net::exchange(&self.client, request, timeout).await,
             }
         };
+        let started = std::time::Instant::now();
         let response = tokio::select! {
             biased;
             _ = wait_for_console_cancel(self.turn.cancel_file.as_deref()) => bail!(blockers::Kind::Cancelled),
-            response = send => response.context(blockers::Kind::SubmissionUnknown)?,
+            response = send => response.map_err(|error| {
+                if error.is::<blockers::Kind>() { error } else { error.context(blockers::Kind::SubmissionUnknown) }
+            }),
         };
+        if env::var_os("I_CONSOLE_NET").is_some() {
+            net_sample(
+                "native.http.result",
+                &json!({
+                    "status":response.as_ref().ok().map(|reply| reply.status),
+                    "submission":match &response {
+                        Err(error) => submission_stage(blockers::terminal(error)),
+                        Ok(reply) if !reply.status_obj().is_success() => "provider_rejected",
+                        Ok(_) => "response_received",
+                    },
+                    "elapsed_ms":started.elapsed().as_millis(),
+                    "transport_error":response.is_err(),
+                    "failed":!response.as_ref().is_ok_and(|reply|reply.status_obj().is_success())
+                }),
+            );
+        }
+        let response = response?;
         if !response.status_obj().is_success() {
             if retry.is_some()
                 && response.body.len() <= 16_384
@@ -459,16 +578,23 @@ impl Api {
                 return Err(anyhow::Error::new(worker::ContextRejection)
                     .context(blockers::Kind::ContextLimit));
             }
-            return Err(
-                anyhow::Error::new(blockers::Kind::ProviderHttpError).context(format!(
-                    "API {}: {}",
-                    response.status,
-                    clip(
-                        &String::from_utf8_lossy(&response.body),
-                        self.plugins.io_limit
-                    )
-                )),
-            );
+            let error = anyhow::Error::new(blockers::Kind::ProviderHttpError).context(format!(
+                "API {}: {}",
+                response.status,
+                clip(
+                    &String::from_utf8_lossy(&response.body),
+                    self.plugins.io_limit
+                )
+            ));
+            if retry.is_some()
+                && response.body.len() <= 16_384
+                && let Ok(body) = serde_json::from_slice::<Value>(&response.body)
+                && let Some(reason) =
+                    i_context_budget::rejection::Detail::classify(response.status, &body)
+            {
+                return Err(error.context(reason));
+            }
+            return Err(error);
         }
         serde_json::from_slice(&response.body).context(blockers::Kind::ProviderInvalidResponse)
     }
@@ -515,8 +641,8 @@ impl Api {
             "context_budget",
             json!({"history":provider_history(messages),"model":self.model,"provider_scope":self.budget_scope(compact),"budget_connection":self.budget_connection,
             "reuse_budget_prefix":!self.turn.private_turn && self.turn.private_context.is_none(),
-            "max_tokens":self.max_tokens,"tools":self.plugins.builtins(),
-            "plugin_tools":self.plugins.budget_tools,
+            "max_tokens":self.max_tokens,"tools":self.plugins.presented(),
+            "plugin_tools":self.plugins.disclosed(&self.plugins.budget_tools),
             "summary_policy":self.plugins.handles("compact_plan"),
             "policy":self.config.budget,"pending_tools":pending,"compact":compact}),
         )?;

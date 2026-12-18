@@ -34,8 +34,6 @@
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 قم بتغيير الإعدادات فقط عندما لا توجد مهام أو موافقات أو عناصر معلقة. يتم حفظ الإعدادات لكل اتصال، مع نسخة احتياطية خاصة قبل الكتابة. إلغاء قائمة النماذج يترك التكوين دون تغيير. تبديل النموذج فقط يعيد الجهد إلى الإعداد الافتراضي للمزود، بحيث لا يتم نقل إعدادات نموذج آخر. `auto` و `default` يتركان الجهد بدون تحديد. القيم الأخرى هي `none`، `minimal`، `low`، `medium`، `high`، `xhigh`، و `max`. لا يدعم جميع النماذج جميع القيم، وقد لا تذكر الكتالوج قدراتها. تغيير الإعداد لا يرسل طلبًا لإنشاء فواتير. يقوم المزود بالتحقق من الدعم في الطلبات اللاحقة. تستخدم واجهة Responses API الحقل `reasoning.effort`، وتستخدم واجهة Chat Completions API الحقل `reasoning_effort`. يستخدم كلاود `output_config.effort` مع التفكير التكيفي. يطلب `none` تعطيل التفكير في النماذج التي تدعم هذا الوضع. لا تفترض أن كل نموذج يدعم جهدًا أعلى أو تعطيل التفكير. راجع [التفكير في OpenAI](https://developers.openai.com/api/docs/guides/reasoning) و [جهد كلاود](https://platform.claude.com/docs/en/build-with-claude/effort).

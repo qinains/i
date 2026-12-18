@@ -34,8 +34,6 @@ Gebruik `/cancel` om het menu te sluiten. U kunt geen plug-ins of verbindingen w
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 Pas de instellingen alleen aan wanneer er geen openstaande taken, goedkeuringen of items in de wachtlijst zijn. De instellingen worden per verbinding opgeslagen, met een privéback-up voordat ze worden opgeslagen. Het annuleren van de lijst met modellen, laat de configuratie ongewijzigd. Het alleen wijzigen van het model, reset de inspanning terug naar de standaardinstelling van de provider, zodat u de instellingen van een ander model niet overneemt. `auto` en `default` laten de inspanning ongedefinieerd. Andere waarden zijn `none`, `minimal`, `low`, `medium`, `high`, `xhigh` en `max`. Niet alle modellen ondersteunen elke waarde, en de catalogus geeft mogelijk niet alle mogelijkheden aan. Het wijzigen van de instelling verzendt geen vergoeding voor een generatieverzoek. De provider valideert de ondersteuning bij latere verzoeken. De Responses API gebruikt `reasoning.effort`; de Chat Completions API gebruikt `reasoning_effort`. Claude gebruikt `output_config.effort` met adaptieve denking. `none` vraagt om het uitschakelen van de denking op modellen die dit ondersteunen. Ga er niet van uit dat elk model een hogere inspanning of het uitschakelen van de denking ondersteunt. Zie [OpenAI reasoning](https://developers.openai.com/api/docs/guides/reasoning) en [Claude effort](https://platform.claude.com/docs/en/build-with-claude/effort).

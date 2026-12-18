@@ -187,6 +187,9 @@ pub fn manifest(paths: &AppPaths, profile: Option<&str>) -> Result<Value> {
                 );
             }
             let binding = &bindings[&module];
+            if binding.get("exec").is_some() {
+                entry.as_object_mut().unwrap().remove("finish_notification");
+            }
             entry["exec"] = binding.get("exec").cloned().unwrap_or_else(|| json!(argv));
             entry["cwd"] = binding
                 .get("cwd")

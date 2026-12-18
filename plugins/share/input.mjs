@@ -1,4 +1,4 @@
-import {imageScale,drawThumbnail,pastedImages,bindComposer} from './chat-ui.mjs';
+import {imageScale,drawThumbnail,pastedImages,bindComposer,mountCamera} from './chat-ui.mjs';
 export {imageScale};
 export function composer({ $, input, button, image, attach, renderModels, tr, state }) {
   const preview = $("#preview");
@@ -23,14 +23,17 @@ export function composer({ $, input, button, image, attach, renderModels, tr, st
     image.hidden = true;
     renderModels();
   };
+  mountCamera(input,()=>state.control && state.connection, file=>prepare(file),attach);
   async function prepare(file, original = false) {
     if (!file || !state.control || button.disabled) return;
+    const connection=state.connection;
     button.disabled = true;
     try {
       if (file.size > 16777216 || !/^image\/(png|jpeg|webp)$/.test(file.type))
         throw Error();
       const bitmap = await createImageBitmap(file);
       try {
+        if(!state.control || state.connection!==connection)return;
         if (bitmap.width * bitmap.height > 32000000) throw Error();
         const canvas = document.createElement("canvas");
         for (

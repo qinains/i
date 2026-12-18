@@ -44,13 +44,15 @@ impl BrowserHost {
         .await
         .map_err(|error| {
             if self.cancelled() {
-                self.run.blockers.host(blockers::Kind::SubmissionUnknown);
+                self.run.blockers.host(
+                    error
+                        .downcast_ref::<blockers::Kind>()
+                        .copied()
+                        .unwrap_or(blockers::Kind::SubmissionUnknown),
+                );
                 error.context(blockers::Kind::Cancelled)
-            } else if error.downcast_ref::<blockers::Kind>() == Some(&blockers::Kind::ContextLimit)
-            {
-                error
             } else {
-                error.context(blockers::Kind::SubmissionUnknown)
+                error
             }
         });
         self.last_wire_image = result.as_ref().ok().and_then(|response| {

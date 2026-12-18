@@ -61,11 +61,19 @@ jobs:
           python3 -m unittest discover -s site -p test_build.py
           node --test examples/verification-plugin.test.mjs
           cargo test --locked -p i-wasm-package --features cli --bin i-plugin-check
+          cargo test --locked -p i --no-default-features --features wasm --test browser_plugins --test browser_provider --test browser_recovery --test browser_analysis
       - run: sh scripts/build_plugin_fixtures.sh
       - if: matrix.browser == 'chromium'
         run: npm test --prefix clients/web/app
       - run: npx playwright install ${{ matrix.browser }}
         working-directory: clients/web/app
+      - name: Check embedded Dashboard and shared chat rendering
+        if: matrix.browser == 'chromium'
+        timeout-minutes: 5
+        run: |
+          npm ci --prefix plugins/verify --ignore-scripts
+          node --test --test-name-pattern='dashboard|shared browser presentation' plugins/verify/test.mjs
+          cargo test --locked -p i-terminal --lib embedded_dashboard_in_chromium -- --ignored
       - name: Verify Web evaluation limits and accounting with a loopback provider
         if: matrix.browser == 'chromium'
         run: node --test scripts/test_eval_web_harness.mjs
@@ -74,6 +82,7 @@ jobs:
           I_SHARE_TEST_BROWSER: ${{ matrix.browser }}
         run: |
           npm ci --prefix plugins/share
+          cargo build --release --locked --manifest-path plugins/share/relay/Cargo.toml --target-dir plugins/share/relay/target
           I_SHARE_TEST_BINARY=target/debug/i node --test plugins/share/test.mjs
       - name: Smoke-test the built website
         timeout-minutes: 5
@@ -166,6 +175,11 @@ jobs:
           cargo check --locked -p i-session -p i-agent -p i-tools
           cargo test --locked --test architecture
       - run: cargo build --workspace --locked --features bundled
+      - name: Check generated shell completions against CLI metadata
+        if: runner.os == 'Linux'
+        run: |
+          target/debug/i-completions
+          git diff --exit-code -- completions/
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -173,7 +187,7 @@ jobs:
       - name: Exercise storage, projection, tools and reload against the native binary
         env:
           I_EVAL_TEST_BINARY: ${{ runner.os == 'Windows' && 'target/debug/i.exe' || 'target/debug/i' }}
-        run: node --test scripts/test_eval_lean_native.mjs scripts/test_console_reload.mjs
+        run: node --test scripts/test_eval_lean_native.mjs scripts/test_console_reload.mjs scripts/test_dashboard_filter.mjs scripts/test_console_soak.mjs
       - name: Exercise isolated Share processes and local release rollback on Linux
         if: runner.os == 'Linux'
         run: |
@@ -190,7 +204,12 @@ jobs:
             cargo test --locked -p i --bin i share_sandbox::tests::isolated_ -- --ignored
           fi
       - run: cargo test --workspace --locked --all-targets
+      # Even without debug info, an unoptimized binary can exceed the 64 MiB
+      # installer limit. Exercise the artifact we will actually distribute.
+      - run: cargo build --locked --features bundled,packaging --bin i --bin i-package --profile min-size
       - run: cargo test --workspace --locked --all-targets --features bundled,packaging
+        env:
+          I_DEPLOYMENT_TEST_BINARY: ${{ github.workspace }}/target/min-size/i${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: cargo test --workspace --locked --doc
       - run: cargo test --locked --features packaging --test packaging
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -198,6 +217,9 @@ jobs:
       - name: Verify interactive editor with a pseudo-terminal
         if: runner.os != 'Windows'
         run: python3 scripts/check_console.py
+      - name: Verify macOS login recovery without opening Terminal
+        if: runner.os == 'macOS'
+        run: python3 scripts/check_login_resume.py target/min-size/i
       - name: Verify hidden setup input and terminal restoration
         if: runner.os != 'Windows'
         run: python3 scripts/check_setup.py target/debug/i
@@ -210,9 +232,10 @@ jobs:
       - name: Verify gzip and xz packages offline
         run: python3 scripts/check_package.py "dist/*.tar.gz" "dist/*.tar.xz"
       - name: Create native Rust package without publishing
-        run: |
-          cargo build --locked --features bundled,packaging --bin i --bin i-package --profile min-size
-          cargo run --locked --features bundled,packaging --bin i-package --profile min-size -- --skip-build --profile min-size
+        run: cargo run --locked --features bundled,packaging --bin i-package --profile min-size -- --skip-build --profile min-size
+      - name: Check release console performance offline
+        if: runner.os != 'Windows'
+        run: python3 scripts/bench_console.py target/min-size/i --runs 3 --idle 2 --probes 50 --stress --check
       - name: Verify native Rust Windows ZIP offline
         if: runner.os == 'Windows'
         run: python3 scripts/check_package.py "dist/*.zip"

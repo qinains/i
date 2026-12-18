@@ -36,6 +36,34 @@ pub(super) fn entries(manifest: &Value) -> Result<Vec<Value>> {
     Ok(entries.clone())
 }
 impl Api {
+    pub(super) async fn improve_draft(&self, mode: &str) -> Result<()> {
+        let instructions: Value =
+            serde_json::from_str(include_str!("../../../clients/web/app/improve.json"))?;
+        let mut draft = String::new();
+        io::stdin().lock().take(65537).read_to_string(&mut draft)?;
+        ensure!(
+            !draft.trim().is_empty() && draft.len() <= 65536,
+            "invalid draft size"
+        );
+        let messages = [
+            json!({"role":"system","content":format!("{} {}",field(&instructions,"instruction")?,field(&instructions,mode)?)}),
+            json!({"role":"user","content":draft}),
+        ];
+        let response = self.complete_analysis(&messages).await?;
+        let choice = &response["choices"][0];
+        ensure!(
+            choice["finish_reason"] == "stop" && tool_calls(&choice["message"])?.is_empty(),
+            "incomplete draft"
+        );
+        let text = field(&choice["message"], "content")?;
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 65536,
+            "invalid draft"
+        );
+        io::stdout().lock().write_all(text.as_bytes())?;
+        Ok(())
+    }
+
     pub(super) async fn analyze(
         &self,
         name: &str,

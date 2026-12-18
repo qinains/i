@@ -78,12 +78,20 @@ impl ReadVersions {
         if !page.push(record) {
             return false;
         }
-        if !cache.iter().any(|row| row.id == id) {
-            if cache.len() >= 32 {
-                cache.pop_front();
-            }
-            cache.push_back(Version { id, lines });
+        // Keep a frequently compared baseline hot even when the delta changes.
+        if since != id
+            && since.starts_with(&scope)
+            && let Some(index) = cache.iter().position(|row| row.id == since)
+            && let Some(baseline) = cache.remove(index)
+        {
+            cache.push_back(baseline);
         }
+        if let Some(index) = cache.iter().position(|row| row.id == id) {
+            cache.remove(index);
+        } else if cache.len() >= 32 {
+            cache.pop_front();
+        }
+        cache.push_back(Version { id, lines });
         true
     }
 }

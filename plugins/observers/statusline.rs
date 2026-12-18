@@ -1,144 +1,7 @@
 //! Renders a single line from host-provided, non-secret console state.
-use anyhow::{Result, ensure};
+pub use super::settings::{Bottom, Layout, Notifications, ScreenMode, Top};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
-
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Top {
-    Session,
-    Turn,
-    Tool,
-}
-
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Bottom {
-    Quota,
-    Cache,
-    Context,
-    Images,
-    Requests,
-    Cost,
-    Pricing,
-    Budget,
-    Summary,
-    Model,
-    Project,
-    Session,
-    Approval,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Layout {
-    pub top: Vec<Top>,
-    pub bottom: Vec<Bottom>,
-}
-
-impl Default for Layout {
-    fn default() -> Self {
-        use Bottom::*;
-        Self {
-            top: vec![Top::Session, Top::Turn, Top::Tool],
-            bottom: vec![
-                Quota, Cache, Context, Images, Requests, Cost, Pricing, Budget, Summary, Model,
-                Session, Approval,
-            ],
-        }
-    }
-}
-
-fn unique<T: PartialEq>(fields: &[T], max: usize) -> bool {
-    fields.len() <= max
-        && fields
-            .iter()
-            .enumerate()
-            .all(|(index, entry)| !fields[..index].contains(entry))
-}
-
-impl Layout {
-    pub fn load(directory: &Path) -> Result<Self> {
-        let path = directory.join("statusline.json");
-        ensure!(!path.is_symlink(), "statusline.json cannot be a symlink");
-        if !path.try_exists()? {
-            return Ok(Self::default());
-        }
-        let layout: Self = serde_json::from_slice(&super::state::read_bounded(&path, 8192)?)?;
-        layout.validate()?;
-        Ok(layout)
-    }
-
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            unique(&self.top, 3) && unique(&self.bottom, 13),
-            "status line fields cannot repeat"
-        );
-        Ok(())
-    }
-
-    pub fn timings(&self, labels: [String; 3]) -> Option<Vec<String>> {
-        (!self.top.is_empty()).then(|| {
-            self.top
-                .iter()
-                .map(|field| {
-                    labels[match field {
-                        Top::Session => 0,
-                        Top::Turn => 1,
-                        Top::Tool => 2,
-                    }]
-                    .clone()
-                })
-                .collect()
-        })
-    }
-
-    pub fn save_command(directory: &Path, line: &[&str]) -> Result<Self> {
-        std::fs::create_dir_all(directory)?;
-        let _lock = super::state::Lock::acquire(&directory.join("statusline.lock"))?;
-        let path = directory.join("statusline.json");
-        ensure!(!path.is_symlink(), "statusline.json cannot be a symlink");
-        let layout = if line == ["reset"] {
-            Self::default()
-        } else {
-            let mut layout = Self::load(directory)?;
-            let [row, fields @ ..] = line else {
-                anyhow::bail!("missing status line row")
-            };
-            ensure!(
-                !fields.is_empty(),
-                "provide fields in display order, or off/default"
-            );
-            let values = if fields == ["off"] {
-                Vec::new()
-            } else {
-                fields.to_vec()
-            };
-            match *row {
-                "top" => {
-                    layout.top = if fields == ["default"] {
-                        Self::default().top
-                    } else {
-                        serde_json::from_value(serde_json::json!(values))?
-                    }
-                }
-                "bottom" => {
-                    layout.bottom = if fields == ["default"] {
-                        Self::default().bottom
-                    } else {
-                        serde_json::from_value(serde_json::json!(values))?
-                    }
-                }
-                _ => anyhow::bail!("use /statusline top|bottom FIELD..."),
-            }
-            layout
-        };
-        layout.validate()?;
-        super::state::atomic(&path, &serde_json::to_value(&layout)?)?;
-        Ok(layout)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ContextMeter {
@@ -169,13 +32,6 @@ enum ContextSource {
     Other,
 }
 
-fn compact_count(count: u64) -> String {
-    if count >= 10_000 {
-        format!("{:.0}k", count as f64 / 1000.0)
-    } else {
-        count.to_string()
-    }
-}
 impl ContextMeter {
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let meter = serde_json::from_slice::<Self>(bytes).ok()?;
@@ -184,30 +40,17 @@ impl ContextMeter {
 
     fn display(self) -> String {
         if self.capacity == 0 {
-            return "Ctx unknown".into();
+            return "Ctx --".into();
         }
         let suffix = match self.state {
             Some(ContextState::FoldThreshold) => " (fold threshold)",
             Some(ContextState::HardLimit) => " (hard limit)",
             _ => "",
         };
-        let mut label = format!(
-            "Ctx ~{:.0}%{suffix}",
+        format!(
+            "Ctx {:.0}%{suffix}",
             self.used as f64 / self.capacity as f64 * 100.0
-        );
-        if self.source.is_some() {
-            let source = match self.source {
-                Some(ContextSource::Usage) => "usage+estimate",
-                Some(ContextSource::Bytes) => "byte estimate",
-                _ => "estimate",
-            };
-            label.push_str(&format!(
-                " ({}/{}; {source})",
-                compact_count(self.used),
-                compact_count(self.capacity)
-            ));
-        }
-        label
+        )
     }
 
     fn details(self) -> String {
@@ -258,9 +101,16 @@ pub struct Resources {
     last_usage: Option<LastUsage>,
     model: Option<Lane>,
     summary: Option<Lane>,
+    fold_stats: Option<FoldStats>,
     prefix: Option<Prefix>,
     prefix_stats: Option<PrefixStats>,
     reported_image_input: Option<ImageUsage>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+struct FoldStats {
+    changes: u64,
+    estimated_reduced: Option<u64>,
+    estimated_restored: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 struct PrefixStats {
@@ -605,13 +455,13 @@ impl Slot {
     }
     fn display(&self) -> String {
         if let Some(bps) = self.bps {
-            let mut text = format!("{} {:.1}%", self.label, bps as f64 / 100.0);
+            let mut text = format!("{} {}%", self.label, (u32::from(bps) + 50) / 100);
             if self.paired < self.responses {
                 text.push_str(&format!(" ({}/{})", self.paired, self.responses));
             }
             text
         } else {
-            format!("{} n/a", self.label)
+            format!("{}:n/a", self.label)
         }
     }
 }
@@ -633,13 +483,41 @@ fn field(data: &Value, key: &str) -> String {
 }
 
 pub fn render(data: &Value) -> String {
-    parts(data, &Layout::default().bottom).join(" \u{b7} ")
+    let mut line = String::new();
+    let mut previous = None;
+    for (kind, label) in items(data, &Layout::default().bottom) {
+        line.push_str(separator(previous, kind));
+        line.push_str(&label);
+        previous = Some(kind);
+    }
+    line
+}
+
+pub fn separator(previous: Option<Bottom>, kind: Bottom) -> &'static str {
+    match (previous, kind) {
+        (None, _) => "",
+        (Some(Bottom::Session), Bottom::Approval) => " ",
+        (Some(Bottom::Project), Bottom::Git) => "/",
+        _ => " · ",
+    }
 }
 
 pub fn parts(data: &Value, fields: &[Bottom]) -> Vec<String> {
+    items(data, fields)
+        .into_iter()
+        .map(|(_, label)| label)
+        .collect()
+}
+
+pub fn items(data: &Value, fields: &[Bottom]) -> Vec<(Bottom, String)> {
     let model = field(data, "model");
     let effort = field(data, "effort");
     let session = field(data, "session");
+    let mut name = unicode_segmentation::UnicodeSegmentation::graphemes(session.as_str(), true);
+    let mut title = name.by_ref().take(11).collect::<String>();
+    if let Some(last) = name.next() {
+        title.push_str(if name.next().is_some() { "…" } else { last });
+    }
     let approval = field(data, "approval");
     let project = field(data, "project");
     let meter = serde_json::from_value::<ContextMeter>(data["context"].clone())
@@ -661,51 +539,78 @@ pub fn parts(data: &Value, fields: &[Bottom]) -> Vec<String> {
                     if let Ok(slot) = serde_json::from_value::<Slot>(value.clone())
                         && slot.valid()
                     {
-                        parts.push(slot.display());
+                        parts.push((*selected, slot.display()));
                     }
                 }
                 (parts.len() == before && data["show_provider_stats"] == true)
-                    .then(|| "Stats --".into())
+                    .then(|| "Stats:--".into())
             }
             Context => meter.map(ContextMeter::display),
             Images => meter
                 .and_then(|m| m.image_count)
                 .filter(|n| *n > 0)
-                .map(|n| format!("Img {n}")),
+                .map(|n| format!("Img:{n}")),
             Requests => resources.map(|r| {
                 r.request_limit.map_or_else(
-                    || format!("Req {}", r.requests),
-                    |limit| format!("Req {}/{limit}", r.requests),
+                    || format!("Req:{}", r.requests),
+                    |limit| format!("Req:{}/{limit}", r.requests),
                 )
             }),
             Cost => resources
                 .and_then(|r| r.estimated_usd)
-                .map(|cost| format!("Est. ${cost:.4}")),
+                .map(|cost| match cost {
+                    x if x > 0. && x < 0.0001 => "<$0.0001".into(),
+                    x if x < 0.01 => format!("~${x:.4}"),
+                    x if x < 1. => format!("~${x:.3}"),
+                    x => format!("~${x:.2}"),
+                }),
             Pricing => resources
                 .filter(|r| r.priced_responses < r.requests)
-                .map(|r| format!("Priced {}/{}", r.priced_responses, r.requests)),
+                .map(|r| format!("Priced:{}/{}", r.priced_responses, r.requests)),
             Budget => resources
                 .and_then(|r| r.price_limit_usd)
-                .map(|limit| format!("Soft cap ${limit:.4}")),
+                .map(|limit| format!("SoftCap:${limit:.4}")),
+            Compression => resources.and_then(|r| r.fold_stats).map(|stats| {
+                match (stats.estimated_reduced, stats.estimated_restored) {
+                    (Some(a), Some(b)) => format!("Fold ~{:+}t", i128::from(b) - i128::from(a)),
+                    _ => format!("Fold ×{}", stats.changes),
+                }
+            }),
             Summary => resources
                 .and_then(|r| r.summary)
                 .filter(|lane| lane.requests > 0)
-                .map(|lane| format!("Summary {}", lane.requests)),
+                .map(|lane| format!("Summary:{}", lane.requests)),
             Model => (!model.is_empty()).then(|| {
-                if effort.is_empty() {
-                    model.clone()
-                } else {
-                    format!("{model} {effort}")
+                let mut label = model.clone();
+                if let Some(id) = model.strip_prefix("gpt-")
+                    && id.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    label.replace_range(..3, "GPT");
+                    if let Some((version, variant)) = id.split_once('-')
+                        && matches!(variant, "astra" | "sol" | "luna")
+                    {
+                        let start = 5 + version.len();
+                        label[start..start + 1].make_ascii_uppercase();
+                    }
                 }
+                if !effort.is_empty() {
+                    label.push(' ');
+                    label.push_str(&effort);
+                }
+                label
             }),
-            Project => (!project.is_empty()).then(|| format!("project: {project}")),
-            Session => (!session.is_empty()).then(|| format!("session: {session}")),
+            Project => (!project.is_empty()).then(|| project.clone()),
+            Git => {
+                let branch = field(data, "git");
+                (!branch.is_empty()).then_some(branch)
+            }
+            Session => (!title.is_empty()).then(|| title.clone()),
             Approval => {
-                matches!(approval.as_str(), "ask" | "auto").then(|| format!("approval: {approval}"))
+                matches!(approval.as_str(), "ask" | "auto").then(|| format!("[{approval}]"))
             }
         };
         if let Some(part) = part {
-            parts.push(part);
+            parts.push((*selected, part));
         }
     }
     parts
@@ -715,6 +620,43 @@ pub fn parts(data: &Value, fields: &[Bottom]) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn config_toggle_persists_selection_order_and_icon_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let empty = Layout::toggle(path, "clear").unwrap();
+        assert!(empty.notifications.done);
+        Layout::toggle(path, "notify:done").unwrap();
+        let alerts = Layout::load(path).unwrap().notifications;
+        assert!(!alerts.done && alerts.question && alerts.approval && alerts.failed);
+        assert!(Layout::toggle(path, "notify:unknown").is_err());
+        assert!(empty.top.is_empty() && empty.bottom.is_empty());
+        Layout::toggle(path, "top:tool").unwrap();
+        Layout::toggle(path, "top:session").unwrap();
+        Layout::toggle(path, "bottom:model").unwrap();
+        Layout::toggle(path, "emoji").unwrap();
+        let saved = Layout::load(path).unwrap();
+        assert!(
+            saved
+                .options()
+                .iter()
+                .any(|(label, value)| value == "top:tool" && label.contains("tool / model"))
+        );
+        assert_eq!(
+            saved.timings(["S".into(), "T".into(), "X".into()]).unwrap(),
+            ["X", "S"]
+        );
+        assert!(!saved.emoji);
+        for expected in [ScreenMode::Fullscreen, ScreenMode::Inline, ScreenMode::Auto] {
+            Layout::toggle(path, "screen").unwrap();
+            let current = Layout::load(path).unwrap();
+            assert_eq!(current.screen, expected);
+            assert!(!current.emoji);
+        }
+        assert!(Layout::toggle(path, "top:unknown").is_err());
+        assert!(!Layout::load(path).unwrap().emoji);
+    }
 
     #[test]
     fn custom_fields_keep_order_and_hide_unselected_values() {
@@ -731,10 +673,7 @@ mod tests {
         );
         let data = json!({"project":"repo","model":"fixture","approval":"ask","context":{"used":0,"capacity":0},
             "resources":{"requests":1,"estimated_usd":0.0123,"priced_responses":1}});
-        assert_eq!(
-            parts(&data, &layout.bottom),
-            ["project: repo", "fixture", "Est. $0.0123"]
-        );
+        assert_eq!(parts(&data, &layout.bottom), ["repo", "fixture", "~$0.012"]);
         assert!(Layout::save_command(path, &["bottom", "model", "model"]).is_err());
         assert_eq!(
             parts(&data, &Layout::load(path).unwrap().bottom),
@@ -749,42 +688,133 @@ mod tests {
     }
 
     #[test]
+    fn category_resets_leave_other_preferences_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        for key in [
+            "clear",
+            "screen",
+            "emoji",
+            "title_status",
+            "title_animation",
+            "notify:done",
+            "background_bell",
+        ] {
+            Layout::toggle(path, key).unwrap();
+        }
+        let appearance = Layout::toggle(path, "reset_appearance").unwrap();
+        assert!(appearance.emoji && appearance.title_status && appearance.title_animation);
+        assert!(!appearance.background_bell && !appearance.notifications.done);
+        Layout::toggle(path, "emoji").unwrap();
+        let alerts = Layout::toggle(path, "reset_notifications").unwrap();
+        assert!(alerts.background_bell && alerts.notifications.done && !alerts.emoji);
+        assert!(alerts.top.is_empty() && alerts.bottom.is_empty());
+        let restored = Layout::toggle(path, "reset_bottom").unwrap();
+        assert_eq!(
+            serde_json::json!(restored.bottom),
+            json!([
+                "model", "quota", "project", "git", "context", "cache", "cost", "session",
+                "approval"
+            ])
+        );
+    }
+
+    #[test]
+    fn restoring_one_line_preserves_the_other_and_appearance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        Layout::toggle(path, "clear").unwrap();
+        Layout::toggle(path, "emoji").unwrap();
+        Layout::toggle(path, "top:turn").unwrap();
+        let bottom = Layout::toggle(path, "reset_bottom").unwrap();
+        assert!(bottom.bottom == Layout::default().bottom && bottom.top == [Top::Turn]);
+        assert!(!bottom.emoji);
+        Layout::toggle(path, "bottom:git").unwrap();
+        let top = Layout::toggle(path, "reset_top").unwrap();
+        assert!(top.top == Layout::default().top && !top.bottom.contains(&Bottom::Git));
+        assert!(!Layout::load(path).unwrap().emoji);
+    }
+
+    #[test]
     fn only_known_display_fields_are_rendered() {
+        assert_eq!(
+            render(&json!({
+                "model":"gpt-6.3-astra","effort":"medium","git":"main",
+                "project":"repo",
+                "slots":[{"label":"Cache","bps":8400,"paired":1,"responses":1}],
+                "resources":{"requests":1,"estimated_usd":0.0123,"priced_responses":1},
+                "context":{"used":93000,"capacity":100000},
+                "codex_usage":[{"usedPercent":38,"windowDurationMins":10080},{"usedPercent":8,"windowDurationMins":300}],
+                "session":"Main","approval":"auto"
+            })),
+            "GPT-6.3-Astra medium · 7d 62% left · repo/main · Ctx 93% · Cache 84% · ~$0.012 · Main [auto]"
+        );
         assert_eq!(
             render(
                 &json!({"model":"gpt-local\u{1b}\n","effort":"high","session":"build","approval":"auto","token":"ignored"})
             ),
-            "gpt-local high \u{b7} session: build \u{b7} approval: auto"
+            "gpt-local high · build [auto]"
         );
         assert_eq!(render(&json!({"approval":"unknown"})), "");
+        assert_eq!(
+            render(&json!({"model":"m","git":"topic/one","session":"build"})),
+            "m · topic/one · build"
+        );
+        assert_eq!(
+            render(&json!({"session":"1234567890👩‍💻中"})),
+            "1234567890👩‍💻中"
+        );
+        assert_eq!(
+            render(&json!({"session":"1234567890👩‍💻中文"})),
+            "1234567890👩‍💻…"
+        );
     }
 
     #[test]
     fn generic_slot_display_exposes_partial_coverage_and_never_invents_zero() {
         let slot = |label, bps, paired, responses| {
-            render(
+            parts(
                 &json!({"slots":[{"label":label,"bps":bps,"paired":paired,"responses":responses}]}),
+                &[Bottom::Cache],
             )
+            .join(" ")
         };
-        assert_eq!(slot("Cache", Some(2575), 1, 2), "Cache 25.8% (1/2)");
-        assert_eq!(slot("Cache", None, 0, 2), "Cache n/a");
-        assert_eq!(slot("Other", Some(0), 2, 2), "Other 0.0%");
+        assert_eq!(slot("Cache", Some(2575), 1, 2), "Cache 26% (1/2)");
+        assert_eq!(slot("Cache", None, 0, 2), "Cache:n/a");
+        assert_eq!(slot("Other", Some(0), 2, 2), "Other 0%");
         assert_eq!(slot("Cache", Some(13000), 1, 1), "");
         assert_eq!(
-            render(&json!({"model":"fixture","show_provider_stats":true})),
-            "Stats -- \u{b7} fixture"
+            parts(
+                &json!({"model":"fixture","show_provider_stats":true}),
+                &[Bottom::Cache]
+            ),
+            ["Stats:--"]
         );
     }
 
     #[test]
     fn resource_meter_distinguishes_unknown_window_and_reference_cost_soft_cap() {
-        let output = render(&json!({"context":{"used":0,"capacity":0},"resources":{
+        let data = json!({"context":{"used":0,"capacity":0},"resources":{
             "requests":2,"request_limit":8,"estimated_usd":0.014,"priced_responses":1,"price_limit_usd":0.05
-        }}));
-        assert_eq!(
-            output,
-            "Ctx unknown \u{b7} Req 2/8 \u{b7} Est. $0.0140 \u{b7} Priced 1/2 \u{b7} Soft cap $0.0500"
-        );
+        }});
+        assert_eq!(render(&data), "Ctx -- · ~$0.014");
+        let mut folded = data.clone();
+        folded["resources"]["fold_stats"] =
+            json!({"changes":2,"estimated_reduced":900,"estimated_restored":200});
+        assert_eq!(parts(&folded, &[Bottom::Compression]), ["Fold ~-700t"]);
+        assert_eq!(render(&folded), render(&data));
+        let output = parts(
+            &data,
+            &[
+                Bottom::Context,
+                Bottom::Requests,
+                Bottom::Cost,
+                Bottom::Pricing,
+                Bottom::Budget,
+            ],
+        )
+        .join(" ");
+        assert_eq!(output, "Ctx -- Req:2/8 ~$0.014 Priced:1/2 SoftCap:$0.0500");
     }
 
     #[test]
@@ -823,6 +853,7 @@ mod tests {
         let context: ContextMeter = serde_json::from_value(json!({"used":370000,"capacity":424464,
             "source":"usage+estimate","image_count":2,"image_tokens_per_part":8192}))
         .unwrap();
+        assert_eq!(context.display(), "Ctx 87%");
         let resources: Resources =
             serde_json::from_value(json!({"requests":1,"priced_responses":0,
             "prefix_stats":{"stable":3,"system":0,"tools":1,"history":1,"images":1,"unknown":1,"paired":2,"basis_points":7500},
@@ -836,5 +867,21 @@ mod tests {
         assert!(text.contains("provider cache 0.0%"));
         assert!(text.contains("3/6 stable"));
         assert!(text.contains("stable prefixes: 75.0% (2/3 responses)"));
+    }
+
+    #[test]
+    fn compact_context_keeps_warnings_and_detailed_source() {
+        let meter: ContextMeter = serde_json::from_value(json!({
+            "used":118000,"capacity":424000,"source":"usage+estimate","state":"hard_limit"
+        }))
+        .unwrap();
+        assert_eq!(meter.display(), "Ctx 28% (hard limit)");
+        assert!(
+            meter
+                .details()
+                .contains("provider usage + estimated new content")
+        );
+        let unknown: ContextMeter = serde_json::from_value(json!({"used":0,"capacity":0})).unwrap();
+        assert_eq!(unknown.display(), "Ctx --");
     }
 }

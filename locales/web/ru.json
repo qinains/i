@@ -208,6 +208,7 @@
   "Pending messages": "Ожидающие сообщения",
   "Pending messages ({count})": "Ожидающие сообщения ({count})",
   "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "Сеансы с отсутствующими или повреждёнными изображениями: {count}. Они сохранены, но не открыты.",
+  "Sessions with missing or damaged history: {count}. Kept in storage, not opened.": "Сеансы с отсутствующей или повреждённой историей: {count}. Сохранены, но не открыты.",
   "Queue message": "Добавить сообщение в очередь",
   "Queue paused": "Очередь приостановлена",
   "Sends after the current task": "Отправится после текущей задачи",

@@ -56,6 +56,9 @@ for(const method of ['upload','list_files','export_zip','rewind_file']){
     Object.defineProperty(AdapterService.prototype,method,{value(...args){return this._operation(method,args);}});
 }
 
+import {historyCheckpoint} from './state/history-checkpoint.js';
+import {acceptOriginals,evidenceReader} from './state/history-evidence.js';
+
 const SessionComponent={
     name:'browser-session',inject:['workspace','sessionRecord','model'],
     async apply(ctx,{scope}){
@@ -66,15 +69,16 @@ const SessionComponent={
                 event=>scope.hooks.event(record.id,event),
                 (description,force)=>scope.hooks.approve(record.id,description,{force:force===true}),
                 archive=>scope.hooks.download(record.id,archive),
-                async snapshot=>{
-                    record.history=snapshot.history;record.journal=snapshot.journal;
+                historyCheckpoint(record,async snapshot=>{
+                    const restored=acceptOriginals(record);
+                    record.journal=snapshot.journal;
                     const next=snapshot.context_folds??null,old=record.contextFolds??null;
-                    if(JSON.stringify(old)!==JSON.stringify(next)&&(Object.keys(old??{}).length||Object.keys(next??{}).length))
+                    if(!restored&&JSON.stringify(old)!==JSON.stringify(next)&&(Object.keys(old??{}).length||Object.keys(next??{}).length))
                         record.contextUndo={folds:old};
                     record.contextFolds=next;
                     if(!record.journal)scope.hooks.committed?.(record);
                     await scope.save(record);
-                },
+                }),
             );
             state={agent,model,scope};scope.owned.add(state);
             return async()=>{
@@ -100,6 +104,8 @@ const SessionComponent={
             const history=JSON.stringify(record.history);
             if(typeof state.agent.import_context==='function')state.agent.import_context(history,JSON.stringify(record.contextFolds??null));
             else state.agent.import_history(history);
+            const read=evidenceReader(record);
+            if(read)state.agent.set_history_reader(read);
         }
         else{record.history=JSON.parse(state.agent.export_history());await scope.save(record);}
         if(scope.isClosing()||model.revision!==scope.revision||ctx.fiber.uid===null)return;

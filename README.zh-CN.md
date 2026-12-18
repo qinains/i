@@ -155,6 +155,8 @@ i --runtime console --bin /path/to/i -C /path/to/project --session-name main
 - `/approve` / `/deny`：处理待审批操作。
 - `/approval ask|auto`：切换审批模式；`/approval` 查看状态。控制台默认 auto，`i start --ask` 以询问模式启动。可替换策略仍能拒绝或询问，详见[审批插件](docs/approval.md)。
 - `/new` 新建会话；`/resume` 用上下键或编号选择当前工作区的会话；`/rename 标题` 修改当前会话的显示标题。这些命令不发起模型请求。
+- 交互终端默认使用固定历史视图（Zellij 和部分基础终端回退到内联模式）。直接点击工具调用，拖选文字松手复制，Esc 取消高亮。Ctrl+T 可切换为终端原生选择。
+- `/config → Appearance → Screen mode` 可切换 Auto、Fullscreen、Inline，下次启动生效。`--session-name` 和 `/resume` 都显示最近最多四轮对话。全屏模式向上滚动加载更早记录，内联模式按 Page Up 打印更早一页。
 - `/exit`：等待当前任务结束后退出；Ctrl-C 中止活动任务并清理控制台子进程。
 
 steering 只有成功保存后才确认；已应用消息持久化，待处理队列不承诺崩溃恢复。stderr 审批帧带每个子进程独立的认证 token。
@@ -170,7 +172,7 @@ i --runtime console --no-logo -C /path/to/project
 
 ### 中文交互编辑
 
-控制台已修复中文输入与退格，**未新增第三方库**。按 UTF-8 字符边界插入/删除，支持方向键、Home/End、内存历史和括号粘贴；后台输出不会覆盖草稿，任务完成会显示 `[task finished]`。支持括号粘贴的终端不会因为粘贴内容中的换行而自动提交。输入行使用水平滚动窗口。
+控制台已修复中文输入与退格，**未新增第三方库**。按 UTF-8 字符边界插入/删除，支持方向键、Home/End、内存历史和括号粘贴；后台输出不会覆盖草稿，任务完成会显示 `[Turn finished]`。支持括号粘贴的终端不会因为粘贴内容中的换行而自动提交。输入行使用水平滚动窗口。
 
 这是按 Unicode 标量编辑，不是完整字素编辑器。复杂 emoji、组合符等未覆盖字符会在编辑行显示为 ASCII 转义，提交保留原文。管道/非 TTY 仍按行读取。正常退出、错误及 Ctrl-C 会恢复终端模式；SIGKILL / panic-abort 无法执行清理。详见[控制台边界与测试](docs/console.md)。
 

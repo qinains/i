@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {reconcile} from './reconcile_lean.mjs';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -368,7 +370,68 @@ test('paired cost uses cache rates and omits unmatched outcomes and incomplete u
     assert.equal(summary.paired.candidate_savings_ratio,.5);
 });
 
-test('paired decision prioritizes verified quality, all-run cost, requests and then time, never cache alone',()=>{
+test('offline invoices bind exact report bytes and a complete schedule, without disclosing prompts',()=>{
+    const arms=['base','trial'];
+    const results=arms.map(profile=>({profile,task:'first',model:'fixture',repeat:1,
+        correct:true,status:'completed',prompt:'PRIVATE_FIXTURE'}));
+    const report={version:2,arms,tasks:['first'],models:['fixture'],repeats:1,scheduled_runs:2,results};
+    const bytes=Buffer.from(JSON.stringify(report));
+    const hash=b=>createHash('sha256').update(b).digest('hex');
+    const runs=results.map(({model,profile,task,repeat},i)=>({model,profile,task,repeat,
+        net_usd_micros:i===0?1000000:0})).reverse();
+    const bill={report_sha256:hash(bytes),total_usd_micros:1000000,runs};
+    const out=reconcile(bytes,bill);
+    assert.deepEqual(out.summary,out.byModel.fixture);
+    assert.equal(out.summary.decision.preferred,'trial');
+    assert.equal(out.summary.groups.base.billed_usd_per_correct_result,1);
+    assert.equal(out.summary.groups.trial.billed_usd_per_correct_result,0);
+    assert.equal(out.summary.groups.trial.usd_per_correct_result,null);
+    assert.ok(!JSON.stringify(out).includes('PRIVATE_FIXTURE'));
+    assert.equal(bytes.toString(),JSON.stringify(report));
+    assert.throws(()=>reconcile(bytes+' ',bill),/does not match/);
+    assert.throws(()=>reconcile(bytes,{...bill,runs:runs.slice(1)}),/exactly one/);
+    assert.throws(()=>reconcile(bytes,{...bill,runs:[runs[0],runs[0]]}),/duplicate/);
+    assert.throws(()=>reconcile(bytes,{...bill,total_usd_micros:0}),/total mismatch/);
+    for(const amount of [-1,1.5,null,Number.MAX_SAFE_INTEGER])
+        assert.throws(()=>reconcile(bytes,{...bill,runs:[{...runs[0],net_usd_micros:amount},runs[1]]}),/invalid net/);
+    assert.throws(()=>reconcile(bytes,{...bill,runs:[{...runs[0],repeat:2},runs[1]]}),/unmatched/);
+    const amended=changes=>{
+        const b=JSON.stringify({...report,...changes});
+        return reconcile(b,{...bill,report_sha256:hash(b)});
+    };
+    assert.throws(()=>amended({results:[results[0]]}),/schedule/);
+    assert.throws(()=>amended({results:[results[0],results[0]]}),/duplicate/);
+    assert.throws(()=>amended({results:[{...results[0],billed_usd:2},results[1]]}),/conflicts/);
+    const regression=amended({results:[results[0],{...results[1],correct:false}]});
+    assert.equal(regression.summary.decision.preferred,'base');
+    assert.equal(regression.summary.decision.reason,'quality');
+});
+
+test('invoice CLI handles rotated ABC schedules and preserves per-model decisions',()=>{
+    const dir=mkdtempSync(join(tmpdir(),'i-bill-'));
+    try {
+        const models=['first','second'], tasks=['ledger'], arms=abc.arms;
+        const schedule=abc.schedule(models,[{key:tasks[0]}],2,6);
+        const results=schedule.map(row=>({...row,status:'completed',correct:true,prompt:'PRIVATE_FIXTURE'}));
+        const report=JSON.stringify({version:2,models,tasks,arms,repeats:2,scheduled_runs:results.length,results});
+        const runs=schedule.map(row=>({...row,net_usd_micros:
+            row.model==='first'?arms.indexOf(row.profile):2-arms.indexOf(row.profile)}));
+        const invoice={report_sha256:createHash('sha256').update(report).digest('hex'),
+            total_usd_micros:12,runs:runs.reverse()};
+        const path=join(dir,'report.json'), bill=join(dir,'bill.json');
+        writeFileSync(path,report);
+        writeFileSync(bill,JSON.stringify(invoice));
+        const output=execFileSync(process.execPath,[fileURLToPath(new URL('./reconcile_lean.mjs',import.meta.url)),path,bill],{encoding:'utf8'});
+        assert.ok(!output.includes('PRIVATE_FIXTURE'));
+        const {byModel,summary}=JSON.parse(output);
+        assert.equal(Object.keys(summary.pairs).length,3);
+        assert.equal(byModel.first.pairs.lean_vs_script.decision.preferred,'lean');
+        assert.equal(byModel.second.pairs.lean_vs_script.decision.preferred,'script');
+        assert.equal(readFileSync(path,'utf8'),report);
+    } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+test('paired decision prioritizes quality, all-run net cost, requests, time and finally complete cache coverage',()=>{
     const arms=['base','trial'];
     const entry=(profile,task,correct,usd,requests=2,seconds=1)=>{
         const field={tokens:10,reported_responses:requests};
@@ -379,7 +442,30 @@ test('paired decision prioritizes verified quality, all-run cost, requests and t
     };
     const a=entry('base','first',true,1),b=entry('trial','first',true,1);
     const compare=(...rows)=>reportSummary(rows,arms).decision;
-    assert.equal(compare(a,b).reason,'tie');
+    assert.equal(compare(a,b).reason,'cache_hit_ratio');
+    assert.equal(compare(a,{...b,usage:a.usage}).reason,'tie');
+    assert.equal(compare(a,{...b,usage:{...b.usage,cache_hit:{...b.usage.cache_hit,paired_responses:1}}}).reason,'tie');
+    const nextA=entry('base','second',true,1),nextB=entry('trial','second',true,1);
+    // A provider may count paired responses but omit the corresponding token totals.
+    nextA.usage.cache_hit={input:null,cached:null,paired_responses:2};
+    const partial=reportSummary([a,b,nextA,nextB],arms);
+    assert.equal(partial.decision.reason,'tie');
+    assert.equal(partial.groups.base.cache_hit_ratio,1);
+    assert.equal(partial.groups.base.cache_paired_responses,4);
+    assert.equal(partial.groups.base.cache_counted_responses,2);
+    assert.equal(compare({...a,billed_usd:0.1},b).reason,'incomplete_cost');
+    assert.equal(compare({...a,billed_usd:0.1},{...b,billed_usd:0}).preferred,'trial');
+    assert.equal(compare({...a,billed_usd:0.1},{...b,billed_usd:0}).reason,'total_billed_usd');
+    const invoice=(x,y)=>reportSummary([{...a,billed_usd:x},{...entry('trial','first',true,0.5),billed_usd:y}],arms);
+    const reversed=invoice(0.1,0.2);
+    assert.equal(reversed.decision.preferred,'base');
+    assert.equal(reversed.paired.cost_basis,'billed_usd');
+    assert.equal(reversed.paired.candidate_savings_ratio,-1);
+    assert.equal(invoice(0.1,0).paired.candidate_savings_ratio,1);
+    assert.equal(invoice(0,0.1).paired.candidate_savings_ratio,null);
+    assert.equal(invoice(0.1,undefined).paired.candidate_usd,null);
+    assert.equal(invoice(0.1,-1).paired.candidate_savings_ratio,null);
+    assert.equal(invoice(undefined,undefined).paired.cost_basis,'api_equivalent_usd');
     assert.equal(compare(a,{...b,seconds:.5}).preferred,'trial');
     assert.equal(compare(a,entry('trial','first',true,1,1,9)).reason,'requests');
     const cheaper=entry('trial','first',true,.5,5,9);
@@ -396,6 +482,25 @@ test('paired decision prioritizes verified quality, all-run cost, requests and t
     assert.equal(compare(a,{...b,status:'connection_error',correct:null}).reason,'run_error');
     assert.equal(compare(a,b,b).preferred,null);
     assert.equal(reportSummary([a,cheaper],arms,4).decision.preferred,null);
+});
+
+test('duplicate runs never pick an invoice by row order or hide unaffected pairs',()=>{
+    const a={model:'m',task:'t',repeat:1,correct:true,status:'completed',profile:'base',billed_usd:1};
+    const b={...a,profile:'trial',billed_usd:.5};
+    const c={...b,billed_usd:2};
+    const summarize=rows=>reportSummary(rows,['base','trial']);
+    for(const rows of [[a,b,c],[c,a,b],[a,b,c,b],[a,b,a]]){
+        const {decision,paired}=summarize(rows);
+        assert.equal(decision.reason,'incomplete_or_duplicate_pairs');
+        assert.equal(paired.observed,0);
+        assert.equal(paired.candidate_savings_ratio,null);
+        const mixed=summarize([...rows,{...a,repeat:2},{...b,repeat:2}]);
+        assert.equal(mixed.paired.observed,1);
+        assert.equal(mixed.paired.candidate_savings_ratio,.5);
+        assert.equal(mixed.decision.preferred,null);
+    }
+    assert.equal(summarize([a,b,c]).groups.trial.total_billed_usd,2.5);
+    assert.throws(()=>reportSummary([a,b],['base','base']),/distinct/);
 });
 
 test('task report distinguishes unknown, zero and a positive partial cache observation',()=>{
@@ -447,11 +552,13 @@ test('evaluation policy does not grant writes, shell, or an external substitute 
         {name:'shell',external:false,decision:'allow'},
         {name:'edit',external:false,decision:'allow'},
         {name:'context_history',external:false,decision:'allow'},
+        {name:'tools',external:false,decision:'allow'},
+        {name:'tools',external:true,decision:'allow'},
     ];
     const input=requests.map((data,id)=>JSON.stringify({event:'tool_approval',id,data})).join('\n')+'\n';
     const output=execFileSync(process.execPath,[script,'--read-only-policy'],{input,encoding:'utf8'});
     const decisions=output.trim().split('\n').map(line=>JSON.parse(line).data.decision);
-    assert.deepEqual(decisions,['allow','deny','deny','deny','deny','allow']);
+    assert.deepEqual(decisions,['allow','deny','deny','deny','deny','allow','allow','deny']);
 });
 
 test('artifact policy keeps auto approval inside the isolated fixture file',()=>{
@@ -617,7 +724,7 @@ if (args[0]==='--runtime') {
         const units=fs.readFileSync(option('-C')+'/inventory.tsv','utf8').trim().split('\\n').slice(1)
             .map(line=>line.split('\\t')).filter(([name])=>name===region).reduce((sum,[,n])=>sum+Number(n),0);
         answer=JSON.stringify({region,code,units});
-        if (cfg.budget.fold_old_replies)console.error('[context: folded 2 older replies; original text remains available]');
+        if (cfg.budget.fold_old_replies)console.error('[Context: folded 2 older replies; original text remains available]');
     }else if (!fs.existsSync(option('-C')+'/logs/hour-3.jsonl')) process.exit(1);
     console.log('Interim commentary that should not be graded.');
     fs.writeFileSync(session,JSON.stringify({messages:[...messages,...evidence,{role:'assistant',content:answer}]}));

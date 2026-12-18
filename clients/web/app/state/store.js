@@ -1,9 +1,11 @@
 const DB='harness_state';
-import {validateSession} from './records.js';
+import {openEvidence,prepareEvidence,writeEvidence,deleteEvidence,forgetEvidence} from './history-evidence.js';
+import {canDeferSession,validateSession} from './records.js';
 import {archiveBatch,archiveFits,archiveWarns,archiveList,archiveMetadata,archivePage,archiveSearch} from './output-archive.js';
 import {detachHistoryImages,historyImageReferences,restoreHistoryImage} from './history-images.js';
-const LIMIT=64*1024*1024;
+import {paginate,readPages,writePages,verifyPages,removePages} from './session-pages.js';
 const MiB=1024*1024;
+const hasFileWrites=history=>Array.isArray(history)&&history.some(m=>m?.role==='tool'&&typeof m.content==='string'&&m.content.startsWith('Wrote '));
 async function prepareImages(record,budget){
     validateSession(record);
     const draft=record.composerBlocks??[],queued=record.pendingMessages??[];
@@ -29,14 +31,9 @@ async function prepareImages(record,budget){
 export class SessionRevisionConflict extends Error {
     constructor(){super('Session changed in another window. Reload before continuing; your draft is not overwritten.');}
 }
-function checked(record,logicalImageBytes) {
-    const bytes=new Blob([JSON.stringify(record)]).size+logicalImageBytes;
-    if(bytes>LIMIT) throw new Error('Session exceeds 64 MiB; previous checkpoint retained. Start a new conversation.');
-    return bytes;
-}
 export async function openStateStore() {
     const db=await new Promise((resolve,reject)=>{
-        const request=indexedDB.open(DB,4);
+        const request=indexedDB.open(DB,6);
         request.onupgradeneeded=event=>{
             const database=request.result;
             if(event.oldVersion<1){
@@ -63,6 +60,7 @@ export async function openStateStore() {
                 const images=database.createObjectStore('history_images',{keyPath:['sessionId','hash']});
                 images.createIndex('sessionId','sessionId');
             }
+            if(event.oldVersion<5)database.createObjectStore('session_pages');
         };
         request.onsuccess=()=>{request.result.onversionchange=()=>request.result.close();resolve(request.result);};
         request.onerror=()=>reject(new Error('Cannot open browser state storage.'));
@@ -80,27 +78,37 @@ export async function openStateStore() {
     async function all(name) {
         return new Promise((resolve,reject)=>{const tx=db.transaction(name);const request=tx.objectStore(name).getAll();tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);});
     }
-    async function readSessions(id){
-        const checks=new Map(),invalid=new Set();
+    const cache=new Map();
+    async function readSessions(id,defer,lazy=false){
+        const checks=new Map(),invalid=new Set(),broken=new Set(),pages=new Map();
         const rows=await new Promise((resolve,reject)=>{
-            const tx=db.transaction(['sessions','history_images']),sessions=tx.objectStore('sessions'),images=tx.objectStore('history_images');
+            const tx=db.transaction(['sessions','history_images','session_pages']),sessions=tx.objectStore('sessions'),images=tx.objectStore('history_images');
             const request=id===undefined?sessions.getAll():sessions.get(id);
             request.onsuccess=()=>{
                 const rows=id===undefined?request.result:request.result?[request.result]:[];
                 for(const row of rows){
-                    let refsByHash;
-                    try{refsByHash=historyImageReferences(row);}
-                    catch{invalid.add(row);continue;}
-                    const entries=[];
-                    for(const [hash,refs] of refsByHash){
-                        const blob=images.get([row.id,hash]);
-                        entries.push({hash,refs,blob});
-                    }
-                    if(entries.length)checks.set(row,entries);
+                    if(defer?.(row))continue;
+                    readPages(tx.objectStore('session_pages'),row,verification=>{
+                        if(verification.length)pages.set(row,verification);
+                        let refsByHash;
+                        try{refsByHash=historyImageReferences(row);}
+                        catch{invalid.add(row);return;}
+                        const entries=[];
+                        for(const [hash,refs] of refsByHash){
+                            const blob=images.get([row.id,hash]);
+                            entries.push({hash,refs,blob});
+                        }
+                        if(entries.length)checks.set(row,entries);
+                    },()=>broken.add(row));
                 }
             };
             tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);
         });
+        for(const [row,verification] of pages){
+            try{cache.set(row.id,await verifyPages(verification));}
+            catch{broken.add(row);}
+            pages.delete(row);
+        }
         // Verify after the IDB transaction; don't hold it open for crypto or
         // allocate a second encoded copy of every session image at once.
         for(const [row,entries] of checks){
@@ -108,7 +116,13 @@ export async function openStateStore() {
                 for(const {hash,refs,blob} of entries)await restoreHistoryImage(hash,refs,blob.result);
             }catch{invalid.add(row);}
         }
-        if(id===undefined)return {sessions:rows.filter(row=>!invalid.has(row)),invalidImages:invalid.size};
+        for(const row of id===undefined?rows:rows?[rows]:[]){
+            if(row._pages||invalid.has(row)||broken.has(row))continue;
+            try{await openEvidence(db,row,lazy&&canDeferSession(row));}
+            catch{broken.add(row);}
+        }
+        if(id===undefined)return {sessions:rows.filter(row=>!row._pages&&!invalid.has(row)&&!broken.has(row)),invalidImages:invalid.size,invalidPages:broken.size};
+        if(broken.size)throw new Error('Invalid saved session.');
         if(invalid.size)throw new Error('Session image blob is missing or invalid.');
         return rows;
     }
@@ -158,8 +172,29 @@ export async function openStateStore() {
         };
     }
     return {
-        async load(){const [workspaces,saved,ui]=await Promise.all([all('workspaces'),readSessions(),all('ui')]);return {workspaces,...saved,ui:ui.find(r=>r.key==='main') ?? null};},
+        async load({lazy=false}={}){
+            const [workspaces,settings]=await Promise.all([all('workspaces'),all('ui')]);
+            const ui=settings.find(r=>r.key==='main')??null,deferred=[];
+            const saved=await readSessions(undefined,row=>{
+                if(!lazy||!ui?.activeSessionId||row.id===ui.activeSessionId||!row._pages||!canDeferSession(row))return false;
+                try{validateSession({...row,history:[],transcript:[]});}catch{return false;}
+                const {id,workspaceId,revision,name,titleText,connectionId,connectionIdentity,mode,status,updatedAt}=row;
+                const hasWrites=row._pages.history?row._pages.history.hasWrites!==false:hasFileWrites(row.history);
+                deferred.push({id,workspaceId,revision,name,titleText,connectionId,connectionIdentity,mode,status,updatedAt,hasWrites});
+                return true;
+            },lazy);
+            return {workspaces,...saved,ui,deferred};
+        },
         readSession,
+        async readSessionHead(id){
+            const row=await fetchOutputs('sessions',s=>s.get(id));
+            if(!row)return;
+            const {workspaceId,revision,name,titleText,connectionId,connectionIdentity,mode,status,updatedAt}=row;
+            const hasWrites=row._pages?.history?row._pages.history.hasWrites!==false:hasFileWrites(row.history);
+            return {id:row.id,workspaceId,revision,name,titleText,connectionId,connectionIdentity,mode,status,
+                updatedAt,hasWrites,deferable:canDeferSession(row)};
+        },
+        readWorkingSession:id=>readSessions(id,undefined,true),
         listSessionTargets(){
             return new Promise((resolve,reject)=>{
                 const tx=db.transaction('sessions'),request=tx.objectStore('sessions').openCursor(),targets=[];
@@ -183,11 +218,20 @@ export async function openStateStore() {
                 !fork.outputs.every(id=>typeof id==='string'&&/^[a-f0-9-]{1,96}$/u.test(id))))
                 throw new Error('Invalid archive fork.');
             const copy=structuredClone(snapshot);
+            const original=copy.history;
+            const evidence=await prepareEvidence(snapshot,copy,clearOutputs);
+            const history=copy.history;
             const {blobs,logicalBytes}=await detachHistoryImages(copy);
-            const bytes=checked(copy,logicalBytes);
-            return write(clearOutputs||fork?['sessions','history_images','outputs','output_metadata']:['sessions','history_images'],(store,result,fail,tx)=>{
+            const {plan,nearLimit}=await paginate(copy,logicalBytes+(copy._evidence?.bytes??0));
+            if(plan.history)copy._pages.history.hasWrites=hasFileWrites(history);
+            let next;
+            const stores=['sessions','history_images','session_pages'];
+            if(clearOutputs||fork)stores.push('outputs','output_metadata');
+            return write(stores,(store,result,fail,tx)=>{
                 const get=store.get(copy.id);get.onsuccess=()=>{
                     if((get.result?.revision ?? 0)!==expectedRevision||fork&&get.result){fail(new SessionRevisionConflict());return;}
+                    writeEvidence(tx.objectStore('session_pages'),copy,get.result,evidence,original,clearOutputs,fail);
+                    next=writePages(tx.objectStore('session_pages'),copy.id,plan,get.result,cache.get(copy.id));
                     if(fork)forkOutputs(tx,fork,copy,fail);
                     if(clearOutputs){
                         removeOutputs(tx,copy.id);
@@ -200,7 +244,13 @@ export async function openStateStore() {
                     }
                     copy.revision=expectedRevision+1;copy.updatedAt=Date.now();store.put(copy);result(copy.revision);
                 };
-            }).then(revision=>{if(bytes>=LIMIT*0.8)onNearLimit?.();return revision;});
+            }).then(revision=>{
+                if(clearOutputs)forgetEvidence(snapshot);
+                if(Object.keys(next).length)cache.set(copy.id,next);
+                else cache.delete(copy.id);
+                if(nearLimit)onNearLimit?.();
+                return revision;
+            });
         },
         createWorkspace(record){return write('workspaces',store=>store.add(structuredClone(record)));},
         commitWorkspace(record){return write('workspaces',store=>store.put(structuredClone(record)));},
@@ -209,7 +259,7 @@ export async function openStateStore() {
             // Only delete the revisions the user saw. Check one snapshot at a
             // time; aborting also rolls back earlier deletes and their blobs.
             const targets=records.map(({id,workspaceId,revision})=>({id,workspaceId,revision}));
-            return write(['sessions','outputs','output_metadata','history_images'],(sessions,_result,fail,tx)=>{
+            return write(['sessions','outputs','output_metadata','history_images','session_pages'],(sessions,_result,fail,tx)=>{
                 function next(index){
                     if(index===targets.length)return;
                     const {id,workspaceId,revision}=targets[index],get=sessions.get(id);
@@ -218,11 +268,13 @@ export async function openStateStore() {
                             fail(new SessionRevisionConflict());return;
                         }
                         sessions.delete(id);removeOutputs(tx,id);removeHistoryImages(tx,id);
+                        removePages(tx.objectStore('session_pages'),id);
+                        deleteEvidence(tx.objectStore('session_pages'),id);
                         next(index+1);
                     };
                 }
                 next(0);
-            });
+            }).then(()=>{for(const {id} of targets)cache.delete(id);});
         },
         async outputAction(id,{action,entries,start,id:outputId,offset,limit,query,tail}){
             if(action==='list'||action==='outputs'){
@@ -257,5 +309,17 @@ export async function withWorkspaceLock(id,fn) {
     if(!navigator.locks?.request) throw new Error('This browser does not support safe workspace locking.');
     return navigator.locks.request(`harness:workspace:${id}`,{ifAvailable:true},lock=>{
         if(!lock) throw new Error('This workspace is in use in another window.');return fn();
+    });
+}
+
+// Unlike the workspace lock this covers the first and final checkpoints
+// as well as model/tool execution. A crashed tab releases its lease.
+export function claimTurn(id,signal) {
+    if(!globalThis.navigator?.locks?.request)return Promise.resolve(()=>{});
+    return new Promise((resolve,reject)=>{
+        navigator.locks.request(`harness:turn:${id}`,signal?{signal}:{ifAvailable:true},lock=>{
+            if(!lock){resolve(null);return;}
+            return new Promise(release=>resolve(release));
+        }).catch(reject);
     });
 }

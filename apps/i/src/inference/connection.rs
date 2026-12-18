@@ -1,6 +1,53 @@
 //! Managed provider worker lifecycle, request identity and failure classification.
 use super::*;
 
+fn retry_confirmed(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|v| v == json!({"choice":1}))
+}
+
+fn confirm_transport_retry() -> bool {
+    if !interactive_question()
+        || !storage_wait::local()
+        || env::var_os("I_CONSOLE_LIVE_RETRY").is_none()
+    {
+        return false;
+    }
+    let lang = i_services::paths::preferred_language().unwrap_or_else(i18n::detect_system_language);
+    let (question, options) = if lang.starts_with("zh") {
+        (
+            "模型响应中断，已重试一次。请求可能已计费，再试可能重复扣费。只重试当前模型请求？",
+            ["停止，不再发送", "再试一次，不重跑工具"],
+        )
+    } else {
+        (
+            "Model response interrupted after one retry. Prior attempts may be billed. Retry only this model request?",
+            [
+                "Stop without sending again",
+                "Retry once without rerunning tools",
+            ],
+        )
+    };
+    let spec = json!({"question":question,"options":options,"local_retry":true});
+    console_frame(&format!(":question:{spec}"));
+    let reply = prompt("");
+    console_frame(":question-done");
+    reply.is_ok_and(|line| retry_confirmed(&line))
+}
+
+#[test]
+fn retry_requires_the_explicit_second_option() {
+    assert!(retry_confirmed(r#"{"choice":1}"#));
+    for line in [
+        "",
+        "yes",
+        r#"{"choice":0}"#,
+        r#"{"text":"continue"}"#,
+        r#"{"choice":1,"text":"no"}"#,
+    ] {
+        assert!(!retry_confirmed(line));
+    }
+}
+
 impl Plugins {
     pub(crate) fn managed_context(&self) -> bool {
         self.provider["completion"] == "plugin" && self.provider["managed_connection"] == "chatgpt"
@@ -19,12 +66,12 @@ impl Api {
         let builtins = if compact {
             json!([])
         } else {
-            self.plugins.builtins().clone()
+            self.plugins.presented()
         };
         let additional = if compact {
             &[][..]
         } else {
-            self.plugins.definitions.as_slice()
+            self.plugins.disclosed(&self.plugins.definitions)
         };
         let mut extra_body = json!(self.config.extra_body);
         if compact {
@@ -53,7 +100,7 @@ impl Api {
             None
         };
         let mut request = json!({"event":"provider_complete","workspace":self.plugins.root,
-                "data":{"version":1,"protocol":self.protocol,"history":provider_history(history),"model":self.model,
+                "data":{"version":1,"protocol":self.protocol,"history":provider_history(history),"model":self.request_model(bounded_summary),
                     "tools":builtins,"plugin_tools":additional,"compact":compact,
                     "max_tokens":max_tokens,"extra_body":extra_body,
                     "reuse_input_prefix": reuse.is_some() && !compact && !self.turn.private_turn && self.turn.private_context.is_none(),
@@ -68,17 +115,26 @@ impl Api {
             request["data"]["cache_mode"] =
                 json!(std::env::var("I_CHATGPT_CACHE").unwrap_or_else(|_| "both".into()));
         }
-        let ticket = self.turn.share_budget.reserve()?;
+        let mut ticket = self.turn.share_budget.reserve()?;
         let send = async {
             use std::hash::BuildHasher;
             let jitter = std::collections::hash_map::RandomState::new();
             let mut retries = RetryBudget::default();
+            let mut manual_retry = false;
             loop {
                 if managed.is_some() {
                     // Reserve before starting so cancellation also consumes an attempt.
                     self.turn.network.lock().unwrap().begin()?;
                 }
                 let started = std::time::Instant::now();
+                net_sample(
+                    if bounded_summary {
+                        "host.summary.before_plugin"
+                    } else {
+                        "host.model.before_plugin"
+                    },
+                    &request["data"],
+                );
                 let result = Worker::complete(
                     entry["exec"].clone(),
                     dir.clone(),
@@ -88,27 +144,64 @@ impl Api {
                     request.clone(),
                 )
                 .await;
-                let safe_failure = result
+                let retryable_failure = result
                     .as_ref()
                     .err()
                     .and_then(|err| err.downcast_ref::<worker::RetryableConnect>());
+                if let Err(error) = &result {
+                    let phase = worker::diagnostic_phase(error);
+                    let submission = submission_stage(completion_failure_kind(
+                        error,
+                        managed.as_deref() == Some("chatgpt"),
+                    ));
+                    net_sample(
+                        "host.plugin.failure",
+                        &json!({"failed":true,"phase":phase,"submission":submission,"elapsed_ms":started.elapsed().as_millis()}),
+                    );
+                }
                 if managed.is_some() {
                     self.turn.network.lock().unwrap().finish(
                         started.elapsed(),
                         &result,
-                        safe_failure,
+                        retryable_failure,
+                        managed.as_deref() == Some("chatgpt"),
                     );
                 }
-                let eligible = safe_failure
+                let eligible = retryable_failure
                     .filter(|_| !bounded_summary && managed.as_deref() == Some("chatgpt"));
                 let physical_slot = self.turn.network.lock().unwrap().can_start();
+                if eligible.is_some_and(|f| {
+                    !retries.allow_transport(f.uncertain, self.config.network_retries)
+                }) {
+                    if manual_retry
+                        || !physical_slot
+                        || compact
+                        || self.turn.private_turn
+                        || !self.turn.task_usage.lock().unwrap().has_request_slots(1)
+                        || !confirm_transport_retry()
+                    {
+                        return result.context("response interrupted; stopped to avoid further duplicate charges. Check your connection, then continue from the last saved step");
+                    }
+                    manual_retry = true;
+                }
                 match retries.decide(
                     eligible.map(|f| f.refresh),
                     self.config.network_retries,
                     physical_slot,
                 ) {
-                    RetryDecision::Stop => break result,
-                    RetryDecision::Exhausted(reason) => return result.context(reason),
+                    RetryDecision::Stop => {
+                        break retries.logical_result(result);
+                    }
+                    RetryDecision::Exhausted(reason) => {
+                        let reason = if retries.transport_replayed
+                            || eligible.is_some_and(|f| f.uncertain)
+                        {
+                            "retry or attempt limit reached; request may have been submitted"
+                        } else {
+                            reason
+                        };
+                        return retries.logical_result(result).context(reason);
+                    }
                     RetryDecision::Retry => {}
                 }
                 let Some(failure) = eligible else {
@@ -120,21 +213,30 @@ impl Api {
                 retries.retries = retries.retries.saturating_add(1);
                 retries.refreshes += u8::from(failure.refresh);
                 let attempt = retries.retries;
-                eprintln!(
-                    "[ChatGPT {failure}; retry {attempt} in {}s; Esc cancels]",
-                    delay.as_secs()
-                );
-                console_frame(&format!(
-                    ":retry:{}:{}:{attempt}",
-                    delay.as_secs(),
-                    failure.kind
-                ));
-                {
-                    let _span = self.turn.meter.span("backoff");
-                    tokio::time::sleep(delay).await;
+                net::backoff(
+                    &self.turn.meter,
+                    delay,
+                    failure.kind,
+                    attempt,
+                    format!("ChatGPT {failure}; retry {attempt}"),
+                )
+                .await;
+                if failure.uncertain {
+                    retries.transport_replayed = true;
+                    let mut usage = self.turn.task_usage.lock().unwrap();
+                    if bounded_summary {
+                        usage
+                            .begin_summary_for(&self.config.resources, self.request_model(true))?;
+                    } else {
+                        usage.begin_request()?;
+                    }
+                    console_frame(&usage.resource_frame());
+                    drop(usage);
+                    ticket = self.turn.share_budget.reserve()?;
+                    self.turn.network.lock().unwrap().uncertain_retries += 1;
+                } else {
+                    self.turn.network.lock().unwrap().safe_retries += 1;
                 }
-                self.turn.network.lock().unwrap().safe_retries += 1;
-                console_frame(":retry-done");
             }
         };
         let mut reply = tokio::select! {
@@ -146,6 +248,7 @@ impl Api {
             })?,
         };
         ensure!(reply["version"] == 1, "unsupported provider contract");
+        net_sample("host.plugin.normalized_response", &reply["response"]);
         if let Some(shape) = i_context_budget::request_audit::Shape::from_worker(
             reply
                 .get_mut("request_audit")
@@ -217,7 +320,7 @@ impl Api {
             scope.as_array_mut()?.push(json!({
                 "identity":i_services::managed_budget_identity(&self.plugins.provider).unwrap_or_else(|| epoch.clone()),
                 "proxy":proxy, "compact":compact, "max_tokens":self.max_tokens,
-                "tools":self.plugins.builtins(), "plugin_tools":self.plugins.definitions,
+                "tools":self.plugins.presented(), "plugin_tools":self.plugins.disclosed(&self.plugins.definitions),
             }));
         }
         Some(scope)
@@ -230,20 +333,31 @@ pub(crate) fn completion_failure_kind(
     if let Some(kind) = error.downcast_ref::<blockers::Kind>() {
         return *kind;
     }
-    if managed_chatgpt && error.is::<worker::ContextRejection>() {
+    if matches!(
+        worker::diagnostic_phase(error),
+        Some("worker_start" | "worker_preflight")
+    ) {
+        return blockers::Kind::BeforeSubmission;
+    }
+    if !managed_chatgpt {
+        return blockers::Kind::SubmissionUnknown;
+    }
+    if error.is::<worker::ContextRejection>() {
         return blockers::Kind::ContextLimit;
     }
-    if managed_chatgpt
-        && (error.downcast_ref::<worker::RetryableConnect>().is_some()
-            || matches!(
-                worker::diagnostic_phase(error),
-                Some("authorization" | "request_preparation")
-            ))
-    {
-        blockers::Kind::BeforeSubmission
-    } else if managed_chatgpt && worker::diagnostic_phase(error) == Some("http_rejection") {
-        blockers::Kind::ProviderHttpError
-    } else {
-        blockers::Kind::SubmissionUnknown
+    if let Some(failure) = error.downcast_ref::<worker::RetryableConnect>() {
+        return if failure.uncertain {
+            blockers::Kind::SubmissionUnknown
+        } else {
+            blockers::Kind::BeforeSubmission
+        };
+    }
+    match worker::diagnostic_phase(error) {
+        Some("authorization" | "request_preparation") => blockers::Kind::BeforeSubmission,
+        Some("http_rejection") => blockers::Kind::ProviderHttpError,
+        Some("response_body" | "response_decode" | "response_stream_error") => {
+            blockers::Kind::ProviderInvalidResponse
+        }
+        _ => blockers::Kind::SubmissionUnknown,
     }
 }

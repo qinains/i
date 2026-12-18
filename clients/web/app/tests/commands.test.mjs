@@ -7,6 +7,8 @@ test('slash candidates match only leading commands and expose real per-platform 
     assert.equal(commandCandidates(catalog,'explain /mode').length,0);assert.equal(commandCandidates(catalog,'/com').length,0);assert.equal(commandCandidates(catalog,'/').some(x=>x.value==='/compact'),false);
     assert.deepEqual(commandCandidates(catalog,'/mo').map(x=>x.value),['/mode']);assert.deepEqual(commandCandidates(catalog,'/mode a').map(x=>x.value),['/mode ask','/mode auto']);assert.equal(commandCandidates(catalog,'/mode auto').length,0);
     assert.deepEqual(commandCandidates(catalog,'/mode').map(x=>x.value),['/mode','/mode ask','/mode auto','/mode status']);
+    assert.deepEqual(commandCandidates(catalog,'/conf').map(x=>x.value),['/config']);
+    assert.deepEqual(commandCandidates(catalog,'/sett').map(x=>x.value),[]);
 });
 test('dynamic candidates use real session ids and workspace paths, not unrelated data',()=>{
     const result=commandCandidates(catalog,'/resume ',{sessions:[{id:'abc',name:'A name'}]});assert.equal(result[0].value,'/resume abc');

@@ -2,23 +2,12 @@ use super::*;
 
 // Re-read at dispatch: the owner can revoke a Control grant during a hook.
 fn console_requires_ask(allow_all: bool) -> bool {
-    let shared = env::var_os("I_CONSOLE_SHARED_TASK");
-    if shared.is_some() && !allow_all {
-        return true;
-    }
-    let Some(path) = env::var_os("I_CONSOLE_APPROVAL_MODE_FILE") else {
-        return shared.is_some();
-    };
-    i_session::state::read_bounded(Path::new(&path), 4096)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_none_or(|state| {
-            state["mode"] != "auto"
-                || shared.is_some_and(|id| {
-                    id.to_str()
-                        .is_none_or(|id| state["control_task"].as_str() != Some(id))
-                })
-        })
+    let path = env::var_os("I_CONSOLE_APPROVAL_MODE_FILE").map(std::path::PathBuf::from);
+    i_services::approval::requires_ask(
+        path.as_deref(),
+        env::var_os("I_CONSOLE_SHARED_TASK").as_deref(),
+        allow_all,
+    )
 }
 
 pub(super) fn shell_program() -> &'static str {
@@ -106,6 +95,9 @@ impl Workspace {
         } else {
             plugins.tool_policy.requires_confirmation(name, args)
         }) || plugin.is_some_and(|plugin| plugin["risk"] == "high");
+        if plugin.is_some() && matches!(name, "browser_verify" | "mac_verify") {
+            ensure!(!share_sandbox::shared(), "UI verification is local only");
+        }
         let decision = if self.yes || read_only || shell_opt_in {
             "allow"
         } else {
@@ -134,7 +126,10 @@ impl Workspace {
         let ask = if self.recovering_effects || console_requires_ask(plugins.allow_all) {
             !read_only || plugin.is_some() || mandatory || decision == "ask"
         } else {
-            (decision == "ask" || mandatory) && !plugins.allow_all
+            ((decision == "ask" || mandatory) && !plugins.allow_all)
+                || plugins
+                    .tool_policy
+                    .explicitly_requires_confirmation(name, args)
         };
         if ask {
             waiting()?;
@@ -308,8 +303,18 @@ impl Workspace {
                 data["inputs"] = Value::Object(bound);
             }
             ensure!(!cancelled(), "cancelled");
-            return plugins.call(plugin, "tool", data);
+            return plugins.call_with_cancel(plugin, "tool", data, Some(cancelled));
         }
+        let files = if plugins.allow_all
+            && matches!(name, "read" | "list" | "search" | "glob" | "view_image")
+            && !self.recovering_effects
+            && !share_sandbox::shared()
+            && !console_requires_ask(true)
+        {
+            files.with_external_reads()
+        } else {
+            files
+        };
         let mut shared = i::workspace::Workspace::new(
             files,
             i::workspace::Limits {
@@ -431,6 +436,7 @@ impl Workspace {
         cmd.arg("-c").arg(command);
         cmd.env_remove("I_APPROVAL_TOKEN")
             .env_remove("I_CONSOLE_CANCEL_FILE")
+            .env_remove("I_CONSOLE_OWNER_LEASE")
             .env_remove(i_session::steering::INBOX_ENV)
             .stdin(stdin)
             .stdout(Stdio::piped())

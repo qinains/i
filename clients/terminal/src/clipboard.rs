@@ -1,11 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use command_group::CommandGroup;
+#[cfg(target_os = "macos")]
+mod universal;
 use std::{
     io::Read,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+pub(crate) use universal::pasted_image;
 
 pub(crate) fn write_markdown(text: &str) -> Result<()> {
     use std::io::{Seek, Write};

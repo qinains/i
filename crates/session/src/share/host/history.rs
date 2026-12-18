@@ -44,21 +44,28 @@ impl Snapshot {
         self.last_read = Instant::now();
         let Position { mut end, mut skip } =
             before.map(|id| self.tokens[&id]).unwrap_or(Position {
-                end: self.index.len() + usize::from(self.index.question.is_some()),
+                end: self.index.dialogue_len(),
                 skip: 0,
             });
         let mut results = HashMap::new();
         let mut group_end = end;
+        let mut remaining = Index::DIALOGUE_PAGE_BYTES;
         let mut bytes = 0;
         let mut items = Vec::new();
         let mut next = None;
         'scan: while end > 0 {
+            let size = self.index.record_bytes(end - 1).unwrap_or_default();
+            if size > remaining && !items.is_empty() {
+                // Re-read any pending results with their call on the next page.
+                next = Some(self.token(Position {
+                    end: group_end,
+                    skip,
+                }));
+                break;
+            }
+            remaining = remaining.saturating_sub(size);
             end -= 1;
-            let message = if end == self.index.len() {
-                self.index.question.clone().unwrap()
-            } else {
-                self.index.read(end)?
-            };
+            let message = self.index.dialogue_row(end)?;
             let images: Vec<_> = message["content"]
                 .as_array()
                 .into_iter()
@@ -441,6 +448,41 @@ mod tests {
                 more: false
             }
         );
+    }
+
+    #[test]
+    fn source_budget_rewinds_the_whole_pending_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut writer = crate::session_log::Writer::open(&path, dir.path()).unwrap();
+        writer
+            .commit(
+                &[
+                    json!({"role":"assistant","tool_calls":[
+                {"id":"a","function":{"name":"read","arguments":"{}"}}
+            ],"padding":"x".repeat(Index::DIALOGUE_PAGE_BYTES)}),
+                    json!({"role":"tool","tool_call_id":"a","content":"answer"}),
+                    json!({"role":"assistant","content":"latest"}),
+                ],
+                &Value::Null,
+            )
+            .unwrap();
+        let mut history = History::default();
+        let Response::History { items, next } = history.page(&path, dir.path(), None).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["output"], "latest\n");
+        assert!(next.is_some());
+        let Response::History { items, next } = history.page(&path, dir.path(), next).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["tool"]["id"], "a");
+        assert_eq!(items[1]["tool"]["text"], "answer");
+        assert!(next.is_none());
     }
 
     #[test]

@@ -208,6 +208,7 @@
   "Pending messages": "Mensagens pendentes",
   "Pending messages ({count})": "Mensagens pendentes ({count})",
   "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "Sessões com imagens ausentes ou corrompidas: {count}. Foram mantidas sem serem abertas.",
+  "Sessions with missing or damaged history: {count}. Kept in storage, not opened.": "Sessões com histórico ausente ou danificado: {count}. Mantidas sem abrir.",
   "Queue message": "Adicionar mensagem à fila",
   "Queue paused": "Fila pausada",
   "Sends after the current task": "Envia após a tarefa atual",

@@ -108,6 +108,7 @@ fn observe(operations: &Rc<Operations>) -> Result<Busy> {
     })
 }
 struct State {
+    history_reader: Option<Function>,
     config: BrowserConfig,
     history: Vec<Value>,
     context_folds: Value,
@@ -160,6 +161,7 @@ impl BrowserAgent {
                 history: initial_history(),
                 context_folds: Value::Null,
                 output_archive: None,
+                history_reader: None,
                 file_history: None,
                 question: None,
                 plugins: PluginRegistry::default(),
@@ -219,6 +221,7 @@ impl BrowserAgent {
         let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
         let mut state = self.state.borrow_mut();
         state.history = initial_history();
+        state.history_reader = None;
         state.context_folds = Value::Null;
         state.previous_request_shape = None;
         Ok(())
@@ -247,6 +250,7 @@ impl BrowserAgent {
         let folds = serde_json::from_str(folds).map_err(|error| failure(error.into()))?;
         let mut state = self.state.borrow_mut();
         state.history = history;
+        state.history_reader = None;
         state.context_folds = folds;
         state.previous_request_shape = None;
         Ok(())
@@ -359,15 +363,56 @@ impl BrowserAgent {
             .map(|result| result.to_string())
             .map_err(failure)
     }
+    pub fn set_history_reader(&self, callback: Function) -> std::result::Result<(), JsValue> {
+        let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
+        self.state.borrow_mut().history_reader = Some(callback);
+        Ok(())
+    }
+
+    pub fn split_history(
+        text: &str,
+        folds: &str,
+        archive: Option<String>,
+    ) -> std::result::Result<String, JsValue> {
+        (|| -> Result<String> {
+            let mut rows = ensure_history(text)?;
+            ensure_fold_size(folds)?;
+            let snapshot = serde_json::from_str(folds)?;
+            let (folds, evidence) = match archive {
+                Some(data) => (
+                    harness::Run::unpack_history(
+                        &mut rows,
+                        snapshot,
+                        serde_json::from_str(&data)?,
+                    )?,
+                    Value::Null,
+                ),
+                None => harness::Run::pack_history(&mut rows, snapshot)?,
+            };
+            Ok(serde_json::to_string(
+                &json!({"history":rows,"folds":folds,"evidence":evidence}),
+            )?)
+        })()
+        .map_err(failure)
+    }
+
     pub fn inspect_context(
         history: &str,
         folds: &str,
         can_undo: bool,
+        previous: Option<String>,
     ) -> std::result::Result<String, JsValue> {
         let history = ensure_history(history).map_err(failure)?;
         ensure_fold_size(folds).map_err(failure)?;
         let folds = serde_json::from_str(folds).map_err(|error| failure(error.into()))?;
-        Ok(agent::session_ops::context_report(&history, folds, can_undo).to_string())
+        let prior = if can_undo {
+            let raw = previous.as_deref().unwrap_or("null");
+            ensure_fold_size(raw).map_err(failure)?;
+            Some(serde_json::from_str(raw).map_err(|error| failure(error.into()))?)
+        } else {
+            None
+        };
+        Ok(agent::session_ops::context_report(&history, folds, prior).to_string())
     }
     pub fn validate_projection(&self, text: &str, folds: &str) -> std::result::Result<(), JsValue> {
         let result = (|| -> Result<()> {
@@ -381,7 +426,7 @@ impl BrowserAgent {
                 .context_limits()
                 .context("the model window is unknown")?;
             let mut tools = state.plugins.schemas();
-            tools.extend(harness::schemas());
+            tools.extend(browser_schemas());
             if state.question.is_some() {
                 tools.push(agent::question::schema());
             }
@@ -393,7 +438,10 @@ impl BrowserAgent {
             if let Some(text) = system["content"].as_str() {
                 system["content"] = json!(format!("{text}\n{EXECUTION}"));
             }
-            let body = state.config.body_with_tools(&projected, &tools)?;
+            let body =
+                state
+                    .config
+                    .body_with_profile(&projected, &tools, files_loaded(&history))?;
             let used = request_weight(
                 &body,
                 state
@@ -664,7 +712,45 @@ fn archive_value(archive: &Archive) -> Result<JsValue> {
     .map_err(js_error)?;
     Ok(value.into())
 }
+const FILES_READY: &str = "File schemas loaded. Normal approval rules still apply.";
+
+fn files_loaded(history: &[Value]) -> bool {
+    history.iter().enumerate().any(|(i, row)| {
+        row["role"] == "tool"
+            && row["content"] == FILES_READY
+            && row["tool_call_id"].is_string()
+            && history[..i]
+                .iter()
+                .rev()
+                .find(|r| r["role"] != "tool")
+                .is_some_and(|r| {
+                    r["role"] == "assistant"
+                        && r["tool_calls"].as_array().into_iter().flatten().any(|c| {
+                            c["id"] == row["tool_call_id"]
+                                && c["function"]["name"] == "runtime_status"
+                                && c["function"]["arguments"]
+                                    .as_str()
+                                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                                    .is_some_and(|a| {
+                                        harness::valid_status_flags(&a, true)
+                                            && a["file_tools"] == true
+                                    })
+                        })
+                })
+    })
+}
+
+fn browser_schemas() -> [Value; 3] {
+    let mut schemas = harness::virtual_schemas();
+    schemas[0]["function"]["parameters"]["properties"]["file_tools"] = json!({
+        "type":"boolean","description":"Set true alone to load list, glob, search, edit, view_image and download. Grants no permissions."
+    });
+    schemas
+}
+
 struct BrowserHost {
+    files_loaded: bool,
+    repairs: i_context_budget::rejection::Repairs,
     goal_notice: Rc<RefCell<Option<String>>>,
     config: BrowserConfig,
     read_versions: crate::workspace::ReadVersions,
@@ -674,6 +760,9 @@ struct BrowserHost {
     controller: JsValue,
     download: Function,
     checkpoint: Option<Function>,
+    delta_checkpoint: Cell<bool>,
+    expanded: bool,
+    history_reader: Option<Function>,
     saved: Vec<Value>,
     journal: Option<Value>,
     run: harness::Run,
@@ -697,6 +786,47 @@ struct BrowserHost {
     last_wire_weight: Option<u64>,
     last_wire_image: Option<(String, u64)>,
 }
+impl BrowserHost {
+    async fn prepare_history_query(&mut self, args: &Value) -> Result<Option<Value>> {
+        let Some(reader) = &self.history_reader else {
+            return Ok(None);
+        };
+        let lookup = matches!(args["action"].as_str(), Some("read" | "search" | "list"));
+        let promise = reader
+            .call1(&JsValue::NULL, &JsValue::from_bool(!lookup))
+            .map_err(js_error)?;
+        let value = JsFuture::from(Promise::resolve(&promise))
+            .await
+            .map_err(js_error)?;
+        let archive =
+            serde_json::from_str(&value.as_string().context("missing archived evidence")?)?;
+        ensure!(!self.cancelled(), blockers::Kind::Cancelled);
+        let mut history = self.saved.clone();
+        let folds = harness::Run::unpack_history(&mut history, self.run.fold_snapshot(), archive)?;
+        if lookup {
+            let mut query = harness::Run::new();
+            query.restore_folds(&history, folds);
+            return query.context_history(&history, args).map(Some);
+        }
+        self.saved = history;
+        self.run.restore_folds(&self.saved, folds);
+        self.expanded = true;
+        self.history_reader = None;
+        self.delta_checkpoint.set(false);
+        Ok(None)
+    }
+
+    fn sync_expanded(&mut self, history: &mut [Value]) -> Result<()> {
+        if self.expanded {
+            history
+                .get_mut(..self.saved.len())
+                .context("incomplete working history")?
+                .clone_from_slice(&self.saved);
+            self.expanded = false;
+        }
+        Ok(())
+    }
+}
 impl AgentHost for BrowserHost {
     async fn before_turn(&mut self, history: &mut Vec<Value>) -> Result<()> {
         if let Some(prompt) = self.goal_notice.take() {
@@ -709,14 +839,7 @@ impl AgentHost for BrowserHost {
         }
     }
     async fn complete(&mut self, history: &[Value]) -> Result<Value> {
-        let mut definitions = self.plugins.schemas();
-        definitions.extend(harness::schemas());
-        if self.question.is_some() {
-            definitions.push(agent::question::schema());
-        }
-        if self.config.report_blockers {
-            definitions.push(blockers::schema());
-        }
+        let definitions = self.tool_schemas();
         let first = self.usage.resources()["requests"] == 0;
         let (body, folded) = match self.fit_request(history, &definitions) {
             Ok(fit) => fit,
@@ -733,15 +856,55 @@ impl AgentHost for BrowserHost {
                 }
             }
         };
+        let due = self.config.context_budget.as_ref().is_some_and(|budget| {
+            let settings = budget
+                .compaction
+                .resolve(&self.config.protocol, &self.config.model);
+            self.run.summary_due(settings)
+        });
+        let (body, folded) =
+            if due && let Some(shorter) = self.try_summary(history, &definitions).await? {
+                (shorter, true)
+            } else {
+                (body, folded)
+            };
         if first || folded {
             self.persist(history, None).await?;
-            self.saved = history.to_vec();
         }
         self.run.measure_folds(history, &mut self.usage);
         let result = self.fetch_attempt(&body).await;
-        let response = if result.as_ref().is_err_and(|error| {
-            error.downcast_ref::<blockers::Kind>() == Some(&blockers::Kind::ContextLimit)
-        }) {
+        use i_context_budget::rejection::{Detail, Recovery, Rejection};
+        let recovery = result.as_ref().err().map_or(Recovery::Stop, |error| {
+            Recovery::plan(
+                error.downcast_ref::<Detail>().copied(),
+                error.downcast_ref::<blockers::Kind>() == Some(&blockers::Kind::ContextLimit),
+                self.run.edit_pending(),
+                !self.cancelled(),
+            )
+        });
+        let response = if recovery == Recovery::CompactPending
+            && let Some(shorter) = self.try_summary(history, &definitions).await?
+        {
+            self.persist(history, None).await?;
+            self.run.measure_folds(history, &mut self.usage);
+            self.fetch_attempt(&shorter).await?
+        } else if let Some(reason) = recovery.repair()
+            && !self.cancelled()
+            && self.run.reject_with_detail(reason)
+        {
+            let (repaired, _) = self.fit_request(history, &definitions)?;
+            anyhow::ensure!(repaired != body, blockers::Kind::ProviderHttpError);
+            self.emit(json!({"type":"tool_result","text":reason.note(Rejection::Transcript)}))?;
+            self.fetch_attempt(&repaired).await?
+        } else if let Some(reason) = recovery.repair()
+            && !self.cancelled()
+            && self.repairs.record(reason, &self.run.request_view(history))
+        {
+            let (repaired, _) = self.fit_request(history, &definitions)?;
+            anyhow::ensure!(repaired != body, blockers::Kind::ProviderHttpError);
+            self.emit(json!({"type":"tool_result","text":reason.note(reason.kind)}))?;
+            self.fetch_attempt(&repaired).await?
+        } else if recovery == Recovery::Compact && !self.cancelled() {
             let shorter = match self.relieve_rejected_context(history, &definitions, &body) {
                 Ok(Some(body)) => Some(body),
                 Ok(None) => self.try_summary(history, &definitions).await?,
@@ -768,7 +931,8 @@ impl AgentHost for BrowserHost {
         self.emit(json!({"type":"resources","data":self.usage.resources(),"usage":self.usage.snapshot(),"context":self.run.context}))?;
         let mut normalized = self
             .config
-            .normalize_response_with_tools(response, &definitions)?;
+            .normalize_response_with_tools(response, &definitions)
+            .context(blockers::Kind::ProviderInvalidResponse)?;
         if let (Some(identity), Some(weight), Some(reported), Some((items, prefix))) = (
             &self.budget_identity,
             self.last_wire_weight,
@@ -780,6 +944,7 @@ impl AgentHost for BrowserHost {
                 "image":self.last_wire_image
             });
         }
+        self.run.accept_edit();
         Ok(normalized)
     }
     async fn before_tools(&mut self, history: &[Value], pending: usize) -> Result<usize> {
@@ -787,14 +952,7 @@ impl AgentHost for BrowserHost {
         if let (Some(policy), Some(limits)) =
             (&self.config.context_budget, self.config.context_limits())
         {
-            let mut definitions = self.plugins.schemas();
-            definitions.extend(harness::schemas());
-            if self.question.is_some() {
-                definitions.push(agent::question::schema());
-            }
-            if self.config.report_blockers {
-                definitions.push(blockers::schema());
-            }
+            let definitions = self.tool_schemas();
             let body = self.request_body(history, &definitions)?;
             let estimate = request_weight(&body, policy.image_tokens)?;
             let (used, source) =
@@ -826,9 +984,9 @@ impl AgentHost for BrowserHost {
             .iter()
             .map(|call| json!({"id":call["id"],"status":"pending"}))
             .collect();
-        self.saved = history[..history.len() - 1].to_vec();
         let journal = json!({"assistant":assistant,"calls":calls});
-        self.persist(&self.saved, Some(&journal)).await?;
+        self.persist(&history[..history.len() - 1], Some(&journal))
+            .await?;
         self.journal = Some(journal);
         Ok(usize::MAX)
     }
@@ -837,7 +995,7 @@ impl AgentHost for BrowserHost {
             Ok(value) => value,
             Err(error) => {
                 self.run.blockers.tool_error(&error);
-                return Ok(json!({"output":format!("ERROR: {error:#}")}));
+                return Ok(self.tool_failure(call, &error));
             }
         };
         let question = name == agent::question::TOOL;
@@ -853,7 +1011,7 @@ impl AgentHost for BrowserHost {
         .await?;
         let mut result = self.execute(&name, &args).await.unwrap_or_else(|error| {
             self.run.blockers.tool_error(&error);
-            json!({"output":format!("ERROR: {error:#}")})
+            self.tool_failure(call, &error)
         });
         let diff = result
             .as_object_mut()
@@ -892,6 +1050,7 @@ impl AgentHost for BrowserHost {
         self.update_journal(call, "finished", Some(result)).await
     }
     async fn checkpoint(&mut self, history: &mut Vec<Value>) -> Result<()> {
+        self.sync_expanded(history)?;
         agent::history::checked_history(json!(history))?;
         if !self.output_batch.is_empty() {
             let entries = std::mem::take(&mut self.output_batch);
@@ -913,7 +1072,6 @@ impl AgentHost for BrowserHost {
             }
         }
         self.persist(history, None).await?;
-        self.saved = history.clone();
         self.journal = None;
         Ok(())
     }
@@ -949,6 +1107,27 @@ impl AgentHost for BrowserHost {
     }
 }
 impl BrowserHost {
+    fn tool_schemas(&self) -> Vec<Value> {
+        let mut schemas = self.plugins.schemas();
+        schemas.extend(browser_schemas());
+        if self.question.is_some() {
+            schemas.push(agent::question::schema());
+        }
+        if self.config.report_blockers {
+            schemas.push(blockers::schema());
+        }
+        schemas
+    }
+    fn tool_failure(&self, call: &Value, error: &anyhow::Error) -> Value {
+        let schemas = self.tool_schemas();
+        let f = &call["function"];
+        agent::tool_failure(
+            error,
+            f["name"].as_str().unwrap_or(""),
+            f["arguments"].as_str().unwrap_or(""),
+            schemas.iter(),
+        )
+    }
     async fn authorize(&mut self, call: &Value, slots: usize) -> Result<(String, Value)> {
         let name = field(&call["function"], "name")?.to_string();
         let args: Value = serde_json::from_str(field(&call["function"], "arguments")?)?;
@@ -956,6 +1135,8 @@ impl BrowserHost {
             !self.config.tool_policy.denies(&name, &args),
             blockers::Kind::PolicyDenied
         );
+        let schemas = self.tool_schemas();
+        self.run.preflight(&name, &args, schemas.iter())?;
         let mut mandatory = self.config.tool_policy.requires_confirmation(&name, &args);
         if name == harness::OUTPUT_PAGE_TOOL && args.get("ranges").is_some() {
             for row in harness::ranges(&args)? {
@@ -1047,9 +1228,13 @@ impl BrowserHost {
                 self.run.meter(&self.saved, &self.usage)
             } else if name == "runtime_status" {
                 ensure!(
-                    harness::valid_status_flags(args, false),
-                    "runtime_status expects no arguments or meter:true"
+                    harness::valid_status_flags(args, true),
+                    "runtime_status expects no arguments, meter:true or file_tools:true"
                 );
+                if args["file_tools"] == true {
+                    self.files_loaded = true;
+                    return Ok(json!({"output":FILES_READY}));
+                }
                 self.run.runtime_status(
                     &self.usage,
                     json!({"runtime":"browser-wasm","os":null,"shell":null,"file_scope":"browser workspace",
@@ -1073,8 +1258,12 @@ impl BrowserHost {
                     ensure!(!found.is_null(), "output archive entry not found");
                     found
                 } else {
+                    let lookup = self.prepare_history_query(args).await?;
                     let backup = self.run.projection_backup(args);
-                    let mut result = self.run.context_history(&self.saved, args)?;
+                    let mut result = match lookup {
+                        Some(value) => value,
+                        None => self.run.context_history(&self.saved, args)?,
+                    };
                     if args["action"] == "read" {
                         let offset = usize::try_from(args["offset"].as_u64().unwrap_or(0))?;
                         let output =
@@ -1085,14 +1274,7 @@ impl BrowserHost {
                         && let (Some(policy), Some(limits)) =
                             (&self.config.context_budget, self.config.context_limits())
                     {
-                        let mut definitions = self.plugins.schemas();
-                        definitions.extend(harness::schemas());
-                        if self.question.is_some() {
-                            definitions.push(agent::question::schema());
-                        }
-                        if self.config.report_blockers {
-                            definitions.push(blockers::schema());
-                        }
+                        let definitions = self.tool_schemas();
                         let weight =
                             self.request_body(&self.saved, &definitions)
                                 .and_then(|body| {

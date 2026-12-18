@@ -3,6 +3,89 @@ use std::{path::Path, time::Duration};
 
 const RESERVE: u64 = 16 * 1024 * 1024;
 const MAX_DELAY: u64 = 30;
+const WARN: u64 = 1024 * 1024 * 1024;
+const EMERGENCY: u64 = 32 * 1024 * 1024;
+
+pub(super) fn full(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+            || e.downcast_ref::<serde_json::Error>()
+                .is_some_and(|e| e.io_error_kind() == Some(std::io::ErrorKind::StorageFull))
+    })
+}
+
+pub(super) fn local() -> bool {
+    std::env::var_os("I_CONSOLE_SHARED_TASK").is_none()
+        && std::env::var_os("I_CONSOLE_TOOL_DETAILS").is_some()
+}
+
+// One disposable file per desktop, not per session. A sparse file would not
+// actually give us space back when the next snapshot runs out of room.
+fn reserve_file(cache: &Path, release: bool) -> Result<bool> {
+    let path = cache.join("i-emergency-v1.reserve");
+    if release {
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == EMERGENCY)
+        {
+            std::fs::remove_file(path)?;
+            return Ok(true);
+        }
+    } else if !path.try_exists()? && i_services::available_space(volume(cache)?)? > WARN + EMERGENCY
+    {
+        use std::io::Read;
+        std::fs::create_dir_all(cache)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(cache)?;
+        std::io::copy(&mut std::io::repeat(0).take(EMERGENCY), &mut tmp)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(path)?;
+    }
+    Ok(false)
+}
+
+pub(super) fn release() -> bool {
+    local()
+        && i_services::paths::AppPaths::desktop()
+            .and_then(|paths| reserve_file(&paths.cache_dir, true))
+            .unwrap_or(false)
+}
+
+pub(super) fn prepare() {
+    if local()
+        && let Ok(paths) = i_services::paths::AppPaths::desktop()
+    {
+        let _ = reserve_file(&paths.cache_dir, false);
+    }
+}
+
+pub(super) fn warning(
+    workspace: &Path,
+    session: Option<&Path>,
+    failed: bool,
+) -> Option<&'static str> {
+    if !local() {
+        return None;
+    }
+    let low = |p: &Path| {
+        volume(p)
+            .ok()
+            .and_then(|v| i_services::available_space(v).ok())
+            .is_some_and(|n| n <= WARN)
+    };
+    let reason = if failed {
+        "Local storage: No space left on device (ENOSPC) during a write. Tool results may only have previews. The working transcript may be stale; do not edit it until storage recovers."
+    } else if low(workspace) || session.is_some_and(low) {
+        "Local storage: 1 GiB or less available on workspace or session volume."
+    } else {
+        return None;
+    };
+    Some(reason)
+}
+
+pub(super) fn notice(reason: &str) -> serde_json::Value {
+    serde_json::json!({"role":"user","content":format!("[Runtime diagnostic, not new authorization] {reason} Check free space first. Within existing permissions, reclaim only disposable temporary outputs you created in this task. Ask before any other deletion. Preserve user files, sessions and active builds. Verify free space, then continue pending work without repeating completed actions.")})
+}
 
 fn volume(path: &Path) -> Result<&Path> {
     for candidate in path.ancestors() {
@@ -52,7 +135,13 @@ pub(super) async fn wait(
     cancel: Option<&Path>,
 ) -> Result<()> {
     wait_until(
-        || check(workspace, session),
+        || {
+            let state = check(workspace, session)?;
+            if state.is_some() && release() {
+                return check(workspace, session);
+            }
+            Ok(state)
+        },
         cancel,
         |attempt| Duration::from_secs(delay(attempt)),
     )
@@ -67,7 +156,7 @@ async fn wait_until(
     let mut attempt: u32 = 0;
     loop {
         let state = check();
-        if attempt > 0 && (state.is_err() || cancel.is_some_and(Path::exists)) {
+        if attempt > 0 && (state.is_err() || cancel.is_some_and(super::console_cancelled)) {
             super::console_frame(":retry-done");
             if state.is_ok() {
                 bail!(i::agent::blockers::Kind::Cancelled);
@@ -102,6 +191,30 @@ async fn wait_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn emergency_reclaims_only_owned_reserve() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let other = dir.path().join("keep");
+        std::fs::write(&other, "keep")?;
+        let reserve = dir.path().join("i-emergency-v1.reserve");
+        std::fs::write(&reserve, "wrong size")?;
+        assert!(!reserve_file(dir.path(), true)?);
+        std::fs::File::create(&reserve)?.set_len(EMERGENCY)?;
+        assert!(reserve_file(dir.path(), true)?);
+        assert!(!reserve_file(dir.path(), true)?);
+        assert_eq!(std::fs::read(other)?, b"keep");
+        let err = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            .context("snapshot");
+        assert!(full(&err));
+        assert!(!full(&anyhow::anyhow!("No space left on device")));
+        assert!(
+            notice("ENOSPC")["content"]
+                .as_str()
+                .unwrap()
+                .contains("ENOSPC")
+        );
+        Ok(())
+    }
     #[test]
     fn polling_is_capped_and_places_missing_session_parents_on_the_correct_volume() {
         assert_eq!(

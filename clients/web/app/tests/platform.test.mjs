@@ -3,6 +3,37 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {validatePath, opfsWrite, opfsMetadata, fetchModel} from '../platform.js';
 
+test('only a complete context rejection permits a shorter request',async t=>{
+    const body=JSON.stringify({error:{code:'context_length_exceeded'}});
+    let calls=0;
+    t.mock.method(globalThis,'fetch',async()=>{
+        calls++;
+        return new Response(new ReadableStream({start(c){c.error(new Error(body));}}),{status:400});
+    });
+    const send=options=>fetchModel('https://example.invalid','{}','',new AbortController(),options);
+    await assert.rejects(send({protocol:'unknown'}),{failureKind:'before_model_submission'});
+    assert.equal(calls,0);
+    await assert.rejects(send({}),error=>{
+        assert.equal(error.failureKind,'provider_http_error');
+        assert.equal(error.contextRejected,undefined);
+        assert.equal(error.historyDiagnostic,undefined);
+        return true;
+    });
+    assert.equal(calls,1);
+});
+
+test('only bounded redacted validation data reaches history repair',async t=>{
+    const secret='secret-fixture-key';
+    const body=JSON.stringify({error:{code:'invalid_image',message:'bad image '+secret,extra:'private'}});
+    t.mock.method(globalThis,'fetch',async()=>new Response(body,{status:400}));
+    await assert.rejects(fetchModel('https://example.invalid','{}',secret,new AbortController(),{}),error=>{
+        assert.equal(error.httpStatus,400);
+        assert.equal(Object.keys(error).includes('historyDiagnostic'),false);
+        assert.deepEqual(JSON.parse(error.historyDiagnostic),{code:'invalid_image',message:'bad image [redacted]'});
+        return true;
+    });
+});
+
 test('streaming reaches UI before completion and never retries a JSON response', {timeout:10000}, async t => {
     let release, hits = 0;
     const gate = new Promise(resolve => {release = resolve;});

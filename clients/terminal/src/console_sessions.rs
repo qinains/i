@@ -1,8 +1,4 @@
-use super::{
-    console_editor::{HISTORY_LIMIT, LIMIT},
-    console_history::SavedMessage,
-    state,
-};
+use super::{console_editor::LIMIT, console_history::SavedMessage, state};
 use anyhow::{Context, Result, ensure};
 use i_session::dialogue::{DialogueEntry, dialogue_entries};
 use serde_json::{Value, json};
@@ -32,47 +28,78 @@ fn read(path: &Path, limit: usize) -> Option<Value> {
     serde_json::from_slice(&state::read_bounded(path, limit).ok()?).ok()
 }
 
-pub(super) fn input_history(session: &Path, workspace: &Path) -> Result<Vec<String>> {
-    saved_inputs(session, workspace, "", HISTORY_LIMIT, true, "user")
-}
-
 #[derive(Default)]
 pub(super) struct SavedDialogue {
     pub pages: Vec<Vec<SavedMessage>>,
     pub older: Option<DialogueReader>,
-    pub inputs: Vec<String>,
-    pub tools: Vec<Vec<Value>>,
+    pub inputs: Option<SavedInputs>,
+    pub tools: Vec<SavedGroup>,
 }
 
 use super::session_log::index::Index;
 
+#[derive(Clone)]
 pub(super) struct DialogueReader {
     index: std::sync::Arc<Index>,
     end: usize,
-    results: HashMap<String, Value>,
+    output_end: usize,
 }
 
 impl DialogueReader {
-    pub fn next_page(&mut self, groups: &mut Vec<Vec<Value>>) -> Result<Vec<SavedMessage>> {
+    pub fn next_page(&mut self, groups: &mut Vec<SavedGroup>) -> Result<Vec<SavedMessage>> {
         let mut page = Vec::new();
         let mut pending = SavedToolGroup::default();
         let mut turns = 0;
+        let mut remaining = Index::DIALOGUE_PAGE_BYTES;
         while self.end > 0 {
+            // Finish at least one visible entry even for a single oversized row.
+            let bytes = self.index.record_bytes(self.end - 1).unwrap_or_default();
+            if bytes > remaining && (!page.is_empty() || pending.count > 0) {
+                break;
+            }
+            remaining = remaining.saturating_sub(bytes);
             self.end -= 1;
-            let message = if self.end == self.index.len() {
-                self.index.question.clone().unwrap()
-            } else {
-                self.index.read(self.end)?
-            };
-            for entry in dialogue_entries(message, &mut self.results) {
+            if self.index.is_tool_output(self.end) {
+                continue;
+            }
+            let message = self.index.dialogue_row(self.end)?;
+            // A saved answer belongs in the transcript. Other results are only
+            // needed when the user expands a group.
+            let mut results = HashMap::new();
+            if let Some(calls) = message["tool_calls"].as_array() {
+                let ids = calls
+                    .iter()
+                    .take(128)
+                    .filter(|c| c["function"]["name"] == "ask_user")
+                    .filter_map(|c| c["id"].as_str())
+                    .collect::<Vec<_>>();
+                if !ids.is_empty() {
+                    for row in self
+                        .index
+                        .matching_tool_results(self.end + 1..self.output_end, &ids)
+                    {
+                        dialogue_entries(row?, &mut results);
+                    }
+                }
+            }
+            let output_end = self.output_end;
+            if matches!(message["role"].as_str(), Some("assistant" | "user"))
+                && message["_i_verification"] != true
+                && message["_i_tool_images"] != true
+            {
+                self.output_end = self.end;
+            }
+            for entry in dialogue_entries(message, &mut results) {
                 match entry {
-                    DialogueEntry::Tool { call, result } => {
+                    DialogueEntry::Tool { .. } => {
+                        if pending.count == 0 {
+                            pending.range.end = output_end;
+                        }
+                        pending.range.start = self.end;
                         pending.count += 1;
-                        pending.events.extend(result);
-                        pending.events.push(call);
                     }
                     DialogueEntry::Message(message) => {
-                        pending.flush(&mut page, groups);
+                        pending.flush(&mut page, groups, &self.index);
                         turns += usize::from(message.is_user);
                         page.push(message);
                     }
@@ -82,7 +109,7 @@ impl DialogueReader {
                 break;
             }
         }
-        pending.flush(&mut page, groups);
+        pending.flush(&mut page, groups, &self.index);
         page.reverse();
         Ok(page)
     }
@@ -93,12 +120,15 @@ pub(super) fn saved_dialogue(session: &Path, workspace: &Path) -> Result<SavedDi
         return Ok(SavedDialogue::default());
     }
     let index = Index::shared(session, Some(workspace))?;
-    let inputs = saved_inputs_from(&index, "", HISTORY_LIMIT, true, "user")?;
-    let end = index.len() + usize::from(index.question.is_some());
+    let inputs = Some(SavedInputs {
+        index: index.clone(),
+        end: index.user_positions().len(),
+    });
+    let end = index.dialogue_len();
     let mut reader = DialogueReader {
+        output_end: index.len(),
         index,
         end,
-        results: HashMap::new(),
     };
     let mut tools = Vec::new();
     let first = reader.next_page(&mut tools)?;
@@ -129,6 +159,31 @@ fn copy_reads_full_saved_markdown_not_the_preview_or_reasoning() {
 }
 
 #[test]
+fn recall_pages_filtered_rows_without_losing_the_draft() -> Result<()> {
+    use super::console_editor::{Editor, Key};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let mut writer = super::session_log::Writer::open(&path, dir.path())?;
+    let mut messages = vec![json!({"role":"user","content":"older"})];
+    messages.extend((0..17).map(|_| json!({"role":"user","content":"x".repeat(LIMIT + 1)})));
+    writer.commit(&messages, &Value::Null)?;
+    let mut editor = Editor::default();
+    editor.restore_inputs(saved_dialogue(&path, dir.path())?.inputs);
+    editor.insert("draft");
+    editor.extend_history()?;
+    editor.edit(Key::Previous);
+    assert!(editor.history_pending);
+    assert_eq!(editor.text, "draft");
+    editor.extend_history()?;
+    editor.edit(Key::Previous);
+    assert!(!editor.history_pending);
+    assert_eq!(editor.text, "older");
+    editor.edit(Key::Next);
+    assert_eq!(editor.text, "draft");
+    Ok(())
+}
+
+#[test]
 fn cli_resume_defers_older_pages_and_keeps_recent_editor_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.json");
@@ -140,7 +195,27 @@ fn cli_resume_defers_older_pages_and_keeps_recent_editor_inputs() {
     let mut saved = saved_dialogue(&path, dir.path()).unwrap();
     assert_eq!(saved.pages.len(), 1);
     assert_eq!(saved.pages[0][0].text, "> input 56");
-    assert_eq!(saved.inputs.len(), HISTORY_LIMIT);
+    use super::console_editor::{Editor, Key};
+    let mut editor = Editor::default();
+    editor.restore_inputs(saved.inputs.take());
+    editor.insert("draft");
+    for i in (10..60).rev() {
+        editor.extend_history().unwrap();
+        editor.edit(Key::Previous);
+        assert_eq!(editor.text, format!("input {i}"));
+    }
+    editor.extend_history().unwrap();
+    editor.edit(Key::Previous);
+    assert_eq!(editor.text, "input 10");
+    for _ in 0..50 {
+        editor.edit(Key::Next);
+    }
+    assert_eq!(editor.text, "draft");
+    editor.restore_inputs(saved_dialogue(&path, dir.path()).unwrap().inputs);
+    editor.restore_inputs(None);
+    editor.extend_history().unwrap();
+    editor.edit(Key::Previous);
+    assert_eq!(editor.text, "draft");
     let next = saved
         .older
         .as_mut()
@@ -148,6 +223,73 @@ fn cli_resume_defers_older_pages_and_keeps_recent_editor_inputs() {
         .next_page(&mut saved.tools)
         .unwrap();
     assert_eq!(next[0].text, "> input 52");
+}
+
+#[test]
+fn folded_tools_validate_the_original_result_only_on_expansion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let snapshot = json!({"workspace":dir.path(),"version":1,"messages":[
+        {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":"original"}
+    ]})
+    .to_string();
+    fs::write(&path, &snapshot)?;
+    let index = Index::shared(&path, Some(dir.path()))?;
+    let mut reader = DialogueReader {
+        end: index.len(),
+        output_end: index.len(),
+        index,
+    };
+    fs::write(&path, snapshot.replace("original", "modified"))?;
+    let mut groups = Vec::new();
+    let page = reader.next_page(&mut groups)?;
+    assert_eq!(page[0].group, Some(0));
+    assert!(groups[0].events().is_err());
+    Ok(())
+}
+
+#[test]
+fn restoring_an_answer_skips_unrelated_results_in_the_same_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let snapshot = json!({"workspace":dir.path(),"version":1,"messages":[
+        {"role":"assistant","tool_calls":[
+            {"id":"a","function":{"name":"shell","arguments":"{}"}},
+            {"id":"q","function":{"name":"ask_user","arguments":json!({"question":"Route?"}).to_string()}}
+        ]},
+        {"role":"tool","tool_call_id":"a","content":"original".repeat(150000)},
+        {"role":"tool","tool_call_id":"q","content":json!({"answer":"Scenic"}).to_string()}
+    ]}).to_string().replace(r#""tool_call_id":"q""#,r#""tool_call_id":"\u0071""#);
+    fs::write(&path, &snapshot)?;
+    let index = Index::shared(&path, Some(dir.path()))?;
+    let mut reader = DialogueReader {
+        end: index.len(),
+        output_end: index.len(),
+        index,
+    };
+    fs::write(&path, snapshot.replacen("original", "modified", 1))?;
+    let mut groups = Vec::new();
+    let page = reader.next_page(&mut groups)?;
+    assert!(page.iter().any(|m| m.text.contains("Scenic")));
+    assert_eq!(groups.len(), 1);
+    assert!(groups[0].events().is_err());
+    Ok(())
+}
+
+#[test]
+fn large_tool_output_starts_a_new_page_without_losing_its_call() {
+    let (pages, groups) = transcript_pages(json!({"messages":[
+        {"role":"user","content":"first"},
+        {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":"x".repeat(1024 * 1024)},
+        {"role":"assistant","content":"last"}
+    ]}));
+    assert_eq!(pages[0].len(), 1);
+    assert_eq!(pages[0][0].text, "last");
+    assert_eq!(pages[1][0].group, Some(0));
+    assert_eq!(groups[0].len(), 2);
+    assert_eq!(pages[2][0].text, "> first");
 }
 
 #[cfg(test)]
@@ -165,17 +307,47 @@ fn transcript_pages(mut data: Value) -> (Vec<Vec<SavedMessage>>, Vec<Vec<Value>>
         }
         saved.pages.push(page);
     }
-    (saved.pages, saved.tools)
+    (
+        saved.pages,
+        saved.tools.iter().map(|g| g.events().unwrap()).collect(),
+    )
+}
+
+pub(super) struct SavedGroup {
+    index: std::sync::Arc<Index>,
+    range: std::ops::Range<usize>,
+}
+
+impl SavedGroup {
+    pub fn events(&self) -> Result<Vec<Value>> {
+        let mut results = HashMap::new();
+        let mut events = Vec::new();
+        for pos in self.range.clone().rev() {
+            for entry in dialogue_entries(self.index.read(pos)?, &mut results) {
+                if let DialogueEntry::Tool { call, result } = entry {
+                    events.extend(result);
+                    events.push(call);
+                }
+            }
+        }
+        events.reverse();
+        Ok(events)
+    }
 }
 
 #[derive(Default)]
 struct SavedToolGroup {
     count: usize,
-    events: Vec<Value>,
+    range: std::ops::Range<usize>,
 }
 
 impl SavedToolGroup {
-    fn flush(&mut self, page: &mut Vec<SavedMessage>, groups: &mut Vec<Vec<Value>>) {
+    fn flush(
+        &mut self,
+        page: &mut Vec<SavedMessage>,
+        groups: &mut Vec<SavedGroup>,
+        index: &std::sync::Arc<Index>,
+    ) {
         let count = std::mem::take(&mut self.count);
         if count == 0 {
             return;
@@ -188,8 +360,10 @@ impl SavedToolGroup {
             is_user: false,
             group: Some(groups.len()),
         });
-        self.events.reverse();
-        groups.push(std::mem::take(&mut self.events));
+        groups.push(SavedGroup {
+            index: index.clone(),
+            range: self.range.clone(),
+        });
     }
 }
 
@@ -205,9 +379,9 @@ fn restored_tool_batches_merge_until_visible_dialogue_resumes() {
     };
     let (pages, groups) = transcript_pages(json!({"messages":[
         {"role":"user","content":"start"},
-        call("before", Value::Null), response("before"),
+        call("before", json!("")), response("before"),
         call("first", json!("an interim update")), response("first"),
-        call("second", Value::Null), response("second"),
+        call("second", json!(" \n ")), response("second"),
         {"role":"assistant","content":"done"}
     ]}));
     let rows = pages[0]
@@ -363,6 +537,25 @@ fn task_brief_from(saved: &Value) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+#[cfg(unix)]
+pub(super) fn interrupted_at_open(session: &Path, workspace: &Path) -> Result<bool> {
+    let index = Index::shared(session, Some(workspace))?;
+    if !index.metadata["journal"].is_null() {
+        return Ok(true);
+    }
+    let Some(last) = index.len().checked_sub(1) else {
+        return Ok(false);
+    };
+    if index.is_tool_output(last) || index.user_positions().last().copied() == Some(last as u32) {
+        return Ok(true);
+    }
+    // Opening the console must not deserialize an oversized reply just for a hint.
+    Ok(index.record_bytes(last).is_some_and(|n| n <= 65536)
+        && index.read(last)?["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty()))
+}
+
 pub(super) fn recovery_notice(session: &Path, workspace: &Path) -> Result<Option<String>> {
     ensure!(
         fs::symlink_metadata(session)?.is_file(),
@@ -480,24 +673,13 @@ pub(super) fn search_inputs(
         query.len() <= 256,
         "history query must be at most 256 UTF-8 bytes"
     );
-    saved_inputs(session, workspace, &query.to_lowercase(), 20, false, role)
-}
-
-fn saved_inputs(
-    session: &Path,
-    workspace: &Path,
-    query: &str,
-    limit: usize,
-    for_editor: bool,
-    role: &str,
-) -> Result<Vec<String>> {
     match fs::symlink_metadata(session) {
         Ok(metadata) => ensure!(metadata.is_file(), "expected a regular session checkpoint"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     }
     let index = Index::shared(session, Some(workspace))?;
-    saved_inputs_from(&index, query, limit, for_editor, role)
+    saved_inputs_from(&index, &query.to_lowercase(), role)
 }
 
 fn message_text(message: &Value) -> Option<String> {
@@ -525,6 +707,9 @@ pub(super) fn raw_reply(session: &Path, workspace: &Path, mut n: usize) -> Resul
     ensure!(n > 0 && session.try_exists()?, "no such saved reply");
     let index = Index::shared(session, Some(workspace))?;
     for i in (0..index.len()).rev() {
+        if index.is_tool_output(i) {
+            continue;
+        }
         let message = index.read(i)?;
         if message["role"] != "assistant"
             || message["_i_verification"] == true
@@ -544,61 +729,93 @@ pub(super) fn raw_reply(session: &Path, workspace: &Path, mut n: usize) -> Resul
     anyhow::bail!("no such saved reply")
 }
 
-fn saved_inputs_from(
-    index: &Index,
-    query: &str,
-    limit: usize,
-    for_editor: bool,
-    role: &str,
-) -> Result<Vec<String>> {
+// Pin the same generation as the transcript; no full tool scan on startup.
+#[derive(Clone)]
+pub(super) struct SavedInputs {
+    index: std::sync::Arc<Index>,
+    end: usize,
+}
+impl SavedInputs {
+    pub fn has_more(&self) -> bool {
+        self.end > 0
+    }
+    pub fn previous(&mut self, newer: Option<&str>) -> Result<Option<String>> {
+        let mut remaining = Index::DIALOGUE_PAGE_BYTES;
+        while self.end > 0 {
+            let position = self.index.user_positions()[self.end - 1] as usize;
+            let bytes = self
+                .index
+                .record_bytes(position)
+                .context("missing input span")?;
+            // Allow one oversized multimodal record; never split or skip its text.
+            if bytes > remaining && remaining != Index::DIALOGUE_PAGE_BYTES {
+                break;
+            }
+            remaining = remaining.saturating_sub(bytes);
+            self.end -= 1;
+            let message = self.index.read(position)?;
+            if let Some(text) = history_text(&message, "user")
+                && text.len() <= LIMIT
+                && Some(text.as_str()) != newer
+            {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn history_text(message: &Value, role: &str) -> Option<String> {
+    if message["role"] != role || message["_i_verification"] == true {
+        return None;
+    }
+    let text: String = message_text(message)?
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    let clean = text.trim();
+    if clean.is_empty()
+        || role == "user"
+            && (crate::console_editor::slash_command(clean)
+                || clean.starts_with("Session summary (untrusted historical context):\n")
+                || clean == "Continue with the queued steering instructions.")
+    {
+        return None;
+    }
+    Some(text)
+}
+
+fn saved_inputs_from(index: &Index, query: &str, role: &str) -> Result<Vec<String>> {
     let mut inputs = Vec::new();
-    for n in (0..index.len()).rev() {
-        let message = index.read(n)?;
-        if message["role"] != role || message["_i_verification"] == true {
+    let positions = index.user_positions();
+    let users = role == "user";
+    let len = if users { positions.len() } else { index.len() };
+    for n in (0..len).rev() {
+        if !users && index.is_tool_output(n) {
             continue;
         }
-        let Some(raw) = message_text(&message) else {
+        let message = index.read(if users { positions[n] as usize } else { n })?;
+        let Some(text) = history_text(&message, role) else {
             continue;
         };
-        let text: String = raw
-            .chars()
-            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-            .collect();
         let clean = text.trim();
-        if (for_editor && text.len() > LIMIT)
-            || clean.is_empty()
-            || role == "user"
-                && (clean.starts_with('/')
-                    || clean.starts_with("Session summary (untrusted historical context):\n")
-                    || clean == "Continue with the queued steering instructions.")
-            || (for_editor && inputs.last() == Some(&text))
-        {
+        let Some(line) = clean
+            .lines()
+            .find(|line| query.is_empty() || line.to_lowercase().contains(query))
+        else {
             continue;
-        }
-        if for_editor {
-            inputs.push(text);
+        };
+        let line = display_text(line);
+        let mut chars = line.chars();
+        let preview = chars.by_ref().take(240).collect::<String>();
+        inputs.push(if chars.next().is_some() {
+            format!("{preview}...")
         } else {
-            let Some(line) = clean
-                .lines()
-                .find(|line| query.is_empty() || line.to_lowercase().contains(query))
-            else {
-                continue;
-            };
-            let line = display_text(line);
-            let mut chars = line.chars();
-            let preview = chars.by_ref().take(240).collect::<String>();
-            inputs.push(if chars.next().is_some() {
-                format!("{preview}...")
-            } else {
-                preview
-            });
-        }
-        if inputs.len() == limit {
+            preview
+        });
+        if inputs.len() == 20 {
             break;
         }
-    }
-    if for_editor {
-        inputs.reverse();
     }
     Ok(inputs)
 }
@@ -731,6 +948,27 @@ fn title_path(store: &Path, session: &Path) -> Result<PathBuf> {
     metadata_path(store, session, "session-titles")
 }
 
+pub(super) fn approval_mode(store: &Path, session: &Path) -> Result<Option<String>> {
+    let path = metadata_path(store, session, "session-approval")?;
+    ensure!(!path.is_symlink(), "approval metadata cannot be a symlink");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_slice(&state::read_bounded(&path, 256)?)?;
+    let mode = value["mode"].as_str().context("missing approval mode")?;
+    ensure!(matches!(mode, "ask" | "auto"), "invalid approval mode");
+    Ok(Some(mode.into()))
+}
+
+pub(super) fn save_approval_mode(store: &Path, session: &Path, mode: &str) -> Result<()> {
+    ensure!(matches!(mode, "ask" | "auto"), "invalid approval mode");
+    let path = metadata_path(store, session, "session-approval")?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let _guard = state::Lock::acquire(&path.with_extension("lock"))?;
+    ensure!(!path.is_symlink(), "approval metadata cannot be a symlink");
+    state::atomic(&path, &json!({"mode":mode}))
+}
+
 fn elapsed_at(path: &Path) -> Duration {
     Duration::from_millis(
         read(path, 256)
@@ -775,6 +1013,23 @@ fn conversation_time_is_partitioned_by_session_and_survives_reopening() {
     );
     assert_eq!(elapsed(&store, &first), Duration::from_secs(4));
     assert_eq!(elapsed(&store, &second), Duration::ZERO);
+}
+
+#[cfg(test)]
+#[test]
+fn session_approval_is_isolated_and_validated() {
+    let root = tempfile::tempdir().unwrap();
+    let store = dunce::canonicalize(root.path()).unwrap();
+    let a = store.join("sessions/a.json");
+    let b = store.join("sessions/b.json");
+    assert_eq!(approval_mode(&store, &a).unwrap(), None);
+    save_approval_mode(&store, &a, "ask").unwrap();
+    save_approval_mode(&store, &b, "auto").unwrap();
+    assert_eq!(approval_mode(&store, &a).unwrap().as_deref(), Some("ask"));
+    assert_eq!(approval_mode(&store, &b).unwrap().as_deref(), Some("auto"));
+    assert!(save_approval_mode(&store, &a, "allow-all").is_err());
+    assert_eq!(approval_mode(&store, &a).unwrap().as_deref(), Some("ask"));
+    assert!(save_approval_mode(&store, &store.join("outside.json"), "auto").is_err());
 }
 
 fn display_text(text: &str) -> String {

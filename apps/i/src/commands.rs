@@ -17,7 +17,7 @@ pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
     }
     let root = dunce::canonicalize(&args.dir).context("open workspace")?;
     ensure!(root.is_dir(), "workspace must be a directory");
-    let meter = if args.task_report.is_some() {
+    let meter = if args.task_report.is_some() || env::var_os("I_CONSOLE_NET").is_some() {
         task_meter::Meter::enabled()
     } else {
         task_meter::Meter::default()

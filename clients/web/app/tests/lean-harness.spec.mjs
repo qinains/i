@@ -1,5 +1,168 @@
 import {test, expect} from './fixtures.mjs';
 import {rates,samples,verifyMeter} from '../../../../tests/fixtures/provider-meter.mjs';
+import {trackedReads} from '../../../../tests/fixtures/tracked-reads.mjs';
+
+test('browser loads file schemas on demand and restores disclosure only for the same history',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const calls=[];
+    await page.route('**/file-discovery/**',route=>{
+        calls.push(route.request().postDataJSON().tools);
+        const first=calls.length===1;
+        const message=first?{role:'assistant',content:null,tool_calls:[{id:'load',type:'function',
+            function:{name:'runtime_status',arguments:'{"file_tools":true}'}}]}:{role:'assistant',content:'Done.'};
+        return route.fulfill({json:{choices:[{finish_reason:first?'tool_calls':'stop',message}]}});
+    });
+    await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>true,()=>{},()=>{});
+        try{
+            agent.configure(JSON.stringify({base_url:location.origin+'/file-discovery',model:'fixture',stream:false}));
+            await agent.run('Load');
+            await agent.run('Same session');
+            agent.new_session();
+            await agent.run('Independent');
+        }finally{await agent.close();agent.free();}
+    });
+    expect(calls.map(tools=>tools.some(t=>t.function.name==='search'))).toEqual([false,true,true,false]);
+    expect(calls.flat().map(t=>t.function.name)).not.toContain('shell');
+    expect(calls[1].slice(0,calls[0].length)).toEqual(calls[0]);
+    expect(calls[2]).toEqual(calls[1]);
+    expect(calls[3]).toEqual(calls[0]);
+});
+
+for(const rejected of [false,'invalid_request_error','context_length_exceeded']) test(`virtual working history survives reload only after acceptance (${rejected})`,async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const calls=[];
+    await page.route('**/working-edit/**',async route=>{
+        calls.push(route.request().postDataJSON());
+        if(calls.length===1) return route.fulfill({json:{choices:[{finish_reason:'tool_calls',message:{
+            role:'assistant',content:null,tool_calls:[{id:'edit01',type:'function',function:{name:'context_history',
+                arguments:JSON.stringify(rejected?{action:'edit',end:3,items:[{text:'Condensed evidence.'}]}:
+                    {action:'edit',end:3,format:'chat',items:[{role:'assistant',content:'Condensed evidence.'}]})}}]
+        }}]}});
+        if(rejected&&calls.length===2) return route.fulfill({status:400,json:{error:{type:'invalid_request_error',code:rejected,param:'messages[1].content',message:'missing field PRIVATE_PAYLOAD'}}});
+        return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.'}}]}});
+    });
+    const checkpoint=await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        const {historyCheckpoint}=await import('/state/history-checkpoint.js');
+        let saved;
+        const record={},frames=[];
+        const commit=historyCheckpoint(record,state=>{saved={...state,history:record.history};});
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>true,()=>{},state=>{
+            frames.push({full:Array.isArray(state.history),added:state.history_append?.length,journal:!!state.journal});
+            return commit(state);
+        });
+        try{
+            agent.configure(JSON.stringify({base_url:location.origin+'/working-edit',model:'fixture',stream:false}));
+            agent.import_context(JSON.stringify([{role:'system',content:'Fixture'},{role:'user',content:'Original source.'},{role:'assistant',content:'Original answer.'}]),'{}');
+            await agent.run('Current request.');
+            const checkpoint={...saved,frames:frames.slice()};
+            agent.new_session();
+            agent.import_context(JSON.stringify(saved.history),JSON.stringify(saved.context_folds));
+            await agent.run('Next request.');
+            return checkpoint;
+        }finally{await agent.close();agent.free();}
+    });
+    expect(calls).toHaveLength(rejected?4:3);
+    expect(calls[1].messages[1].content).toBe('Condensed evidence.');
+    expect(calls[1].messages[2].content).toBe('Current request.');
+    expect(calls[1].messages[4].tool_call_id).toBe('edit01');
+    expect(JSON.parse(calls[1].messages[4].content).edit).toMatchObject({
+        items_before:2,items_after:1,removed:2,added:1,images_before:0,images_after:0
+    });
+    expect(checkpoint.frames[0].full).toBe(true);
+    expect(checkpoint.frames.slice(1).every(frame=>!frame.full)).toBe(true);
+    expect(checkpoint.frames.some(frame=>frame.journal&&frame.added===0)).toBe(true);
+    expect(checkpoint.frames.some(frame=>!frame.journal&&frame.added===2)).toBe(true);
+    expect(checkpoint.history[1].content).toBe('Original source.');
+    expect(Boolean(checkpoint.context_folds.working_edit)).toBe(!rejected);
+    expect(calls.at(-1).messages[1].content).toBe(rejected?'Original source.':'Condensed evidence.');
+    if(rejected) expect(JSON.stringify(calls[2])).toContain('rejected your transcript edit');
+    if(rejected==='invalid_request_error'){
+        expect(JSON.stringify(calls[2])).toContain('HTTP 400 at messages[1]: missing required field');
+        expect(JSON.stringify(calls[2])).not.toContain('PRIVATE_PAYLOAD');
+    }
+});
+
+test('tracked reads send deltas only inside their original task',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const {task,reply}=trackedReads();
+    let calls=0;
+    await page.route('**/tracked-read/**',route=>route.fulfill({json:reply(route.request().postDataJSON(),calls++)}));
+    await page.evaluate(async task=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>true,()=>{},()=>{});
+        try{
+            agent.configure(JSON.stringify({base_url:location.origin+'/tracked-read',model:'fixture',stream:false}));
+            for(const [path,text] of Object.entries(task.files)) await agent.upload(path,new TextEncoder().encode(text));
+            await agent.run(task.text);
+            await agent.run(task.text);
+        }finally{await agent.close();agent.free();}
+    },task);
+    expect(calls).toBe(7);
+});
+
+test('browser drops a refusal even with a valid tool call',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    let calls=0;
+    await page.route('**/decline/**',route=>{
+        calls++;
+        if(calls>1) return route.abort();
+        return route.fulfill({json:{choices:[{finish_reason:'tool_calls',message:{
+            role:'assistant',content:null,refusal:'PRIVATE_REFUSAL',
+            tool_calls:[{id:'refused01',type:'function',function:{name:'runtime_status',arguments:'{}'}}]
+        }}]}});
+    });
+    const result=await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js'),saved=[];
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},snapshot=>saved.push(snapshot.history));
+        try{
+            agent.configure(JSON.stringify({base_url:location.origin+'/decline',model:'fixture',stream:false}));
+            await agent.run('Check status');
+            return {failed:false};
+        }catch(error){return {failed:true,history:JSON.stringify(saved)};}
+        finally{await agent.close();agent.free();}
+    });
+    expect(result.failed).toBe(true);
+    expect(result.history).not.toMatch(/PRIVATE_REFUSAL|refused01/);
+    expect(calls).toBe(1);
+});
+
+test('browser reports request phase without replaying unknown, rejected or partial responses',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const cases=[
+        [null,'model_submission_unknown'],
+        [{status:400,json:{error:{code:'bad_parameter'}}},'provider_http_error'],
+        [{status:200,body:'{'},'provider_invalid_response'],
+        [{status:200,contentType:'text/event-stream',body:'data: {\n\n'},'provider_invalid_response'],
+    ];
+    for(const [response,kind] of cases){
+        let calls=0;
+        await page.route('**/phase/**',route=>{
+            calls++;
+            return response?route.fulfill(response):route.abort();
+        });
+        const message=await page.evaluate(async stream=>{
+            const {BrowserAgent}=await import('/pkg/i.js');
+            const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},()=>{});
+            try{
+                agent.configure(JSON.stringify({base_url:location.origin+'/phase',model:'fixture',stream}));
+                await agent.run('Test failure');
+                return 'unexpected success';
+            }catch(error){return String(error);}
+            finally{await agent.close();agent.free();}
+        },response?.contentType==='text/event-stream');
+        expect(message).toContain(kind);
+        expect(calls).toBe(1);
+        await page.unroute('**/phase/**');
+    }
+});
 
 test('browser meter rejects contradictory cache fields and prices writes separately',async({page})=>{
     await page.goto('/');
@@ -116,16 +279,113 @@ test('browser direct connection calibrates restored matching prefixes but reject
     expect(sources).toEqual(['estimate','estimate','usage+estimate','usage+estimate','estimate','estimate']);
 });
 
-test('browser summarizes once after hard pressure, retains the original history, and does not summarize the current turn',async({page})=>{
+test('split summary keeps recent tool pairs and the exact task across browser reload',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const calls=[];
+    await page.route('**/summary-split/**',route=>{
+        calls.push(route.request().postDataJSON());
+        const content=['Old handoff','Early handoff'][calls.length-1]??'Done.';
+        return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content}}]}});
+    });
+    await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        let last;
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},snapshot=>{last=snapshot;});
+        const batch=(id,content)=>[
+            {role:'assistant',content:null,tool_calls:[{id,type:'function',function:{name:'runtime_status',arguments:'{}'}}]},
+            {role:'tool',tool_call_id:id,content},
+        ];
+        try {
+            const config={base_url:location.origin+'/summary-split',model:'fixture',stream:false,max_tokens:2048,
+                resources:{max_requests:3},context_budget:{context_window:120000,compaction:{threshold_tokens:5000,keep_recent_tokens:200,summary_model:'small-handoff'}}};
+            agent.configure(JSON.stringify(config));
+            agent.import_history(JSON.stringify([{role:'system',content:'rules'},{role:'user',content:'Earlier evidence. '+'x'.repeat(22000)},
+                {role:'assistant',content:'Earlier answer.'},{role:'user',content:'Exact goal'},
+                ...batch('one','Early result '+'y'.repeat(12000)),...batch('two','Recent result '+'z'.repeat(2048)),
+                {role:'assistant',content:'Previous answer'}]));
+            await agent.run('Continue');
+            agent.new_session();
+            agent.configure(JSON.stringify({...config,context_budget:{context_window:120000,auto_summary:false}}));
+            agent.import_context(JSON.stringify(last.history),JSON.stringify(last.context_folds));
+            await agent.run('Resume');
+        } finally {await agent.close();agent.free();}
+    });
+    expect(calls).toHaveLength(4);
+    expect(calls.map(c=>c.model)).toEqual(['small-handoff','small-handoff','fixture','fixture']);
+    expect(JSON.stringify(calls[0])).not.toContain('Early result');
+    expect(JSON.stringify(calls[1])).toContain('Early result');
+    expect(JSON.stringify(calls[1])).not.toContain('Recent result');
+    for (const request of calls.slice(2)) {
+        expect(request.messages[1].content).toContain('Early handoff');
+        expect(request.messages[2].content).toBe('Exact goal');
+        expect(request.messages[3].tool_calls[0].id).toBe('two');
+        expect(request.messages[4].tool_call_id).toBe('two');
+    }
+});
+
+test('freehand leaves fitting evidence alone even past a soft summary threshold',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const calls=[];
+    await page.route('**/manual-context/**',route=>{
+        calls.push(route.request().postDataJSON());
+        return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.'}}]}});
+    });
+    await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},()=>{});
+        try{
+            agent.configure(JSON.stringify({base_url:location.origin+'/manual-context',model:'fixture',stream:false,
+                max_tokens:2048,context_budget:{context_window:120000,compaction:{strategy:'freehand',threshold_tokens:5000}}}));
+            agent.import_history(JSON.stringify([{role:'system',content:'rules'},{role:'user',content:'x'.repeat(32000)},
+                {role:'assistant',content:'Previous answer.'}]));
+            await agent.run('Continue');
+        }finally{await agent.close();agent.free();}
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].messages[1].content).toBe('x'.repeat(32000));
+});
+
+test('switching to a smaller window reserves the last request for continuation',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const calls=[];
+    await page.route('**/switched/**',route=>{
+        calls.push(route.request().postDataJSON());
+        return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.'}}]}});
+    });
+    await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},()=>{});
+        const configure=(model,context_window)=>agent.configure(JSON.stringify({base_url:location.origin+'/switched',
+            model,stream:false,max_tokens:2048,resources:{max_requests:1},context_budget:{context_window}}));
+        try{
+            configure('large',120000);
+            agent.import_history(JSON.stringify([{role:'system',content:'rules'},{role:'user',content:'old '+'x'.repeat(32000)},
+                {role:'assistant',content:'Previous answer.'}]));
+            configure('small',23000);
+            await agent.run('Keep this intact.');
+        }finally{await agent.close();agent.free();}
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].model).toBe('small');
+    expect(calls[0].messages[1].content).toContain('Local excerpts only');
+    expect(calls[0].messages.at(-1).content).toBe('Keep this intact.');
+});
+
+for(const status of [200,503,400,401,429]) test(`browser summarizes once under pressure, preserves originals and protects current input (HTTP ${status})`,async({page})=>{
     await page.goto('/');
     await expect(page.locator('#status')).toHaveText('Ready');
     const calls=[];
     await page.route('**/summary-budget/**',async route=>{
         const request=route.request().postDataJSON();calls.push(request);
+        if(calls.length===1&&status!==200)
+            return route.fulfill({status,json:{error:{code:status===400?'context_length_exceeded':'other'}}});
         const text=calls.length===1?'Summarized evidence.':'Done.';
         return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content:text}}]}});
     });
-    const saved=await page.evaluate(async()=>{
+    const saved=await page.evaluate(async stop=>{
         const {BrowserAgent}=await import('/pkg/i.js');
         let last;
         const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},snapshot=>{last=snapshot;});
@@ -134,19 +394,26 @@ test('browser summarizes once after hard pressure, retains the original history,
                 resources:{max_requests:2},context_budget:{context_window:23000}}));
             const history=[{role:'system',content:'rules'},{role:'user',content:'Earlier evidence. '+'x'.repeat(32000)},{role:'assistant',content:'Earlier answer.'}];
             agent.import_history(JSON.stringify(history));
-            await agent.run('Current input.');
+            try{await agent.run('Current input.');}
+            catch(error){if(stop)return String(error);throw error;}
             agent.import_context(JSON.stringify(last.history),JSON.stringify(last.context_folds));
             await agent.run('Resume after restoring the saved projection.');
             return last;
         }finally{await agent.close();agent.free();}
-    });
+    },status===401||status===429);
+    if(status===401||status===429){
+        expect(calls).toHaveLength(1);
+        expect(String(saved)).toMatch(/context|budget/i);
+        return;
+    }
     expect(calls).toHaveLength(3);
     expect(calls[0].tools).toBeUndefined();
     expect(calls[0].max_tokens).toBe(1024);
     expect(JSON.stringify(calls[0])).not.toContain('Current input.');
     expect(calls[1].messages.at(-1).content).toBe('Current input.');
-    expect(calls[1].messages[1].content).toContain('Summarized evidence.');
-    expect(calls[2].messages[1].content).toContain('Summarized evidence.');
+    const marker=status===200?'Summarized evidence.':'Local excerpts only';
+    expect(calls[1].messages[1].content).toContain(marker);
+    expect(calls[2].messages[1].content).toContain(marker);
     expect(calls[2].messages.at(-1).content).toBe('Resume after restoring the saved projection.');
     expect(saved.history[1].content.length).toBeGreaterThan(32000);
     expect(saved.context_folds.prefix_summary.cut).toBe(3);

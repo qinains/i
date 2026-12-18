@@ -3,7 +3,7 @@ const BALANCE_CODE='insufficient_balance_error';
 
 export function modelBalanceError(text){
     // The browser WASM adapter carries the model HTTP error as a string.
-    const body=/^(?:Error: )?(?:model_submission_unknown: )?API 402: ([\s\S]*)$/u.exec(text)?.[1];
+    const body=/^(?:Error: )?(?:(?:model_submission_unknown|provider_http_error): )?API 402: ([\s\S]*)$/u.exec(text)?.[1];
     if(body===undefined)return null;
     let response;
     try{response=JSON.parse(body);}catch{}

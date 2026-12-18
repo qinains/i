@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
+import { openMqtt } from "./mqtt.mjs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const base = new URL(process.argv[2]);
@@ -28,8 +29,27 @@ async function check() {
         });
       }
       let peer, packet, closing = false;
+      let mqttReady=false, relayReady=false;
+      function done() { if(mqttReady && relayReady) resolve(); }
       open("host", (message, host) => {
+        if(message.signal==='grant') {
+          class Probe extends WebSocket {
+            constructor(address,protocol) {
+              super(address,protocol,{origin:base.origin});
+              sockets.push(this);
+            }
+          }
+          const mq=openMqtt(base.origin.replace(/^http/,"ws")+"/r/mqtt",message,{
+            message(value) {
+              if(value.op==='ready') mq.ping();
+              if(value.op==='pong') {mqttReady=true;done();}
+            },
+            close(){if(!mqttReady) reject(Error("MQTT handshake failed"));}
+          },Probe);
+        }
         if (message.ready) {
+          if(message.mqtt) host.send(JSON.stringify({signal:'ticket'}));
+          else mqttReady=true;
           if (message.peerClose !== true) throw Error("Relay lacks peer close support");
           if (message.binary !== true) throw Error("Relay lacks binary support");
           open("guest", (reply, guest) => {
@@ -47,7 +67,7 @@ async function check() {
             }
           });
         }
-        if (closing && message.close === peer) resolve();
+        if (closing && message.close === peer) {relayReady=true;done();}
         if (Buffer.isBuffer(message) && message.equals(packet)) host.send(message);
         if (message.data === probe) host.send(JSON.stringify({peer: message.peer, data: probe}));
       });

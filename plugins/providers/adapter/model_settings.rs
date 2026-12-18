@@ -2,7 +2,11 @@
 use super::{option, paths::AppPaths, state, without};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub fn budget_connection(provider: &Value, protocol: &str, url: &str) -> String {
     provider["managed_connection"].as_str().map_or_else(
@@ -57,7 +61,7 @@ fn file(paths: &AppPaths, backend: &[String]) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| paths.config_dir.join("config.json"))
 }
-pub fn current(paths: &AppPaths, backend: &[String]) -> Result<Value> {
+pub(crate) fn base(paths: &AppPaths, backend: &[String]) -> Result<Value> {
     let file = file(paths, backend);
     let value = if file.try_exists()? {
         serde_json::from_slice(&state::read_bounded(&file, 1_000_000)?)?
@@ -67,7 +71,192 @@ pub fn current(paths: &AppPaths, backend: &[String]) -> Result<Value> {
     ensure!(value.is_object(), "Invalid model configuration");
     Ok(value)
 }
-pub(super) fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+
+pub use i_context_budget::compaction::Strategy;
+pub mod scoped;
+
+// Project files are untrusted. Only a soft compaction enum may be inherited;
+// never load credentials, executable paths, prompts or permissions from here.
+fn project_file(root: &Path) -> Result<PathBuf> {
+    let dir = root.join(".i");
+    let path = dir.join("context.json");
+    ensure!(
+        !dir.is_symlink() && !path.is_symlink(),
+        "Invalid project context path"
+    );
+    Ok(path)
+}
+
+pub fn project_strategy(root: &Path) -> Result<Option<Strategy>> {
+    let path = project_file(root)?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    ensure!(path.is_file(), "Invalid project context file");
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ContextPolicy {
+        strategy: Strategy,
+    }
+    let policy: ContextPolicy = serde_json::from_slice(&state::read_bounded(&path, 512)?)?;
+    Ok(Some(policy.strategy))
+}
+
+pub fn set_project_strategy(root: &Path, choice: Option<Strategy>) -> Result<()> {
+    let path = project_file(root)?;
+    if choice.is_none() && !path.try_exists()? {
+        return Ok(());
+    }
+    fs::create_dir_all(path.parent().unwrap())?;
+    let lock = path.with_extension("lock");
+    ensure!(!lock.is_symlink(), "Invalid project context lock");
+    let _guard = state::Lock::acquire(&lock)?;
+    project_strategy(root)?;
+    if let Some(strategy) = choice {
+        state::atomic(&path, &json!({"strategy":strategy}))?;
+    } else if path.try_exists()? {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+// Unlike model choices, the working-history policy follows the session
+// across provider switches. Do not write it into a shared configuration.
+fn context_file(dir: &Path, session: &Path) -> Result<PathBuf> {
+    let folder = dir.join("session-contexts");
+    ensure!(!folder.is_symlink(), "Invalid session context directory");
+    let session = std::path::absolute(session)?;
+    let id = Sha256::digest(session.as_os_str().as_encoded_bytes());
+    let path = folder.join(format!("{id:x}.json"));
+    ensure!(!path.is_symlink(), "Invalid session context file");
+    Ok(path)
+}
+
+pub fn session_strategy(dir: &Path, session: &Path) -> Result<Option<Strategy>> {
+    let path = context_file(dir, session)?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&state::read_bounded(
+        &path, 128,
+    )?)?))
+}
+
+pub fn set_session_strategy(dir: &Path, session: &Path, choice: Option<Strategy>) -> Result<()> {
+    let path = context_file(dir, session)?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let _guard = state::Lock::acquire(&path.with_extension("lock"))?;
+    if let Some(strategy) = choice {
+        state::atomic(&path, &json!(strategy))?;
+    } else if path.try_exists()? {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub fn context_strategy(paths: &AppPaths, backend: &[String]) -> Result<Option<Strategy>> {
+    let value = base(paths, backend)?;
+    let budget = &value["budget"];
+    ensure!(budget.is_null() || budget.is_object(), "Invalid budget");
+    let policy = &budget["compaction"];
+    ensure!(
+        policy.is_null() || policy.is_object(),
+        "Invalid compaction policy"
+    );
+    Ok(serde_json::from_value(policy["strategy"].clone())?)
+}
+
+pub fn set_context_strategy(
+    paths: &AppPaths,
+    backend: &[String],
+    strategy: Option<Strategy>,
+) -> Result<()> {
+    let file = file(paths, backend);
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    ensure!(!file.is_symlink(), "Configuration cannot be a symlink");
+    let lock = file.with_extension("lock");
+    ensure!(lock != file, "Configuration conflicts with lock path");
+    let _guard = state::Lock::acquire(&lock)?;
+    // Never persist session model overrides or resolved provider defaults.
+    let mut value = base(paths, backend)?;
+    let budget = &mut value["budget"];
+    ensure!(budget.is_null() || budget.is_object(), "Invalid budget");
+    let policy = &mut budget["compaction"];
+    ensure!(
+        policy.is_null() || policy.is_object(),
+        "Invalid compaction policy"
+    );
+    match strategy {
+        Some(strategy) => policy["strategy"] = json!(strategy),
+        None => {
+            if policy
+                .as_object_mut()
+                .and_then(|p| p.remove("strategy"))
+                .is_none()
+            {
+                return Ok(());
+            }
+            if policy == &json!({}) {
+                budget.as_object_mut().unwrap().remove("compaction");
+            }
+            if budget == &json!({}) {
+                value.as_object_mut().unwrap().remove("budget");
+            }
+        }
+    }
+    ensure!(
+        serde_json::to_vec_pretty(&value)?.len() <= 1_000_000,
+        "Configuration too large"
+    );
+    state::atomic(&file, &value)
+}
+
+// Keep credentials, endpoints and the session path out of the preference file.
+fn preference(
+    dir: &Path,
+    session: &Path,
+    provider: &Value,
+    protocol: &str,
+    url: &str,
+) -> Result<PathBuf> {
+    let session = std::path::absolute(session)?;
+    let scope = (
+        &provider["managed_connection"],
+        &provider["exec"][2],
+        protocol,
+        url.trim_end_matches('/'),
+    );
+    let id = Sha256::new()
+        .chain_update(session.as_os_str().as_encoded_bytes())
+        .chain_update([0])
+        .chain_update(serde_json::to_vec(&scope)?)
+        .finalize();
+    let folder = dir.join("session-models");
+    ensure!(!folder.is_symlink(), "Invalid session model directory");
+    Ok(folder.join(format!("{id:x}.json")))
+}
+
+pub fn current(paths: &AppPaths, backend: &[String]) -> Result<Value> {
+    let mut value = base(paths, backend)?;
+    if let Some(session) = option(backend, "--session") {
+        let layers = scoped::Layers::load(
+            &scoped::workspace(backend)?,
+            Some(&paths.config_dir),
+            Some(Path::new(&session)),
+            &value,
+            backend,
+        )?;
+        layers.apply(
+            &mut value,
+            backend,
+            option(backend, "--model").is_none() && option(backend, "-m").is_none(),
+        )?;
+    }
+    Ok(value)
+}
+pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Result<()> {
     if let Some(model) = model {
         ensure!(
             !model.is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
@@ -182,7 +371,7 @@ pub(super) fn selected(value: &Value, backend: &[String]) -> (String, String, bo
         .unwrap_or_default();
     (
         model,
-        effort.into(),
+        option(backend, "--effort").unwrap_or_else(|| effort.into()),
         value["provider"]["completion"] == "plugin",
     )
 }
@@ -230,7 +419,7 @@ pub fn status(paths: &AppPaths, backend: &[String]) -> Result<String> {
         "unknown (no window configured for this connection/model)".to_owned()
     };
     Ok(format!(
-        "Model: {model}\nThinking effort: {effort}\nConnection: {connection}\nContext window: {window}\n/model MODEL [EFFORT] | /model effort LEVEL | /model status\nEffort values are provider/model-dependent; auto uses the provider default. No model request is sent by these commands."
+        "Model: {model}\nThinking effort: {effort}\nConnection: {connection}\nContext window: {window}\n/model MODEL [EFFORT] | /model status\nEffort values are provider/model-dependent; auto uses the provider default. No model request is sent by these commands."
     ))
 }
 pub fn change(
@@ -239,6 +428,39 @@ pub fn change(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<String> {
+    if let Some(session) = option(backend, "--session") {
+        let mut value = base(paths, backend)?;
+        let (protocol, url) = super::model_caps::endpoint(&value, backend);
+        let file = preference(
+            &paths.config_dir,
+            Path::new(&session),
+            &value["provider"],
+            &protocol,
+            &url,
+        )?;
+        let selected = match model {
+            Some(id) => id.to_owned(),
+            None => selection(paths, backend)?.0,
+        };
+        bind_config_budget(&mut value);
+        value["protocol"] = json!(protocol);
+        edit(&mut value, Some(&selected), effort)?;
+        let facts =
+            super::model_caps::for_config(&value, backend, std::slice::from_ref(&selected))?;
+        super::model_caps::check(&facts[&selected], effort, false, true)?;
+        fs::create_dir_all(file.parent().unwrap())?;
+        let _guard = state::Lock::acquire(&file.with_extension("lock"))?;
+        ensure!(!file.is_symlink(), "Invalid session model file");
+        state::atomic(
+            &file,
+            &json!({"model":selected,"effort":effort.unwrap_or("auto")}),
+        )?;
+        *backend = without(&without(&without(backend, "--model"), "-m"), "--effort");
+        return Ok(format!(
+            "Saved for this session only · applies next turn.\n{}",
+            status(paths, backend)?
+        ));
+    }
     let file = file(paths, backend);
     fs::create_dir_all(
         file.parent()
@@ -273,7 +495,7 @@ pub fn change(
     }
     state::atomic(&file, &value)?;
     if model.is_some() {
-        *backend = without(&without(backend, "--model"), "-m");
+        *backend = without(&without(&without(backend, "--model"), "-m"), "--effort");
     }
     Ok(format!(
         "Saved model settings; applies to your next task.\n{}",
@@ -283,10 +505,13 @@ pub fn change(
 pub fn command(args: &[&str], paths: &AppPaths, backend: &mut Vec<String>) -> Result<String> {
     match args {
         ["/model", "status"] => status(paths, backend),
-        ["/model", "effort" | "thinking", effort] => change(paths, backend, None, Some(effort)),
+        ["/model", "list"] => bail!("Use /model to open the model picker."),
+        ["/model", "effort" | "thinking", ..] => {
+            bail!("Use /model to select a model and its thinking effort.")
+        }
         ["/model", model] => change(paths, backend, Some(model), None),
         ["/model", model, effort] => change(paths, backend, Some(model), Some(effort)),
-        _ => bail!("Usage: /model [list|status|MODEL [EFFORT]|effort LEVEL]"),
+        _ => bail!("Usage: /model [status|MODEL [EFFORT]]"),
     }
 }
 
@@ -365,6 +590,85 @@ mod tests {
         assert!(resolve("managed:chatgpt", "unknown")["context_window"].is_null());
         assert!(resolve("managed:claude", "large")["context_window"].is_null());
     }
+    #[test]
+    fn project_context_is_opt_in_and_never_loads_other_configuration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        assert_eq!(project_strategy(dir)?, None);
+        assert!(!dir.join(".i").exists());
+        set_project_strategy(dir, Some(Strategy::Adaptive))?;
+        assert_eq!(project_strategy(dir)?, Some(Strategy::Adaptive));
+        set_project_strategy(dir, None)?;
+        assert_eq!(project_strategy(dir)?, None);
+        let file = dir.join(".i/context.json");
+        fs::write(&file, r#"{"strategy":"freehand","provider":{}}"#)?;
+        assert!(project_strategy(dir).is_err());
+        assert!(set_project_strategy(dir, None).is_err());
+        assert!(file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn session_context_is_independent_and_reset_inherits_the_user_policy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+            runtime_dir: root.path().join("runtime"),
+        };
+        let dir = &paths.config_dir;
+        let a = root.path().join("one/session.json");
+        let b = root.path().join("two/session.json");
+        set_context_strategy(&paths, &[], Some(Strategy::Adaptive))?;
+        set_session_strategy(dir, &a, Some(Strategy::Freehand))?;
+        assert_eq!(session_strategy(dir, &a)?, Some(Strategy::Freehand));
+        assert_eq!(session_strategy(dir, &b)?, None);
+        assert_eq!(context_strategy(&paths, &[])?, Some(Strategy::Adaptive));
+        set_session_strategy(dir, &a, None)?;
+        assert_eq!(session_strategy(dir, &a)?, None);
+        assert_eq!(context_strategy(&paths, &[])?, Some(Strategy::Adaptive));
+        Ok(())
+    }
+
+    #[test]
+    fn context_strategy_preserves_provider_budget_and_session_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+            runtime_dir: root.path().join("runtime"),
+        };
+        let path = root.path().join("custom.json");
+        let flags = vec![
+            "--config".into(),
+            path.display().to_string(),
+            "--session".into(),
+            "demo".into(),
+            "--model".into(),
+            "override".into(),
+        ];
+        let original = json!({"model":"default","budget":{"enabled":true,"connections":{},"compaction":{"summary_model":"small"}}});
+        state::atomic(&path, &original).unwrap();
+        for choice in [Some(Strategy::Freehand), Some(Strategy::Adaptive), None] {
+            set_context_strategy(&paths, &flags, choice).unwrap();
+            assert_eq!(context_strategy(&paths, &flags).unwrap(), choice);
+        }
+        assert_eq!(base(&paths, &flags).unwrap(), original);
+        assert!(!paths.config_dir.exists());
+        set_context_strategy(&paths, &[], Some(Strategy::Freehand)).unwrap();
+        assert_eq!(
+            base(&paths, &[]).unwrap(),
+            json!({"budget":{"compaction":{"strategy":"freehand"}}})
+        );
+        set_context_strategy(&paths, &[], None).unwrap();
+        assert_eq!(base(&paths, &[]).unwrap(), json!({}));
+        state::atomic(&path, &json!({"budget":42})).unwrap();
+        assert!(set_context_strategy(&paths, &flags, None).is_err());
+        assert_eq!(base(&paths, &flags).unwrap()["budget"], 42);
+    }
+
     #[test]
     fn changes_are_atomic_backed_up_and_invalid_effort_preserves_config() {
         let root = tempfile::tempdir().unwrap();

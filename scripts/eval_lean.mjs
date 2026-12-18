@@ -24,7 +24,7 @@ if (action==='--batch-prompt') {
     process.exit(0);
 }
 if (['--read-only-policy','--artifact-policy','--attempt-policy','--fixture-skill-policy','--sum-policy','--sql-policy'].includes(action)) {
-    const readOnly = new Set(['read','list','glob','search','runtime_status','read_tool_output','context_history']);
+    const readOnly = new Set(['read','list','glob','search','tools','runtime_status','read_tool_output','context_history']);
     for await (const line of createInterface({input:process.stdin})) {
         const request=JSON.parse(line);
         const data=request.data;
@@ -64,7 +64,7 @@ if (!['--run','--plan'].includes(action) || !binaryArg || !/^[\w.-]+$/u.test(sec
 const flags = new Map();
 for (let i=0;i<options.length;) {
     const key=options[i++];
-    if (['--single-model','--compare-file-tools','--compare-batching','--deepseek'].includes(key) && !flags.has(key)) {
+    if (['--single-model','--compare-file-tools','--compare-tool-injection','--compare-batching','--deepseek'].includes(key) && !flags.has(key)) {
         flags.set(key,true);
         continue;
     }
@@ -83,7 +83,9 @@ const artifact=suite==='artifact';
 const trimTools=suite==='toolset-smoke';
 const attempts=suite==='attempt-recovery';
 const skills=suite==='skill-required';
-const files=flags.has('--compare-file-tools');
+const injection=flags.has('--compare-tool-injection');
+if(injection && flags.has('--compare-file-tools')) throw Error('Choose one tool comparison');
+const files=flags.has('--compare-file-tools') || injection;
 if(files && !['hard','smoke'].includes(suite)) throw new Error('File tool comparison requires hard or smoke');
 const batching=flags.has('--compare-batching');
 if (batching && (files||!['hard','smoke'].includes(suite))) throw Error('Use batching alone with hard or smoke');
@@ -92,7 +94,7 @@ const computeArm=suite==='exact-sum'?'optional-sum':suite==='ledger-sql'?'option
 const runtimeComparison=versions || !!computeArm || !!abc;
 if (versions!==flags.has('--baseline-binary')) throw Error('runtime-ab requires --baseline-binary and vice versa');
 if(deepseek && (!runtimeComparison || !flags.has('--single-model') || secondModel!=='deepseek-flash')) throw Error('Use --deepseek only for runtime-ab, exact-sum, ledger-sql or lean-abc --single-model deepseek-flash');
-const arms=abc?abc.arms:computeArm?['plain',computeArm]:versions?['before','after']:batching?['baseline','batch-hint']:files?['full-files','deferred-files']:folding?['lean-no-fold','lean-fold']:artifact?['lean-no-verify','lean-verify']:
+const arms=injection?['full','minimal']:abc?abc.arms:computeArm?['plain',computeArm]:versions?['before','after']:batching?['baseline','batch-hint']:files?['full-files','deferred-files']:folding?['lean-no-fold','lean-fold']:artifact?['lean-no-verify','lean-verify']:
     trimTools?['lean','lean-no-skill-schemas']:attempts?['lean-full-attempt','lean-folded-attempt']:
     skills?['lean-skill-tools','lean-skill-discovery']:['lean-no-paging','lean'];
 const selected=flags.get('--only')?.split(',') ?? [];
@@ -278,7 +280,8 @@ for (const {model,profile,task:key,repeat} of schedule) {
         '-C',workspace,'--config',cfg,'--plugins',profiles[profile],'--model',model,
         '--session',session,'--task-report',taskReport,'--no-project-instructions','--max-steps',String(steps),
         ...(artifact||skills?['--yolo']:[]),...(verification?['--verify',verification]:[]),files?'Read-only workspace. Shell is disabled. '+task.text:task.text,
-    ],{encoding:'utf8',input:'',timeout:210000,maxBuffer:2*1024*1024});
+    ],{encoding:'utf8',input:'',timeout:210000,maxBuffer:2*1024*1024,
+       env:{...process.env,I_TOOL_PROFILE:injection?profile:''}});
     const seconds=Math.round((performance.now()-start)/100)/10;
     const stderr=outcome.stderr ?? '';
     let taskData;

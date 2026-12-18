@@ -1,4 +1,4 @@
-import {withWorkspaceLock} from './state/store.js';
+import {claimTurn,withWorkspaceLock} from './state/store.js';
 import {connectionIdentity} from './sessions.js';
 import {composeDraft,imageDataUrls} from './composer.js';
 import {enqueueMessage,removeMessage} from './pending.js';
@@ -117,7 +117,19 @@ export class TaskController {
         if(this.#current||view.blocked())throw new Error('Finish or stop the current task first.');
         if(sessions.conflicts.has(record.id)&&!readOnly)throw new Error('Saving failed. Download a ZIP backup, then reload before running more tools.');
         const abort=new AbortController(),task={record,abort,signal:abort.signal,message,phase:preparing?'preparing':'running',started:performance.now()};
-        this.#current=task;record.status='running';view.changed();let succeeded=false;
+        this.#current=task;view.changed();
+        let release;
+        try {
+            release=await claimTurn(record.id);
+            if(!release)throw new Error('This workspace is in use in another window.');
+        }catch(error){this.#current=null;view.changed();throw error;}
+        try{return await this.#execute(task,fn,{readOnly,runQueue});}
+        finally{release();}
+    }
+
+    async #execute(task,fn,{readOnly,runQueue}){
+        const {record,abort}=task,view=this.#view,sessions=view.sessions();
+        record.status='running';view.changed();let succeeded=false;
         try{
             if(!readOnly)await sessions.save(record);
             task.signal.throwIfAborted();

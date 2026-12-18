@@ -100,11 +100,12 @@
     "type": "function",
     "function": {
       "name": "shell",
-      "description": "Run an unsandboxed shell command, subject to host approval policy. An optional per-call timeout can only shorten a user-configured limit; omitted means the user's limit or none.",
+      "description": "Unsandboxed shell; host approval applies. Timeout only shortens host limit. Describe action in user's language, no secrets.",
       "parameters": {
         "type": "object",
         "properties": {
           "command": {"type": "string"},
+          "description": {"type":"string","maxLength":120},
           "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}
         },
         "required": ["command"],

@@ -37,9 +37,17 @@ For an HTTP inbound, replace `socks5h://` with `http://`. Inherited proxy select
 
 API JSON settings configure the agent, not Cargo/git or the whole OS. Environment variables may also affect those development tools. `I_API_CONFIG=/absolute/path/to/config.json ./scripts/start.sh PROJECT` selects another API config for the source launcher; its generated manifest uses the default `lean` profile.
 
-Web tools intentionally do not inherit API proxies. They disable environment proxies, resolve with a timeout, validate the actual addresses passed to the connector, and revalidate each redirect. This preserves private/reserved-network protections rather than allowing a proxy to bypass them.
+For search only, use `/proxy search 3067` (local HTTP proxy), `/proxy search socks5h://127.0.0.1:3067`, `/proxy search no` (direct), or `/proxy search default` (inherit the global setting, then environment). Only fixed search providers and the configured public endpoint use this trusted proxy. Search redirects are disabled. Configured private-network searches and arbitrary `web_fetch` URLs stay direct. Fetch checks destination addresses again on redirects.
 
 ## Reconnect and retry
+
+Native HTTP and managed ChatGPT failure reports distinguish setup before
+submission (`before_model_submission`), ambiguous delivery (`submission_unknown`),
+provider rejection (`provider_rejected`) and an incomplete or invalid response
+(`response_incomplete_or_invalid`). For example, a truncated HTTP 200 is an
+invalid response, while a truncated HTTP 400 is still a rejection. These
+diagnostics do not grant retry permission. A response can be billable even
+when no tool call was executed.
 
 `i doctor` prints a local, credential-free JSON report: config source, endpoint
 scheme, proxy source, and the managed plugin release/integrity and saved login
@@ -50,18 +58,25 @@ catalog path only, not the selected model's inference entitlement. Older helpers
 may return an unclassified error; the report does not guess whether it was TLS
 or proxy. For unmanaged connections no online probe is sent.
 
-- `network_retries` is 0..8, default 5. Zero disables retries; the smoke-test examples explicitly use zero.
+- `network_retries` is 0..8, default 5 for direct HTTP providers. Zero disables retries; the smoke-test examples explicitly use zero.
 - Only temporary failures during connection setup are retried. Delays start at 1, 2, 4, 8, 16 seconds and never exceed the remaining network budget. HTTP responses and interrupted response bodies are not retried.
 - Each logical model request has a 180-second network budget including backoff; connection and DNS phases are capped at 15 seconds. Plugin hooks have their own bounded call deadlines and may add wall-clock time.
 - Authentication/configuration errors, TLS verification errors, malformed complete JSON, HTTP redirects, oversized bodies, invalid tool batches and plugin failures are not automatically retried.
 - The fully prepared model request is reused byte-for-byte. The normal preparation/response hooks are not replayed. Registered `request_retry` observers are notified before another physical attempt; the cache module counts it as an additional preparation. Missing responses remain unknown, never invented hits.
-- Local tools/commands and failed worker operations are **not** replayed. Partial model responses are never executed, and the host does not resend a model request whose submission outcome is unknown.
-- For the managed ChatGPT connection, the host separately retries timeouts, unreachable peers, or premature closes confirmed during connection establishment. It starts at 1 second and doubles to a maximum of 5 minutes between attempts; `network_retries: 0` disables this behavior. An explicit positive value also caps retries per model request across connection and refresh failures. Without an explicit value, pre-submission connection retries can continue until cancellation or a managed attempt cap. Inference HTTP errors, TLS validation failures, and ambiguous inference submissions are not retried here. The current model step is retried without replaying a task or its local tools.
+- Local tools/commands and failed worker operations are **not** replayed. Partial model responses are never executed.
+- A later connection failure cannot prove an earlier POST was never submitted.
+  If a managed retry fails before submission after an ambiguous transport
+  interruption, the last attempt records `before_model_submission` but the
+  logical request retains `failure_stage: submission_unknown`. The attempt
+  limit still applies; this distinction does not grant another retry.
+- Managed ChatGPT backs off from 1 second to 5 minutes. With no explicit retry setting, classified pre-submission connection failures retry until cancellation or an applicable limit. A classified transport interruption after possible submission allows only one automatic resend per model request, even with intervening connection failures. This can still incur a duplicate charge. Completed tools are never replayed. A positive explicit retry setting overrides that default and caps the combined retry count. Unknown worker failures, HTTP errors, TLS validation failures and malformed responses do not authorize a retry.
+- The interactive CLI shows one transient retry countdown instead of appending log lines. Noninteractive runs retain stderr diagnostics.
 - An exhausted or disabled safe reconnect can report `failure_stage: "before_model_submission"` in the task resources record. It describes the final failing model step, not earlier successful steps. An unclassified failure does not imply that the provider never received the request.
-- For managed connections the task meter records worker attempts, elapsed time inside completed worker calls (excluding backoff and any in-flight call cancelled by the user), completed safe retries and the last classified safe failure. Console backoff labels show the classified reason and retry number. A connection reset before setup completes does not distinguish a proxy tunnel reset from a TLS reset unless the transport can positively identify it.
-- Native API configs can set `managed_attempt_limit` (1–16) to reserve and cap all managed worker dispatches in a task, including first attempts and dispatches interrupted by cancellation. This never authorizes an ambiguous retry. When set, the task report includes a bounded per-attempt trace; an unclassified or interrupted in-flight dispatch has unknown submission status. This counts managed model worker dispatches, not individual connection-layer packets or OAuth requests.
+- For managed connections the task meter distinguishes safe retries from retries with unknown submission status, and records the last classified failure of each kind. Console backoff labels show the reason and retry number. A connection reset before setup completes does not distinguish a proxy tunnel reset from a TLS reset unless the transport can positively identify it.
+- Native API configs can set `managed_attempt_limit` (1–16) to reserve and cap all managed worker dispatches in a task, including first attempts and dispatches interrupted by cancellation. When set, the task report includes a bounded per-attempt trace; an unclassified or interrupted in-flight dispatch has unknown submission status. This counts managed model worker dispatches, not individual connection-layer packets or OAuth requests.
 - The ChatGPT worker disables HTTP redirects and reqwest inference retries; the host owns the retry budget. An older separately installed worker may have a different transport policy until it is upgraded.
 - The report can carry a separate, allowlisted `diagnostic_phase` (for example, `connector`, `http_rejection` or `response_body`). That field describes where an error was observed; it never grants retry permission. Older workers omit it for unclassified failures.
+- Once the ChatGPT worker receives success headers, a timed-out or truncated body is a `response_body` failure even if zero bytes arrived. The worker discards partial output and never requests automatic resubmission. This differs from a transport failure before headers, where submission may be unknown.
 - The native host reports worker startup, pipe, wait and frame-decoding failures separately from provider diagnostics. If it observes the process exit before cleanup, the report includes only the numeric exit code or signal; it does not copy raw worker stderr. A failed pipe or process exit is not evidence that inference was never submitted.
 - Where available, `worker_io_kind` records an allowlisted outcome such as `unexpected_eof` or `broken_pipe`; worker stderr read/size failures are tagged without storing stderr content. These fields do not enable retries.
 - During token refresh, the host can also back off if connection setup failed before submission or the authorization endpoint returned HTTP 503 with an explicit OAuth `temporarily_unavailable` rejection. It does at most three such retries by default (or the configured `network_retries` limit), releases the account lock between attempts, and respects `Retry-After` up to five minutes. It does not resend a rotating refresh token on an opaque 503, a truncated response, HTTP 400/401/403, or an ambiguous submission. Sign-in code exchange is not retried by this policy.

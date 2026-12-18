@@ -37,8 +37,6 @@
 /model status
 /model gpt-6.1-sol
 /model gpt-6.1-sol high
-/model effort high
-/model effort auto
 ```
 
 僅在任務、審核及佇列全部空閒時修改。修改按連線設定儲存，寫入前保留私有備份；

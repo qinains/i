@@ -44,6 +44,7 @@ mod task_card;
 use i_services::task_meter;
 mod share_budget;
 mod share_sandbox;
+mod transcript;
 mod turn;
 mod verification;
 mod worker;
@@ -69,7 +70,7 @@ async fn main() -> Result<()> {
     };
 
     // Initialize i18n
-    let lang = env::var("I_LANG").unwrap_or_else(|_| i18n::detect_system_language());
+    let lang = i_services::paths::preferred_language().unwrap_or_else(i18n::detect_system_language);
     let i18n = i18n::I18n::load(&lang, Path::new("locales"));
     let t = |key: &str| i18n.t(key);
 

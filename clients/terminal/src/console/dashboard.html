@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>i · Dashboard</title>
+<style nonce="@NONCE@">
+@STYLE@
+</style>
+<main>
+<h1>i · Dashboard</h1>
+<p id="status" role="status">正在连接本机控制台…</p>
+<details><summary>用量与上下文</summary><pre id="usage"></pre></details>
+<section>
+<h2>执行记录</h2>
+<div class="toolbar">
+<label>视图 <select id="view"><option value="all">时间线</option><option value="overview">概览</option><option value="network">网络请求</option><option value="tools">工具</option><option value="context">上下文</option><option value="cache">缓存</option><option value="verification">验证</option></select></label>
+<label><input type="checkbox" id="failed">仅失败</label>
+<label>搜索 <input id="filter" type="search" placeholder="模型、阶段或内容"></label>
+<label>JSON <select id="format"><option value="2">缩进 2 空格</option><option value="4">缩进 4 空格</option><option value="0">紧凑</option></select></label>
+<label><input id="body" type="checkbox" checked>仅显示正文</label>
+<label><input id="decode" type="checkbox" checked>解析工具参数</label>
+<label><input id="tree" type="checkbox" checked>树形 JSON</label>
+</div>
+<p id="totals"></p>
+<div id="effects"></div>
+<div id="feed"></div><p id="empty">等待请求…</p>
+<button hidden id="latest">↓ 回到最新</button>
+</section>
+</main>
+<script nonce="@NONCE@">
+@SCRIPT@
+</script>
+</html>

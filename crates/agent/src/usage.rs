@@ -71,6 +71,7 @@ pub struct TaskUsage {
     max_requests: Option<u64>,
     max_estimated_usd: Option<f64>,
     rates: Option<Rates>,
+    request_rates: Option<Rates>,
     estimated_usd: f64,
     cost_components: [f64; 4],
     cache_read_discount_usd: f64,
@@ -83,6 +84,7 @@ pub struct TaskUsage {
     folds: folds::Stats,
     prefix: Option<Value>,
     last_model_input: Option<u64>,
+    first_model_input: Option<u64>,
 }
 
 // Compare completed model requests within one turn. A stable local prefix
@@ -234,9 +236,11 @@ impl TaskUsage {
         if let Some(p) = percent {
             fields.push(format!("ctx ~{p}%"));
         }
-        if current.context >= 2 && old.context < 2 {
+        if current.context == 1 && old.context == 0 && remaining.is_none_or(|left| left > 2) {
+            fields.push("reuse evidence; inspect context_history sizes before large reads".into());
+        } else if current.context >= 2 && old.context < 2 {
             fields
-                .push("consider folding recoverable old context; keep current constraints".into());
+                .push("consider folding recoverable old context; keep current constraints, decisions and pending work; preview batch changes first".into());
         }
         if let Some(n) = remaining {
             fields.push(format!("requests left: {n}"));
@@ -346,6 +350,17 @@ impl TaskUsage {
         self.begin_kind(true)
     }
 
+    pub fn begin_summary_for(&mut self, policy: &ResourcePolicy, model: &str) -> Result<()> {
+        let rates = Self::with_policy(policy, model)?.rates;
+        ensure!(
+            self.max_estimated_usd.is_none() || rates.is_some(),
+            super::blockers::Kind::CostIncomplete
+        );
+        self.begin_kind(true)?;
+        self.request_rates = rates;
+        Ok(())
+    }
+
     fn begin_kind(&mut self, summary: bool) -> Result<()> {
         ensure!(
             self.max_requests.is_none_or(|max| self.requests < max),
@@ -360,6 +375,7 @@ impl TaskUsage {
         }
         self.requests = self.requests.saturating_add(1);
         self.summary_request = summary;
+        self.request_rates = self.rates;
         if !summary {
             self.prefix = None;
         }
@@ -412,6 +428,7 @@ impl TaskUsage {
             "last_usage":self.last.map(|[input,cached,output]| json!({"input":input,"cached":cached,"output":output})),
             "unpriced_requests":self.requests.saturating_sub(self.priced_responses),
             "model":self.model_lane.snapshot(),"summary":self.summary_lane.snapshot(),
+            "model_input_span":{"first":self.first_model_input,"last":self.last_model_input},
             "prefix":self.prefix,"prefix_stats":self.prefix_stats.snapshot(),"fold_stats":self.folds.snapshot(),"reported_image_input":self.image_input.snapshot()})
     }
 
@@ -489,6 +506,9 @@ impl TaskUsage {
             Some(raw)
         });
         if !self.summary_request {
+            if self.model_lane.responses == 0 {
+                self.first_model_input = input;
+            }
             self.last_model_input = input;
         }
         self.responses += 1;
@@ -503,7 +523,7 @@ impl TaskUsage {
         self.cached.add(cached);
         self.output.add(output);
         if let (Some(rate), Some(input), Some(cached), Some(output), Some(written)) =
-            (self.rates, input, cached, output, creation)
+            (self.request_rates, input, cached, output, creation)
             && let Some(normal) = input
                 .checked_sub(cached)
                 .and_then(|n| n.checked_sub(written))
@@ -927,6 +947,7 @@ mod tests {
         );
         let report = usage.resources();
         assert_eq!(report["model"]["cache_paired_responses"], 3);
+        assert_eq!(report["model_input_span"], json!({"first":10,"last":10}));
         assert_eq!(report["model"]["cache_zero_reads"], 2);
         assert_eq!(report["model"]["cache_zero_after_append"], 1);
         assert_eq!(report["prefix_stats"]["stable"], 3);
@@ -936,6 +957,24 @@ mod tests {
         assert_eq!(report["summary"]["cache_zero_after_append"], 0);
         usage.begin_request().unwrap();
         assert!(usage.resources()["prefix"].is_null());
+    }
+
+    #[test]
+    fn summary_pricing_uses_its_own_model_without_changing_main_rates() {
+        let policy = serde_json::from_value(json!({"rates":{
+            "main":{"input":10,"cached":1,"output":20},
+            "summary":{"input":1,"cached":0.1,"output":2}
+        }}))
+        .unwrap();
+        let mut usage = TaskUsage::with_policy(&policy, "main").unwrap();
+        let counts = json!({"input_tokens":100000,"input_tokens_details":{"cached_tokens":0},"output_tokens":0});
+        usage.begin_summary_for(&policy, "summary").unwrap();
+        assert_eq!(usage.record_cost(&counts, "responses"), Some(0.1));
+        usage.begin_request().unwrap();
+        assert_eq!(usage.record_cost(&counts, "responses"), Some(1.0));
+        usage.restrict(4, Some(3.0)).unwrap();
+        assert!(usage.begin_summary_for(&policy, "missing").is_err());
+        assert_eq!(usage.requests, 2);
     }
 
     #[test]

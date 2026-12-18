@@ -54,7 +54,9 @@ For opt-in incremental reads set `since: "track"` on a range. Reuse its
 the listed numbered lines and truncate the old range to `range_lines`; an
 empty delta alone does not mean unchanged. Without `delta`, use the full
 returned range. Omit `since` to force a normal read. Only line fingerprints
-for up to 32 complete ranges are retained in memory. Reads still check the
+for up to 32 complete range versions are retained in memory. Successful
+comparisons refresh both the baseline and returned version; the least
+recently used version is evicted first. Reads still check the
 current file and permissions. CLI and Web retain these versions only within
 one task. A complete delta that fits the remaining output budget wins even
 when the original range would require paging. Otherwise the response falls

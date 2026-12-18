@@ -1,28 +1,9 @@
 import { createSocket } from "node:dgram";
 import { randomBytes } from "node:crypto";
 
-// One cache per bridge, driven by activity rather than a background interval.
-export function stunDiscovery(probe = bindingAvailable, now = () => performance.now()) {
-  let next = 0, pending, failures = 0, servers = [];
-  function refresh() {
-    if (pending) return pending;
-    if (now() < next) return;
-    pending = Promise.resolve().then(() => probe("i.lninl.com", 3478))
-      .catch(() => false).then(ok => {
-        if (ok) {
-          servers = [{urls:"stun:i.lninl.com:3478"}];
-          failures = 0;
-          next = now() + 300000;
-        } else {
-          // A single lost datagram should not undo a working configuration.
-          if (++failures >= 2) servers = [];
-          next = now() + Math.min(120000, 15000 * 2 ** (failures - 1));
-        }
-        pending = undefined;
-      });
-    return pending;
-  }
-  return { refresh, get servers() { return servers; } };
+import { discoverStun } from "./ice-discovery.mjs";
+export function stunDiscovery(probe = bindingAvailable, now, endpoint) {
+  return discoverStun(probe, now, endpoint);
 }
 
 // Check reachability before asking every peer to wait on a blocked UDP port.

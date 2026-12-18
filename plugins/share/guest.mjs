@@ -28,6 +28,35 @@ function pref(key, fallback) {
   }
 }
 lang.value = pref("lang", navigator.language.startsWith("zh") ? "zh" : "en");
+// Share has no provider credentials. Only the local App window can request
+// a completion; never transmit the draft or suggestion to the Share host.
+const improve = document.createElement('button');
+improve.type='button';
+improve.textContent='✨';
+if (typeof BroadcastChannel==='function' && location.pathname.startsWith('/s/')) {
+  $('#models').prepend(improve);
+  improve.onclick=()=>{
+    if(input.disabled||!input.value.trim())return;
+    const original=input.value, id=crypto.randomUUID();
+    const channel=new BroadcastChannel('prompt:'+id);
+    const timer=setTimeout(()=>channel.close(),180000);
+    channel.onmessage=({data})=>{
+      if(data==='ready'){
+        channel.postMessage({draft:original,language:document.documentElement.lang});
+        return;
+      }
+      clearTimeout(timer);
+      channel.close();
+      if(!input.disabled && input.value===original && typeof data?.draft==='string'
+        && data.draft.length<=input.maxLength && !/^[!/]/u.test(data.draft.trimStart())){
+        input.value=data.draft;
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        input.focus();
+      }
+    };
+    window.open('/app/improve.html#'+id,'_blank','noopener,noreferrer');
+  };
+}
 theme.value = pref("theme", "auto");
 const nickname = $("#nickname"), profile = $("#profile"), nameDialog = $("#name-dialog");
 let nameKey, name = "";
@@ -231,6 +260,8 @@ model.onchange = () => {
   }
 };
 function translate() {
+  improve.title=lang.value==='en'?'Improve draft in Web App':'在 Web 工作台完善草稿';
+  improve.setAttribute('aria-label',improve.title);
   label.title = tr("network");
   attach.title = tr("originalSize");
   projectList();
@@ -406,6 +437,7 @@ const {render, imageReads, clearImages}=renderer({tr, notice, canControl,send});
 const timeline=transcript({main,older,tr,render,displayPhase,send,canControl,activeTurn:()=>turn});
 const {restorePreview,resize}=composer({$,input,button,image,attach,renderModels,tr,state:{
   get control(){return control;},
+  get connection(){return session;},
   get png(){return png;},set png(value){png=value;},
   get dimensions(){return dimensions;},set dimensions(value){dimensions=value;},
 }});
@@ -488,6 +520,7 @@ function networkRows() {
     ["netIce", (s.stun ?? 0) + " / " + s.candidates],
     ["ICE", (s.iceState || "—") + (s.reflexive ? " · srflx" : "")],
     ["netReconnect", s.reconnects],
+    ["Signal", s.mqtt ? "MQTT · "+s.signalPeers+" · RTC "+(s.mqttRtc??0) : "WebSocket"],
     ["netSent", size(s.up)], ["netReceived", size(s.down)],
     ["netRelay", size(s.relay)],
     ["netCodec", s.binary ? (s.gzip ? "Binary + gzip" : "Binary") : "JSON"],
@@ -608,7 +641,8 @@ if (new URL(link).hash)
         displayPhase("pairing");
       },
       keepAlive: true,
-      rtc(iceServers) {
+      rtc(iceServers, _trickle, relayOnly=false) {
+        if (relayOnly) return new RTCPeerConnection({iceServers,iceTransportPolicy:"relay"});
         startedIce = performance.now();
         if (recentDirect()) {
           try { return new RTCPeerConnection({iceServers, iceCandidatePoolSize:1}); } catch {}

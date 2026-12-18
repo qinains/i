@@ -154,7 +154,13 @@ pub fn dialogue_entries(
                                 output[..output.floor_char_boundary(12 * 1024)].to_owned();
                             let truncated =
                                 trimmed.len() < output.len() || output.starts_with("[Tool output ");
-                            let display = json!({"output":trimmed,"truncated":truncated,"diff":result[super::session_log::SAVED_TOOL_DIFF].take()});
+                            let mut display = json!({"output":trimmed,"truncated":truncated,"diff":result[super::session_log::SAVED_TOOL_DIFF].take()});
+                            if name=="shell"{
+                                let (exit,elapsed,failed)=i_protocol::shell_status(&trimmed);
+                                display["exit_code"]=json!(exit);
+                                display["elapsed_ms"]=json!(elapsed);
+                                display["failed"]=json!(failed||trimmed.starts_with("ERROR:"));
+                            }
                             json!({"type":"tool_result","id":id,"text":trimmed,"display":display})
                         });
                     entries.push(DialogueEntry::Tool { call, result });
@@ -207,7 +213,7 @@ pub fn dialogue_entries(
     {
         return entries;
     }
-    if text.trim().is_empty() && images == 0 {
+    if !i_protocol::visible_dialogue(&text, images) {
         return entries;
     }
     if is_user

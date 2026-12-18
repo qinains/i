@@ -51,7 +51,9 @@ bundled 的 `i --runtime init` 创建 `config/plugins.json`（可移植选择）
 
 - 不主动注入 Memory / Skills，不按周期生成摘要或额外反思。原生端已配置上下文预算时，接近上限先折叠
   旧工具批次，再折叠较早的长助手独立回复。自动折叠跳过已被整段折叠覆盖的消息，
-  不重复计算节省量；保留最近两个可见回复和工具失败结果。
+  不重复计算节省量；保留最近两个可见回复和工具失败结果。工具批次折叠最多保存 1024 条。
+  默认保留本轮最近两批工具输出；仍超硬预算且允许读回原文时，先折叠倒数第二批，再按需折叠
+  最后一批。此兜底跳过显式展开、历史回读和归档回读结果。通过预算检查后继续下一步，不重放工具。
   仍超限时执行[硬预算与摘要兜底](compaction.md)，可用 `budget.auto_summary: false` 关闭。状态栏 `Ctx ~%` 表示估算输入占
   可用输入预算的比例（已扣除输出预留和安全余量）。`budget.fold_old_outputs: false` 可禁用
   旧工具输出自动折叠，`budget.fold_old_replies: false` 单独关闭旧回复折叠；显式挂载的摘要插件
@@ -85,7 +87,9 @@ bundled 的 `i --runtime init` 创建 `config/plugins.json`（可移植选择）
   会话保存，恢复会话时沿用。`context_history outputs` 查找当前会话的归档 ID。
   用户可用 `/history [--assistant|--tool] [QUERY]` 搜索入档文本，用 `/outputs [ID [OFFSET]]` 查看归档。
   已有工具的采集上限不变；未被工具采集的字节和未完成的流不归档。文件副本和图片不进入文本归档。
-  归档每批最多 8 MiB / 64 项，归档和主会话检查点各有 64 MiB 上限，接近上限会提示。
+  归档每批最多 8 MiB / 64 项，桌面端每会话归档最多 128 MiB / 4096 个文件，主会话检查点仍为 64 MiB。
+  小输出可共用归档文件；任一归档配额达到 80% 时，逐批对较旧的输出做 Zstd 无损压缩，保留最近两个文件不压缩。
+  原有 ID、字节偏移和模型上下文不变。旧版程序无法读取压缩后的归档，请先升级再恢复。
   写入失败不删除旧记录，也不替换上一个有效检查点。检查点区分等待批准、执行中和已完成；
   等待批准时强退的调用明确标记为未执行，任何情况下都不重用旧批准或自动重放。
   强制退出可能丢失尚未提交批次的全文。
@@ -654,7 +658,7 @@ node scripts/eval_lean.mjs --plan target/debug/i gpt-5.6-luna --single-model \
 | `tool_approval` | `name`、对象 `arguments`、`external`、`decision: allow/ask/deny`；核心执行最终门禁，见 [approval.md](approval.md) |
 | `after_tool` | `name`、`output`、可选 `images`，也覆盖工具错误 |
 | `before_save` / `after_save` | `messages`、`path`；保存前校验完整历史，成功保存后确认 steering |
-| `finish` | 完成后的 `messages` |
+| `finish` | 默认传入完成后的 `messages`。仅需完成通知的 hook 可声明 `"finish_notification":true`，此时只接收 `{}`，返回值不改变后续 hook 的输入，错误仍会上报。默认 lean 配置中的内置 skills 用此方式更新使用计数。 |
 
 核心拒绝 hook 改变模型请求的 origin，不跟随模型 HTTP 重定向；但 hook 是可信代码，可以改变同 origin 请求内容。`request_meta` 不发送给模型。HTTP 成功/错误体最多48 MiB。
 

@@ -1,4 +1,4 @@
-import {bindComposer,drawThumbnail,pastedImages,imageScale} from './chat-ui.js';
+import {bindComposer,drawThumbnail,pastedImages,imageScale,mountCamera} from './chat-ui.js';
 import {uiText} from './i18n.js';
 const TEXT_LIMIT=64*1024,IMAGE_LIMIT=8*1024*1024,TOTAL_IMAGES=16*1024*1024;
 const byteLength=text=>new TextEncoder().encode(text).length;
@@ -131,6 +131,13 @@ export function mountComposer({input,list,getRecord,isDisabled,onChange,onError}
         record.composerBlocks=nextBlocks;
         input.setRangeText(token,start,end,'end');onChange(record,input.value);refresh();
     }
+    mountCamera(input,()=>!isDisabled()&&getRecord(),(blob,record)=>{
+        pasteQueue=pasteQueue.then(async()=>{
+            const staging={composerBlocks:[...(record.composerBlocks??[])]};
+            const token=await stageImage(staging,blob,true);
+            insert(record,token,[staging.composerBlocks.at(-1)]);
+        }).catch(onError);
+    });
     input.addEventListener('paste',event=>{
         const record=getRecord();if(!record||isDisabled())return;
         const images=pastedImages(event);

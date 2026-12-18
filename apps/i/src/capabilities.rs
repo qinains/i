@@ -1,6 +1,62 @@
 use super::*;
+mod discovery;
 mod modules;
 type WorkerSlot = Arc<Mutex<Option<Worker>>>;
+
+// Notification-only hooks do not consume or transform the transcript. Build
+// the full payload lazily, only for hooks that participate in the data chain.
+fn finish_hooks<'a>(
+    hooks: impl Iterator<Item = &'a Value>,
+    history: &[Value],
+    mut call: impl FnMut(&Value, Value) -> Result<Value>,
+) -> Result<()> {
+    let mut payload = None;
+    for hook in hooks {
+        if hook["finish_notification"] == true {
+            call(hook, json!({}))?;
+        } else {
+            let input = payload
+                .take()
+                .unwrap_or_else(|| json!({"messages":history}));
+            payload = Some(call(hook, input)?);
+        }
+    }
+    Ok(())
+}
+
+// Steering only acknowledges IDs and appends pending inputs. Never send the
+// transcript (including base64 attachments) through its bounded worker pipe.
+fn steering_event(mut data: Value, call: impl FnOnce(Value) -> Result<Value>) -> Result<Value> {
+    let rows = data["messages"]
+        .as_array_mut()
+        .context("missing messages")?;
+    append_steering(rows, call)?;
+    Ok(data)
+}
+
+fn append_steering(rows: &mut Vec<Value>, call: impl FnOnce(Value) -> Result<Value>) -> Result<()> {
+    let ids = steering_ids(rows);
+    let mut reply = call(json!({"messages":ids}))?;
+    let messages = reply["messages"]
+        .as_array_mut()
+        .context("missing steering response")?;
+    ensure!(
+        messages.starts_with(&ids)
+            && messages[ids.len()..].iter().all(|row| row["role"] == "user"
+                && row["tool_calls"].is_null()
+                && row["content"].is_string()),
+        "invalid steering response"
+    );
+    rows.extend(messages.drain(ids.len()..));
+    Ok(())
+}
+
+fn steering_ids(rows: &[Value]) -> Vec<Value> {
+    rows.iter()
+        .filter_map(|row| row["_steering_id"].as_str())
+        .map(|id| json!({"_steering_id":id}))
+        .collect()
+}
 
 pub(super) const FILE_TOOLS_ENABLED: &str =
     "File tools enabled for this task; normal approval rules apply.";
@@ -43,6 +99,9 @@ pub(super) fn extended_file_tool(function: &Value) -> bool {
 }
 
 pub(super) struct Plugins {
+    pub(super) virtual_context: bool,
+    pub(super) minimal: bool,
+    loaded: Mutex<Vec<String>>,
     initial: std::sync::OnceLock<Value>,
     expanded: std::sync::OnceLock<Value>,
     pub(super) read_hints: bool,
@@ -61,6 +120,8 @@ pub(super) struct Plugins {
     pub(super) io_limit: usize,
     pub(super) tools: Vec<Value>,
     pub(super) definitions: Vec<Value>,
+    eager: usize,
+    optional_loaded: std::sync::atomic::AtomicBool,
     pub(super) budget_tools: Vec<Value>,
     hooks: Vec<Value>,
     pub(super) analyses: Vec<Value>,
@@ -69,6 +130,15 @@ pub(super) struct Plugins {
 }
 
 impl Plugins {
+    pub(super) fn uses_responses_hook(&self) -> bool {
+        self.hooks.iter().any(|hook| {
+            hook["events"].as_array().is_some_and(|events| events.iter().any(|e| e == "before_request"))
+                && hook["exec"].as_array().is_some_and(|args| {
+                    matches!(args.as_slice(), [_, flag, name] if flag == "--runtime" && name == "responses")
+                })
+        })
+    }
+
     pub(super) fn bind_default_budget(&mut self) -> Result<()> {
         self.hooks.push(json!({
             "events":["context_budget","before_request"],
@@ -88,7 +158,9 @@ impl Plugins {
     }
 
     pub(super) fn harness_tool(&self, name: &str) -> bool {
-        if name == lean::OUTPUT_PAGE_TOOL {
+        if name == "tools" {
+            self.minimal
+        } else if name == lean::OUTPUT_PAGE_TOOL {
             self.output_paging
         } else if name == blockers::TOOL {
             self.report_blockers
@@ -100,6 +172,37 @@ impl Plugins {
     pub(super) fn enable_file_tools(&self) {
         self.file_tools_loaded
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn disclosed<'a>(&self, defs: &'a [Value]) -> &'a [Value] {
+        if self.minimal {
+            // Merge loaded plugins into the append-only wire order.
+            return &[];
+        }
+        if self
+            .optional_loaded
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            defs
+        } else {
+            &defs[..self.eager]
+        }
+    }
+    pub(super) fn enable_optional(&self) -> Result<()> {
+        ensure!(
+            !self.minimal,
+            "Use tools with names to load specific plugins"
+        );
+        ensure!(
+            self.eager < self.definitions.len(),
+            "no deferred plugin tools"
+        );
+        self.optional_loaded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    pub(super) fn show_all_plugins(&mut self) {
+        self.eager = self.definitions.len();
     }
 
     // One immutable schema per disclosure stage, scoped to this plugin set.
@@ -125,7 +228,8 @@ impl Plugins {
                         "description":"Pass complete retained tool outputs as stdin JSON {id:text}. Local only, 8 MiB total."
                     });
                 }
-                schemas.extend(lean::schemas().into_iter().filter(|tool| {
+                let context_tools = if self.virtual_context { lean::virtual_schemas() } else { lean::schemas() };
+                schemas.extend(context_tools.into_iter().filter(|tool| {
                     self.harness_tool(tool["function"]["name"].as_str().unwrap_or_default())
                 }));
                 if self.report_blockers {
@@ -150,11 +254,35 @@ impl Plugins {
                         }
                     }
                 }
+                if self.minimal {
+                    schemas.push(self.discovery_schema(&schemas));
+                } else if self.eager<self.definitions.len() && let Some(status)=schemas.iter_mut().find(|d|d["function"]["name"]=="runtime_status"){
+                    let names=self.definitions[self.eager..].iter().filter_map(|d|d["name"].as_str()).collect::<Vec<_>>().join(", ");
+                    status["function"]["parameters"]["properties"]["optional_tools"]=json!({"type":"boolean","description":format!("Set true alone to load: {names}. No permissions granted.")});
+                }
                 json!(schemas)
             })
     }
 
     pub(super) fn call(&self, entry: &Value, event: &str, data: Value) -> Result<Value> {
+        self.call_with_cancel(entry, event, data, None)
+    }
+
+    pub(super) fn call_with_cancel(
+        &self,
+        entry: &Value,
+        event: &str,
+        data: Value,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let remaining = || -> Result<Duration> {
+            ensure!(!cancelled.is_some_and(|check| check()), "worker cancelled");
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "worker timeout; request not sent");
+            Ok(left)
+        };
+        remaining()?;
         let dir = dunce::canonicalize(self.dir.join(entry["cwd"].as_str().unwrap_or("")))?;
         let isolated = event == "tool" && share_sandbox::shared();
         let key = json!([
@@ -173,9 +301,16 @@ impl Plugins {
             .or_default()
             .clone();
         // A slow worker must not hold the registry lock across process I/O.
-        let mut worker = slot
-            .lock()
-            .map_err(|_| anyhow::anyhow!("plugin worker lock poisoned"))?;
+        let mut worker = loop {
+            let left = remaining()?;
+            match slot.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    thread::sleep(left.min(Duration::from_millis(20)));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => bail!("plugin worker lock poisoned"),
+            }
+        };
         if worker.is_none() {
             *worker = Some(if isolated {
                 Worker::isolated_tool(&entry["exec"], &dir, self.io_limit)?
@@ -183,9 +318,10 @@ impl Plugins {
                 Worker::start(&entry["exec"], &dir, self.io_limit)?
             });
         }
-        let result = worker.as_mut().unwrap().call(
+        let result = worker.as_mut().unwrap().call_inner(
             json!({"event":event,"workspace":self.root,"data":data}),
-            Duration::from_secs(15),
+            remaining()?,
+            cancelled,
         );
         if result.is_err() {
             *worker = None;
@@ -204,11 +340,72 @@ impl Plugins {
     pub(super) fn handles(&self, event: &str) -> bool {
         self.event_hooks(event).next().is_some()
     }
+    pub(super) fn needs_inline_history(&self) -> bool {
+        self.handles("compact_plan")
+            || ["session_load", "before_save", "before_turn", "after_save"]
+                .iter()
+                .any(|event| {
+                    self.event_hooks(event)
+                        .any(|hook| hook["module"] != "steering")
+                })
+            || self
+                .event_hooks("finish")
+                .any(|hook| hook["finish_notification"] != true)
+    }
+
+    pub(super) fn after_save(&self, path: Option<&Path>, history: &[Value]) -> Result<()> {
+        if self
+            .event_hooks("after_save")
+            .all(|hook| hook["module"] == "steering")
+        {
+            for hook in self.event_hooks("after_save") {
+                self.call(
+                    hook,
+                    "after_save",
+                    json!({"messages":steering_ids(history)}),
+                )
+                .context("plugin event after_save")?;
+            }
+        } else {
+            self.emit("after_save", json!({"path":path,"messages":history}))?;
+        }
+        Ok(())
+    }
+    pub(super) fn before_turn(&self, history: &mut Vec<Value>) -> Result<()> {
+        if self
+            .event_hooks("before_turn")
+            .all(|hook| hook["module"] == "steering")
+        {
+            for hook in self.event_hooks("before_turn") {
+                append_steering(history, |input| self.call(hook, "before_turn", input))
+                    .context("plugin event before_turn")?;
+            }
+        } else {
+            *history = checked_history(
+                self.emit("before_turn", json!({"messages":history}))?["messages"].take(),
+            )?;
+        }
+        Ok(())
+    }
+    pub(super) fn finish(&self, history: &[Value]) -> Result<()> {
+        finish_hooks(self.event_hooks("finish"), history, |hook, input| {
+            self.call(hook, "finish", input).with_context(|| {
+                format!(
+                    "plugin event finish ({})",
+                    hook["module"].as_str().unwrap_or("external")
+                )
+            })
+        })
+    }
     pub(super) fn emit(&self, event: &str, mut data: Value) -> Result<Value> {
         for hook in self.event_hooks(event) {
-            data = self
-                .call(hook, event, data)
-                .with_context(|| format!("plugin event {event}"))?;
+            data = if hook["module"] == "steering" && matches!(event, "before_turn" | "after_save")
+            {
+                steering_event(data, |input| self.call(hook, event, input))
+            } else {
+                self.call(hook, event, data)
+            }
+            .with_context(|| format!("plugin event {event}"))?;
             if event == "tool_approval" {
                 match data["decision"].as_str() {
                     Some("deny") => break,
@@ -220,6 +417,70 @@ impl Plugins {
         Ok(data)
     }
 }
+#[test]
+fn skills_finish_avoids_large_worker_frames_and_preserves_other_hooks() {
+    let lean: Value = serde_json::from_str(include_str!("../../../plugins/lean.json")).unwrap();
+    let skills = lean["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hook| hook["events"] == json!(["finish"]) && hook["exec"][1] == "skills")
+        .unwrap();
+    let history = [Value::String("x".repeat(49 * 1024 * 1024))];
+    let mut calls = 0;
+    finish_hooks(std::iter::once(skills), &history, |_, data| {
+        calls += 1;
+        assert_eq!(data, json!({}));
+        Ok(data)
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    let custom = json!({});
+    let mut inputs = Vec::new();
+    finish_hooks(
+        [&custom, skills, &custom].into_iter(),
+        &[json!("original")],
+        |_, data| {
+            inputs.push(data);
+            Ok(json!({"stage": inputs.len()}))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        inputs,
+        [
+            json!({"messages":["original"]}),
+            json!({}),
+            json!({"stage":1})
+        ]
+    );
+    assert!(finish_hooks(std::iter::once(skills), &[], |_, _| bail!("failed")).is_err());
+}
+
+#[test]
+fn steering_keeps_large_attachments_out_of_worker_frames() {
+    let size = 49 * 1024 * 1024;
+    let mut data = json!({"messages":[{"role":"user","_steering_id":"seen"},{"role":"user"}]});
+    data["messages"][1]["content"] = Value::String("x".repeat(size));
+    let data = steering_event(data, |mut input| {
+        assert_eq!(input, json!({"messages":[{"_steering_id":"seen"}]}));
+        input["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"new","_steering_id":"next"}));
+        Ok(input)
+    })
+    .unwrap();
+    let data = steering_event(data, |input| {
+        assert_eq!(input["messages"][1]["_steering_id"], "next");
+        Ok(input)
+    })
+    .unwrap();
+    assert_eq!(data["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(data["messages"][1]["content"].as_str().unwrap().len(), size);
+    assert_eq!(data["messages"][2]["content"], "new");
+}
+
 #[test]
 fn text_only_hides_vision_in_both_stages_without_leaking_to_other_tasks() {
     let mut text = load_plugins(None).unwrap();
@@ -286,7 +547,7 @@ fn restricted_tasks_hide_output_bindings_before_disclosing_schemas() {
 fn output_preview_limit_is_bounded_and_requires_paging() {
     for bad in [
         json!(-1),
-        json!(1025),
+        json!(lean::PREVIEW + 1),
         json!(1.5),
         json!("512"),
         Value::Null,
@@ -473,12 +734,26 @@ pub(super) fn validate_for_turn(
         .filter(|plugin| bindings || plugin["archive_inputs"] != true)
         .cloned()
         .collect();
-    let definitions: Vec<_> = plugins.iter().map(tool_definition).collect();
+    ensure!(
+        plugins
+            .iter()
+            .all(|p| p.get("defer").is_none_or(Value::is_boolean)),
+        "defer must be boolean"
+    );
+    let eager = plugins.iter().filter(|p| p["defer"] != true).count();
+    let mut ordered = plugins.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|p| p["defer"] == true);
+    let definitions: Vec<_> = ordered.into_iter().map(tool_definition).collect();
     let budget_tools = definitions
         .iter()
         .map(|p| json!({"type":"function","function":p}))
         .collect();
     Ok(Plugins {
+        virtual_context: false,
+        minimal: false,
+        loaded: Default::default(),
+        eager,
+        optional_loaded: Default::default(),
         definitions,
         budget_tools,
         initial: Default::default(),

@@ -57,6 +57,23 @@ pub(super) fn cached(scope: Option<&str>) -> Value {
     models
 }
 
+pub(crate) fn visible_models(paths: &AppPaths, scope: &str) -> Option<Vec<String>> {
+    let row = load(paths, scope)?;
+    if !fresh(&row, now()) {
+        return None;
+    }
+    let ids: Vec<String> = serde_json::from_value(row["visible"].clone()).ok()?;
+    (!ids.is_empty()
+        && ids.len() <= 100
+        && ids.iter().all(|id| {
+            !id.trim().is_empty()
+                && id.len() <= 256
+                && !id.chars().any(char::is_control)
+                && row["models"][id].is_object()
+        }))
+    .then_some(ids)
+}
+
 pub(crate) fn remember(paths: &AppPaths, scope: &str, data: &Value) -> Result<()> {
     let file = path(paths, scope).context("invalid model cache scope")?;
     ensure!(
@@ -109,7 +126,8 @@ pub(crate) fn remember(paths: &AppPaths, scope: &str, data: &Value) -> Result<()
             history[model] = json!(rows);
         }
     }
-    let record = json!({"checked_at":now(),"models":models,"history":history,"changed":changed,"generations":generations});
+    let visible = crate::connections::model_ids(data);
+    let record = json!({"checked_at":now(),"visible":visible,"models":models,"history":history,"changed":changed,"generations":generations});
     ensure!(
         serde_json::to_vec_pretty(&record)?.len() <= SIZE,
         "model catalog too large"
@@ -181,6 +199,8 @@ mod tests {
                 .contains("never-store")
         );
         assert_eq!(report(&paths, &"b".repeat(64), "model")["fresh"], false);
+        assert_eq!(visible_models(&paths, scope).unwrap(), ["model"]);
+        assert!(visible_models(&paths, &"b".repeat(64)).is_none());
         update(6)?;
         let same = report(&paths, scope, "model");
         assert_eq!(same["changed"], false);

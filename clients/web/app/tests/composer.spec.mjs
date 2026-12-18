@@ -1,4 +1,37 @@
 import {test,expect} from './fixtures.mjs';
+test('live camera keeps frames local until attached, stops on capture and late permission',async({page,browserName})=>{
+    test.skip(browserName!=='chromium','Synthetic canvas capture stream');
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await page.evaluate(()=>{
+        const canvas=document.createElement('canvas');
+        const ctx=canvas.getContext('2d');
+        navigator.mediaDevices.getUserMedia=async options=>{
+            window.requestAudio=options.audio;
+            window.stream=canvas.captureStream(10);
+            const tick=setInterval(()=>{
+                ctx.fillStyle='red';ctx.fillRect(0,0,100,100);
+                if(!window.stream.active)clearInterval(tick);
+            },100);
+            if(window.delay)return new Promise(resolve=>window.grant=()=>resolve(window.stream));
+            return window.stream;
+        };
+    });
+    await page.locator('#live-camera').click();
+    const sheet=page.getByRole('button',{name:'Last 4 frames'});
+    await expect(sheet).toBeEnabled({timeout:10000});
+    expect(await page.evaluate(()=>window.requestAudio)).toBe(false);
+    await expect(page.locator('#input')).toHaveValue('');
+    await sheet.click();
+    await expect(page.locator('#input')).toHaveValue('[Image #1]');
+    expect(await page.evaluate(()=>window.stream.active)).toBe(false);
+    await page.evaluate(()=>window.delay=true);
+    await page.locator('#live-camera').click();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('dialog video')).toHaveCount(0);
+    await page.evaluate(()=>window.grant());
+    await expect.poll(()=>page.evaluate(()=>window.stream.active)).toBe(false);
+});
 test('large pasted screenshot shrinks once, restoring the blob keeps its dimensions',async({page})=>{
     await page.goto('/');
     const sizes=await page.evaluate(async()=>{

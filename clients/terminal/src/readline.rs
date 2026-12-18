@@ -8,12 +8,7 @@ use rustyline::{Config, Context, Editor, Helper};
 use std::borrow::Cow;
 use std::process::Command;
 
-fn slash_commands() -> Vec<(String, String)> {
-    super::console_editor::catalog("readline")
-        .into_iter()
-        .map(|(name, description, _)| (name, description))
-        .collect()
-}
+use crate::command_catalog::readline as slash_commands;
 
 struct CmdCompleter;
 
@@ -28,7 +23,6 @@ impl Completer for CmdCompleter {
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         if line.starts_with('/') && pos == line.len() && !line.contains(char::is_whitespace) {
             let matches: Vec<Pair> = slash_commands()
-                .iter()
                 .filter(|(cmd, _)| cmd.starts_with(line))
                 .map(|(cmd, desc)| Pair {
                     display: format!("{:<12} {}", cmd, desc),
@@ -215,7 +209,7 @@ mod tests {
 
     #[test]
     fn fallback_catalog_only_advertises_implemented_commands() {
-        let names: Vec<_> = slash_commands().into_iter().map(|entry| entry.0).collect();
+        let names: Vec<_> = slash_commands().map(|entry| entry.0).collect();
         assert_eq!(names, ["/help", "/clear", "/resume", "/exit"]);
         assert!(handle_slash_command("/resume 1").unwrap());
     }

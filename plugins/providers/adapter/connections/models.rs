@@ -33,10 +33,14 @@ pub(super) fn login_scope(paths: &AppPaths, id: &str, directory: &Path) -> Optio
     super::super::model_caps::scope(&provider, protocol, url, "")
 }
 
-pub fn share_models() -> Result<(String, Vec<String>, Value)> {
+pub fn share_models(session: Option<&std::path::Path>) -> Result<(String, Vec<String>, Value)> {
     let paths = AppPaths::desktop()?;
-    let config = super::super::model_settings::current(&paths, &[])?;
-    let current = super::super::model_settings::selection(&paths, &[])?.0;
+    let args: Vec<_> = session
+        .map(|p| format!("--session={}", p.display()))
+        .into_iter()
+        .collect();
+    let config = super::super::model_settings::current(&paths, &args)?;
+    let (current, effort, _) = super::super::model_settings::selected(&config, &args);
     let mut ids = if let Ok(allowed) = std::env::var("I_SHARE_MODELS") {
         allowed
             .split(',')
@@ -74,7 +78,6 @@ pub fn share_models() -> Result<(String, Vec<String>, Value)> {
         offered.push(current.clone());
     }
     let mut caps = super::super::model_caps::for_config(&config, &[], &offered)?;
-    let effort = super::super::model_settings::selection(&paths, &[])?.1;
     for id in offered {
         if super::super::model_caps::check(&caps[&id], Some(&effort), false, true).is_err() {
             caps[&id]["incompatible"] = json!(true);
@@ -83,7 +86,7 @@ pub fn share_models() -> Result<(String, Vec<String>, Value)> {
     Ok((current, ids, caps))
 }
 
-pub(super) fn model_ids(value: &Value) -> Vec<String> {
+pub(crate) fn model_ids(value: &Value) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     value
         .get("data")
@@ -103,12 +106,12 @@ pub(super) fn model_ids(value: &Value) -> Vec<String> {
 pub(super) const CHATGPT_RATES: &str =
     "https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing";
 
-pub(super) fn model_list(provider: &str, models: &[String]) -> String {
-    let mut lines = model_rows(provider, models);
+pub(super) fn model_list(provider: &str, models: &[String], rates: &rates::Snapshot) -> String {
+    let mut lines = model_rows(provider, models, rates);
     if provider == "chatgpt" {
         lines.insert(0, model_pricing_note().into());
         lines.push(format!(
-            "Rate snapshot (2026-12-08): {CHATGPT_RATES}\nNot API pricing or your actual charge. For account usage: ChatGPT > Settings > Usage."
+            "Rate snapshot ({}): {CHATGPT_RATES}\nNot API pricing or your actual charge. For account usage: ChatGPT > Settings > Usage.",rates.label()
         ));
     }
     lines.join("\n")
@@ -118,7 +121,11 @@ pub(super) fn model_pricing_note() -> &'static str {
     "ChatGPT Work/Codex Standard reference (Enterprise USD per 1M tokens, input/output; not actual charges)."
 }
 
-pub(super) fn model_rows(provider: &str, models: &[String]) -> Vec<String> {
+pub(super) fn model_rows(
+    provider: &str,
+    models: &[String],
+    rates: &rates::Snapshot,
+) -> Vec<String> {
     let chatgpt = provider == "chatgpt";
     models
         .iter()
@@ -126,6 +133,9 @@ pub(super) fn model_rows(provider: &str, models: &[String]) -> Vec<String> {
         .map(|(n, id)| {
             let mut line = format!("{}  {id}", n + 1);
             if chatgpt {
+                if let Some(rate) = rates.price(id) {
+                    return format!("{line}  [{rate}]");
+                }
                 let rate = match id.as_str() {
                     "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6-sol" => "$2/10",
                     "gpt-6.2-astra" => "$8/40",
@@ -137,7 +147,12 @@ pub(super) fn model_rows(provider: &str, models: &[String]) -> Vec<String> {
                     "gpt-5.6-luna" => "$0.2/1.2",
                     _ => "no reference rate",
                 };
-                line.push_str(&format!("  [{rate}]"));
+                let source = if rates.checked_online() && rate.starts_with('$') {
+                    " · built-in"
+                } else {
+                    ""
+                };
+                line.push_str(&format!("  [{rate}{source}]"));
             }
             line
         })

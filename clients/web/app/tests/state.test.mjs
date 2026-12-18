@@ -4,6 +4,49 @@ import {SessionRevisionConflict} from '../state/store.js';
 import {legacyWorkspace} from '../state/migration.js';
 import {validateSession} from '../state/records.js';
 import {SessionController} from '../sessions.js';
+
+test('remote commits advance inactive revisions without reading history or media',async()=>{
+    const head={id:'a',workspaceId:'default',connectionId:'',connectionIdentity:'',revision:1,status:'idle'};
+    const next={...head,revision:2,deferable:true};
+    const controller=new SessionController(null,{readSessionHead:async()=>next,readSession:()=>assert.fail('hydration')},{},new Context());
+    await controller.restore([],undefined,[head]);
+    assert.equal(await controller.refreshCommitted('a',2),next);
+    assert.ok(controller.deferred.has(next));
+    assert.equal(controller.records.get('a').revision,2);
+});
+
+test('focus reconciles missed commits and postpones hydration until the draft is clear',async()=>{
+    const record={id:'a',workspaceId:'default',name:'Draft',titleSource:'manual',connectionId:'',connectionIdentity:'',draft:'local',revision:1,history:[],transcript:[],status:'idle'};
+    const newer={...record,revision:2,draft:''};
+    let reads=0;
+    const controller=new SessionController(null,{readSessionHead:async()=>newer,readSession:async()=>{reads++;return newer;}},{},new Context());
+    controller.records.set('a',record);
+    await controller.checkHeads();
+    assert.equal(reads,0);
+    assert.equal(controller.hints.get('a'),2);
+    record.draft='';
+    clearTimeout(controller.syncTimer);
+    await controller.drainHints();
+    assert.equal(reads,1);
+    assert.equal(controller.records.get('a'),newer);
+});
+
+test('a remote commit cannot replace a draft typed during hydration',async()=>{
+    const record={id:'a',workspaceId:'default',name:'Draft',titleSource:'manual',connectionId:'',connectionIdentity:'',draft:'',revision:1,history:[],transcript:[],status:'idle'};
+    const newer={...record,revision:2};
+    const controller=new SessionController(null,{readSession:async()=>newer},{},new Context());
+    controller.records.set(record.id,record);
+    const pending=controller.refreshCommitted('a',2);
+    record.draft='unsaved';
+    assert.equal(await pending,undefined);
+    assert.equal(controller.records.get('a'),record);
+    record.draft='';
+    newer.mode='auto';
+    assert.equal(await controller.refreshCommitted('a',2),undefined);
+    newer.mode='ask';
+    assert.equal(await controller.refreshCommitted('a',2),newer);
+    await assert.rejects(controller.save(record),SessionRevisionConflict);
+});
 import {Context} from '../plugins/vendor/cordis.js';
 test('overlapping directory refreshes reuse a single agent initialization',async()=>{
     let release,created=0;const gate=new Promise(resolve=>release=resolve),instances=[];

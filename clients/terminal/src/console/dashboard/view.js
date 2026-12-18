@@ -1,0 +1,256 @@
+const el = id => document.getElementById(id);
+const token = location.hash.slice(1);
+const rows = new Map();
+let cursor=0, unread=0, timer, pending=false, delay=500, captureOrigin;
+function parseArgs(value) {
+  if(typeof value==='string') {
+    try { return JSON.parse(value); } catch {}
+  }
+  return value;
+}
+function source(row){
+  return el('body').checked ? (row.body ?? row) : row;
+}
+function showJSON({row,raw,expand,collapse},mode='auto') {
+  const value=source(row);
+  const indent=Number(el('format').value);
+  const tree=el('tree').checked && indent!==0;
+  expand.hidden=collapse.hidden=!tree;
+  raw.className='json'+(!tree?' plain':indent===4?' four':'');
+  const decoded=(key,v)=>key==='arguments' && el('decode').checked ? parseArgs(v) : v;
+  if(!tree){
+    raw.textContent=JSON.stringify(value,decoded,indent);
+    return;
+  }
+  let budget=350;
+  function branch(key,v,prefix,comma,depth){
+    budget--;
+    v=decoded(key,v);
+    const array=Array.isArray(v);
+    const keys=v!==null && typeof v==='object'?Object.keys(v):[];
+    if(!keys.length){
+      const line=document.createElement('div'), token=document.createElement('span');
+      line.className='leaf';
+      token.className=v===null?'null':typeof v;
+      token.textContent=JSON.stringify(v);
+      line.append(prefix,token,comma);
+      return line;
+    }
+    const node=document.createElement('details'), title=document.createElement('summary');
+    const count=document.createElement('span'), children=document.createElement('div'), end=document.createElement('div');
+    count.className='count';
+    const close=(array?']':'}')+comma;
+    count.textContent=' … '+close+'  '+keys.length+(array?' 项':' 个字段');
+    title.append(prefix+(array?'[':'{'),count);
+    children.className='children';
+    end.className='end';
+    end.textContent=close;
+    node.append(title,children,end);
+    const populate=()=>{
+      if(children.childElementCount) return;
+      keys.forEach((k,i)=>children.append(branch(k,v[k],array?'':JSON.stringify(k)+': ',i===keys.length-1?'':',',depth+1)));
+    };
+    node.ontoggle=()=>{if(node.open) populate();};
+    if(mode==='all'||(mode==='auto' && (depth===0 || depth<8 && keys.length<=budget))){
+      node.open=true;
+      populate();
+    }
+    return node;
+  }
+  raw.replaceChildren(branch('',value,'','',0));
+}
+const requestRow=row=>/\.(before_plugin|request)$/.test(row.stage);
+function category(row){
+  if(row.stage==='tool.verification') return 'verification';
+  if(row.stage.startsWith('tool.')) return 'tools';
+  if(row.stage==='metrics.prefix') return 'cache';
+  if(row.stage==='metrics.usage'||row.stage==='metrics.turn') return 'context';
+  return 'network';
+}
+function append(row,first) {
+  const node=document.createElement('article');
+  const add=(tag,text)=>{
+    const child=document.createElement(tag);
+    child.textContent=text;
+    node.append(child);
+    return child;
+  };
+  const when=row.time_ms?new Date(row.time_ms).toLocaleTimeString()+' · ':'';
+  const tag=row.turn?row.turn.slice(-6)+' / '+row.request+' · ':'';
+  add('h3',when+tag+row.stage+' · #'+row.sequence);
+  const body=row.body ?? row;
+  if(row.omitted) add('p',row.omitted);
+  if(requestRow(row) && row.body){
+    const prev=[...rows.values()].reverse().find(x=>x.row.sequence>=first && x.row.stage===row.stage)?.row;
+    if(prev?.body){
+      const diff=add('details','');
+      const title=document.createElement('summary');
+      title.textContent='与请求 #'+prev.sequence+' 对比 · 最多 60 处';
+      diff.append(title);
+      diff.ontoggle=()=>{
+        if(diff.open && diff.childElementCount===1){
+          const block=document.createElement('pre');
+          block.textContent=[prefixReport(prev.body,row.body),changes(prev.body,row.body)].filter(Boolean).join('\n');
+          diff.append(block);
+        }
+      };
+    }
+  }
+  if(category(row)==='network' && !requestRow(row) && row.turn){
+    const pair=[...rows.values()].reverse().find(x=>x.row.sequence>=first && requestRow(x.row) && x.row.turn===row.turn && x.row.request===row.request);
+    if(pair) add('p','请求 #'+pair.row.sequence+' → '+(row.time_ms-pair.row.time_ms)+' ms');
+  }
+  if(row.stage==='metrics.prefix' && row.body) add('p',auditReport(body));
+  if(row.stage==='metrics.usage'){
+    const ctx=body.context??{};
+    add('p','本次 '+(body.tokens??'—')+' tokens · 参考成本 '+(body.reference_usd==null?'未知':'$'+body.reference_usd.toFixed(6))+' · 上下文估算 '+(ctx.estimated_input_tokens??'—')+'/'+(ctx.capacity??'—'));
+  }
+  if(row.stage==='metrics.turn'){
+    add('p',turnReport(body));
+    for(const line of contextTrend(body,navigator.language.startsWith('zh'))) add('p',line);
+    const breakdown=costReport(body);
+    if(breakdown) add('p',breakdown);
+    if(Number.isFinite(body.elapsed_ms)&&body.elapsed_ms>=0) add('p','耗时 '+(body.elapsed_ms/1000).toFixed(2)+' s'+
+      (Number.isSafeInteger(body.repeated_reads)?' · 重复读取模式 '+body.repeated_reads+' 次':''));
+    for(const [label,values,unit] of [['阶段耗时',body.exclusive_ms,' ms'],['累计输入文本估算（不含工具定义与图片）',body.estimated_text_tokens,' tokens']]){
+      const entries=Object.entries(values??{}).filter(([,n])=>Number.isFinite(n)&&n>0).sort((a,b)=>b[1]-a[1]);
+      if(entries.length) add('p',label+' · '+entries.map(([key,n])=>key+' '+Math.round(n)+unit).join(' · '));
+    }
+    for(const line of foldReport(body.folds)) add('p',line);
+  }
+  if(body.failed && row.stage!=='metrics.turn') add('strong',body.invalid_arguments?'参数错误':'失败 · '+(body.phase??body.submission??''));
+  if(row.stage.startsWith('tool.')){
+    add('p',body.name+' · '+body.elapsed_ms+' ms'+(body.exit_code==null?'':' · Exit '+body.exit_code));
+    if(typeof body.arguments?.command==='string') add('pre',body.arguments.command).className='command';
+    if(body.failed || category(row)==='verification') add('pre',typeof body.result==='string'?body.result:JSON.stringify(body.result,null,2));
+  }
+  const seen=new Set();
+  function tools(calls) {
+    if(!Array.isArray(calls)) return;
+    for(const call of calls) {
+      const fn=call?.function ?? call;
+      const id=call?.call_id ?? call?.id;
+      if(!fn?.name || (id && seen.has(id))) continue;
+      if(id) seen.add(id);
+      const args=parseArgs(fn.arguments);
+      add('strong',fn.name);
+      const command=args?.command;
+      const block=add('pre',typeof command==='string' ? command : JSON.stringify(args ?? {},null,2));
+      if(typeof command==='string') block.className='command';
+    }
+  }
+  if(Array.isArray(body.choices)) for(const choice of body.choices) {
+    const message=choice?.message;
+    tools(message?.tool_calls);
+    tools(message?._responses_output);
+    if(typeof message?.content==='string' && message.content) add('pre',message.content);
+  }
+  tools(body.output);
+  if(body.usage) add('p','输入 '+(body.usage.prompt_tokens ?? body.usage.input_tokens ?? '—')+' · 缓存 '+(body.usage.prompt_tokens_details?.cached_tokens ?? body.usage.input_tokens_details?.cached_tokens ?? '—')+' · 输出 '+(body.usage.completion_tokens ?? body.usage.output_tokens ?? '—'));
+  const detail=add('details','');
+  detail.className='payload';
+  const summary=document.createElement('summary');
+  summary.textContent='查看 JSON';
+  const viewer=document.createElement('div'),actions=document.createElement('div'),raw=document.createElement('div');
+  viewer.className='viewer';
+  actions.className='actions';
+  const heading=document.createElement('strong');
+  heading.textContent='JSON · #'+row.sequence;
+  actions.append(heading);
+  function action(label){
+    const button=document.createElement('button');
+    button.textContent=label;
+    actions.append(button);
+    return button;
+  }
+  const expand=action('全部展开'), collapse=action('全部折叠'), copy=action('复制原文');
+  viewer.append(actions,raw);
+  detail.append(summary,viewer);
+  const item={row,node,detail,raw,expand,collapse};
+  expand.onclick=()=>showJSON(item,'all');
+  collapse.onclick=()=>showJSON(item,'none');
+  copy.onclick=async()=>{
+    try{
+      await navigator.clipboard.writeText(JSON.stringify(source(row),null,Number(el('format').value)));
+      copy.textContent='已复制';
+    }catch{copy.textContent='复制失败';}
+    setTimeout(()=>copy.textContent='复制原文',1600);
+  };
+  detail.ontoggle=()=>{ if(detail.open) showJSON(item); else raw.textContent=''; };
+  rows.set(row.sequence,item);
+  el('feed').append(node);
+}
+// Samples are immutable. Retain the match, not a second copy of the payload.
+function matchesSearch(item,term) {
+  if(!term) return true;
+  if(item.searchTerm!==term){
+    item.searchMatch=JSON.stringify(item.row).toLowerCase().includes(term);
+    item.searchTerm=term;
+  }
+  return item.searchMatch;
+}
+function filter() {
+  const term=el('filter').value.toLowerCase();
+  const view=el('view').value;
+  let tokens=0,cost=0,priced=0,steps=0,failed=0;
+  for(const item of rows.values()){
+    const {node,row}=item;
+    const kind=category(row);
+    const bad=!!row.body?.failed;
+    if(bad) failed++;
+    if(row.stage==='metrics.usage' && row.body){
+      steps++;
+      tokens+=row.body.tokens??0;
+      if(row.body.reference_usd!=null){cost+=row.body.reference_usd;priced++;}
+    }
+    node.hidden=!(view==='all'||view===kind||view==='overview' && kind==='context'||view==='tools' && kind==='verification'||view==='cache' && kind==='context')
+      || el('failed').checked && !bad || !matchesSearch(item,term);
+  }
+  el('totals').textContent='已保留记录 · '+steps+' 次用量 · '+tokens+' tokens · 参考成本 '+(priced?'$'+cost.toFixed(5):'未知')+' ('+priced+'/'+steps+') · '+failed+' 次失败';
+  el('effects').textContent=effects(rows.values());
+  el('empty').hidden=!!el('feed').querySelector('article:not([hidden])');
+  el('empty').textContent=term?'没有匹配的样本。':'等待请求…';
+}
+for(const id of ['filter','view','failed']) el(id).oninput=filter;
+for(const id of ['format','body','decode','tree']) el(id).oninput=()=>{
+  for(const item of rows.values()) if(item.detail.open) showJSON(item);
+};
+const bottom=()=>document.documentElement.scrollHeight-innerHeight-scrollY<=24;
+function badge(){
+  if(bottom()) unread=0;
+  el('latest').hidden=bottom();
+  el('latest').textContent=(unread?unread+' 条新记录 · ':'')+'↓ 回到最新';
+}
+window.addEventListener('scroll',badge,{passive:true});
+el('latest').onclick=()=>{
+  for(const [id,item] of rows) if(item.expired) {
+    item.node.remove();
+    rows.delete(id);
+  }
+  filter();
+  scrollTo(0,document.documentElement.scrollHeight);
+};
+function update(data) {
+  const follow=bottom() && !getSelection()?.toString() && !el('filter').value;
+  const anchor=follow ? null : [...rows.values()].find(x=>!x.node.hidden && x.node.getBoundingClientRect().bottom>0)?.node;
+  const top=anchor?.getBoundingClientRect().top;
+  const reset=data.first==null || captureOrigin!==data.origin || (data.origin==null && data.first>cursor);
+  captureOrigin=data.origin;
+  if(reset) { rows.clear(); el('feed').replaceChildren(); cursor=unread=0; }
+  for(const [id,item] of rows) if(id<data.first) {
+    if(item.node===anchor) { item.expired=true; continue; }
+    item.node.remove(); rows.delete(id);
+  }
+  for(const row of data.samples) {
+    if(row.sequence<=cursor) continue;
+    append(row,data.first);
+    cursor=row.sequence;
+  }
+  filter();
+  if(follow && data.samples.length) scrollTo(0,document.documentElement.scrollHeight);
+  else {
+    if(anchor?.isConnected) scrollBy(0,anchor.getBoundingClientRect().top-top);
+    unread+=data.samples.filter(x=>!rows.get(x.sequence)?.node.hidden).length;
+  }
+  badge();
+}

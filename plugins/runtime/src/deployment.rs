@@ -40,6 +40,7 @@ pub(crate) fn run(command: &str, args: &[String]) -> Result<i32> {
                 json!({})
             };
             if (option(args, "--model").is_none()
+                && option(args, "-m").is_none()
                 && value["model"].as_str().is_none()
                 && env::var_os("API_MODEL").is_none())
                 || (option(args, "--base-url").is_none()

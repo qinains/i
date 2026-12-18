@@ -69,6 +69,11 @@ impl BrowserAgent {
             )
         };
         let mut run = harness::Run::new();
+        run.model_managed_context = config
+            .context_budget
+            .as_ref()
+            .and_then(|p| p.compaction.strategy)
+            == Some(i_context_budget::compaction::Strategy::Freehand);
         if !config.read_hints {
             run.set_advisor(None);
         }
@@ -94,6 +99,8 @@ impl BrowserAgent {
             None
         };
         let mut host = BrowserHost {
+            files_loaded: files_loaded(&history),
+            repairs: Default::default(),
             goal_notice: self.goal_notice.clone(),
             config,
             read_versions: Default::default(),
@@ -103,6 +110,9 @@ impl BrowserAgent {
             controller,
             download: self.download.clone(),
             checkpoint: self.checkpoint.clone(),
+            delta_checkpoint: Cell::new(false),
+            expanded: false,
+            history_reader: self.state.borrow().history_reader.clone(),
             saved: history.clone(),
             journal: None,
             run,
@@ -127,6 +137,7 @@ impl BrowserAgent {
             last_wire_image: None,
         };
         let result = agent::run(&mut host, &mut history, max_steps).await;
+        host.sync_expanded(&mut history)?;
         if host.unsent_context {
             history.pop();
             host.run
@@ -150,6 +161,7 @@ impl BrowserAgent {
         {
             let mut state = self.state.borrow_mut();
             state.history = history;
+            state.history_reader = host.history_reader.take();
             state.context_folds = host.run.fold_snapshot();
             state.previous_request_shape = host.last_shape.take();
         }

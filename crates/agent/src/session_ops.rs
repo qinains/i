@@ -35,31 +35,40 @@ pub fn branch(history: &[Value], folds: Value, at: Option<usize>) -> Result<Valu
     Ok(json!({"history":history,"folds":run.fold_snapshot(),"outputs":outputs}))
 }
 
-pub fn context_report(history: &[Value], folds: Value, can_undo: bool) -> Value {
+pub fn context_report(history: &[Value], folds: Value, previous: Option<Value>) -> Value {
     let mut run = super::harness::Run::new();
     run.restore_folds(history, folds);
     let folds = run.fold_snapshot();
-    let view = run.project(history);
+    let view = run.request_view(history);
     let note = folds["prefix_summary"]["note"].as_str();
     let measure = |messages: &[Value]| {
-        messages
-            .iter()
-            .fold((0usize, 0usize), |(bytes, images), message| {
-                let content = &message["content"];
-                let text = content.as_str().map_or(0, str::len);
-                content.as_array().into_iter().flatten().fold(
-                    (bytes + text, images),
-                    |(bytes, images), part| {
-                        (
-                            bytes + part["text"].as_str().map_or(0, str::len),
-                            images + usize::from(part["type"] == "image_url"),
-                        )
-                    },
-                )
-            })
+        let mut roles = std::collections::BTreeMap::new();
+        let mut bytes = 0;
+        let mut images = 0;
+        for message in messages {
+            let content = &message["content"];
+            let mut text = content.as_str().map_or(0, str::len);
+            for part in content.as_array().into_iter().flatten() {
+                text += part["text"].as_str().map_or(0, str::len);
+                images += usize::from(matches!(
+                    part["type"].as_str(),
+                    Some("image_url" | "input_image" | "image")
+                ));
+            }
+            bytes += text;
+            let role = match message["role"].as_str() {
+                Some("system") => "system",
+                Some("user") => "user",
+                Some("assistant") => "assistant",
+                Some("tool") => "tool",
+                _ => "other",
+            };
+            *roles.entry(role).or_insert(0usize) += text;
+        }
+        (bytes, images, roles)
     };
-    let (original_bytes, original_images) = measure(history);
-    let (projected_bytes, projected_images) = measure(&view);
+    let (original_bytes, original_images, original_roles) = measure(history);
+    let (projected_bytes, projected_images, projected_roles) = measure(&view);
     let indexes: Vec<_> = history
         .iter()
         .enumerate()
@@ -78,8 +87,56 @@ pub fn context_report(history: &[Value], folds: Value, can_undo: bool) -> Value 
     report["summary_preview"] =
         json!(note.map(|text| &text[..text.floor_char_boundary(text.len().min(700))]));
     report["recent_user_indexes"] = json!(indexes);
-    report["can_undo"] = json!(can_undo);
+    report["text_bytes"] = json!({"original":original_bytes,"projected":projected_bytes,
+        "original_by_role":original_roles,"projected_by_role":projected_roles,
+        "saved_percent":(original_bytes.saturating_sub(projected_bytes)*100).checked_div(original_bytes)});
+    report["can_undo"] = json!(previous.is_some());
+    if let Some(snapshot) = previous {
+        let mut prior = super::harness::Run::new();
+        prior.restore_folds(history, snapshot);
+        let before = prior.request_view(history);
+        let common = before
+            .iter()
+            .zip(view.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = before[common..]
+            .iter()
+            .rev()
+            .zip(view[common..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let (old_bytes, old_images, _) = measure(&before);
+        report["previous_projection"] = json!({"messages":before.len(),"text_bytes":old_bytes,"images":old_images,
+            "text_bytes_delta":projected_bytes as i64-old_bytes as i64,
+            "unchanged_prefix":common,"unchanged_tail":suffix,
+            "replaced_rows":before.len()-common-suffix,"replacement_rows":view.len()-common-suffix});
+    }
     report
+}
+
+#[test]
+fn context_report_compares_the_last_projection_without_dumping_hidden_text() {
+    let history = vec![
+        json!({"role":"system","content":"rules"}),
+        json!({"role":"user","content":"task"}),
+        json!({"role":"assistant","content":"sensitive".repeat(3000)}),
+        json!({"role":"user","content":"next"}),
+    ];
+    let mut run = super::harness::Run::new();
+    run.context_history(&history, &json!({"action":"fold_reply","index":2}))
+        .unwrap();
+    let report = context_report(&history, run.fold_snapshot(), Some(Value::Null));
+    assert_eq!(report["text_bytes"]["original_by_role"]["assistant"], 27000);
+    assert_eq!(report["previous_projection"]["unchanged_prefix"], 2);
+    assert_eq!(report["previous_projection"]["unchanged_tail"], 1);
+    assert!(
+        report["previous_projection"]["text_bytes_delta"]
+            .as_i64()
+            .unwrap()
+            < 0
+    );
+    assert!(!report.to_string().contains("sensitive"));
 }
 
 pub fn branch_json(history: &str, folds: &str, at: Option<usize>) -> Result<Value> {

@@ -1,8 +1,53 @@
 //! Shared wire data and client input helpers without a workspace dependency.
 pub mod goal_input;
 pub mod goal_progress;
+pub mod working;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+
+/// Check whole messages only. Whitespace within a streamed reply is meaningful.
+pub fn visible_dialogue(text: &str, images: usize) -> bool {
+    images > 0 || !text.trim().is_empty()
+}
+
+// Only inspect the host status header, never status-like text in stdout.
+pub fn shell_status_header(text: &str) -> Option<&str> {
+    let header = text
+        .strip_prefix("[Tool output ")
+        .and_then(|s| s.split_once('\n'))
+        .map_or(text, |(_, body)| body);
+    header
+        .lines()
+        .next()
+        .and_then(|s| s.strip_prefix("status: "))
+}
+
+pub fn shell_status(text: &str) -> (Option<i32>, Option<u64>, bool) {
+    let Some(status) = shell_status_header(text) else {
+        return (None, None, false);
+    };
+    let code = status
+        .strip_prefix("exit status: ")
+        .and_then(|s| s.split(';').next()?.parse::<i32>().ok());
+    let ms = status
+        .split("; ")
+        .find_map(|s| {
+            s.strip_prefix("elapsed: ")?
+                .strip_suffix('s')?
+                .parse::<f64>()
+                .ok()
+        })
+        .filter(|s| s.is_finite() && *s >= 0.)
+        .map(|s| (s * 1000.).round() as u64);
+    (
+        code,
+        ms,
+        code.is_some_and(|n| n != 0)
+            || status.contains("timed_out: true")
+            || status.contains("cancelled: true")
+            || status.starts_with("signal:"),
+    )
+}
 pub fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key]
         .as_str()
@@ -50,6 +95,11 @@ pub fn output_matches(id: &str, text: &str, query: &str, offset: usize) -> Resul
         .collect();
     let next_offset = matches.next().map(|start| offset + start);
     Ok(json!({"id":id,"matches":rows,"next_offset":next_offset}))
+}
+
+pub fn image_blob_id(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(url.as_bytes()))
 }
 
 pub fn image_mime(bytes: &[u8]) -> Result<&'static str> {

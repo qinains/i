@@ -1,5 +1,80 @@
 use super::*;
 
+#[test]
+fn outside_reads_require_local_explicit_allow_all_and_do_not_extend_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let other = dir.path().join("other project");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other).unwrap();
+    let note = other.join("note.txt");
+    fs::write(&note, "offline-sibling-marker").unwrap();
+    let image = other.join("a.png");
+    image::DynamicImage::new_rgb8(8, 8).save(&image).unwrap();
+    let mode = dir.path().join("mode.json");
+    fs::write(&mode, r#"{"mode":"ask"}"#).unwrap();
+    let probe = |name: &str, args: Value, policy: &str| {
+        let (base, worker) = server(vec![(200, tool_reply(name, args)), (200, final_reply())]);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut cmd, &project);
+        cmd.arg("-C")
+            .arg(&project)
+            .args(["--base-url", &base, "--model", "test-model"])
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        if policy != "default" {
+            cmd.arg("--allow-all");
+        }
+        if policy == "share" {
+            cmd.env("I_CONSOLE_SHARED_TASK", "1");
+        }
+        if policy == "ask" {
+            cmd.env("I_CONSOLE_APPROVAL_MODE_FILE", &mode);
+        }
+        let out = cmd.arg("inspect").output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        worker.join().unwrap()[1]["messages"].to_string()
+    };
+    for path in [json!(&note), json!("../other project/note.txt")] {
+        for policy in ["default", "share", "ask", "local"] {
+            let data = probe("read", json!({"files":[{"path":path}]}), policy);
+            assert_eq!(
+                data.contains("offline-sibling-marker"),
+                policy == "local",
+                "{policy}: {data}"
+            );
+        }
+        let denied = probe("write", json!({"path":path,"content":"changed"}), "local");
+        assert!(denied.contains("ERROR:"), "{denied}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "offline-sibling-marker");
+    }
+    for (name, args, expected) in [
+        ("list", json!({"path":other}), "note.txt"),
+        (
+            "glob",
+            json!({"path":other,"patterns":["**/*.txt"]}),
+            "note.txt",
+        ),
+        (
+            "search",
+            json!({"path":other,"pattern":"sibling"}),
+            "offline-sibling-marker",
+        ),
+        (
+            "view_image",
+            json!({"path":image}),
+            "data:image/png;base64,",
+        ),
+    ] {
+        let data = probe(name, args, "local");
+        assert!(data.contains(expected), "{name}: {data}");
+    }
+}
+
 fn manifest(root: &Path, reply: Option<Value>) -> std::path::PathBuf {
     let policy = match reply {
         Some(reply) => format!(
@@ -348,6 +423,84 @@ fn shared_task_cannot_inherit_auto_even_with_an_allow_hook() {
 }
 
 #[test]
+fn named_console_allow_all_overrides_saved_ask_only_for_this_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let console = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut cmd, dir.path());
+        cmd.args([
+            "start",
+            "--session-name",
+            "console-resume",
+            "--no-logo",
+            "-C",
+        ])
+        .arg(dir.path())
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1");
+        cmd
+    };
+    let mut setup = console()
+        .args([
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "test-model",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    setup
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/approval ask\n/exit\n")
+        .unwrap();
+    let saved = setup.wait_with_output().unwrap();
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    for (flags, allowed) in [
+        (&["--allow-all"][..], true),
+        (&["--allow-unsandboxed-shell"][..], false),
+        (&["--allow-all", "--ask"][..], false),
+    ] {
+        let proof = dir.path().join("proof.txt");
+        let (base, worker) = server(vec![
+            (
+                200,
+                tool_reply("shell", json!({"command":"echo approved > proof.txt"})),
+            ),
+            (200, final_reply()),
+        ]);
+        let out = console()
+            .args(flags)
+            .args([
+                "--base-url",
+                &base,
+                "--model",
+                "test-model",
+                "--task",
+                "test",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(proof.exists(), allowed, "{stderr}");
+        if allowed {
+            fs::remove_file(proof).unwrap();
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn console_shell_opt_in_only_skips_the_prompt_in_auto_mode() {
     for ask in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -401,7 +554,7 @@ fn console_shell_opt_in_only_skips_the_prompt_in_auto_mode() {
 #[test]
 fn policy_can_deny_native_reads_shell_and_external_tools_before_execution() {
     for (name, args) in [
-        ("read", json!({"path":"private.txt"})),
+        ("read", json!({"files":[{"path":"private.txt"}]})),
         ("shell", json!({"command":"echo bad > shell-ran"})),
         ("external_action", json!({})),
     ] {

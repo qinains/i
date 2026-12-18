@@ -10,5 +10,11 @@
   "chat-ui.mjs",
   "replay.mjs",
   "transport.mjs",
+  "mqtt.mjs",
+  "connect-mqtt.mjs",
+  "connect-rooms.mjs",
+  "connect-peer.mjs",
+  "signals.mjs",
+  "ice-config.mjs",
   "wire.mjs"
 ]

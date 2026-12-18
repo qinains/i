@@ -10,7 +10,7 @@ fi
 [[ -L web && -f web/relay.mjs ]] || { echo "Bootstrap web as a release symlink first" >&2; exit 1; }
 previous=$(readlink web)
 [[ "$previous" =~ ^releases/[A-Za-z0-9_-]+$ && ! -L "$previous" ]] || { echo "Invalid previous release" >&2; exit 1; }
-base=${SHARE_BASE:-https://i.lninl.com/share/}
+base=${SHARE_BASE:-https://i.lninl.com/s/}
 next=$(mktemp -d releases/build-XXXXXXXX)
 trap 'rm -rf -- "$next"' EXIT
 chmod 755 "$next"
@@ -29,6 +29,8 @@ tar -xzf - --no-same-owner -C "$next"
   done <<< "$names"
   test -s health.mjs
   test -s relay.mjs
+  test -x i-share-relay
+  test -s i-share-relay
   for file in *.mjs; do node --check "$file"; done
 )
 switch() {

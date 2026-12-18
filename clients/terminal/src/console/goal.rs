@@ -59,6 +59,63 @@ fn revision(goal: &Goal) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(goal)?)))
 }
 
+// Only an already-approved next turn can cross exec. Never put the prompt
+// in argv or advance the goal a second time in the replacement process.
+#[cfg(unix)]
+pub(super) fn handoff(store: &Path, session: &Path, workspace: &Path) -> Result<(String, Task)> {
+    let path = console_sessions::metadata_path(store, session, "goals")?;
+    let goal = read(&path)?.context("missing goal")?;
+    ensure!(
+        !goal.done
+            && goal.turns > 0
+            && goal.latest.as_ref().is_some_and(|o| o.status == "progress"),
+        "no pending goal continuation"
+    );
+    if let Some(limits) = &goal.budget {
+        limits.check()?;
+    }
+    let index = i_session::session_log::index::Index::shared(session, Some(workspace))?;
+    let last = index.len().checked_sub(1).context("missing checkpoint")?;
+    let row = index.read(last)?;
+    ensure!(
+        index.metadata["journal"].is_null()
+            && row["role"] == "assistant"
+            && row["tool_calls"].is_null(),
+        "unfinished turn"
+    );
+    let token = Sha256::digest(serde_json::to_vec(&(
+        std::process::id(),
+        workspace,
+        session,
+        revision(&goal)?,
+        last,
+        index.message_id(last),
+        row,
+    ))?);
+    let mut task = Task::from(goal.prompt());
+    task.goal_budget = goal.budget.as_ref().map(|b| b.id);
+    Ok((format!("{token:x}"), task))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn after_login(store: &Path, session: &Path, text: &str) -> Result<Task> {
+    let goal = read(&console_sessions::metadata_path(store, session, "goals")?)?
+        .context("missing goal")?;
+    ensure!(
+        !goal.done
+            && goal.verification.is_none()
+            && goal.prompt() == text
+            && goal.latest.as_ref().is_none_or(|o| o.status == "progress"),
+        "goal needs review"
+    );
+    if let Some(limits) = &goal.budget {
+        limits.check()?;
+    }
+    let mut task = Task::from(goal.prompt());
+    task.goal_budget = goal.budget.as_ref().map(|b| b.id);
+    Ok(task)
+}
+
 fn save(path: &Path, goal: &Goal) -> Result<()> {
     let value = json!(goal);
     // Leave room for the durable request counters to grow.

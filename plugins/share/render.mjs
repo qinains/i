@@ -1,9 +1,24 @@
-import { markdown, replyView } from "./markdown.mjs";
+import { markdown, replyView, visibleReply } from "./markdown.mjs";
 
-import {node,toolEntry,renderDiff} from './chat-ui.mjs';
+import {node,toolEntry,toolGroup,toolGroupTitle,renderDiff,toolArguments,toolResult} from './chat-ui.mjs';
 export {node};
 export function renderer({ tr, notice, canControl, send }) {
   const replies = new WeakMap();
+  function appendTool(target,box) {
+    const last=target.lastElementChild;
+    if(last?.dataset.step!==box.dataset.step){target.append(box);return;}
+    if(last?.matches('details.tool-group') && last.lastElementChild.childElementCount<32){
+      last.lastElementChild.append(box);
+    }else if(last?.matches('details[data-id]')){
+      const {group,contents}=toolGroup();
+      // Only child disclosures own pending result IDs and block page sealing.
+      group.dataset.done='1';
+      if(box.dataset.step)group.dataset.step=box.dataset.step;
+      group.open=last.open || last.contains(document.activeElement);
+      target.append(group);
+      contents.append(last,box);
+    }else target.append(box);
+  }
   function tool(target, t) {
     const id = String(t.id);
     let box;
@@ -15,8 +30,9 @@ export function renderer({ tr, notice, canControl, send }) {
     if (!box) {
       box = toolEntry(t.name || tr("result"));
       box.dataset.id = id;
+      if(Number.isSafeInteger(t.step))box.dataset.step=String(t.step);
       if (!t.name) box.firstChild.dataset.t = "result";
-      target.append(box);
+      appendTool(target,box);
     }
     if (t.type === "tool") {
       let args = t.arguments;
@@ -24,16 +40,28 @@ export function renderer({ tr, notice, canControl, send }) {
         try {
           args = JSON.parse(args);
         } catch {}
-      box.firstChild.textContent = [t.name, args?.command || args?.path]
+      const description=t.name==="shell" && typeof args?.description==="string"
+        ? args.description.trim().replace(/\s+/gu," ").slice(0,120) : "";
+      box.firstChild.textContent = [t.name, description || args?.command || args?.path]
         .filter(Boolean)
         .join(" · ");
-      box.append(node("pre", JSON.stringify(args, null, 2)));
+      toolArguments(box,t.name,args);
     } else {
       box.dataset.done = "1";
       const d = t.display?.diff;
       if (d) box.append(renderDiff(d,tr));
-      box.append(node("pre", t.display?.output ?? t.text ?? ""));
+      const output=String(t.display?.output ?? t.text ?? "");
+      const failed=Boolean(t.display?.failed||t.failed||output.startsWith("ERROR:"));
+      toolResult(box,output,{...t.display,failed},tr);
       if (t.display?.truncated) box.append("…");
+      if (failed) box.dataset.failed='1';
+    }
+    const group=box.closest('details.tool-group');
+    if(group){
+      const entries=group.lastElementChild;
+      const failed=entries.querySelectorAll('details[data-failed]').length;
+      const suffix=failed?' · ⚠ '+failed:'';
+      group.firstElementChild.textContent=toolGroupTitle(entries.childElementCount,entries.lastElementChild.firstElementChild.textContent.slice(0,160))+suffix;
     }
   }
   const imageReads = new Map();
@@ -145,6 +173,7 @@ export function renderer({ tr, notice, canControl, send }) {
       const previous = !msg.messageId && replies.get(target.lastChild);
       if (previous) {
         previous.text += msg.output;
+        if (target.lastChild.hidden && visibleReply(previous.text)) target.lastChild.hidden = false;
         if (!previous.pending) {
           previous.pending = requestAnimationFrame(() => {
             previous.pending = 0;
@@ -154,6 +183,7 @@ export function renderer({ tr, notice, canControl, send }) {
         return;
       }
       const box = node("div", "", "reply");
+      box.hidden = !visibleReply(msg.output);
       const reply = replyView(String(msg.output), {
         buttonClass: "copy-raw",
         label(button, state) {

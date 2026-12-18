@@ -47,7 +47,7 @@ API 地址和模型仍由用户配置，不猜测服务商/模型支持哪些 th
 `"budget":{"connections":{"managed:chatgpt":{"my-model":{"context_window":32000}}}}`。
 直连作用域是 `协议:基础 URL`（去掉 URL 末尾斜杠），托管连接用 `managed:连接 ID`。
 已有的单一 `budget.context_window` 仍可用，切换设置时会绑定到切换前的连接和模型。
-新组合没有元数据时显示 `Ctx unknown`，不猜测窗口，也不启用基于窗口的折叠或超限保护。
+新组合没有元数据时显示 `Ctx --`，不猜测窗口，也不启用基于窗口的折叠或超限保护。
 
 其他协议可分别选择 `openai`、`responses`、`anthropic`，并填写相应 endpoint、model、api_key_env。
 extra_body 的服务商字段校验现在由内置 provider 执行；保留禁止覆盖模型、历史、工具、输出上限、stream、服务端会话状态等控制字段的检查。

@@ -208,6 +208,7 @@
   "Pending messages": "Ausstehende Nachrichten",
   "Pending messages ({count})": "Ausstehende Nachrichten ({count})",
   "Saved sessions with missing or invalid images: {count}. Kept in storage, not opened.": "Gespeicherte Sitzungen mit fehlenden oder ungültigen Bildern: {count}. Sie bleiben gespeichert und wurden nicht geöffnet.",
+  "Sessions with missing or damaged history: {count}. Kept in storage, not opened.": "Sitzungen mit fehlendem oder beschädigtem Verlauf: {count}. Gespeichert, aber nicht geöffnet.",
   "Queue message": "Einreihen",
   "Queue paused": "Warteschlange pausiert",
   "Sends after the current task": "Wird nach der aktuellen Aufgabe gesendet",

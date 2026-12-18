@@ -1,6 +1,6 @@
 [package]
 name = "i"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.91"
 description = "A plugin-first Rust coding agent for native terminals and browser WASM"
@@ -24,7 +24,7 @@ required-features = ["packaging"]
 
 [[bin]]
 name = "i-completions"
-path = "apps/i/src/bin/completions.rs"
+path = "apps/i/src/completions.rs"
 required-features = ["native"]
 
 [[bench]]
@@ -106,3 +106,7 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 incremental = false
+
+# Session restoration fingerprints every message, including off-screen tools.
+[profile.min-size.package.sha2]
+opt-level = 3

@@ -8,6 +8,14 @@
   <meta name="color-scheme" content="light dark" />
   <title>i Share</title>
   <style id="chat-ui">
+#edit-prompt{width:min(560px,92vw);box-sizing:border-box;padding:20px;border:1px solid var(--line);border-radius:16px;background:var(--panel,var(--card,Canvas));color:inherit}
+#edit-prompt::backdrop{background:#0005}
+#edit-prompt>button{float:right}
+#edit-prompt>div{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:12px}
+#edit-prompt input{flex:1;min-width:120px}
+#edit-prompt p,#edit-prompt pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
+#edit-prompt pre{padding:12px;background:#8881;border-radius:10px;font:inherit;line-height:1.55}
+#edit-prompt>div:last-child>button:last-child:not(:disabled){background:var(--accent,#096957);color:white}
 .chat-input { box-sizing:border-box; line-height:24px; resize:none; max-height:min(28dvh,180px); overflow-y:auto; }
 .command-menu {position:absolute;bottom:calc(100% + 5px);left:10px;right:10px;z-index:7;max-height:min(320px,40dvh);overflow:auto;background:var(--panel,var(--card));border:1px solid var(--line);border-radius:7px;box-shadow:0 -10px 35px #0005;padding:5px}
 .command-menu button {display:flex;align-items:center;gap:15px;width:100%;border:0;background:transparent;text-align:start;min-height:44px}

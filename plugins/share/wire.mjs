@@ -1,5 +1,9 @@
 import {incoming, outgoing} from "./replay.mjs";
+import {rtcChannel} from "./signals.mjs";
+import {signals, roomGateway} from "./connect-rooms.mjs";
+import {negotiate as negotiatePeer} from "./connect-peer.mjs";
 import {frame, parseFrame, pack, unpack, supportsGzip} from "./transport.mjs";
+import {trustedTurn} from "./ice-config.mjs";
 const utf = new TextEncoder();
 const encode = (bytes) => btoa(String.fromCharCode(...bytes));
 const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
@@ -54,8 +58,9 @@ export async function connect(options) {
         retries = 0;
         status(...args);
       },
-      closed() {
+      closed(reason) {
         current = null;
+        if (reason === "turnQuota") return closed(reason);
         if (incompatible) return (options.incompatible ?? closed)();
         retries++;
         stats.reconnects++;
@@ -107,6 +112,7 @@ async function openSocket({
   deviceKey,
   pairing,
   relayAfter = 12000,
+  quotaNotice,
   closed,
   replay,
   resume,
@@ -115,7 +121,7 @@ async function openSocket({
   const match = /^#([a-f0-9-]{36})\.([\w-]{43})$/.exec(url.hash);
   if (
     !match || url.username || url.password || url.search ||
-    !["/", "/share/"].includes(url.pathname) ||
+    !["/", "/s/"].includes(url.pathname) ||
     !(
       url.protocol === "https:" ||
       (url.protocol === "http:" &&
@@ -124,6 +130,9 @@ async function openSocket({
   )
     throw Error("Invalid share URL");
   const [, room, secret] = match;
+  // The hosted gateway uses WebSocket for bootstrap/signaling, never app data.
+  const production = url.origin === "https://i.lninl.com";
+  const turnOnlyFallback = production || url.origin === "https://i.test.lninl.com";
   const salt = decode(secret.replaceAll("-", "+").replaceAll("_", "/"));
   const key = await crypto.subtle.importKey(
     "raw",
@@ -133,22 +142,32 @@ async function openSocket({
     ["encrypt", "decrypt"],
   );
   const socket = new WebSocket(
-    url.origin.replace(/^http/, "ws") +
-      "/r/" +
+    roomGateway(url.origin) +
       room +
       (hosting ? "/host" : "/guest"),
   );
   const peers = new Map();
+  let bus;
   socket.binaryType = "arraybuffer";
   let binaryRelay = false;
-  let peerClose = false;
+  let peerClose = false, closeReason;
   const deadline = setTimeout(() => socket.close(), 8000);
   socket.onclose = () => {
+    bus?.close();
     clearTimeout(deadline);
     for (const p of peers.values()) p.close();
-    closed();
+    closed(closeReason);
   };
   function peer(id) {
+    let signaling;
+    function startRtc() {
+      signaling=rtcChannel(bus,id,hosting,channelKey,value=>handle({...value,challenge},0,true),stats);
+    }
+    function sendRtc(value) {
+      const legacy=()=>send({...value,challenge},0);
+      if(signaling) signaling.send(value,legacy);
+      else legacy();
+    }
     let pc,
       channel,
       timer,
@@ -159,11 +178,42 @@ async function openSocket({
     let version, monitor, probing = 0, lastProbe = 0, fallbackIce;
     let retry, attempt = 0, generation = 0, relayProbe = false, negotiating = false;
     let upgrading = false;
+    let usingTurn = false, requestedTurn = false, signalAllowed = false, turnGrant, turnTimer;
+    const pathLabel = p2p => p2p ? (usingTurn ? "TURN" : "P2P") : "Relay";
+    function fallback() {
+      if (!turnOnlyFallback) return choose(false);
+      if (dead || active || hosting || requestedTurn) return;
+      requestedTurn = true;
+      clearTimeout(timer);
+      // Invalidate pending direct negotiation before requesting the allocation.
+      generation++;
+      const old=pc; pc=null; channel=null; old?.close();
+      if (signalAllowed) bus?.control({signal:"turn"});
+      turnTimer=setTimeout(close,10000);
+    }
+    function allowSignals() {
+      if (signalAllowed) return;
+      signalAllowed=true;
+      if (!dead && !active && requestedTurn) bus?.control({signal:"turn"});
+    }
+    function receiveTurn(packet) {
+      if (dead || active || !turnOnlyFallback) return;
+      if (packet.signal === "turn-denied" && packet.reason === "turnQuota") {
+        if (hosting) { quotaNotice?.(); return; }
+        if (requestedTurn) { closeReason="turnQuota"; close(); }
+        return;
+      }
+      turnGrant=packet.ice?.iceServers?.map(v=>trustedTurn(v,false,production)).find(Boolean);
+      if (hosting || !requestedTurn) return;
+      if (!turnGrant) return close();
+      clearTimeout(turnTimer);
+      negotiate(null,[turnGrant],undefined,true).catch(close);
+    }
     let binary = false, gzip = false, trickle = false;
     let confirmed = false;
     let remoteRound, remoteReady, candidates, receivedCandidates, networkTimer, started;
     const early = [], held = [];
-    let handshake = setTimeout(close, hosting ? 120000 : 25000);
+    let handshake = setTimeout(close, hosting ? 120000 : (turnOnlyFallback ? 45000 : 25000));
     let channelKey = key, ephemeral, deviceCode;
     const lifetime = new AbortController();
     let outgoing = Promise.resolve(),
@@ -175,9 +225,11 @@ async function openSocket({
     function close(notify = true) {
       if (dead) return;
       dead = true;
+      signaling?.close();
       if (!hosting && binary && active && !direct && !confirmed) binaryFailed();
       lifetime.abort();
       clearTimeout(handshake);
+      clearTimeout(turnTimer);
       clearTimeout(timer);
       clearTimeout(retry);
       clearTimeout(networkTimer);
@@ -300,6 +352,7 @@ async function openSocket({
     }
     function activate(p2p) {
       clearTimeout(handshake);
+      clearTimeout(turnTimer);
       clearTimeout(timer);
       direct = p2p;
       if (p2p) stats.setup = Math.round(performance.now() - started);
@@ -329,10 +382,10 @@ async function openSocket({
         }, {signal:lifetime.signal});
         monitor = setInterval(checkPath, 15000);
       }
-      if (hosting) send({ connected: p2p ? "P2P" : "Relay", mode, profileId });
+      if (hosting) send({ connected: pathLabel(p2p), mode, profileId });
     }
     function choose(p2p) {
-      if (dead || hosting || active) return;
+      if (dead || hosting || active || (!p2p && turnOnlyFallback)) return;
       send({ select: true, version, challenge, ...resume() }, Number(p2p));
       activate(p2p);
     }
@@ -361,7 +414,8 @@ async function openSocket({
       }
       state();
     }
-    async function negotiate(offer, ice, offerRound) {
+    async function negotiate(offer, ice, offerRound, relayOnly=false) {
+      usingTurn = relayOnly;
       const round = ++generation;
       started = performance.now();
       remoteRound = hosting ? offerRound : round;
@@ -377,7 +431,7 @@ async function openSocket({
       try {
         // Some RTC implementations only try the first STUN server.
         const index = ice?.length ? (remoteRound - 1) % ice.length : 0;
-        const connection = await rtc(index ? [...ice.slice(index), ...ice.slice(0,index)] : ice, trickle);
+        const connection = await rtc(index ? [...ice.slice(index), ...ice.slice(0,index)] : ice, trickle, relayOnly);
         if (dead || round !== generation) return connection.close();
         pc = connection;
         stats.iceState = "new";
@@ -390,7 +444,7 @@ async function openSocket({
           stats.iceState = connection.iceConnectionState;
           if (stats.iceState !== "failed") return;
           stats.failures++;
-          if (direct && !hosting) close();
+          if (!hosting) { if (direct || usingTurn) close(); else fallback(); }
         };
         await describe(connection, offer, round, offerRound);
       } catch (error) {
@@ -408,7 +462,7 @@ async function openSocket({
       Promise.resolve(pc.addIceCandidate(candidate)).catch(() => stats.failures++);
     }
     async function remote(connection, description, round) {
-      await connection.setRemoteDescription(description);
+      await negotiatePeer(connection,"remote",{remote:description,current:()=>!dead && round===generation});
       if (dead || round !== generation) return;
       remoteReady = true;
       for (const candidate of candidates.splice(0)) add(candidate);
@@ -433,13 +487,11 @@ async function openSocket({
           if (gathered.length < 64) gathered.push(candidate);
         } else if (!sdp.includes(candidate.candidate)) {
           stats.candidates++;
-          send({challenge, round:remoteRound, candidate:candidate.toJSON?.() ?? candidate}, 0);
+          sendRtc({round:remoteRound, candidate:candidate.toJSON?.() ?? candidate});
         }
       }
       if (trickle) pc.onicecandidate = event => emit(event.candidate);
-      await pc.setLocalDescription(
-        hosting ? await pc.createAnswer() : await pc.createOffer(),
-      );
+      await negotiatePeer(pc, hosting ? "answer" : "offer", {current:()=>!dead && round===generation});
       if (!trickle && pc.iceGatheringState !== "complete" && pc.addEventListener)
         await new Promise((resolve) => {
           const timeout = setTimeout(resolve, 3500);
@@ -453,14 +505,10 @@ async function openSocket({
       if (dead || round !== generation) return;
       sdp = pc.localDescription.sdp;
       if (sdp.includes(" typ srflx ")) stats.reflexive = true;
-      send(
-        { challenge, [hosting ? "answer" : "offer"]: sdp,
-          round: hosting ? offerRound : round },
-        0,
-      );
+      sendRtc({[hosting ? "answer" : "offer"]:sdp,round:hosting ? offerRound : round,...(usingTurn?{turn:true}:{})});
       gathered.forEach(emit);
     }
-    async function handle(msg, path) {
+    async function handle(msg, path, signalOnly=false) {
       // Only the key exchange uses the invitation key. Even a recorded device
       // public key cannot decrypt the fresh challenge or activate a peer.
       if (hosting && channelKey === key) {
@@ -476,11 +524,14 @@ async function openSocket({
         const grant = authorizeDevice(identity, lifetime.signal, close);
         if (grant instanceof Promise) send({ pendingPair: true }, 0);
         if (!(await grant) || dead) return close();
+        if(bus && msg.mqtt===true) {
+          startRtc();
+        }
         discovery?.refresh();
         binary = binaryEnabled && binaryRelay && msg.binary === true;
         gzip = binary && supportsGzip && msg.gzip === true;
         trickle = msg.trickle === true;
-        send({ hello: challenge, protocol, mode, ice: discovery?.servers ?? iceServers, relayProbe:true, binary,gzip,trickle }, 0);
+        send({ hello: challenge, protocol, mode, ice: discovery?.servers ?? iceServers, relayProbe:true, binary,gzip,trickle, mqtt:!!signaling }, 0);
         return;
       }
       if (!hosting && channelKey === key) {
@@ -495,7 +546,7 @@ async function openSocket({
         const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
         const next = await deviceChannel(pair, decode(msg.pair), salt, room);
         deviceCode = (await fingerprint(raw)).slice(0, 20);
-        send({ device: encode(raw), protocol, version, binary:binaryEnabled, gzip:supportsGzip, trickle:true }, 0);
+        send({ device: encode(raw), protocol, version, binary:binaryEnabled, gzip:supportsGzip, trickle:true, mqtt:!!bus }, 0);
         channelKey = next;
         return;
       }
@@ -509,31 +560,46 @@ async function openSocket({
           return close();
         }
         challenge = msg.hello;
+        if(bus && msg.mqtt===true) {
+          startRtc();
+          send({challenge,signalProof:true},0);
+        }
         stats.binary = binary = binaryEnabled && msg.binary === true;
         stats.gzip = gzip = binary && supportsGzip && msg.gzip === true;
         stats.trickle = trickle = msg.trickle === true;
         mode = msg.mode;
         relayProbe = msg.relayProbe === true;
         // A late data channel can still upgrade the active relay in place.
-        timer = setTimeout(() => choose(false), relayAfter);
+        // Legacy WebSocket viewers could select their fallback immediately,
+        // then upgrade. TURN replaces that path; give direct ICE time first.
+        timer = setTimeout(fallback, turnOnlyFallback ? Math.max(8000, relayAfter) : relayAfter);
         fallbackIce = msg.ice;
-        negotiate(null, msg.ice).catch(() => choose(false));
+        negotiate(null, msg.ice).catch(fallback);
+      } else if (hosting && signaling && msg.signalProof===true && msg.challenge===challenge) {
+        // Only the paired device could have decrypted the fresh hello.
+        bus.control({signal:'allow',peer:id});
       } else if (msg.candidate) {
         if (!trickle || direct || path || msg.challenge !== challenge || msg.round !== remoteRound ||
             !Number.isSafeInteger(remoteRound) || ++receivedCandidates > 64 ||
             typeof msg.candidate.candidate !== "string" || msg.candidate.candidate.length > 2048) return;
         add(msg.candidate);
-      } else if (hosting && msg.challenge === challenge && msg.offer && (!pc || (active && !direct))) {
+      } else if (hosting && msg.challenge === challenge && msg.offer && (!pc || (active && !direct) || (turnOnlyFallback && msg.turn===true && !active && !usingTurn))) {
         pc?.close();
         channel = null;
-        negotiate(msg.offer, discovery?.servers ?? iceServers, Number.isSafeInteger(msg.round) ? msg.round : undefined).catch(() =>
+        const relayOnly = turnOnlyFallback && msg.turn === true;
+        if (relayOnly && !turnGrant) {
+          // The grant is on the bootstrap socket; the offer may arrive via MQTT first.
+          for (let n=0; n<40 && !turnGrant && !dead; n++) await new Promise(resolve=>setTimeout(resolve,25));
+          if (dead || !turnGrant || active || usingTurn) return;
+        }
+        negotiate(msg.offer, relayOnly ? [turnGrant] : (discovery?.servers ?? iceServers), Number.isSafeInteger(msg.round) ? msg.round : undefined, relayOnly).catch(() =>
           send({ fallback: true }, 0),
         );
       } else if (!hosting && msg.answer && pc && (msg.round == null || msg.round === generation)) {
         remote(pc, { type: "answer", sdp: msg.answer }, generation).catch(() =>
-          choose(false),
+          usingTurn ? close() : fallback(),
         );
-      } else if (!hosting && msg.fallback) choose(false);
+      } else if (!hosting && msg.fallback) { if (usingTurn) close(); else fallback(); }
       else if (
         hosting &&
         msg.select &&
@@ -542,7 +608,7 @@ async function openSocket({
         typeof msg.ticket === "string" &&
         msg.ticket.length === 36
       ) {
-        if (msg.version !== version) return close();
+        if (msg.version !== version || (turnOnlyFallback && !path)) return close();
         activate(Boolean(path));
         replay(msg, send);
       } else if (active && msg.challenge === challenge && hosting && Number.isFinite(msg.probe)) {
@@ -551,7 +617,7 @@ async function openSocket({
         send({ challenge, pong: msg.probe, ice: path ? undefined : discovery?.servers },path);
       } else if (!hosting && probing && msg.pong === probing && Boolean(path) === direct) {
         probing = 0;
-        quality?.(Math.round(performance.now() - lastProbe), direct ? "P2P" : "Relay");
+        quality?.(Math.round(performance.now() - lastProbe), pathLabel(direct));
         if (!direct && !upgrading && msg.challenge === challenge && Array.isArray(msg.ice)
             && JSON.stringify(msg.ice) !== JSON.stringify(fallbackIce)) {
           fallbackIce = msg.ice;
@@ -575,7 +641,7 @@ async function openSocket({
         confirmed = true;
         status(msg.connected, mode, msg.profileId);
       }
-      else if (active && (!hosting || msg.challenge === challenge))
+      else if (!signalOnly && active && (!turnOnlyFallback || path) && (!hosting || msg.challenge === challenge))
         await receive(msg, send, deviceCode, lifetime.signal);
     }
     function read(data, path = 0) {
@@ -627,7 +693,11 @@ async function openSocket({
         .catch(close);
     }
     peers.set(id, {
+      receiveTurn, allowSignals,
+
       read,
+      rtc:packet=>signaling?.read(packet),
+      ack:n=>signaling?.ack(n),
       close,
       get active() {
         return active;
@@ -656,7 +726,18 @@ async function openSocket({
       }
       packet = JSON.parse(data);
     } catch { return socket.close(); }
+    if (packet.signal === "turn-grant" || packet.signal === "turn-denied")
+      return peers.get(packet.peer)?.receiveTurn(packet);
+    if (packet.signal === "allowed" && !hosting)
+      for (const p of peers.values()) p.allowSignals();
+    if(packet.signal) return bus?.packet(packet);
     if (packet.ready) {
+      if(packet.mqtt===true && !bus) {
+        bus=signals(socket,url.origin,stats,peers);
+        if(hosting) {
+          bus.request();
+        }
+      }
       clearTimeout(deadline);
       if (hosting) {
         peerClose = packet.peerClose === true;

@@ -28,6 +28,7 @@ test('tool batches have nested previews with arguments, results and a real edit 
     await expect(page.locator('#output')).toContainText('Finished edits.');
     const group=page.locator('.tool-group');
     await expect(group.locator(':scope > summary')).toContainText('2 tool calls');
+    await expect(group.locator(':scope > summary')).toContainText('Step 1');
     await expect(group).not.toHaveAttribute('open','');
     await group.locator(':scope > summary').click();
     const edit=group.locator('.tool-entry').filter({hasText:'edit · notes.txt'});

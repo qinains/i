@@ -23,7 +23,9 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - run: npm ci --prefix plugins/share --ignore-scripts
+      - run: cargo test --release --locked --manifest-path plugins/share/relay/Cargo.toml
       - run: bash plugins/share/deploy/test.sh
+      - run: node plugins/share/deploy/check-mqtt-scale.mjs 256
       - run: npm ci --prefix clients/web/app
       - run: npx playwright install --with-deps chromium
         working-directory: clients/web/app
