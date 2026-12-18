@@ -832,6 +832,10 @@ impl Run {
         self.folds.project(history)
     }
 
+    pub fn project_for_storage<'a>(&self, history: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
+        self.folds.project_for_storage(history)
+    }
+
     pub fn summary_due(&self, settings: i_context_budget::compaction::Settings) -> bool {
         !self.model_managed_context
             && !self.summary_attempted

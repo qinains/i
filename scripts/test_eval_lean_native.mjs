@@ -350,13 +350,14 @@ test('console allow-all preapproves tool confirmations but respects ask and deny
     t.after(()=>{server.closeAllConnections();return new Promise(done=>server.close(done));});
     for(const [name,flags,expected] of [
         ['auto',['--allow-all'],true],['ask',['--allow-all','--ask'],false],
-        ['deny',['--allow-all'],false],['shell',['--allow-unsandboxed-shell'],false],
+        ['explicit',['--allow-all'],false],['deny',['--allow-all'],false],['shell',['--allow-unsandboxed-shell'],false],
     ]){
         count=0;
         const dir=join(root,name);
         await mkdir(dir);
         const config=join(dir,'config.json');
-        await writeFile(config,JSON.stringify({tool_policy:{[name==='deny'?'deny':'require_confirmation']:[{tool:'shell'}]}}));
+        const policy=name==='auto'||name==='ask'?{}:{[name==='deny'?'deny':'require_confirmation']:[{tool:'shell'}]};
+        await writeFile(config,JSON.stringify({tool_policy:policy}));
         const child=exec(resolve(native),['start','--no-logo','--config',config,'-C',dir,
             '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--protocol','openai',
             '--model','offline-fixture','--max-steps','2',...flags,'--task','probe'],{env,timeout:15000});

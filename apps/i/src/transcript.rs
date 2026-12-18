@@ -369,7 +369,7 @@ impl Transcript {
 
     pub fn refresh(&mut self, history: &[Value], run: &lean::Run) -> Result<()> {
         if !self.detached() && read(&self.file).is_ok_and(|raw| digest(&raw) == self.published) {
-            let projected = run.project(history);
+            let projected = run.project_for_storage(history);
             if self.rows[1..] == projected[1..] && self.cursor == history.len() {
                 return Ok(());
             }
@@ -622,7 +622,7 @@ impl Transcript {
                 .is_some_and(|o| o.is_empty() || o.contains_key("prefix_summary"));
         if !self.detached() {
             self.refresh(history, &run)?;
-        } else if let std::borrow::Cow::Owned(projected) = run.project(&self.rows) {
+        } else if let std::borrow::Cow::Owned(projected) = run.project_for_storage(&self.rows) {
             self.rows = projected;
         }
         drop(run);

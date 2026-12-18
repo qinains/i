@@ -26,6 +26,7 @@ impl Pending {
 
 pub(super) enum Reply<'a> {
     Local(&'a str),
+    #[cfg(unix)]
     Shared(Value),
 }
 
@@ -37,6 +38,7 @@ pub(super) fn submit(
     resolve: impl FnOnce(Value) -> Result<Value>,
 ) -> Result<()> {
     let candidate = match reply {
+        #[cfg(unix)]
         Reply::Shared(value) => value,
         Reply::Local(line) => {
             let Some(response) = question_response(spec, line.trim()) else {

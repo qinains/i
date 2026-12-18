@@ -74,6 +74,7 @@ impl Ui {
         self.open_picker(kind, rows, 0)
     }
     // An unanswered remote prompt must not become a task when another client replies.
+    #[cfg(unix)]
     pub fn swap_editor(&mut self, editor: &mut Editor) {
         std::mem::swap(&mut self.editor, editor);
     }

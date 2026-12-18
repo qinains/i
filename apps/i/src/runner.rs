@@ -539,7 +539,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         let mut work = match resumed {
             Some(work) => work,
             None => transcript::Transcript::open(path, &messages, || {
-                run.project(&messages).into_owned()
+                run.project_for_storage(&messages).into_owned()
             })?,
         };
         work.set_format(api.working_format());

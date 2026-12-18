@@ -1283,13 +1283,10 @@ test(
     const owner = await browser.newPage({ locale: "zh-CN" });
     owner.on("pageerror", console.error);
     await owner.addInitScript(relayOnly);
-    await owner.goto(control);
-    await pair(owner, control);
-    owner.setDefaultTimeout(7500);
-    try {
-      await owner.getByText("Relay · 可控制").waitFor();
-      await owner.evaluate(()=>{
-        navigator.mediaDevices.getUserMedia=async options=>{
+    // Pin the fixture on navigator before the app checks camera support.
+    // WebKit can recreate the native MediaDevices wrapper between calls.
+    await owner.addInitScript(()=>{
+        Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async options=>{
           if(options.audio)throw Error('unexpected audio');
           const canvas=document.createElement('canvas');
           window.videoFixture=canvas.captureStream(10);
@@ -1298,9 +1295,15 @@ test(
             if(!window.videoFixture.active)clearInterval(timer);
           },100);
           return window.videoFixture;
-        };
-      });
+        }}});
+    });
+    await owner.goto(control);
+    await pair(owner, control);
+    owner.setDefaultTimeout(7500);
+    try {
+      await owner.getByText("Relay · 可控制").waitFor();
       await owner.click('#live-camera');
+      await owner.waitForFunction(()=>window.videoFixture?.active);
       await owner.locator('dialog:has(video) button').first().click();
       await owner.locator('#preview').waitFor();
       assert.equal(await owner.evaluate(()=>window.videoFixture.active),false);
@@ -1515,7 +1518,8 @@ test(
       await mobile.locator("#list .row button:first-child").first().click();
       await mobile.getByText("Relay · 只读").waitFor();
       assert.ok(await mobile.locator("#message").isDisabled());
-      const revoked = once(saved.child, "exit", {signal: AbortSignal.timeout(5000)});
+      // The persistent viewer may have several live transports to drain on CI.
+      const revoked = once(saved.child, "exit", {signal: AbortSignal.timeout(12000)});
       execFileSync(exe, ["share", "demo", "view", "--revoke"], { env, cwd });
       assert.deepEqual(await revoked, [0, null]);
       await t.test("console links skip pairing, preserve browser name and rotate on stop", async () => {

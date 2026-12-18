@@ -1134,6 +1134,21 @@ impl Folds {
         }
     }
 
+    // A provider detail hint only belongs to live requests, not a sealed resume snapshot.
+    pub(super) fn project_for_storage<'a>(
+        &self,
+        history: &'a [Value],
+    ) -> std::borrow::Cow<'a, [Value]> {
+        if self.reopened_images.values().all(Option::is_none) {
+            return self.project(history);
+        }
+        let mut stable = self.clone();
+        for detail in stable.reopened_images.values_mut() {
+            *detail = None;
+        }
+        stable.project(history)
+    }
+
     pub(super) fn project<'a>(&self, history: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
         let summary = self
             .summary
@@ -1556,6 +1571,7 @@ mod tests {
             assert_eq!(f.snapshot(), before);
         }
         f.call(&history, &low).unwrap();
+        assert_eq!(f.project_for_storage(&history)[1]["content"], json!(parts));
         assert_eq!(
             f.project(&history)[1]["content"][2]["image_url"]["detail"],
             "low"
