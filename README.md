@@ -70,13 +70,16 @@ Extract and run:
 # Unix
 ./bin/i install    # Install to ~/.local/bin
 i setup           # Configure provider, model, API key
-i start           # Start with current directory
+i --allow-all     # Start in the current directory with tool prompts pre-approved
 
 # Windows
 bin\i.exe install  # Install to %LOCALAPPDATA%\Programs\i
 i setup
-i start
+i --allow-all
 ```
+
+Use plain `i` to keep the usual approval policy. `--allow-all` also pre-approves
+unsandboxed shell commands and permits local reads outside the workspace.
 
 New bundled configs resolve built-in workers from the currently running executable, including after relocation:
 

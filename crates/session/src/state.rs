@@ -109,7 +109,7 @@ fn persist_atomic(temp: tempfile::NamedTempFile, path: &Path) -> std::io::Result
 
 #[cfg(windows)]
 fn persist_on_contention(
-    mut temp: tempfile::NamedTempFile,
+    temp: tempfile::NamedTempFile,
     path: &Path,
     mut wait: impl FnMut() -> bool,
 ) -> std::io::Result<()> {
@@ -118,18 +118,22 @@ fn persist_on_contention(
     const ACCESS_DENIED: i32 = 5;
     const SHARING_VIOLATION: i32 = 32;
     const LOCK_VIOLATION: i32 = 33;
+    // keep() clears FILE_ATTRIBUTE_TEMPORARY. Unlike tempfile's MoveFileExW,
+    // std::fs::rename also tries FileRenameInfoEx for delete-sharing readers.
+    let (_file, staged) = temp.keep().map_err(|error| error.error)?;
+    let mut staged = tempfile::TempPath::try_from_path(staged)?;
     loop {
-        match temp.persist(path) {
-            Ok(_) => return Ok(()),
+        match fs::rename(&staged, path) {
+            Ok(()) => {
+                staged.disable_cleanup(true);
+                return Ok(());
+            }
             Err(error)
                 if matches!(
-                    error.error.raw_os_error(),
+                    error.raw_os_error(),
                     Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION)
-                ) && wait() =>
-            {
-                temp = error.file;
-            }
-            Err(error) => return Err(error.error),
+                ) && wait() => {}
+            Err(error) => return Err(error),
         }
     }
 }
