@@ -481,6 +481,15 @@ fn empty_proxy_overrides_environment() {
     proxy.set_nonblocking(true).unwrap();
     assert!(proxy.accept().is_err());
 }
+// Reserve the port without listening. Dropping a listener lets another
+// concurrent fixture steal the refused endpoint, especially on Windows.
+fn refused_endpoint() -> (socket2::Socket, std::net::SocketAddr) {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    let address: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    socket.bind(&address.into()).unwrap();
+    let address = socket.local_addr().unwrap().as_socket().unwrap();
+    (socket, address)
+}
 #[test]
 fn connection_refused_then_restored_resumes_automatically() {
     check_reconnect(false);
@@ -488,9 +497,7 @@ fn connection_refused_then_restored_resumes_automatically() {
 #[test]
 fn cancelling_live_backoff_clears_the_countdown_without_retrying() {
     let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    let (_socket, address) = refused_endpoint();
     let (retry, observed) = std::sync::mpsc::channel();
     let cancel = root.path().join("cancel");
     let watcher = thread::spawn(move || {
@@ -522,15 +529,14 @@ fn live_reconnect_has_one_countdown_and_no_transcript_log() {
 }
 fn check_reconnect(live: bool) {
     let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    let (socket, address) = refused_endpoint();
     let (retry, observed) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         observed
             .recv_timeout(Duration::from_secs(10))
             .expect("client must observe connection refusal before the server starts");
-        let listener = TcpListener::bind(address).unwrap();
+        socket.listen(1).unwrap();
+        let listener = TcpListener::from(socket);
         let mut stream = accept(&listener);
         request(&mut stream);
         reply(&mut stream, 200, &answer(), "");
