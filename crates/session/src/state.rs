@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 mod snapshot;
-pub use snapshot::{replace_snapshot, replace_snapshot_checked};
+pub use snapshot::{replace_snapshot, replace_snapshot_checked, try_replace_cloned};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},

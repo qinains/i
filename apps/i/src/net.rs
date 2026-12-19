@@ -66,6 +66,27 @@ fn tls_failure(mut error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+use i_context_budget::request_audit::WritingSignal;
+
+#[test]
+fn writing_signal_waits_for_visible_text_across_chunk_boundaries() {
+    let mut signal = WritingSignal::default();
+    let mut input =
+        b"data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"note\"}\n".to_vec();
+    input.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[]}}]}\n");
+    assert_eq!(signal.observe(&input), None);
+    for byte in b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r" {
+        input.push(*byte);
+        assert_eq!(signal.observe(&input), None);
+    }
+    input.push(b'\n');
+    assert_eq!(signal.observe(&input), Some(2));
+    assert_eq!(signal.observe(&input), None);
+    let mut signal = WritingSignal::default();
+    let events = "data: bad\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"!\"}}\r\n";
+    assert_eq!(signal.observe(events.as_bytes()), Some(3));
+}
+
 async fn read_response(mut response: reqwest::Response) -> Result<ApiResponse> {
     let status = response.status().as_u16();
     const LIMIT: usize = 48 * 1024 * 1024;
@@ -76,13 +97,31 @@ async fn read_response(mut response: reqwest::Response) -> Result<ApiResponse> {
         "API response exceeds 48 MiB"
     );
     let mut body = Vec::new();
+    let streaming = response.status().is_success()
+        && console_tools_enabled()
+        && response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+            });
+    let mut writing = WritingSignal::default();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
             body.len().saturating_add(chunk.len()) <= LIMIT,
             "API response exceeds 48 MiB"
         );
         body.extend_from_slice(&chunk);
+        if streaming && let Some(chars) = writing.observe(&body) {
+            console_frame(&format!(":writing:{chars}"));
+        }
     }
+    crate::wire_response(status, &body);
     Ok(ApiResponse { status, body })
 }
 
@@ -105,6 +144,9 @@ async fn execute(
             .context("model request deadline exceeded"));
     }
     *reqwest_request.timeout_mut() = Some(remaining);
+    if let Some(bytes) = reqwest_request.body().and_then(reqwest::Body::as_bytes) {
+        crate::wire_sample(bytes);
+    }
     let response = client.execute(reqwest_request).await.map_err(|err| {
         let kind = if err.is_connect() || err.is_builder() {
             blockers::Kind::BeforeSubmission

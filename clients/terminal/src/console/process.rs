@@ -1,4 +1,5 @@
 use super::*;
+use crate::labels::{ACTIVITY, PHASES};
 
 #[derive(Clone, Copy)]
 pub(crate) enum RunProgress {
@@ -27,11 +28,40 @@ pub(crate) struct RunSignals {
     pub(super) tool_name: Mutex<Option<String>>,
     pub(super) gate: Mutex<Option<String>>,
     pub(super) model_started: Mutex<Option<Instant>>,
+    pub(super) compacting: AtomicBool,
+    pub(super) writing: AtomicBool,
+    pub(super) written: std::sync::atomic::AtomicUsize,
+    pub(super) phase_clock: Mutex<Option<(Phase, Instant)>>,
     pub(super) question: Mutex<super::dialogue::Pending>,
     pub(super) terminal: Mutex<Option<Value>>,
     pub(super) tool_views: Mutex<VecDeque<Value>>,
     pub(super) net: Option<super::dashboard::Samples>,
     pub(super) draft_context_limit: AtomicBool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Phase {
+    Thinking,
+    Writing,
+    Running,
+    Compacting,
+    Retrying,
+    Approval,
+    Waiting,
+    Reading,
+    Editing,
+}
+
+fn tool_phase(name: &str) -> Phase {
+    match name {
+        "read" | "list" | "glob" | "search" | "view_image" | "read_tool_output" => Phase::Reading,
+        "write" | "edit" => Phase::Editing,
+        _ => Phase::Running,
+    }
+}
+
+pub(crate) fn tool_phase_label(name: &str) -> &'static str {
+    &crate::labels::PHASES[tool_phase(name) as usize]
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +77,9 @@ pub(crate) fn relay(
     token: Option<&str>,
     signals: Option<&RunSignals>,
 ) -> io::Result<()> {
+    let debug = signals
+        .and_then(|s| s.net.as_ref())
+        .is_some_and(|net| net.lock().unwrap().debug);
     let mut frame: Option<Vec<u8>> = None;
     let mut discard_frame = false;
     let mut bytes = [0; 8192];
@@ -75,7 +108,23 @@ pub(crate) fn relay(
                                 if let Some(raw) = event.strip_prefix(b":gate:") {
                                     *signals.gate.lock().unwrap() =
                                         serde_json::from_slice(raw).ok();
+                                } else if matches!(event, b":compacting" | b":compacting-done") {
+                                    signals
+                                        .compacting
+                                        .store(event == b":compacting", Ordering::Release);
+                                } else if let Some(chars) = event
+                                    .strip_prefix(b":writing:")
+                                    .and_then(|b| std::str::from_utf8(b).ok())
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .filter(|n| *n <= 48 * 1024 * 1024)
+                                {
+                                    signals.written.store(chars, Ordering::Release);
+                                    signals.writing.store(true, Ordering::Release);
+                                } else if event == b":writing" {
+                                    signals.writing.store(true, Ordering::Release);
                                 } else if matches!(event, b":model" | b":model-done") {
+                                    signals.writing.store(false, Ordering::Release);
+                                    signals.written.store(0, Ordering::Release);
                                     *signals.model_started.lock().unwrap() =
                                         (event == b":model").then(Instant::now);
                                 } else if matches!(event, b":shell-done" | b":retry-done") {
@@ -103,6 +152,7 @@ pub(crate) fn relay(
                                 {
                                     *signals.progress.lock().unwrap() = Some(progress);
                                 } else if event == b":tool" || event.starts_with(b":tool-name:") {
+                                    signals.writing.store(false, Ordering::Release);
                                     *signals.tool.lock().unwrap() =
                                         Some(ToolClock::Running(Instant::now()));
                                     *signals.tool_name.lock().unwrap() = event
@@ -188,6 +238,7 @@ pub(crate) fn relay(
                     Some(suffix) if suffix.starts_with(b":question:") => 4096,
                     Some(suffix) if suffix.starts_with(b":terminal:") => 16384,
                     Some(suffix) if suffix.starts_with(b":resources:") => 16 * 1024,
+                    Some(suffix) if suffix.starts_with(b":net:") && debug => 34 * 1024 * 1024,
                     Some(suffix) if suffix.starts_with(b":net:") => 49 * 1024,
                     _ => 1024,
                 };
@@ -214,7 +265,101 @@ pub(super) struct Running {
     pub(super) cancel_file: PathBuf,
     pub(super) draft: Option<Task>,
 }
+impl RunSignals {
+    fn phase(&self, approval: bool, tool_running: bool) -> Phase {
+        if approval {
+            Phase::Approval
+        } else if self.question.lock().unwrap().waiting() {
+            Phase::Waiting
+        } else if matches!(
+            *self.progress.lock().unwrap(),
+            Some(RunProgress::Retry { .. })
+        ) {
+            Phase::Retrying
+        } else if self.compacting.load(Ordering::Acquire) {
+            Phase::Compacting
+        } else if tool_running {
+            tool_phase(
+                self.tool_name
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .unwrap_or_default(),
+            )
+        } else if self.writing.load(Ordering::Acquire) {
+            Phase::Writing
+        } else {
+            Phase::Thinking
+        }
+    }
+}
+
+#[test]
+fn frames_drive_localized_footer_without_printing_control_bytes() {
+    let signals = RunSignals::default();
+    let send = |tag: &str| {
+        let mut out = Vec::new();
+        relay(
+            format!("\x1ekey:{tag}\x1e").as_bytes(),
+            &mut out,
+            &AtomicBool::new(false),
+            Some("key"),
+            Some(&signals),
+        )
+        .unwrap();
+        assert!(out.is_empty());
+        signals.phase(false, false)
+    };
+    assert!(matches!(send("model"), Phase::Thinking));
+    assert!(matches!(send("writing"), Phase::Writing));
+    assert!(matches!(send("writing:42"), Phase::Writing));
+    assert_eq!(signals.written.load(Ordering::Acquire), 42);
+    assert!(matches!(send("model"), Phase::Thinking));
+    assert_eq!(signals.written.load(Ordering::Acquire), 0);
+    assert!(matches!(signals.phase(false, true), Phase::Running));
+    let contract: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!("../tool-phases.json")).unwrap();
+    for (name, phase) in contract {
+        send(&format!("tool-name:{name}"));
+        assert_eq!(format!("{:?}", signals.phase(false, true)), phase);
+    }
+    assert!(matches!(send("compacting"), Phase::Compacting));
+    assert!(matches!(signals.phase(true, true), Phase::Approval));
+    send("compacting-done");
+    assert!(matches!(send("model"), Phase::Thinking));
+}
+
 impl Running {
+    pub(super) fn phase_label(
+        &self,
+        approval: bool,
+        timing: TurnTiming,
+        wait: Option<Duration>,
+    ) -> String {
+        let s = &self.signals;
+        let phase = s.phase(approval, timing.tool_running);
+        let mut clock = s.phase_clock.lock().unwrap();
+        if clock.is_none_or(|(prev, _)| prev != phase) {
+            *clock = Some((phase, Instant::now()));
+        }
+        let elapsed = match phase {
+            Phase::Running | Phase::Reading | Phase::Editing => timing.tool,
+            Phase::Thinking => wait,
+            _ => None,
+        }
+        .unwrap_or_else(|| clock.unwrap().1.elapsed());
+        let label = format!(
+            "{} {}",
+            crate::labels::PHASES[phase as usize],
+            elapsed_label(elapsed.as_secs())
+        );
+        let written = s.written.load(Ordering::Acquire);
+        if phase == Phase::Writing && written > 0 {
+            format!("{label} · {written} {}", crate::labels::UI.chars)
+        } else {
+            label
+        }
+    }
     pub(super) fn show_tools(&self, ui: &mut Ui) -> Result<()> {
         let events = std::mem::take(&mut *self.signals.tool_views.lock().unwrap());
         Ok(ui.tool_events(events)?)
@@ -239,27 +384,29 @@ impl Running {
             tool_running,
         }
     }
-    pub(super) fn status(&self, approval_pending: bool) -> (String, Option<Duration>) {
+    pub(super) fn status(&self, approval_pending: bool) -> (String, Option<Duration>, bool) {
+        let mut keep_status = false;
         let status = if approval_pending {
-            "[Waiting for approval]".into()
+            format!("[{}]", crate::labels::PICKER.approval)
         } else if self.signals.question.lock().unwrap().waiting() {
-            "[Waiting for your answer | Esc twice stops]".into()
+            format!("[{}]", crate::labels::PICKER.waiting)
         } else {
             let progress = *self.signals.progress.lock().unwrap();
             match progress {
                 Some(RunProgress::Shell { timeout, quiet, .. }) => {
                     let limit = if timeout == 0 {
-                        "no limit".into()
+                        ACTIVITY.unlimited.clone()
                     } else {
                         elapsed_label(timeout)
                     };
                     if quiet {
+                        keep_status = true;
                         format!(
                             "[Shell · {} | {limit} · Esc ×2]",
                             crate::labels::UI.shell_quiet
                         )
                     } else {
-                        format!("[Shell running | {limit}]")
+                        format!("[Shell · {} | {limit}]", PHASES[Phase::Running as usize])
                     }
                 }
                 Some(RunProgress::Retry {
@@ -268,33 +415,44 @@ impl Running {
                     stage,
                     attempt,
                 }) => {
+                    keep_status = true;
                     let attempt = attempt.map_or_else(String::new, |n| format!(" #{n}"));
                     format!(
-                        "[{stage} retry{attempt} in {} | Esc twice cancels]",
-                        elapsed_label(delay.saturating_sub(started.elapsed().as_secs()))
+                        "[{stage} · {}{attempt} {}{} | Esc ×2]",
+                        PHASES[Phase::Retrying as usize],
+                        delay.saturating_sub(started.elapsed().as_secs()),
+                        crate::labels::UI.timing.second
                     )
                 }
-                None => match *self.signals.tool.lock().unwrap() {
-                    Some(ToolClock::Running(_)) => self
-                        .signals
-                        .tool_name
-                        .lock()
-                        .unwrap()
-                        .as_deref()
-                        .map_or_else(
-                            || "[Tool running]".into(),
-                            |name| format!("[Tool running: {name}]"),
-                        ),
-                    _ => {
-                        if let Some(started) = *self.signals.model_started.lock().unwrap() {
-                            return ("[Waiting for model]".into(), Some(started.elapsed()));
-                        }
-                        "[Working]".into()
+                None => {
+                    let running = matches!(
+                        *self.signals.tool.lock().unwrap(),
+                        Some(ToolClock::Running(_))
+                    );
+                    if running {
+                        self.signals
+                            .tool_name
+                            .lock()
+                            .unwrap()
+                            .as_deref()
+                            .map_or_else(
+                                || format!("[{}]", PHASES[Phase::Running as usize]),
+                                |name| format!("[{}: {name}]", tool_phase_label(name)),
+                            )
+                    } else {
+                        let phase = self.signals.phase(false, false);
+                        let wait = self
+                            .signals
+                            .model_started
+                            .lock()
+                            .unwrap()
+                            .map(|started| started.elapsed());
+                        return (format!("[{}]", PHASES[phase as usize]), wait, false);
                     }
-                },
+                }
             }
         };
-        (status, None)
+        (status, None, keep_status)
     }
     pub(super) fn backing_off(&self) -> bool {
         matches!(
@@ -319,21 +477,35 @@ impl Running {
     }
 }
 
+#[test]
+fn retry_preserves_duplicate_charge_warning_in_current_language() {
+    let Some(RunProgress::Retry {
+        stage,
+        delay,
+        attempt,
+        ..
+    }) = retry_progress("8:response_transport_uncertain:4")
+    else {
+        panic!("missing retry frame")
+    };
+    assert_eq!(stage, ACTIVITY.uncertain);
+    assert_eq!((delay, attempt), (8, Some(4)));
+    assert!(retry_progress("8:unrecognized:4").is_none());
+}
+
 fn retry_progress(text: &str) -> Option<RunProgress> {
     let mut parts = text.split(':');
     let delay = parts.next()?.parse().ok()?;
     let stage = match parts.next() {
-        None => "Network",
-        Some("connection_setup") => "Connection setup",
-        Some("connect_timeout") => "Connect timeout",
-        Some("connect_interrupted") => "TLS/proxy interrupted",
-        Some("connect_unreachable") => "Connection unreachable",
-        Some("auth_signing_keys_unavailable") => "Signing keys unavailable",
-        Some("auth_refresh_not_applied") => "Session refresh",
-        Some("response_transport_uncertain") => {
-            "Model transport interrupted (possible duplicate charge)"
-        }
-        Some("storage_full") => "Low disk space",
+        None => &ACTIVITY.network,
+        Some("connection_setup") => &ACTIVITY.connecting,
+        Some("connect_timeout") => &ACTIVITY.timeout,
+        Some("connect_interrupted") => &ACTIVITY.interrupted,
+        Some("connect_unreachable") => &ACTIVITY.unreachable,
+        Some("auth_signing_keys_unavailable") => &ACTIVITY.keys,
+        Some("auth_refresh_not_applied") => &ACTIVITY.refresh,
+        Some("response_transport_uncertain") => &ACTIVITY.uncertain,
+        Some("storage_full") => &ACTIVITY.storage,
         _ => return None,
     };
     let attempt = parts.next().map(str::parse).transpose().ok()?;
@@ -371,6 +543,9 @@ impl Drop for Running {
         }
     }
 }
+// Leave space for options and quoting on Windows as well as Unix.
+const INLINE_TASK_BYTES: usize = 8 * 1024;
+
 pub(super) fn task_command(binary: &str, args: &[String], task: &Task) -> Result<Command> {
     let mut command = Command::new(binary);
     command.args(args);
@@ -393,7 +568,17 @@ pub(super) fn task_command(binary: &str, args: &[String], task: &Task) -> Result
         for (_, path) in &task.images {
             command.arg("--image").arg(path);
         }
-        command.arg("--").arg(&task.text);
+        if task.text.len() > INLINE_TASK_BYTES {
+            ensure!(
+                task.text.len() <= i_protocol::CONSOLE_TASK_BYTES,
+                "console draft exceeds 1 MiB"
+            );
+            command
+                .arg(format!("--console-input-bytes={}", task.text.len()))
+                .args(["--", i_protocol::CONSOLE_TASK_MARKER]);
+        } else {
+            command.arg("--").arg(&task.text);
+        }
     }
     Ok(command)
 }
@@ -420,13 +605,19 @@ impl Launcher<'_> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let cancel_file = runtime.join(format!("cancel-{token}"));
         let mut command = task_command(binary, args, &task)?;
+        let send_frame =
+            task.text.len() > INLINE_TASK_BYTES && reflection_args(&task.text)?.is_none();
         // The kernel releases this per-turn lease even if Drop never runs.
         let owner = tempfile::NamedTempFile::new_in(runtime)?;
         owner.as_file().try_lock()?;
         command.env("I_CONSOLE_OWNER_LEASE", owner.path());
         command.env_remove("I_CONSOLE_NET");
-        if net.is_some() {
-            command.env("I_CONSOLE_NET", "1");
+        if let Some(samples) = &net {
+            let local = task.memory.is_empty();
+            #[cfg(unix)]
+            let local = local && !task.requires_share_gate();
+            let debug = local && samples.lock().unwrap().debug;
+            command.env("I_CONSOLE_NET", if debug { "debug" } else { "1" });
         }
         // A durable submission can outlive the bridge or be recovered on restart.
         command.env_remove("I_CONSOLE_GATE");
@@ -472,7 +663,11 @@ impl Launcher<'_> {
             .env("I_APPROVAL_TOKEN", &token)
             .env("I_CONSOLE_CANCEL_FILE", &cancel_file)
             .env(steering::INBOX_ENV, runtime.join("inbox.json"))
-            .stdin(if eof { Stdio::null() } else { Stdio::piped() })
+            .stdin(if eof && !send_frame {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .group_spawn()
@@ -494,6 +689,33 @@ impl Launcher<'_> {
                 let _ = relay(stderr, err, &approval, Some(&token), Some(&child_signals));
             }),
         ];
+        if send_frame {
+            // A custom --bin may never read stdin. Bound the handoff, keep
+            // stdout/stderr draining, and never retry an ambiguous submission.
+            let mut input = child
+                .inner()
+                .stdin
+                .take()
+                .context("missing console task pipe")?;
+            let payload = task.text.clone();
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            thread::spawn(move || {
+                let result = input.write_all(payload.as_bytes()).map(|()| input);
+                let _ = send.send(result);
+            });
+            let result = recv
+                .recv_timeout(Duration::from_secs(10))
+                .context("console task pipe unavailable")
+                .and_then(|write| write.context("writing console task"));
+            if result.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let input = result?;
+            if !eof {
+                child.inner().stdin = Some(input);
+            }
+        }
         Ok(Running {
             child,
             _owner: owner,

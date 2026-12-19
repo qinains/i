@@ -6,6 +6,39 @@ pub(super) fn local_context_limit() -> anyhow::Error {
     )
 }
 impl Api {
+    pub(super) fn sync_working(
+        &self,
+        work: &mut transcript::Transcript,
+        next: &[Value],
+        mid_turn: bool,
+    ) -> Result<()> {
+        let api = self;
+        let tokens = api.turn.task_usage.lock().unwrap().last_provider_input();
+        work.sync_with_usage(next, tokens, mid_turn, |id| {
+            api.session_writer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|writer| writer.contains_image(id))
+        })?;
+        if work.pending() || (work.detached() && api.turn.archive_folds.get().is_none()) {
+            let _ = api
+                .turn
+                .archive_folds
+                .get_or_init(|| api.turn.lean_run.lock().unwrap().fold_snapshot());
+            api.turn
+                .lean_run
+                .lock()
+                .unwrap()
+                .restore_folds(work.rows(), Value::Null);
+            if work.pending()
+                && api.budget(&api.lean_context(work.rows()), 0, false)?["fits"] == false
+            {
+                work.reject_limit()?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn compaction_settings(&self) -> Result<i_context_budget::compaction::Settings> {
         let policy = self
             .config
@@ -17,6 +50,13 @@ impl Api {
             .unwrap_or_default();
         ensure!(policy.valid(), "invalid compaction budgets");
         let mut settings = policy.resolve(&self.protocol, &self.model);
+        if policy.strategy.is_none() && self.config.budget["compact_ratio"].is_number() {
+            settings.strategy = Some(i_context_budget::compaction::Strategy::Adaptive);
+        }
+        // Legacy configurations opted in via auto_summary plus a threshold.
+        if policy.enabled.is_none() && self.config.budget["auto_summary"] == true {
+            settings.enabled = true;
+        }
         settings.strategy = self.turn.context_strategy.or(settings.strategy);
         Ok(settings)
     }
@@ -25,6 +65,7 @@ impl Api {
         &self,
         history: &[Value],
         working: Option<&transcript::Transcript>,
+        forced: bool,
     ) -> Result<bool> {
         if self.turn.private_turn
             || working.is_some_and(|work| work.deferred())
@@ -51,7 +92,11 @@ impl Api {
         let cuts = self.turn.lean_run.lock().unwrap().summary_cuts(
             history,
             capacity,
-            self.compaction_settings()?.recent,
+            if forced {
+                0
+            } else {
+                self.compaction_settings()?.recent
+            },
         );
         let placeholder = compression::summary_placeholder();
         for cut in cuts {
@@ -83,12 +128,21 @@ impl Api {
                 return Ok(false);
             }
             let mut parts = Vec::new();
+            let meter_start = self.turn.task_usage.lock().unwrap().summary_meter();
+            let _phase = ConsoleCompaction::start();
+            net_sample(
+                "metrics.compaction",
+                &json!({"event":"start","cut":cut,"before":baseline,
+                "reason":if before["fits"]==false {"limit"} else if forced {"provider_rejection"} else if self.compaction_settings()?.enabled {"threshold"} else {"fallback"}}),
+            );
             for request in requests {
                 if local || self.budget(&request, 0, true)?["fits"] != true {
                     local = true;
                     break;
                 }
-                eprintln!("[Context: summarizing history; original records are kept]");
+                if !console_tools_enabled() {
+                    eprintln!("[Context: summarizing history; original records are kept]");
+                }
                 match self.complete_fitted(&request, true, None, true).await {
                     Ok(response) => {
                         let Some(note) = compression::response(&response) else {
@@ -98,12 +152,20 @@ impl Api {
                                 local = true;
                                 break;
                             }
+                            net_sample(
+                                "metrics.compaction",
+                                &json!({"event":"skipped","reason":"invalid_summary"}),
+                            );
                             return Ok(false);
                         };
                         parts.push(note);
                     }
                     Err(error) => {
                         let kind = blockers::terminal(&error);
+                        net_sample(
+                            "metrics.compaction",
+                            &json!({"event":"request_failed","reason":kind.code()}),
+                        );
                         if kind == blockers::Kind::Cancelled {
                             return Err(error);
                         }
@@ -127,6 +189,13 @@ impl Api {
                 };
             }
             if local {
+                if !forced {
+                    net_sample(
+                        "metrics.compaction",
+                        &json!({"event":"skipped","reason":"incomplete_summary"}),
+                    );
+                    return Ok(false);
+                }
                 parts = vec![
                     self.turn
                         .lean_run
@@ -136,6 +205,10 @@ impl Api {
                 ];
             }
             let Some(note) = compression::combine_sections(parts) else {
+                net_sample(
+                    "metrics.compaction",
+                    &json!({"event":"skipped","reason":"empty_summary"}),
+                );
                 return Ok(false);
             };
             let after = {
@@ -154,6 +227,16 @@ impl Api {
                         .unwrap()
                         .summary_view(history, cut, &note);
                     if let Err(error) = work.archive_compaction(&view, baseline, tokens, local) {
+                        let changed = !work.unchanged();
+                        net_sample(
+                            "metrics.compaction",
+                            &json!({"event":"skipped","reason":
+                            if !changed {"archive_failed"} else {"concurrent_edit"}}),
+                        );
+                        if changed && before["fits"] == true && !storage_wait::full(&error) {
+                            eprintln!("[Context: working history changed; skipped stale summary]");
+                            return Ok(false);
+                        }
                         if !storage_wait::local() || !storage_wait::full(&error) {
                             return Err(error);
                         }
@@ -172,19 +255,151 @@ impl Api {
                     .lock()
                     .unwrap()
                     .commit_summary(history, cut, note)?;
+                self.turn
+                    .context_changes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.update_context(&after);
+                self.report_reduction(
+                    json!({"event":"summary","before":baseline,"after":tokens,
+                    "local":local,"cut":cut}),
+                    Some(meter_start),
+                );
                 if local {
                     eprintln!(
                         "[Context: using local excerpts for model {} (capacity {capacity}); originals available via context_history]",
                         self.model
                     );
-                } else {
+                } else if !console_tools_enabled() {
                     eprintln!("[Context: older history summarized in the request only]");
                 }
                 return Ok(true);
             }
-            eprintln!("[Context: summary does not fit; original history unchanged]");
+            net_sample(
+                "metrics.compaction",
+                &json!({"event":"skipped","reason":if after["fits"]==true {"no_gain"} else {"still_over_limit"},"before":baseline,"after":after["content_estimate_tokens"]}),
+            );
+            if !console_tools_enabled() {
+                eprintln!("[Context: summary does not fit; original history unchanged]");
+            }
             return Ok(false);
+        }
+        if forced
+            && before["fits"] == false
+            // A one-shot without a session has no durable original to recover.
+            && self.session_writer.lock().unwrap().is_some()
+            && !share_sandbox::shared()
+            && env::var_os("I_CONSOLE_SHARED_TASK").is_none()
+            && let Some((index, row)) = history.iter().enumerate().next_back()
+            && row["role"] == "user"
+            && row["_i_verification"] != true
+            && row["_i_tool_images"] != true
+            && let Some(text) = row["content"].as_str()
+        {
+            return self
+                .segment_draft(history, working, index, text, capacity, baseline)
+                .await;
+        }
+        Ok(false)
+    }
+
+    fn report_reduction(&self, mut event: Value, start: Option<(u64, u64, f64)>) {
+        let meter = self.turn.task_usage.lock().unwrap();
+        if let Some((before, after)) = event["before"].as_u64().zip(event["after"].as_u64()) {
+            event["released"] = json!(before.saturating_sub(after));
+            if let Some(released) = before.checked_sub(after) {
+                event["uncached_input_usd"] = json!(meter.uncached_input_usd(released));
+                event["cached_input_usd"] = json!(meter.cached_input_usd(released));
+            }
+        }
+        event["summary_cost_usd"] = json!(start.map_or(Some(0.), |start| {
+            meter.summary_cost_since(start, event["local"] == true)
+        }));
+        drop(meter);
+        net_sample("metrics.compaction", &event);
+    }
+
+    async fn segment_draft(
+        &self,
+        history: &[Value],
+        working: Option<&transcript::Transcript>,
+        index: usize,
+        text: &str,
+        capacity: u64,
+        baseline: u64,
+    ) -> Result<bool> {
+        if let Some(requests) = compression::input_requests(text, capacity, |request| {
+            Ok(self.budget(request, 0, true)?["fits"] == true)
+        })? {
+            let sections = requests.len();
+            if !self
+                .turn
+                .task_usage
+                .lock()
+                .unwrap()
+                .has_request_slots(sections as u64 + 1)
+            {
+                return Ok(false);
+            }
+            // Do not pay for sections if even the minimal combined view cannot fit.
+            let backup = {
+                let mut run = self.turn.lean_run.lock().unwrap();
+                let saved = run.projection_checkpoint();
+                run.segment_input(index, text, &[]);
+                saved
+            };
+            let probe = self.budget(&self.lean_context(history), 0, false);
+            self.turn.lean_run.lock().unwrap().rollback(backup);
+            if probe?["fits"] != true {
+                return Ok(false);
+            }
+            let _phase = ConsoleCompaction::start();
+            eprintln!(
+                "[Context: processing long input in {} sections; original preserved]",
+                sections
+            );
+            net_sample(
+                "metrics.compaction",
+                &json!({"event":"start","reason":"oversize_input","sections":sections}),
+            );
+            let mut notes = Vec::new();
+            let meter_start = self.turn.task_usage.lock().unwrap().summary_meter();
+            for request in requests {
+                ensure!(
+                    working.is_none_or(|w| w.unchanged()),
+                    "working context changed during input segmentation"
+                );
+                let reply = self.complete_fitted(&request, true, None, true).await?;
+                let note = compression::response(&reply)
+                    .filter(|s| !s.is_empty())
+                    .context("incomplete input section; original input preserved")?;
+                notes.push(note);
+            }
+            ensure!(
+                working.is_none_or(|w| w.unchanged()),
+                "working context changed during input segmentation"
+            );
+            let backup = {
+                let mut run = self.turn.lean_run.lock().unwrap();
+                let saved = run.projection_checkpoint();
+                run.segment_input(index, text, &notes);
+                saved
+            };
+            let next = self.budget(&self.lean_context(history), 0, false);
+            if !next.as_ref().is_ok_and(|b| b["fits"] == true) {
+                self.turn.lean_run.lock().unwrap().rollback(backup);
+                next?;
+                bail!(
+                    "input sections still exceed the context window; no task actions executed; original input preserved"
+                );
+            }
+            let after = next?;
+            self.update_context(&after);
+            self.report_reduction(
+                json!({"event":"summary","reason":"oversize_input","sections":sections,
+                "before":baseline,"after":after["content_estimate_tokens"]}),
+                Some(meter_start),
+            );
+            return Ok(true);
         }
         Ok(false)
     }
@@ -197,7 +412,7 @@ impl Api {
     ) -> Result<usize> {
         let (count, backup) = {
             let mut run = self.turn.lean_run.lock().unwrap();
-            let backup = (budget["fits"] == true).then(|| run.projection_checkpoint());
+            let backup = run.projection_checkpoint();
             (apply(&mut run), backup)
         };
         if count == 0 {
@@ -206,17 +421,39 @@ impl Api {
         let next = self.budget(&self.lean_context(history), 0, false);
         // A fold can invalidate a measured prefix. Do not trade a fitting
         // request for a larger byte estimate or an unnecessary summary.
-        if let Some(backup) = backup
-            && !next.as_ref().is_ok_and(|n| {
-                n["fits"] == true
-                    && n["estimated_input_tokens"].as_u64()
-                        < budget["estimated_input_tokens"].as_u64()
-            })
-        {
+        if !next.as_ref().is_ok_and(|n| {
+            let shrank = |field: &str| {
+                n[field]
+                    .as_u64()
+                    .zip(budget[field].as_u64())
+                    .is_some_and(|(new, old)| new < old)
+            };
+            if budget["fits"] == true {
+                n["fits"] == true && shrank("estimated_input_tokens")
+            } else {
+                // A hard-limit recovery can take several folds. Compare the
+                // same uncalibrated counter when a measured prefix is lost.
+                shrank("estimated_input_tokens") || shrank("content_estimate_tokens")
+            }
+        }) {
             self.turn.lean_run.lock().unwrap().rollback(backup);
+            net_sample(
+                "metrics.compaction",
+                &json!({"event":"rollback","reason":"no_safe_reduction","count":count}),
+            );
             return next.map(|_| 0);
         }
-        *budget = next?;
+        let next = next?;
+        if let Some((before, after)) = budget["content_estimate_tokens"]
+            .as_u64()
+            .zip(next["content_estimate_tokens"].as_u64())
+        {
+            self.report_reduction(
+                json!({"event":"fold","count":count,"before":before,"after":after}),
+                None,
+            );
+        }
+        *budget = next;
         Ok(count)
     }
 
@@ -233,20 +470,20 @@ impl Api {
         if budget["fits"] == false && self.turn.lean_run.lock().unwrap().reject_edit() {
             budget = self.budget(&self.lean_context(history), 0, false)?;
         }
-        let configured_folding = [
-            "compact_ratio",
-            "fold_old_outputs",
-            "fold_old_inputs",
-            "fold_old_replies",
-            "auto_summary",
-        ]
-        .iter()
-        .any(|key| self.config.budget.get(key).is_some());
         use i_context_budget::compaction::Strategy;
         let defer_folding = match self.compaction_settings()?.strategy {
-            Some(Strategy::Freehand) => true,
+            None | Some(Strategy::ModelManaged) => true,
             Some(Strategy::Adaptive) => false,
-            None => self.turn.working_instruction.lock().unwrap().is_some() && !configured_folding,
+            Some(Strategy::Hybrid) => {
+                let urgent = budget["pressure_percent"]["urgent"].as_u64().unwrap_or(95);
+                budget["estimated_input_tokens"]
+                    .as_u64()
+                    .zip(budget["capacity"].as_u64())
+                    .is_some_and(|(used, capacity)| {
+                        used.saturating_mul(100) < capacity.saturating_mul(urgent)
+                    })
+                    && self.turn.task_usage.lock().unwrap().valuable_prefix()
+            }
         };
         if defer_folding && budget["fits"] != false {
             self.update_context(&budget);
@@ -302,7 +539,7 @@ impl Api {
                     break;
                 }
             }
-            if *count > 0 {
+            if *count > 0 && !console_tools_enabled() {
                 eprintln!(
                     "[Context: folded {count} older {label}; original text remains available]"
                 );
@@ -334,7 +571,7 @@ impl Api {
                     images += self
                         .apply_fold(history, &mut budget, |run| run.trim_old_images(history, 1))?;
                 }
-                if images > 0 {
+                if images > 0 && !console_tools_enabled() {
                     eprintln!(
                         "[Context: folded {images} earlier image(s); originals remain available]"
                     );
@@ -351,9 +588,11 @@ impl Api {
                 })?;
                 if count > 0 {
                     folded += count;
-                    eprintln!(
-                        "[Context: folded {count} recent tool batch(es) to fit; originals available via context_history]"
-                    );
+                    if !console_tools_enabled() {
+                        eprintln!(
+                            "[Context: folded {count} recent tool batch(es) to fit; originals available via context_history]"
+                        );
+                    }
                 }
             }
         }
@@ -369,6 +608,10 @@ impl Api {
         {
             budget = self.budget(&self.lean_context(history), 0, false)?;
         }
+        self.turn.context_changes.fetch_add(
+            folded + replies + inputs + images,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.update_context(&budget);
         {
             let mut run = self.turn.lean_run.lock().unwrap();
@@ -428,6 +671,7 @@ impl Api {
             .map(|((window, output), safety)| window.saturating_sub(output).saturating_sub(safety));
         self.turn.lean_run.lock().unwrap().context = json!({
             "estimated_input_tokens": estimated, "window": window,"capacity":capacity, "remaining_estimated_input_tokens": remaining,
+            "text_sizes":budget["text_sizes"],
             "fits": budget["fits"].as_bool().filter(|_| window.is_some()),
             "source": budget["source"],
             "state":budget["state"].as_str().or_else(|| (budget["source"] == "unknown_context_window").then_some("unknown")),
@@ -446,9 +690,13 @@ impl Api {
         ) {
             let capacity = window.saturating_sub(reserved).saturating_sub(safety);
             if capacity > 0 {
+                let display =
+                    display_estimate(&mut self.turn.display_anchor.lock().unwrap(), budget, used);
                 console_frame(&format!(
                     ":context:{}",
-                    json!({"used":used,"capacity":capacity,"state":budget["state"],
+                    json!({"used":used,"display_estimate":display,"capacity":capacity,"state":budget["state"],
+                            "changes":self.turn.context_changes.load(std::sync::atomic::Ordering::Relaxed),
+                            "text_sizes":budget["text_sizes"],
                             "source":budget["source"],"image_count":budget["image_count"],
                             "image_count_estimated":budget["image_count_estimated"],"usage_prefix_messages":budget["usage_prefix_messages"],
                             "measured_image_tokens":budget["measured_image_tokens"],
@@ -785,4 +1033,48 @@ impl Api {
         *messages = next;
         Ok(())
     }
+}
+
+// Display only. Never reduce the safety counter or use this as provider usage.
+fn display_estimate(
+    anchor: &mut Option<(u64, u64, u64)>,
+    budget: &Value,
+    used: u64,
+) -> Option<u64> {
+    let raw = budget["content_estimate_tokens"]
+        .as_u64()
+        .filter(|n| *n > 0)?;
+    let images = budget["image_count"].as_u64()?;
+    if budget["source"] == "usage+estimate" {
+        *anchor = Some((raw, used, images));
+        return None;
+    }
+    let (base, tokens, previous) = (*anchor)?;
+    if previous != images || raw >= base || budget["fits"] == false {
+        return None;
+    }
+    let fixed = if images == 0 {
+        0
+    } else {
+        images
+            .checked_mul(budget["image_tokens_per_part"].as_u64()?)?
+            .min(tokens)
+            .min(raw)
+    };
+    Some(fixed + ((tokens - fixed) as u128 * (raw - fixed) as u128 / (base - fixed) as u128) as u64)
+}
+
+#[test]
+fn display_ratio_never_overrides_limits_or_a_changed_image_set() {
+    let mut anchor = None;
+    let mut b = json!({"content_estimate_tokens":9000,"image_count":0,"source":"usage+estimate","fits":true});
+    assert_eq!(display_estimate(&mut anchor, &b, 3000), None);
+    b["source"] = json!("estimate");
+    b["content_estimate_tokens"] = json!(3000);
+    assert_eq!(display_estimate(&mut anchor, &b, 3000), Some(1000));
+    b["fits"] = json!(false);
+    assert_eq!(display_estimate(&mut anchor, &b, 3000), None);
+    b["fits"] = json!(true);
+    b["image_count"] = json!(1);
+    assert_eq!(display_estimate(&mut anchor, &b, 3000), None);
 }

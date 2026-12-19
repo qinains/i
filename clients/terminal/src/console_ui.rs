@@ -235,6 +235,8 @@ pub(super) struct Ui {
     dock: Option<Dock>,
     history: Option<History>,
     inline_saved: Option<Box<Archive>>,
+    inline_changes: Option<(String, ToolLog)>,
+    inline_changes_hit: Option<(usize, std::ops::RangeInclusive<usize>)>,
     size: (usize, usize),
     task_status: Option<String>,
     task_finished: bool,
@@ -251,6 +253,7 @@ pub(super) struct Ui {
     alerts: notifications::Alerts,
     images: Vec<(String, Vec<u8>)>,
     tools: ToolPanel,
+    turn_changes: crate::console_tools::TurnChanges,
     saved_tools: Option<(usize, ToolPanel)>,
     live_tool_group: Option<usize>,
 }
@@ -266,6 +269,7 @@ pub(super) enum ToolHit {
     CopyShell(usize),
     Group,
     Item(usize),
+    File(usize, usize),
     Page(usize, usize),
 }
 #[derive(PartialEq, Eq)]
@@ -276,6 +280,9 @@ pub(super) struct ToolRow {
 }
 #[derive(Default)]
 struct ToolPanel {
+    manual: bool,
+    auto_shell: Option<usize>,
+    folds: usize,
     copy_status: Option<(usize, bool)>,
     press: Option<(usize, usize)>,
     pressed_link: Option<Arc<str>>,
@@ -287,6 +294,7 @@ struct ToolPanel {
     open: bool,
     archived: bool,
     selected: Option<usize>,
+    selected_file: Option<(usize, usize)>,
     list_page: usize,
     detail_page: usize,
     hits: Vec<(Option<ToolHit>, usize)>,
@@ -357,21 +365,20 @@ pub(super) enum PickerKind {
 }
 impl PickerKind {
     fn hint(self) -> &'static str {
+        let labels = &*crate::labels::PICKER;
         match self {
             Self::Preview => &crate::labels::PROMPT["hint"],
             Self::Improve => &crate::labels::PROMPT["scope"],
-            Self::Session => "Up/Down selects | Enter resumes | Esc cancels",
-            Self::Question => "↑/↓ Enter · A/B/C · B: details · or type a reply",
-            Self::Inspect | Self::Usage => "Up/Down scrolls | Enter / Esc closes",
-            Self::Search => "Up/Down selects | Enter opens in browser | Esc closes",
+            Self::Session => &labels.session,
+            Self::Question => &labels.question,
+            Self::Inspect | Self::Usage => &labels.inspect,
+            Self::Search => &labels.search,
             Self::Config => crate::labels::UI
                 .config
                 .get("hint")
                 .map(String::as_str)
                 .unwrap_or("←/→ scope | ↑/↓ select | Enter apply | Esc back / close"),
-            Self::Approval | Self::Memory | Self::Connection | Self::Tool => {
-                "Up/Down selects | Enter confirms | Esc closes"
-            }
+            Self::Approval | Self::Memory | Self::Connection | Self::Tool => &labels.confirm,
         }
     }
 }
@@ -386,7 +393,7 @@ struct ChoicePicker {
 impl ChoicePicker {
     fn hint(&self) -> &'static str {
         if self.saved_editor.is_some() {
-            "手动输入 · Enter 提交原文 · Esc 返回选项"
+            &crate::labels::PICKER.submit
         } else {
             self.kind.hint()
         }
@@ -552,6 +559,8 @@ impl Ui {
             dock: None,
             history: fixed.then(|| History::new(editor_size().0)),
             inline_saved: None,
+            inline_changes: None,
+            inline_changes_hit: None,
             size: editor_size(),
             task_status: None,
             task_finished: false,
@@ -575,6 +584,7 @@ impl Ui {
             },
             images: Vec::new(),
             tools: ToolPanel::default(),
+            turn_changes: Default::default(),
             saved_tools: None,
             live_tool_group: None,
             #[cfg(unix)]
@@ -906,7 +916,7 @@ impl Ui {
         }
         let token = image_markers::token(self.free_image_numbers(1, "")[0]);
         if !self.editor.insert(&token) {
-            return Err(io::Error::other("Input exceeds 64 KiB"));
+            return Err(io::Error::other(crate::labels::INPUT_LIMIT.as_str()));
         }
         self.clear()?;
         self.images.push((token, bytes));
@@ -945,7 +955,12 @@ impl Ui {
         } else {
             std::borrow::Cow::Borrowed(text)
         };
-        if !editor.insert(&visible) {
+        let inserted = if images.is_empty() && visible.len() > 64 * 1024 {
+            editor.paste(&visible)
+        } else {
+            editor.insert(&visible)
+        };
+        if !inserted {
             return Ok(false);
         }
         let mut staged = Vec::new();

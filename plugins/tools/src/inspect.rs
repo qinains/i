@@ -11,7 +11,49 @@ const SCAN_BYTES: usize = 64 * 1024 * 1024;
 const ENTRIES: usize = 10_000;
 
 #[derive(Default, Clone)]
-pub struct ReadVersions(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Version>>>);
+pub struct ReadVersions(
+    std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Version>>>,
+    std::sync::Arc<std::sync::Mutex<FileDigests>>,
+);
+#[derive(Default)]
+struct FileDigests {
+    recent: std::collections::VecDeque<([u8; 32], [u8; 32])>,
+    // Eviction must not turn a stale write into a blind first write. This
+    // bounded filter can only cause an extra read; never grant a write.
+    evicted: Vec<u8>,
+}
+
+impl FileDigests {
+    const FILTER_BYTES: usize = 32768;
+
+    fn key(path: &std::path::Path) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(path.as_os_str().as_encoded_bytes()).into()
+    }
+
+    fn bits(key: &[u8; 32]) -> [(usize, u8); 4] {
+        std::array::from_fn(|i| {
+            let n = 3 * i;
+            let byte = usize::from(u16::from_le_bytes([key[n], key[n + 1]])) % Self::FILTER_BYTES;
+            (byte, 1 << (key[n + 2] & 7))
+        })
+    }
+
+    fn expected(&self, path: &std::path::Path) -> Result<Option<[u8; 32]>> {
+        let key = Self::key(path);
+        if let Some((_, digest)) = self.recent.iter().find(|(p, _)| p == &key) {
+            return Ok(Some(*digest));
+        }
+        ensure!(
+            self.evicted.is_empty()
+                || Self::bits(&key)
+                    .iter()
+                    .any(|&(byte, bit)| self.evicted[byte] & bit == 0),
+            "file read baseline expired; read the current file before editing or overwriting it"
+        );
+        Ok(None)
+    }
+}
 
 struct Version {
     id: String,
@@ -19,6 +61,105 @@ struct Version {
 }
 
 impl ReadVersions {
+    // Opaque per-session baseline: no paths, text or line-delta data.
+    pub fn checkpoint(&self, root: &std::path::Path) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let files = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        if files.recent.is_empty() && files.evicted.is_empty() {
+            return Vec::new();
+        }
+        let mut bytes = b"IRV1".to_vec();
+        bytes.extend(FileDigests::key(root));
+        bytes.extend((files.recent.len() as u16).to_le_bytes());
+        for (key, digest) in &files.recent {
+            bytes.extend(key);
+            bytes.extend(digest);
+        }
+        bytes.extend(&files.evicted);
+        bytes.extend(Sha256::digest(&bytes));
+        bytes
+    }
+
+    pub fn restore_checkpoint(&self, root: &std::path::Path, data: &[u8]) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let mut files = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        // A damaged checkpoint must never silently enable blind writes.
+        files.recent.clear();
+        files.evicted = vec![255; FileDigests::FILTER_BYTES];
+        ensure!(
+            data.len() >= 70 && data.starts_with(b"IRV1"),
+            "invalid read checkpoint"
+        );
+        let (body, checksum) = data.split_at(data.len() - 32);
+        ensure!(
+            Sha256::digest(body)[..] == *checksum && body[4..36] == FileDigests::key(root),
+            "read checkpoint mismatch"
+        );
+        let count = usize::from(u16::from_le_bytes([body[36], body[37]]));
+        let end = 38 + 64 * count;
+        ensure!(
+            count <= 512 && (body.len() == end || body.len() == end + FileDigests::FILTER_BYTES),
+            "invalid read checkpoint length"
+        );
+        for entry in body[38..end].as_chunks::<64>().0 {
+            files
+                .recent
+                .push_back((entry[..32].try_into()?, entry[32..].try_into()?));
+        }
+        files.evicted = body[end..].to_vec();
+        Ok(())
+    }
+
+    // Independent of the optional line-delta cache: a plain read also establishes
+    // the baseline for subsequent mutations in this workspace.
+    pub(crate) fn observe(&self, path: &std::path::Path, bytes: &[u8]) {
+        self.remember(path, bytes, false);
+    }
+
+    fn remember(&self, path: &std::path::Path, bytes: &[u8], snippet: bool) {
+        use sha2::{Digest, Sha256};
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return;
+        }
+        let digest = Sha256::digest(bytes).into();
+        let mut files = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        // A snippet establishes first sight, but cannot resolve a conflict:
+        // changes elsewhere in the file might not have matched the query.
+        if snippet && !matches!(files.expected(path), Ok(None)) {
+            return;
+        }
+        let key = FileDigests::key(path);
+        files.recent.retain(|(p, _)| p != &key);
+        files.recent.push_front((key, digest));
+        if files.recent.len() > 512
+            && let Some((old, _)) = files.recent.pop_back()
+        {
+            files.evicted.resize(FileDigests::FILTER_BYTES, 0);
+            for (byte, bit) in FileDigests::bits(&old) {
+                files.evicted[byte] |= bit;
+            }
+        }
+    }
+
+    pub(crate) fn check(&self, path: &std::path::Path, bytes: Option<&[u8]>) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let expected = self
+            .1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expected(path)?;
+        if let Some(expected) = expected {
+            ensure!(
+                bytes.is_some_and(|b| Sha256::digest(b)[..] == expected),
+                "file changed since last read; read the current file and reconcile external changes before retrying"
+            );
+        }
+        Ok(())
+    }
+
     fn push_range(
         &self,
         page: &mut Page,
@@ -347,12 +488,13 @@ impl<F: FileSystem> Workspace<F> {
                 skipped += 1;
                 continue;
             }
-            let Ok(text) = String::from_utf8(bytes) else {
+            let Ok(contents) = String::from_utf8(bytes) else {
                 skipped += 1;
                 continue;
             };
             let resume = if i == first { first_line } else { 0 };
-            let mut lines = text
+            let mut delivered = false;
+            let mut lines = contents
                 .lines()
                 .enumerate()
                 .skip(resume.saturating_sub(context));
@@ -396,6 +538,14 @@ impl<F: FileSystem> Workspace<F> {
                 }
                 if mode == "files" {
                     break;
+                }
+                if !delivered {
+                    self.read_versions.remember(
+                        &self.fs.observation_path(path),
+                        contents.as_bytes(),
+                        true,
+                    );
+                    delivered = true;
                 }
             }
         }
@@ -441,6 +591,7 @@ impl<F: FileSystem> Workspace<F> {
         }
         let mut page = Page::new(self, args)?;
         let mut cache = HashMap::<PathBuf, Result<(String, usize)>>::new();
+        let mut observed = std::collections::HashSet::new();
         let mut scanned = 0;
         for (i, (range, path)) in ranges.iter().zip(&paths).enumerate() {
             let start = range.start_line.unwrap_or(1);
@@ -484,11 +635,20 @@ impl<F: FileSystem> Workspace<F> {
                 }
             };
             let mut record = json!({"path":range.path,"total_lines":total,"content":""});
+            // Merely fetching a range that does not fit the output page must
+            // not authorize overwriting a newer edit the model never saw.
+            let mut delivered = || {
+                if ((*total == 0 && start == 1) || start <= *total) && observed.insert(path) {
+                    self.read_versions
+                        .observe(&self.fs.observation_path(path), text.as_bytes());
+                }
+            };
             if let Some(since) = &range.since
                 && self
                     .read_versions
                     .push_range(&mut page, record.clone(), since, text, start, end)
             {
+                delivered();
                 continue;
             }
             let mut content = String::new();
@@ -514,6 +674,7 @@ impl<F: FileSystem> Workspace<F> {
                 if !content.is_empty() {
                     record["content"] = Value::String(content);
                     ensure!(page.push(record), "inconsistent read budget");
+                    delivered();
                 }
                 if page.results.is_empty() {
                     ensure!(page.push(json!({"path":range.path,"error":"line exceeds output budget; increase max_bytes or use search for a snippet"})),"path exceeds output budget; increase max_bytes");
@@ -528,6 +689,7 @@ impl<F: FileSystem> Workspace<F> {
                 );
                 return page.finish(json!({"file_index":i,"start_line":start}), 0);
             }
+            delivered();
         }
         page.finish(Value::Null, 0)
     }

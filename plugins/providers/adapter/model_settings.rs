@@ -601,7 +601,7 @@ mod tests {
         set_project_strategy(dir, None)?;
         assert_eq!(project_strategy(dir)?, None);
         let file = dir.join(".i/context.json");
-        fs::write(&file, r#"{"strategy":"freehand","provider":{}}"#)?;
+        fs::write(&file, r#"{"strategy":"model-managed","provider":{}}"#)?;
         assert!(project_strategy(dir).is_err());
         assert!(set_project_strategy(dir, None).is_err());
         assert!(file.exists());
@@ -621,8 +621,8 @@ mod tests {
         let a = root.path().join("one/session.json");
         let b = root.path().join("two/session.json");
         set_context_strategy(&paths, &[], Some(Strategy::Adaptive))?;
-        set_session_strategy(dir, &a, Some(Strategy::Freehand))?;
-        assert_eq!(session_strategy(dir, &a)?, Some(Strategy::Freehand));
+        set_session_strategy(dir, &a, Some(Strategy::ModelManaged))?;
+        assert_eq!(session_strategy(dir, &a)?, Some(Strategy::ModelManaged));
         assert_eq!(session_strategy(dir, &b)?, None);
         assert_eq!(context_strategy(&paths, &[])?, Some(Strategy::Adaptive));
         set_session_strategy(dir, &a, None)?;
@@ -651,16 +651,16 @@ mod tests {
         ];
         let original = json!({"model":"default","budget":{"enabled":true,"connections":{},"compaction":{"summary_model":"small"}}});
         state::atomic(&path, &original).unwrap();
-        for choice in [Some(Strategy::Freehand), Some(Strategy::Adaptive), None] {
+        for choice in [Some(Strategy::ModelManaged), Some(Strategy::Adaptive), None] {
             set_context_strategy(&paths, &flags, choice).unwrap();
             assert_eq!(context_strategy(&paths, &flags).unwrap(), choice);
         }
         assert_eq!(base(&paths, &flags).unwrap(), original);
         assert!(!paths.config_dir.exists());
-        set_context_strategy(&paths, &[], Some(Strategy::Freehand)).unwrap();
+        set_context_strategy(&paths, &[], Some(Strategy::ModelManaged)).unwrap();
         assert_eq!(
             base(&paths, &[]).unwrap(),
-            json!({"budget":{"compaction":{"strategy":"freehand"}}})
+            json!({"budget":{"compaction":{"strategy":"model-managed"}}})
         );
         set_context_strategy(&paths, &[], None).unwrap();
         assert_eq!(base(&paths, &[]).unwrap(), json!({}));

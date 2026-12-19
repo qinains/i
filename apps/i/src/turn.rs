@@ -1,6 +1,9 @@
 use super::*;
 
 pub(super) struct TurnState {
+    pub(super) context_changes: std::sync::atomic::AtomicUsize,
+    pub(super) refresh: Mutex<Option<cache_refresh::Refresh>>,
+    pub(super) display_anchor: Mutex<Option<(u64, u64, u64)>>,
     pub(super) context_strategy: Option<i_context_budget::compaction::Strategy>,
     pub(super) repairs: Mutex<i_context_budget::rejection::Repairs>,
     pub(super) disk_failure: std::sync::atomic::AtomicBool,
@@ -53,6 +56,9 @@ impl TurnState {
             )?;
         }
         Ok(Self {
+            refresh: Default::default(),
+            context_changes: Default::default(),
+            display_anchor: Default::default(),
             context_strategy: match (config_dir(), session) {
                 (Some(dir), Some(path)) if !private_turn => {
                     i_services::model_settings::session_strategy(&dir, path)?
@@ -207,6 +213,7 @@ impl Api {
                     "reference_usd_breakdown":resources["estimated_usd_breakdown"],
                     "unpriced":resources["unpriced_requests"],
                     "folds":resources["fold_stats"],
+                    "summary":resources["summary"],
                     "model_input_span":resources["model_input_span"],
                     "prefix_stats":resources["prefix_stats"],
                     "zero_reads":resources["model"]["cache_zero_reads"],

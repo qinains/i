@@ -249,6 +249,16 @@ impl Ui {
                                     && self.local_shell.is_none()
                                     && self.search.is_none()
                                 {
+                                    if self.picker.is_none()
+                                        && self.inline_changes_hit.as_ref().is_some_and(
+                                            |(row, columns)| {
+                                                *row == y && columns.contains(&pointer.column)
+                                            },
+                                        )
+                                    {
+                                        self.toggle_inline_changes()?;
+                                        continue;
+                                    }
                                     let action = if let Some(picker) = &self.picker {
                                         self.menu_hits
                                             .as_ref()
@@ -676,12 +686,12 @@ impl Ui {
                         Key::Clipboard => self.pending.push_back(Input::Clipboard),
                         Key::TooLong => {
                             self.finish_tail()?;
-                            self.text("[input exceeds 64 KiB; paste rejected]\n")?;
+                            self.text(&format!("[{}]\n", *crate::labels::INPUT_LIMIT))?;
                         }
                         Key::Text(text) => {
                             if !self.editor.insert(&text) {
                                 self.finish_tail()?;
-                                self.text("[input exceeds 64 KiB; insertion rejected]\n")?;
+                                self.text(&format!("[{}]\n", *crate::labels::INPUT_LIMIT))?;
                             }
                         }
                         Key::Paste(text) => {
@@ -702,7 +712,7 @@ impl Ui {
                             }
                             if !self.editor.paste(&text) {
                                 self.finish_tail()?;
-                                self.text("[input exceeds 64 KiB; paste rejected]\n")?;
+                                self.text(&format!("[{}]\n", *crate::labels::INPUT_LIMIT))?;
                             }
                         }
                         Key::Previous => {

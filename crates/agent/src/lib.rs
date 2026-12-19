@@ -81,6 +81,49 @@ pub async fn run<H: AgentHost>(
     result
 }
 
+// Only the explicit public Responses summary is displayable. Opaque items,
+// reasoning contents and tool arguments are never a fallback for this event.
+fn public_summary(message: &Value) -> Option<String> {
+    let mut result = String::new();
+    for item in message["_responses_output"].as_array()? {
+        if item["type"] != "reasoning" {
+            continue;
+        }
+        for part in item["summary"].as_array().into_iter().flatten() {
+            if part["type"] != "summary_text" {
+                continue;
+            }
+            let Some(text) = part["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !result.is_empty() {
+                result.push('\n');
+            }
+            result.push_str(clip(text, 8192_usize.saturating_sub(result.len())).as_ref());
+            if result.len() >= 8192 {
+                return Some(result);
+            }
+        }
+    }
+    (!result.is_empty()).then_some(result)
+}
+
+#[test]
+fn only_provider_summary_text_is_displayed() {
+    let mut row = json!({"_responses_output":[
+        {"type":"reasoning","encrypted_content":"opaque","content":[{"text":"excluded"}],
+         "summary":[{"type":"unknown","text":"excluded"}]},
+        {"type":"function_call","summary":[{"type":"summary_text","text":"excluded"}]}
+    ]});
+    assert!(public_summary(&row).is_none());
+    row["_responses_output"][0]["summary"] = json!([{"type":"summary_text","text":"Public note"}]);
+    assert_eq!(public_summary(&row).as_deref(), Some("Public note"));
+}
+
 async fn run_steps<H: AgentHost>(
     host: &mut H,
     messages: &mut Vec<Value>,
@@ -109,6 +152,12 @@ async fn run_steps<H: AgentHost>(
             "incomplete tool response"
         );
         let checking = calls.is_empty() && reason == "stop" && host.verifies_completion();
+        if !checking
+            && matches!(reason.as_str(), Some("stop" | "tool_calls"))
+            && let Some(text) = public_summary(&message)
+        {
+            host.emit(json!({"type":"reasoning_summary","text":text}))?;
+        }
         if checking {
             message["_i_verification_status"] = json!("pending");
         } else if let Some(content) = message["content"].as_str()
@@ -185,9 +234,10 @@ async fn run_steps<H: AgentHost>(
                     result
                 }
             };
-            let display = result
+            let mut display = result
                 .as_object_mut()
-                .and_then(|object| object.remove("_i_tool_display"));
+                .and_then(|object| object.remove("_i_tool_display"))
+                .unwrap_or_default();
             host.after_dispatch(messages, &call, &result).await?;
             for image in result
                 .get("images")
@@ -213,17 +263,19 @@ async fn run_steps<H: AgentHost>(
                 images.push(image.clone());
             }
             let output = field(&result, "output")?;
+            i_protocol::tool_outcome::annotate(
+                name,
+                &call["function"]["arguments"],
+                &mut display,
+                output,
+            );
             host.emit(json!({"type":"tool_result","id":call["id"],"name":name,"text":clip(output,600),"display":display}))?;
             let message =
                 json!({"role":"tool","tool_call_id":call["id"],"content":clip(output,limit)});
             #[cfg(feature = "native")]
             let message = {
                 let mut message = message;
-                if let Some(diff) = display
-                    .as_ref()
-                    .and_then(|value| value.get("diff"))
-                    .filter(|value| value.is_object())
-                {
+                if let Some(diff) = display.get("diff").filter(|value| value.is_object()) {
                     message[i_context_budget::SAVED_TOOL_DIFF] = diff.clone();
                 }
                 message

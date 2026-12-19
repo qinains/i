@@ -23,6 +23,7 @@ pub(super) use i_session::dialogue::SavedMessage;
 
 type ArchiveRow = (Row, Option<usize>);
 struct Line {
+    progress_call: Option<usize>,
     text: String,
     rows: Vec<Row>,
     group: Option<usize>,
@@ -132,14 +133,40 @@ pub(super) struct Archive {
     older: Option<super::console_sessions::DialogueReader>,
     pages: Vec<Page>,
     color: bool,
-    sizes: Vec<usize>,
+    // Cumulative wrapped rows from newest to oldest. Equal ends are empty pages.
+    ends: Vec<usize>,
     cached: VecDeque<(usize, Vec<ArchiveRow>)>,
     styled: StyledCache,
     tools: Vec<super::console_sessions::SavedGroup>,
     rows: usize,
 }
 
+#[test]
+fn deep_archive_lookup_skips_empty_pages_and_handles_end() {
+    let mut archive = Archive::default();
+    assert_eq!(archive.page_start(archive.page_for(0)), 0);
+    archive.ends = (1..=100_000).map(|p| p / 2 * 10).collect();
+    for (offset, page) in [
+        (0, 1),
+        (9, 1),
+        (10, 3),
+        (499_999, 99_999),
+        (500_000, 100_000),
+    ] {
+        assert_eq!(archive.page_for(offset), page);
+        assert_eq!(archive.page_start(page), offset / 10 * 10);
+    }
+}
+
 impl Archive {
+    fn page_start(&self, page: usize) -> usize {
+        if page == 0 { 0 } else { self.ends[page - 1] }
+    }
+
+    fn page_for(&self, below: usize) -> usize {
+        self.ends.partition_point(|&end| end <= below)
+    }
+
     pub fn inline(saved: super::console_sessions::SavedDialogue, color: bool) -> Self {
         Self {
             older: saved.older,
@@ -160,7 +187,7 @@ impl Archive {
         if !self.load_older(columns) {
             return None;
         }
-        let page = self.sizes.len() - 1;
+        let page = self.ends.len() - 1;
         let mut output = String::new();
         for (row, group) in self.page_rows(page, columns) {
             if let Some(text) = row.text.strip_prefix(USER_PANEL) {
@@ -178,7 +205,7 @@ impl Archive {
         self.pages.clear();
         self.styled.0.clear();
         self.cached.clear();
-        self.sizes.clear();
+        self.ends.clear();
         self.rows = 0;
         Some(output)
     }
@@ -251,7 +278,12 @@ impl Archive {
 
     fn unavailable_page(&mut self, page: usize, columns: usize) -> &[ArchiveRow] {
         let mut rows = vec![(Row::from(clip_row(UNAVAILABLE, columns)), None)];
-        rows.resize_with(self.sizes.get(page).copied().unwrap_or(1), Default::default);
+        rows.resize_with(
+            self.ends
+                .get(page)
+                .map_or(1, |end| end - self.page_start(page)),
+            Default::default,
+        );
         self.cache_page((page, rows))
     }
 
@@ -264,7 +296,7 @@ impl Archive {
     }
 
     fn load_older(&mut self, columns: usize) -> bool {
-        let page = self.sizes.len();
+        let page = self.ends.len();
         let mut bookmark = None;
         if page == self.pages.len() {
             let Some(reader) = self.older.as_mut() else {
@@ -299,44 +331,38 @@ impl Archive {
         if let Some(cursor) = bookmark {
             self.pages[page] = cursor;
         }
-        self.sizes.push(size);
         self.rows += size;
+        self.ends.push(self.rows);
         true
     }
 
     fn resize(&mut self, columns: usize, needed: usize) {
         self.cached.clear();
         self.styled.0.retain(|m| !m.width_dependent);
-        self.sizes.clear();
+        self.ends.clear();
         self.rows = 0;
         while self.rows < needed && self.load_older(columns) {}
     }
 
-    fn anchor(&mut self, mut below: usize, columns: usize) -> Option<(usize, usize, usize)> {
-        for page in 0..self.sizes.len() {
-            let size = self.sizes[page];
-            if below >= size {
-                below -= size;
-                continue;
-            }
-            let prefix = self.page_rows(page, columns).get(..size - below)?;
-            let start = prefix.iter().rposition(|(row, _)| !row.continuation)?;
-            let line = prefix[..start]
-                .iter()
-                .filter(|(row, _)| !row.continuation)
-                .count();
-            return Some((page, line, prefix.len() - start - 1));
-        }
-        None
+    fn anchor(&mut self, below: usize, columns: usize) -> Option<(usize, usize, usize)> {
+        let page = self.page_for(below);
+        let len = self.ends.get(page)? - below;
+        let prefix = self.page_rows(page, columns).get(..len)?;
+        let start = prefix.iter().rposition(|(row, _)| !row.continuation)?;
+        let line = prefix[..start]
+            .iter()
+            .filter(|(row, _)| !row.continuation)
+            .count();
+        Some((page, line, prefix.len() - start - 1))
     }
 
     fn locate(&mut self, page: usize, line: usize, wrap: usize, columns: usize) -> Option<usize> {
-        while self.sizes.len() <= page {
+        while self.ends.len() <= page {
             if !self.load_older(columns) {
                 return None;
             }
         }
-        let end = self.sizes[..=page].iter().sum::<usize>();
+        let end = self.ends[page];
         let rows = self.page_rows(page, columns);
         let (start, _) = rows
             .iter()
@@ -356,12 +382,9 @@ impl Archive {
         if limit == 0 {
             return visible;
         }
-        for page in 0..self.sizes.len() {
-            let size = self.sizes[page];
-            if skip >= size {
-                skip -= size;
-                continue;
-            }
+        let first = self.page_for(skip);
+        skip -= self.page_start(first);
+        for page in first..self.ends.len() {
             visible.extend(
                 self.page_rows(page, columns)
                     .iter()
@@ -385,6 +408,8 @@ pub(super) struct History {
     copied: Option<(std::sync::Weak<str>, std::time::Instant)>,
     links: Vec<(usize, links::Hit)>,
     lines: VecDeque<Line>,
+    pub assistant_output: bool,
+    progress_lines: usize,
     archive: Archive,
     bytes: usize,
     columns: usize,
@@ -409,6 +434,8 @@ impl History {
             copied: None,
             links: Vec::new(),
             lines: VecDeque::new(),
+            assistant_output: false,
+            progress_lines: 0,
             archive: Archive::default(),
             bytes: 0,
             columns,
@@ -568,10 +595,10 @@ impl History {
             .pages
             .iter()
             .position(|page| page.contains_group(group))?;
-        while self.archive.sizes.len() <= page {
+        while self.archive.ends.len() <= page {
             self.archive.load_older(self.columns);
         }
-        below += self.archive.sizes[..page].iter().sum::<usize>();
+        below += self.archive.page_start(page);
         below += self
             .archive
             .page_rows(page, self.columns)
@@ -591,15 +618,18 @@ impl History {
         if limit == 0 {
             return Vec::new();
         }
-        let mut rows = self
-            .lines
-            .iter()
-            .rev()
-            .flat_map(|line| line.rows.iter().rev().map(|row| (row, line.group)))
-            .skip(skip)
-            .take(limit)
-            .map(|(row, group)| (row.clone(), group.map(|id| (id, ToolHit::Group))))
-            .collect::<Vec<_>>();
+        let mut rows = if skip >= self.total_rows {
+            Vec::new()
+        } else {
+            self.lines
+                .iter()
+                .rev()
+                .flat_map(|line| line.rows.iter().rev().map(|row| (row, line.group)))
+                .skip(skip)
+                .take(limit)
+                .map(|(row, group)| (row.clone(), group.map(|id| (id, ToolHit::Group))))
+                .collect::<Vec<_>>()
+        };
         rows.extend(
             self.archive
                 .visible(
@@ -621,6 +651,7 @@ impl History {
     pub fn push(&mut self, text: String) {
         let rows = links::rows(&text, wrap_live(&text, self.columns));
         self.push_line(Line {
+            progress_call: None,
             text,
             rows,
             group: None,
@@ -639,6 +670,7 @@ impl History {
         self.next_group -= 1;
         let rows = paste.rows(&text, self.columns);
         self.push_line(Line {
+            progress_call: None,
             text,
             rows,
             group: None,
@@ -665,7 +697,65 @@ impl History {
         self.clamp_offset();
     }
 
+    pub fn discard_progress_marker(&mut self) {
+        self.progress_lines = 0;
+    }
+
+    // Only a subsequent call establishes that the trailing assistant text
+    // was progress, not the final answer. Never move interactive content.
+    pub fn mark_progress(&mut self, call: usize) -> Option<Arc<str>> {
+        let count = std::mem::take(&mut self.progress_lines);
+        if count == 0 || self.is_scrolled() || count > 64 || count > self.lines.len() {
+            return None;
+        }
+        let start = self.lines.len() - count;
+        let mut text = String::new();
+        for line in self.lines.range(start..) {
+            if line.group.is_some()
+                || line.paste.is_some()
+                || line.rows.iter().any(|r| !r.links.is_empty())
+                || text.len() + line.text.len() > 8192
+                || line.text.contains(['?', '？'])
+            {
+                return None;
+            }
+            text.push_str(&super::console_ui::plain(&line.text));
+            text.push('\n');
+        }
+        if text.trim().is_empty() {
+            return None;
+        }
+        for line in self.lines.range_mut(start..) {
+            line.progress_call = Some(call);
+        }
+        Some(text.trim().into())
+    }
+
+    pub fn fold_progress(&mut self, first: usize, last: usize) {
+        if self.is_scrolled() {
+            return;
+        }
+        self.lines.retain(|line| {
+            if line
+                .progress_call
+                .is_some_and(|call| (first..=last).contains(&call))
+            {
+                self.bytes -= line.text.len();
+                self.total_rows -= line.rows.len();
+                self.dirty = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn push_line(&mut self, line: Line) {
+        self.progress_lines = if self.assistant_output {
+            self.progress_lines + 1
+        } else {
+            0
+        };
         self.bytes += line.text.len() + line.paste.as_ref().map_or(0, |p| p.body.len());
         self.total_rows += line.rows.len();
         if self.offset > 0 {
@@ -833,17 +923,21 @@ impl History {
             let after = marker + panel.len();
             let first = start.saturating_sub(marker);
             let count = end.min(after).saturating_sub(start.max(marker));
-            drawn.extend(panel.iter().rev().skip(first).take(count).map(|row| {
-                let label = clip_row(&row.text, columns);
-                let label = if self.inline_color && row.color == super::console_ui::SHELL_STYLE {
-                    super::console_ui::shell_row(&label)
-                } else if self.inline_color && row.hit.is_none() && !row.color.is_empty() {
-                    format!("{}{label}{RESET}", row.color)
-                } else {
-                    label
-                };
-                (label.into(), row.hit.map(|hit| (*id, hit)))
-            }));
+            drawn.extend(panel.iter().enumerate().rev().skip(first).take(count).map(
+                |(index, row)| {
+                    let label = clip_row(&row.text, columns);
+                    let label = if self.inline_color && row.color == super::console_ui::SHELL_STYLE
+                    {
+                        super::console_ui::shell_row(&label)
+                    } else if self.inline_color && row.hit.is_none() && !row.color.is_empty() {
+                        let label = ToolRow::highlight(panel, index, &label).unwrap_or(label);
+                        format!("{}{label}{RESET}", row.color)
+                    } else {
+                        label
+                    };
+                    (label.into(), row.hit.map(|hit| (*id, hit)))
+                },
+            ));
             let older = start.max(after);
             drawn
                 .extend(self.base_visible(older - (after - marker - 1), end.saturating_sub(older)));
@@ -1049,6 +1143,24 @@ mod tests {
     }
 
     #[test]
+    fn only_move_progress_before_work_not_a_question_or_user_input() {
+        let mut history = History::new(80);
+        history.push("> user".into());
+        history.assistant_output = true;
+        history.push("Looking".into());
+        assert_eq!(history.mark_progress(1).as_deref(), Some("Looking"));
+        assert_eq!(history.total_rows, 2);
+        history.fold_progress(1, 1);
+        assert_eq!(history.bytes, 6);
+        assert_eq!(history.total_rows, 1);
+        history.push("Continue?".into());
+        assert!(history.mark_progress(2).is_none());
+        history.push("Final".into());
+        history.discard_progress_marker();
+        assert!(history.mark_progress(2).is_none());
+    }
+
+    #[test]
     fn scrollback_keeps_its_position_when_output_arrives() {
         let mut history = History::new(80);
         for line in ["one", "two", "three"] {
@@ -1217,7 +1329,7 @@ mod tests {
         let saved = super::super::console_sessions::saved_dialogue(&path, dir.path())?;
         let mut archive = Archive::inline(saved, true);
         while archive.load_older(80) {}
-        let height = archive.sizes[1];
+        let height = archive.ends[1] - archive.page_start(1);
         std::fs::write(&path, snapshot.replace("p10", "bad"))?;
         let page = archive.page_rows(1, 80);
         assert_eq!(page.len(), height);
@@ -1307,7 +1419,7 @@ mod tests {
         );
         let mut out = Vec::new();
         history.paint(&mut out, 80, 2).unwrap();
-        assert_eq!(history.archive.sizes.len(), 1);
+        assert_eq!(history.archive.ends.len(), 1);
         for expected in [3, 2, 1] {
             history.scroll(2);
             out.clear();

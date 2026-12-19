@@ -24,14 +24,17 @@ test('tool batches have nested previews with arguments, results and a real edit 
     await expect(page.locator('#approval-description')).toContainText('TOOL write');
     await page.locator('#approve').click();
     await expect(page.locator('#approval-description')).toContainText('TOOL edit');
+    await expect(page.locator('.tool-diff').filter({hasText:'[preview]'}).locator('.diff-add')).toContainText('AFTER');
     await page.locator('#approve').click();
     await expect(page.locator('#output')).toContainText('Finished edits.');
     const group=page.locator('.tool-group');
     await expect(group.locator(':scope > summary')).toContainText('2 tool calls');
     await expect(group.locator(':scope > summary')).toContainText('Step 1');
-    await expect(group).not.toHaveAttribute('open','');
-    await group.locator(':scope > summary').click();
+    await expect(group).toHaveAttribute('open','');
     const edit=group.locator('.tool-entry').filter({hasText:'edit · notes.txt'});
+    await expect(edit.locator('.diff-add')).toBeVisible();
+    await edit.locator('summary').click();
+    await expect(edit.locator('.diff-add')).toBeHidden();
     await edit.locator('summary').click();
     await expect(edit.locator('.diff-remove')).toContainText('BEFORE');
     await expect(edit.locator('.diff-add')).toContainText('AFTER');
@@ -43,6 +46,17 @@ test('tool batches have nested previews with arguments, results and a real edit 
     expect(wire[1].content).toContain('Edited');
     expect(wire[1].content).not.toContain('BEFORE');
     await expect(page.locator('#status')).toHaveText('Ready');
+    const summary=page.locator('#output .turn-changes');
+    await summary.getByRole('button',{name:'Δ 1'}).click();
+    const preview=page.locator('dialog.rewind-review');
+    await expect(preview.locator('h1')).toHaveText(/^\/rewind turn-[a-f0-9]{32}-2$/u);
+    await expect(preview.locator('pre')).toContainText('+++ /dev/null');
+    await expect(preview.locator('pre')).toContainText('-AFTER');
+    await page.keyboard.press('Escape');
+    await summary.getByRole('button',{name:'notes.txt'}).click();
+    await expect(preview.locator('pre')).toContainText('+BEFORE');
+    await preview.getByRole('button',{name:'Close'}).click();
+    await expect(page.locator('#output')).not.toContainText('+++ /dev/null');
     await page.locator('#input').fill('/fork');
     await page.locator('#input').press('Enter');
     await expect(page.locator('#output')).toContainText('Session forked.');
@@ -141,6 +155,77 @@ test('a model question waits independently of approval; jobs and export are loca
     await expect(page.locator('#output')).toContainText('No answer saved');
     await expect(page.locator('#output')).not.toContainText('unsent private draft');
     expect(requests).toHaveLength(9);
+});
+
+test('turn rewind after reload pages lazily and refuses all files when one has changed',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    let requests=0;
+    await page.route('**/turn-rewind/**',route=>{
+        const reply=++requests===1?{finish_reason:'tool_calls',message:{role:'assistant',tool_calls:
+            ['a.txt','z.txt'].map(path=>({id:path,type:'function',function:{name:'write',arguments:JSON.stringify({
+                path,content:Array.from({length:35},(_,i)=>path+' line '+i+'\n').join(''),
+            })}}))}}:{finish_reason:'stop',message:{role:'assistant',content:'Done.'}};
+        return route.fulfill({json:{choices:[reply]}});
+    });
+    await page.locator('#settings-btn').click();
+    await page.locator('#base-url').fill(new URL('/turn-rewind/v1',page.url()).href);
+    await page.locator('#model').fill('fixture');await page.locator('#stream').uncheck();
+    await page.locator('#save-config').click();await page.locator('#close-settings').click();
+    const send=async text=>{await page.locator('#input').fill(text);await page.locator('#input').press('Enter');};
+    await send('Write the files.');
+    for(const file of ['a.txt','z.txt']){
+        await expect(page.locator('#approval-description')).toContainText(file);await page.locator('#approve').click();
+    }
+    await expect(page.locator('#output .turn-changes')).toBeVisible();
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await page.reload();await expect(page.locator('#status')).toHaveText('Ready');
+    await page.locator('#output .turn-changes').getByRole('button',{name:'Δ 2'}).click();
+    const dialog=page.locator('dialog.rewind-review');
+    await expect(dialog.locator('pre')).toContainText('-a.txt line 0');
+    await expect(dialog.locator('pre')).not.toContainText('line 16');
+    const command=await dialog.locator('h1').textContent();
+    await dialog.getByRole('button',{name:'→'}).click();
+    await expect(dialog.locator('pre')).toContainText('-z.txt line 16');
+    await expect(dialog.locator('pre')).not.toContainText('-a.txt line 0');
+    await page.keyboard.press('Escape');
+    await send(command+'@3');
+    await expect(dialog.locator('pre')).toContainText('-a.txt line 34');
+    await page.keyboard.press('Escape');
+    const result=await page.evaluate(async command=>{
+        const {openStateStore}=await import('/state/store.js'),store=await openStateStore();
+        const {BrowserAgent}=await import('/pkg/i.js'),fs=await import('/platform.js');
+        const record=(await store.load()).sessions.find(item=>item.fileChanges?.length===2);
+        store.close();
+        const root=await fs.opfsOpenWorkspace(record.workspaceId);
+        const agent=await BrowserAgent.create_workspace(record.workspaceId,()=>{},()=>true,()=>{},async()=>{});
+        const rows=JSON.stringify(record.fileChanges),id=command.split(' ')[1];
+        const check=async (records,target)=>{
+            try{await agent.review_changes(records,target,true);return 'unexpected success';}
+            catch(error){return String(error);}
+        };
+        try{
+            const partial=await check(JSON.stringify(record.fileChanges.slice(1)),id);
+            const page=await check(rows,id+'@2');
+            const original=await fs.opfsRead(root,'z.txt',4096);
+            await fs.opfsWrite(root,'z.txt',new TextEncoder().encode('external'));
+            const conflict=await check(rows,id);
+            const read=async name=>new TextDecoder().decode(await fs.opfsRead(root,name,4096));
+            const a=await read('a.txt'),z=await read('z.txt');
+            await fs.opfsWrite(root,'z.txt',original);
+            return {partial,page,conflict,a,z};
+        }finally{await agent.close();agent.free();}
+    },command);
+    expect(result.partial).toContain('incomplete');
+    expect(result.page).toContain('preview only');
+    expect(result.conflict).toContain('changed');
+    expect(result.a).toContain('a.txt line 0');expect(result.z).toBe('external');
+    page.once('dialog',d=>d.accept());
+    await send(command.replace('/rewind ','/rewind apply '));
+    await expect(page.locator('#input')).toHaveValue('');
+    await send(command);
+    await expect(page.locator('#global-error')).toContainText('file is missing');
+    expect(requests).toBe(2);
 });
 
 test('session branching and structured rewind never change the source implicitly',async({page})=>{

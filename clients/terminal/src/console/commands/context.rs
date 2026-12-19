@@ -8,6 +8,7 @@ impl SessionCommands<'_> {
         backend: &[String],
         meters: &RefCell<Meters>,
         rewind_preview: &mut Option<(PathBuf, String)>,
+        external: bool,
     ) -> Result<bool> {
         let action = command[0];
         let Self {
@@ -18,6 +19,8 @@ impl SessionCommands<'_> {
             busy,
             ..
         } = *self;
+        let diff = action == "/context"
+            && matches!(&command[1..], ["diff"] | ["diff", "1" | "2" | "3" | "4"]);
         let context_read =
             action == "/context" && (command.len() == 1 || command == ["/context", "show"]);
         let rewind_read = action == "/rewind"
@@ -25,13 +28,17 @@ impl SessionCommands<'_> {
             && command.get(1) != Some(&"apply");
         if context_read && (active || self.queued) {
             let detail = meters.borrow().detail();
-            ui.inspect("Context — latest available snapshot, may be stale", &detail)?;
+            ui.inspect(&format!("{} · ≈", crate::labels::CONTEXT[0]), &detail)?;
             return Ok(false);
         }
         if busy {
-            if rewind_read || context_read {
+            if rewind_read || context_read || diff {
                 ui.inspect(
-                    "File changes",
+                    if diff || context_read {
+                        &crate::labels::CONTEXT[0]
+                    } else {
+                        &crate::labels::WORK[1]
+                    },
                     "[finish the task and resolve queued work first]",
                 )?;
             } else {
@@ -48,9 +55,15 @@ impl SessionCommands<'_> {
             task.args(["--dir"]).arg(workspace);
         }
         task.arg("--session").arg(current_session);
+        if action == "/rewind" && external {
+            task.arg("--allow-all");
+        }
         match (action, args) {
             ("/context", [] | ["show"]) => {
                 task.args(["--session-context", "show"]);
+            }
+            ("/context", _) if diff => {
+                task.arg("--session-context").arg(args.concat());
             }
             ("/context", ["undo"]) => {
                 task.args(["--session-context", "undo"]);
@@ -75,7 +88,7 @@ impl SessionCommands<'_> {
                     .arg(format!("--rewind-id={id}"));
             }
             _ => {
-                ui.note("[usage: /context [show|undo] or /rewind [list|ID|apply ID]]")?;
+                ui.note("[usage: /context [show|diff [1-4]|undo] or /rewind [list|ID|apply ID]]")?;
                 return Ok(false);
             }
         }
@@ -87,13 +100,41 @@ impl SessionCommands<'_> {
                 if let ("/rewind", [id]) = (action, args)
                     && *id != "list"
                 {
-                    *rewind_preview = Some((current_session.to_owned(), (*id).to_owned()));
+                    let base = id.split_once('@').map_or(*id, |(base, _)| base);
+                    *rewind_preview = Some((current_session.to_owned(), base.to_owned()));
                 }
                 let output = String::from_utf8_lossy(&output.stdout);
-                if context_read {
-                    ui.inspect("Context", output.trim_end())?;
+                if diff {
+                    ui.inspect(&crate::labels::CONTEXT[6], output.trim_end())?;
+                } else if context_read {
+                    let [title, _, _, _, _, _, _, freed, _] = &*crate::labels::CONTEXT;
+                    let mut detail = String::new();
+                    if let Ok(report) = serde_json::from_str::<serde_json::Value>(&output) {
+                        let sealed = &report["sealed_working_copy"];
+                        let sizes = sealed
+                            .get("by_role")
+                            .unwrap_or(&report["text_bytes"]["projected_by_role"]);
+                        detail.push_str(&super::super::activity::context_breakdown(
+                            ["system", "user", "assistant", "tool_arguments", "tool"]
+                                .map(|key| sizes[key].as_u64().unwrap_or_default()),
+                        ));
+                        detail.push('\n');
+                        let removed = sealed["text_bytes"]
+                            .as_u64()
+                            .map(|n| {
+                                report["text_bytes"]["original"]
+                                    .as_u64()
+                                    .unwrap_or_default()
+                                    .saturating_sub(n)
+                            })
+                            .or_else(|| report["text_bytes_removed"].as_u64())
+                            .unwrap_or_default();
+                        detail.push_str(&format!("{freed}: {removed} B\n\n"));
+                    }
+                    detail.push_str(output.trim_end());
+                    ui.inspect(title, &detail)?;
                 } else if rewind_read {
-                    ui.inspect("File changes", output.trim_end())?;
+                    ui.inspect(&crate::labels::WORK[1], output.trim_end())?;
                 } else {
                     ui.note(output.trim_end())?;
                 }
@@ -104,7 +145,7 @@ impl SessionCommands<'_> {
                     "[unchanged: {}]",
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
-                if context_read || rewind_read {
+                if context_read || rewind_read || diff {
                     ui.inspect("Inspect", &message)?;
                 } else {
                     ui.note(&message)?;

@@ -5,24 +5,28 @@ use std::{
 };
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
-pub(super) const LIMIT: usize = 64 * 1024;
+pub(super) const LIMIT: usize = i_protocol::CONSOLE_TASK_BYTES;
 pub(super) const HISTORY_LIMIT: usize = 50;
 pub(super) const PROMPT: &str = "> ";
 fn paste_preview(text: &str) -> String {
-    let flat = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('[', "［")
-        .replace(']', "］");
-    let mut parts = flat.graphemes(true);
+    let mut flat = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !flat.is_empty() {
+            flat.push(' ');
+        }
+        flat.push_str(word);
+    }
+    // A single grapheme can contain thousands of combining marks.
+    let mut parts = flat
+        .graphemes(true)
+        .map(|s| if s.len() > 64 { "…" } else { s });
     let mut preview = parts.by_ref().take(10).collect::<String>();
     let tail = parts.by_ref().rev().take(10).collect::<Vec<_>>();
     if parts.next().is_some() {
         preview.push('…');
     }
     preview.extend(tail.into_iter().rev());
-    preview
+    preview.replace('[', "［").replace(']', "］")
 }
 pub(super) fn command_icon(name: &str) -> Option<&'static str> {
     crate::command_catalog::console(name).map(|entry| entry.icon.as_str())
@@ -95,7 +99,7 @@ impl Keys {
             if let Some(paste) = &mut self.paste {
                 paste.push(byte);
                 if paste.ends_with(b"\x1b[201~") {
-                    if self.overflow {
+                    if self.overflow || paste.len() - 6 > LIMIT {
                         keys.push(Key::TooLong);
                     } else {
                         keys.push(Key::Paste(
@@ -274,6 +278,7 @@ pub(super) struct Editor {
     pub history_pending: bool,
     selected: Option<usize>,
     draft: String,
+    draft_pastes: Vec<(String, String)>,
     completion_selected: usize,
     pub usage: crate::command_catalog::Usage,
     completion_dismissed: bool,
@@ -298,6 +303,7 @@ impl Editor {
         self.history_pending = false;
         self.selected = None;
         self.draft.clear();
+        self.draft_pastes.clear();
         self.older = older;
     }
     pub fn extend_history(&mut self) -> anyhow::Result<()> {
@@ -470,7 +476,7 @@ impl Editor {
                             format!("{prefix}@{selected} ")
                         }
                     };
-                    if self.expanded(&next).len() <= LIMIT {
+                    if self.fits(&next) {
                         self.completion_dismissed = !next.ends_with('/') || next.starts_with('/');
                         self.text = next;
                         self.cursor = self.text.len();
@@ -500,8 +506,13 @@ impl Editor {
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect();
-        let inserted = if clean.chars().count() >= 1000 || clean.contains('\n') {
-            let count = clean.chars().count();
+        if clean.len() > LIMIT {
+            return false;
+        }
+        let count = clean.chars().count();
+        let inserted = if count >= 1000 || clean.contains('\n') {
+            self.pastes
+                .retain(|(token, _)| self.text.contains(token.as_str()));
             let preview = paste_preview(&clean);
             let mut number = self.pastes.len() + 1;
             let token = loop {
@@ -537,7 +548,11 @@ impl Editor {
             .any(|(token, _)| self.text.contains(token))
     }
     pub fn hidden_local_command(&self) -> bool {
-        !self.pastes.is_empty() && self.expanded(&self.text).starts_with('!')
+        !self.pastes.is_empty()
+            && self
+                .pieces(&self.text)
+                .find(|s| !s.is_empty())
+                .is_some_and(|s| s.starts_with('!'))
     }
 
     pub fn draft_text(&self) -> String {
@@ -552,30 +567,54 @@ impl Editor {
         self.completion_dismissed = true;
         self.history_pending = false;
         self.draft.clear();
+        self.draft_pastes.clear();
     }
 
     fn expanded(&self, visible: &str) -> String {
-        let mut result = String::new();
+        self.pieces(visible).collect()
+    }
+
+    // Measure references without copying the entire pasted body on every key.
+    fn fits(&self, visible: &str) -> bool {
+        self.pieces(visible)
+            .try_fold(LIMIT, |left, s| left.checked_sub(s.len()))
+            .is_some()
+    }
+
+    fn pieces<'a>(&'a self, visible: &'a str) -> impl Iterator<Item = &'a str> {
         let mut offset = 0;
-        while offset < visible.len() {
-            let next = self
-                .pastes
-                .iter()
-                .filter_map(|(token, text)| {
-                    visible[offset..]
-                        .find(token)
-                        .map(|i| (i + offset, token, text))
-                })
-                .min_by_key(|(i, _, _)| *i);
+        std::iter::from_fn(move || {
+            if offset >= visible.len() {
+                return None;
+            }
+            let next = visible[offset..].match_indices('[').find_map(|(pos, _)| {
+                let i = offset + pos;
+                self.pastes
+                    .iter()
+                    .find(|(token, _)| visible[i..].starts_with(token))
+                    .map(|(token, text)| (i, token, text))
+            });
             let Some((i, token, text)) = next else {
-                result.push_str(&visible[offset..]);
-                break;
+                let tail = &visible[offset..];
+                offset = visible.len();
+                return Some([tail, ""]);
             };
-            result.push_str(&visible[offset..i]);
-            result.push_str(text);
+            let prefix = &visible[offset..i];
             offset = i + token.len();
+            Some([prefix, text.as_str()])
+        })
+        .flatten()
+    }
+
+    fn recall(&mut self, index: usize) {
+        self.pastes.clear();
+        self.text.clear();
+        self.cursor = 0;
+        let text = self.history[index].clone();
+        if text.len() <= 64 * 1024 || !self.paste(&text) {
+            self.text = text;
+            self.cursor = self.text.len();
         }
-        result
     }
     pub fn insert(&mut self, text: &str) -> bool {
         self.history_pending = false;
@@ -583,10 +622,16 @@ impl Editor {
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect();
-        let mut proposed = self.text.clone();
-        proposed.insert_str(self.cursor, &text);
-        if self.expanded(&proposed).len() > LIMIT {
-            return false;
+        if self.pastes.is_empty() {
+            if self.text.len() + text.len() > LIMIT {
+                return false;
+            }
+        } else {
+            let mut proposed = self.text.clone();
+            proposed.insert_str(self.cursor, &text);
+            if !self.fits(&proposed) {
+                return false;
+            }
         }
         self.text.insert_str(self.cursor, &text);
         self.cursor += text.len();
@@ -723,23 +768,26 @@ impl Editor {
             Key::Kill => self.text.truncate(self.cursor),
             Key::Previous if !self.history.is_empty() => {
                 if self.selected.is_none() {
-                    self.draft = self.text.clone();
+                    self.draft = std::mem::take(&mut self.text);
+                    self.draft_pastes = std::mem::take(&mut self.pastes);
                 }
                 let index = self
                     .selected
                     .unwrap_or(self.history.len())
                     .saturating_sub(1);
                 self.selected = Some(index);
-                self.text = self.history[index].clone();
-                self.cursor = self.text.len();
+                self.recall(index);
             }
             Key::Next => {
                 if let Some(index) = self.selected {
                     self.selected = (index + 1 < self.history.len()).then_some(index + 1);
-                    self.text = self
-                        .selected
-                        .map_or_else(|| self.draft.clone(), |i| self.history[i].clone());
-                    self.cursor = self.text.len();
+                    if let Some(i) = self.selected {
+                        self.recall(i);
+                    } else {
+                        self.text = std::mem::take(&mut self.draft);
+                        self.pastes = std::mem::take(&mut self.draft_pastes);
+                        self.cursor = self.text.len();
+                    }
                 }
             }
             _ => {}
@@ -765,6 +813,7 @@ impl Editor {
         self.selected = None;
         self.paths.get_mut().take();
         self.draft.clear();
+        self.draft_pastes.clear();
         let mut matches: Vec<_> = tokens
             .iter()
             .enumerate()

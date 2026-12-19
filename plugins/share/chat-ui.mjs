@@ -188,33 +188,58 @@ export function optionButtons(options,choose,disabled=false){
         return button;
     });
 }
-export function toolArguments(box,name,raw){
+export function toolArguments(box,name,raw,tr=key=>key){
     let args=raw;
     if(typeof raw==='string')try{args=JSON.parse(raw);}catch{}
     if(name==='shell' && typeof args?.command==='string'){
         const {command,description,...rest}=args;
         if(typeof description==='string' && description.trim())box.append(node('p',description.trim()));
         const heading=node('h5','Shell');
-        const copy=node('button','Copy','copy-btn');
+        const copy=node('button',tr('Copy'),'copy-btn');
         copy.type='button';
         copy.onclick=async()=>{
-            try {await navigator.clipboard.writeText(command);copy.textContent='Copied';}
-            catch {copy.textContent='Copy failed';}
+            try {await navigator.clipboard.writeText(command);copy.textContent=tr('Copied');}
+            catch {copy.textContent=tr('Failed');}
         };
         heading.append(' ',copy);
         box.append(heading,node('pre',command));
         if(!Object.keys(rest).length)return;
         args=rest;
     }
-    box.append(node('h5','Arguments'),node('pre',typeof args==='string'?args:JSON.stringify(args,null,2)));
+    box.append(node('h5',tr('Arguments')),node('pre',typeof args==='string'?args:JSON.stringify(args,null,2)));
 }
 export function toolResult(box,output,display={},tr=key=>key){
     const meta=[];
     if(Number.isFinite(display.elapsed_ms))meta.push(display.elapsed_ms+' ms');
     if(Number.isInteger(display.exit_code))meta.push('Exit '+display.exit_code);
-    if(display.failed||output.startsWith('ERROR:'))meta.push(tr('Failed'));
+    const state=toolState({display,text:output,interrupted:display.interrupted});
+    if(state!=='Done')meta.push(tr(state));
     box.append(node('h5',[tr('Result'),...meta].join(' · ')),node('pre',output));
 }
+export function toolState({name,pending,interrupted,failed,display,text,outcome=display?.outcome}){
+    if(interrupted)return 'Interrupted';
+    if(!pending){
+        if(['Done','Failed','Interrupted','NoMatch'].includes(outcome))return outcome;
+        const output=String(display?.output??text??'');
+        if(output==='ERROR: cancelled'||output.startsWith('INTERRUPTED:')||output.startsWith('SKIPPED: New user instructions arrived before this tool started.'))return 'Interrupted';
+        return failed||display?.failed||output.startsWith('ERROR:')||String(text??'').startsWith('ERROR:')||
+            (Number.isInteger(display?.exit_code)&&display.exit_code!==0)?'Failed':'Done';
+    }
+    if(['read','list','glob','search','view_image','read_tool_output'].includes(name))return 'Reading';
+    if(name==='write'||name==='edit')return 'Editing';
+    return 'Running';
+}
+
+export function revealTool(name,args,pending,failed){
+    if(failed)return true;
+    if(pending&&name==='edit')return true;
+    if(!pending||name!=='shell')return false;
+    if(typeof args==='string'){
+        try{args=JSON.parse(args);}catch{return false;}
+    }
+    return typeof args?.command==='string'&&!String(args.description??'').trim();
+}
+
 export function toolGroup(){
     const group=node('details','','line tool tool-group');
     const summary=node('summary'),contents=node('div','','tool-entries');
@@ -222,8 +247,26 @@ export function toolGroup(){
     return {group,summary,contents};
 }
 
-export function toolGroupTitle(count,label){
-    return count+' tool '+(count===1?'call':'calls')+' · '+label;
+export function toolLabel(name,subject,args){
+    if(typeof args==='string'){
+        try{args=JSON.parse(args);}catch{args=null;}
+    }
+    const clean=value=>typeof value==='string'?value.replace(/\s+/gu,' ').trim().replace(/\p{Cc}/gu,''):'';
+    const target=[name==='shell'?args?.description:null,subject,args?.command,args?.path,args?.files?.[0]?.path,args?.query].map(clean).find(Boolean);
+    if(!target)return clean(name)||'tool';
+    let bytes=0,preview='';
+    for(const ch of target){
+        const n=ch.codePointAt(0);
+        bytes+=n<128?1:n<2048?2:n<65536?3:4;
+        if(bytes>110){preview+='...';break;}
+        preview+=ch;
+    }
+    return (clean(name)||'tool')+' · '+preview;
+}
+
+export function toolGroupTitle(count,label,tr=key=>key){
+    const key=count===1?'{count} tool call':'{count} tool calls';
+    return tr(key).replace('{count}',String(count))+' · '+label;
 }
 
 export function toolEntry(title){
@@ -231,10 +274,47 @@ export function toolEntry(title){
     details.append(node('summary',title));
     return details;
 }
+export function editPreview(raw){
+    let args=raw;
+    if(typeof args==='string')try{args=JSON.parse(args);}catch{return null;}
+    if(!Array.isArray(args?.edits))return null;
+    const rows=[];
+    for(const edit of args.edits.slice(0,64)){
+        for(const [key,kind] of [['old','remove'],['new','add']]){
+            if(typeof edit?.[key]!=='string'||!edit[key])continue;
+            for(const text of edit[key].replace(/\r?\n$/u,'').split(/\r?\n/u,65)){
+                if(rows.length===64)return {path:'[preview]',rows,truncated:true};
+                rows.push({kind,text});
+            }
+        }
+    }
+    return rows.length?{path:'[preview]',rows}:null;
+}
+const diffPages=new WeakMap();
 export function renderDiff(diff,tr=value=>value){
     const panel=node('div','','tool-diff');
-    panel.append(node('h5',`${tr('Changes')} · ${diff.path??''}`));
-    for(const row of diff.rows??[]){
+    const heading=node('h5',`${tr('Changes')} · ${diff.path??''}`);
+    panel.append(heading);
+    const rows=Array.isArray(diff.rows)?diff.rows:[];
+    const size=48,pages=Math.ceil(rows.length/size);
+    const page=Math.min(diffPages.get(diff)??0,Math.max(0,pages-1));
+    if(pages>1){
+        const move=delta=>{
+            diffPages.set(diff,page+delta);
+            const replacement=renderDiff(diff,tr);
+            panel.replaceWith(replacement);
+            replacement.querySelector('button:not(:disabled)')?.focus({preventScroll:true});
+        };
+        const arrow=(delta,label)=>{
+            const button=node('button',label,'copy-btn');
+            button.type='button';
+            button.disabled=page+delta<0||page+delta>=pages;
+            button.onclick=()=>move(delta);
+            return button;
+        };
+        heading.append(' ',arrow(-1,'‹'),` ${page+1}/${pages} `,arrow(1,'›'));
+    }
+    for(const row of rows.slice(page*size,(page+1)*size)){
         if(row.kind==='gap'){panel.append(node('div','…','tool-diff-gap'));continue;}
         const change=node('div','',`tool-diff-row diff-${row.kind}`);
         change.append(node('span',String(row.old??''),'tool-diff-line'),node('span',String(row.new??''),'tool-diff-line'),

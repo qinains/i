@@ -6,12 +6,15 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "lowercase")]
 pub enum Strategy {
     Adaptive,
-    Freehand,
+    Hybrid,
+    #[serde(rename = "model-managed")]
+    ModelManaged,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    pub enabled: Option<bool>,
     pub strategy: Option<Strategy>,
     pub summary_model: Option<String>,
     pub reserve_tokens: Option<u64>,
@@ -31,6 +34,7 @@ pub struct Override {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
+    pub enabled: bool,
     pub strategy: Option<Strategy>,
     pub reserve: u64,
     pub recent: u64,
@@ -41,7 +45,8 @@ impl Policy {
     pub fn resolve(&self, protocol: &str, model: &str) -> Settings {
         let custom = self.model_overrides.get(&format!("{protocol}/{model}"));
         Settings {
-            strategy: self.strategy,
+            enabled: self.enabled.unwrap_or(false),
+            strategy: self.strategy.or(Some(Strategy::ModelManaged)),
             reserve: custom
                 .and_then(|m| m.reserve_tokens)
                 .or(self.reserve_tokens)
@@ -82,10 +87,27 @@ impl Policy {
 
 impl Settings {
     pub fn due(self, window: u64, used: u64) -> bool {
-        // Small windows cannot hold both the default reserve and the recent tail.
-        // Fall back to the existing hard budget unless explicitly configured.
-        let edge = window.saturating_sub(self.reserve);
-        (edge >= self.recent && used > edge) || self.threshold.is_some_and(|n| used > n)
+        // The cut planner independently enforces the retained tail.
+        let edge = window.saturating_sub(self.reserve).max(1);
+        (window > 0 && used > edge) || (self.enabled && self.threshold.is_some_and(|n| used > n))
+    }
+}
+
+#[test]
+fn strategy_keys_are_canonical() {
+    for (key, strategy) in [
+        ("model-managed", Strategy::ModelManaged),
+        ("hybrid", Strategy::Hybrid),
+        ("adaptive", Strategy::Adaptive),
+    ] {
+        assert_eq!(serde_json::to_value(strategy).unwrap(), key);
+        assert_eq!(
+            serde_json::from_value::<Strategy>(key.into()).unwrap(),
+            strategy
+        );
+    }
+    for key in ["freehand", "model"] {
+        assert!(serde_json::from_value::<Strategy>(key.into()).is_err());
     }
 }
 
@@ -110,7 +132,26 @@ fn summary_identifier_is_not_an_endpoint() {
 
 #[test]
 fn overrides_are_scoped_and_do_not_erase_defaults() {
+    let defaults = Policy::default().resolve("openai", "model");
+    assert_eq!(defaults.strategy, Some(Strategy::ModelManaged));
+    assert_eq!(
+        (
+            defaults.enabled,
+            defaults.threshold,
+            defaults.reserve,
+            defaults.recent
+        ),
+        (false, None, 16384, 20000)
+    );
+    assert!(
+        !Settings {
+            threshold: Some(50),
+            ..defaults
+        }
+        .due(100000, 100)
+    );
     let policy: Policy = serde_json::from_value(serde_json::json!({
+        "enabled":true,
         "model_overrides":{"responses/small":{"threshold_tokens":5000,"keep_recent_tokens":2000}}
     }))
     .unwrap();
@@ -119,7 +160,8 @@ fn overrides_are_scoped_and_do_not_erase_defaults() {
     assert!(custom.due(12000, 5001));
     assert_eq!(custom.recent, 2000);
     let default = policy.resolve("openai", "small");
-    assert!(!default.due(12000, 5001));
+    assert!(default.due(12000, 5001));
+    assert!(!default.due(12000, 1));
     assert!(!default.due(100000, 83616));
     assert!(default.due(100000, 83617));
     assert_eq!(default.recent, 20000);

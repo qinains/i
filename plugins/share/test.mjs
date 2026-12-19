@@ -2,7 +2,8 @@ import WS from "ws";
 import "./mqtt-test.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { EventEmitter, once } from "node:events";
@@ -554,6 +555,19 @@ test(
       if (args[0] === "share") hosts.set(line, child);
       return { line, child, lines };
     }
+    async function revoke(child, mode, timeout) {
+      assert.equal(child.exitCode, null, mode + " host exited before revocation");
+      assert.equal(child.signalCode, null, mode + " host killed before revocation");
+      // Do not block the event loop or charge CLI startup against the host's
+      // shutdown deadline. The host can exit before the command returns.
+      await promisify(execFile)(exe, ["share", "demo", mode, "--revoke"], {env, cwd, timeout:10000});
+      const result = child.exitCode !== null || child.signalCode !== null
+        ? [child.exitCode, child.signalCode]
+        : await once(child, "exit", {signal:AbortSignal.timeout(timeout)}).catch(cause => {
+            throw new Error(mode + " host still running " + timeout + " ms after successful revocation", {cause});
+          });
+      assert.deepEqual(result, [0,null], mode + " host exit after revocation");
+    }
     // Exercise the same archive sent by CI, outside the source dependency tree.
     const release = mkdtempSync(tmpdir() + "/i-share-release-");
     t.after(() => rmSync(release, {recursive:true,force:true}));
@@ -695,6 +709,34 @@ test(
     await pair(page, link);
     assert.equal(await page.locator("header").getByRole("img",{name:"lninl"}).count(),1);
     assert.equal(await page.locator("header").getByText("Share",{exact:true}).count(),0);
+    await t.test("Share keeps a search miss distinct from interruption and failure",async()=>{
+      const states=await page.evaluate(async()=>{
+        const {renderer}=await import("./render.mjs");
+        const {render}=renderer({tr:key=>key});
+        const target=document.createElement("section");
+        for(const outcome of ["NoMatch","Interrupted","Failed"]){
+          render(target,{tool:{type:"tool",name:"shell",id:outcome,arguments:{command:"rg a"}}});
+          render(target,{tool:{type:"tool_result",id:outcome,display:{outcome,failed:true,exit_code:1}}});
+        }
+        return [...target.querySelectorAll(".tool-entry")].map(el=>[el.dataset.state,el.dataset.failed==="1",el.textContent.includes("Failed")]);
+      });
+      assert.deepEqual(states,[["NoMatch",false,false],["Interrupted",false,false],["Failed",true,true]]);
+    });
+    await t.test("Share updates active tool state and pages large diffs on demand", async () => {
+      const result=await page.evaluate(async()=>{
+        const {renderer}=await import("./render.mjs");
+        const {render}=renderer({tr:key=>key});
+        const target=document.createElement("div");
+        render(target,{tool:{type:"tool",id:"edit",name:"edit",arguments:{path:"a"}}});
+        const box=target.querySelector("details"),initial=box.dataset.state;
+        render(target,{tool:{type:"tool_result",id:"edit",text:"ok",display:{diff:{path:"a",
+          rows:Array.from({length:50},(_,i)=>({kind:"add",new:i+1,text:String(i)}))}}}});
+        const count=()=>box.querySelectorAll(".diff-add").length,first=count();
+        box.querySelector(".tool-diff button:not(:disabled)").click();
+        return [initial,box.dataset.state,first,count(),box.querySelector(".diff-add code").textContent];
+      });
+      assert.deepEqual(result,["Editing","Done",48,2,"48"]);
+    });
     await t.test("Share keeps tool results and text-only diffs in one disclosure", async () => {
       const rows = await page.evaluate(async () => {
         const {renderer} = await import("./render.mjs");
@@ -709,7 +751,36 @@ test(
       });
       assert.deepEqual(rows,[1,0,"1-old","1+<img>","done"]);
     });
-    await t.test("Share separates steps and user input, preserving late failures", async () => {
+    await t.test("Share reveals a completed edit without opening the tool by hand",async()=>{
+      const visible=await page.evaluate(async()=>{
+        const {renderer}=await import("./render.mjs");
+        const {render}=renderer({tr:key=>key});
+        const target=document.createElement("section");
+        render(target,{tool:{type:"tool",name:"edit",id:"a",arguments:{path:"a.js"}}});
+        render(target,{tool:{type:"tool_result",id:"a",display:{output:"ok",diff:{path:"a.js",rows:[{kind:"add",new:1,text:"example"}]}}}});
+        return !!target.querySelector("details[open] .tool-diff")?.textContent.includes("example");
+      });
+      assert.equal(visible,true);
+    });
+    await t.test("Share follows pending commands without overriding manual disclosure",async()=>{
+      const states=await page.evaluate(async()=>{
+        const {renderer}=await import("./render.mjs");
+        const {render}=renderer({tr:key=>key});
+        const target=document.createElement("section");
+        const shell=id=>render(target,{tool:{type:"tool",name:"shell",step:id,id,arguments:{command:"ls"}}});
+        shell(1);
+        const first=target.firstChild,opened=first.open;
+        render(target,{tool:{type:"tool_result",id:1,text:"ok"}});
+        render(target,{output:"checking"});
+        shell(2);
+        const group=target.firstChild;
+        group.firstChild.click();
+        render(target,{tool:{type:"tool_result",id:2,text:"ERROR: missing"}});
+        return [opened,first.open,group.open,!!group.querySelector(".reply"),target.childElementCount];
+      });
+      assert.deepEqual(states,[true,false,false,true,1]);
+    });
+    await t.test("Share merges steps but separates user input, opening late failures", async () => {
       const groups=await page.evaluate(async()=>{
         const {renderer}=await import("./render.mjs");
         const {render}=renderer({tr:key=>key==="Failed"?"失败":key,canControl:()=>false});
@@ -719,9 +790,10 @@ test(
         render(target,{user:"next"});
         call("d",2);
         render(target,{tool:{type:"tool_result",id:"a",text:"ERROR: invalid path"}});
-        return [...target.children].map(el=>[el.querySelectorAll(".tool-entry").length,el.textContent.includes("失败")]);
+        if(target.firstElementChild.dataset.step!=="2")throw new Error("late result rolled back group step");
+        return [...target.children].map(el=>[el.querySelectorAll(".tool-entry").length,el.textContent.includes("失败"),!!el.open]);
       });
-      assert.deepEqual(groups,[[2,true],[0,false],[0,false],[0,false]]);
+      assert.deepEqual(groups,[[3,true,true],[0,false,false],[0,false,false]]);
     });
     await t.test("Share renders streamed and restored Markdown and copies source", async () => {
       const raw = "**hello** [link](https://example.org)\n\n<img src=x>";
@@ -1391,6 +1463,11 @@ test(
       await restored.getByText("Hide image #1").first().waitFor();
       assert.equal(await restored.evaluate(()=>window.imageRequests),reads);
       await restored.close();
+      const preview=page.locator("details").last().locator(".tool-diff");
+      assert.ok(await preview.isVisible());
+      assert.match(await preview.innerText(),/remote approval test/);
+      await page.locator("details summary").last().click();
+      assert.ok(!(await preview.isVisible()));
       await page.locator("details summary").last().click();
       assert.match(
         await page.locator("details").last().innerText(),
@@ -1461,9 +1538,7 @@ test(
         await tabs[0].getByText("quick second",{exact:true}).waitFor();
         await tabs[1].getByText("quick first",{exact:true}).waitFor();
         await tabs[0].getByText(/answer-17/).waitFor();
-        const revoked = once(quick.child,"exit",{signal:AbortSignal.timeout(5000)});
-        execFileSync(exe,["share","demo","quick","--revoke"],{env,cwd});
-        assert.deepEqual(await revoked,[0,null]);
+        await revoke(quick.child,"quick",5000);
         for(const tab of tabs) await tab.close();
       });
       const mobile = await browser.newPage({
@@ -1521,9 +1596,7 @@ test(
       await mobile.getByText("Relay · 只读").waitFor();
       assert.ok(await mobile.locator("#message").isDisabled());
       // The persistent viewer may have several live transports to drain on CI.
-      const revoked = once(saved.child, "exit", {signal: AbortSignal.timeout(12000)});
-      execFileSync(exe, ["share", "demo", "view", "--revoke"], { env, cwd });
-      assert.deepEqual(await revoked, [0, null]);
+      await revoke(saved.child,"view",12000);
       await t.test("console links skip pairing, preserve browser name and rotate on stop", async () => {
         const endpoint = readdirSync(cwd,{recursive:true}).find(p=>p.endsWith(".share-demo/endpoint.json"));
         assert.ok(endpoint);
@@ -1583,8 +1656,9 @@ test(
               assert.equal(await tab.textContent("#profile"),"Ada");
             }
           } finally {
+            const stopped = once(bridge.child,"exit",{signal:AbortSignal.timeout(5000)});
             bridge.child.stdin.end();
-            await once(bridge.child,"exit",{signal:AbortSignal.timeout(5000)});
+            assert.deepEqual(await stopped, [0,null]);
           }
           await tab.locator('#message[placeholder="Waiting for connection…"]').waitFor({state:"attached"});
         }

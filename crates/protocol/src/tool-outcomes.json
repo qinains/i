@@ -1,0 +1,15 @@
+[
+  {"name":"read","text":"ok","expected":"Done"},
+  {"name":"edit","text":"ERROR: conflict","expected":"Failed"},
+  {"name":"shell","text":"INTERRUPTED: execution outcome unknown. Inspect workspace files; do not automatically repeat this operation.","expected":"Interrupted"},
+  {"name":"write","text":"ERROR: cancelled","expected":"Interrupted"},
+  {"name":"read","text":"SKIPPED: New user instructions arrived before this tool started. This call was not executed.","expected":"Interrupted"},
+  {"name":"shell","text":"status: exit status: 0\nstdout:\nstatus: exit status: 1","expected":"Done"},
+  {"name":"shell","text":"status: signal: 9; cancelled: true","expected":"Interrupted"},
+  {"name":"shell","text":"status: signal: 9; timed_out: true","expected":"Failed"},
+  {"name":"shell","text":"status: exit status: 1\nstdout:\n\nstderr:\n","arguments":{"command":"rg 'abc' file"},"expected":"NoMatch"},
+  {"name":"shell","text":"status: exit status: 1\nstdout:\n\nstderr:\n","arguments":{"command":"rg abc file | false"},"expected":"Failed"},
+  {"name":"shell","text":"status: exit status: 1\nstdout:\n\nstderr:\n","arguments":{"command":"grep abc file"},"display":{"truncated":true},"expected":"Failed"},
+  {"name":"shell","text":"status: exit code: 0xffffffff","expected":"Failed"},
+  {"name":"shell","text":"status: exit status: 1\nstdout:\n\nstderr:\ndenied","arguments":{"command":"grep abc file"},"expected":"Failed"}
+]

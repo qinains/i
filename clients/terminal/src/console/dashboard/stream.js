@@ -1,7 +1,8 @@
 let controller;
 function receive(data){
     captureTotals=data.enabled?data.totals??null:null;
-    el('status').textContent=data.enabled?'仅本机 · 实时采集 · 保留最近 48 条':'采集已关闭。输入 /dashboard 重新开启。';
+    const mode=data.recording_error?'录制已停止：'+data.recording_error:data.recording?'正在录制 JSONL':'仅内存 · /debug record 开始录制';
+    el('status').textContent=data.enabled?mode+' · 实时显示最近 48 条 · 原文可能含敏感信息 · /debug off 关闭':'采集已关闭。输入 /debug 重新开启。';
     const usage=data.usage || '暂无用量数据。';
     if(el('usage').textContent!==usage) el('usage').textContent=usage;
     if(data.samples.length || (cursor && data.first==null)) update(data);

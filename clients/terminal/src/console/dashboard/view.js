@@ -63,9 +63,48 @@ const requestRow=row=>/\.(before_plugin|request)$/.test(row.stage);
 function category(row){
   if(row.stage==='tool.verification') return 'verification';
   if(row.stage.startsWith('tool.')) return 'tools';
-  if(row.stage==='metrics.prefix') return 'cache';
-  if(row.stage==='metrics.usage'||row.stage==='metrics.turn') return 'context';
+  if(row.stage==='metrics.prefix'||row.stage==='metrics.cache_refresh'||row.body?.purpose==='cache_refresh') return 'cache';
+  if(row.stage==='metrics.usage'||row.stage==='metrics.turn'||row.stage==='metrics.compaction') return 'context';
   return 'network';
+}
+function rawPanel(add,row){
+  const detail=add('details','');
+  const summary=document.createElement('summary');
+  const label=row.stage==='wire.request'?'发送前原文':row.stage==='wire.response'?'响应原文 · HTTP '+row.body.status:row.stage.startsWith('tool.')?'工具参数和结果':'插件转换前 · 非最终请求';
+  summary.textContent=label+' · '+row.raw_bytes+' B';
+  const pretty=document.createElement('button'),copy=document.createElement('button'),block=document.createElement('pre');
+  detail.append(summary,pretty,copy,block);
+  let controller;
+  detail.ontoggle=async()=>{
+    controller?.abort();
+    pretty.onclick=copy.onclick=null;
+    block.textContent='';
+    if(!detail.open) return;
+    controller=new AbortController();
+    const {signal}=controller;
+    block.textContent='加载中…';
+    pretty.textContent='格式化';
+    copy.textContent='复制原文';
+    try {
+      const response=await fetch('/raw/'+row.sequence,{headers:{'X-i-Dashboard':token},cache:'no-store',signal});
+      if(!response.ok) throw Error();
+      const text=await response.text();
+      if(signal.aborted) return;
+      block.textContent=text;
+      pretty.hidden=!/^[\s\uFEFF]*[\[{]/.test(text);
+      let formatted=false;
+      pretty.onclick=()=>{
+        formatted=!formatted;
+        try { block.textContent=formatted?JSON.stringify(JSON.parse(text),null,Number(el('format').value)||2):text; }
+        catch { pretty.hidden=true; return; }
+        pretty.textContent=formatted?'查看原文':'格式化';
+      };
+      copy.onclick=async()=>{
+        try { await navigator.clipboard.writeText(text); copy.textContent='已复制'; }
+        catch { copy.textContent='复制失败'; }
+      };
+    } catch { if(!signal.aborted) block.textContent='原文已过期或连接已断开。'; }
+  };
 }
 function append(row,first) {
   const node=document.createElement('article');
@@ -78,6 +117,8 @@ function append(row,first) {
   const when=row.time_ms?new Date(row.time_ms).toLocaleTimeString()+' · ':'';
   const tag=row.turn?row.turn.slice(-6)+' / '+row.request+' · ':'';
   add('h3',when+tag+row.stage+' · #'+row.sequence);
+  if(row.raw_bytes) rawPanel(add,row);
+  if(row.raw_omitted) add('p','原文超过 16 MiB，未保留 · '+row.raw_omitted+' B');
   const body=row.body ?? row;
   if(row.omitted) add('p',row.omitted);
   if(requestRow(row) && row.body){
@@ -101,11 +142,37 @@ function append(row,first) {
     if(pair) add('p','请求 #'+pair.row.sequence+' → '+(row.time_ms-pair.row.time_ms)+' ms');
   }
   if(row.stage==='metrics.prefix' && row.body) add('p',auditReport(body));
+  if(row.stage==='metrics.compaction'){
+    const zh=navigator.language.startsWith('zh');
+    const names={start:'开始摘要',fold:'折叠',summary:'已摘要',rollback:'已回滚',skipped:'未应用',request_failed:'摘要请求失败'};
+    const reasons={no_gain:'没有节省',still_over_limit:'仍然超限',empty_summary:'空摘要',invalid_summary:'摘要无效',archive_failed:'归档失败',concurrent_edit:'工作上下文已修改',no_safe_reduction:'无法安全缩减',limit:'硬限制',threshold_or_rejection:'阈值或服务商拒绝'};
+    const describe=(table,key)=>zh&&Object.hasOwn(table,key)?table[key]:String(key).replaceAll('_',' ');
+    names.edit='工作上下文编辑';
+    reasons.oversize_input='超长输入分段';
+    Object.assign(reasons,{threshold:'主动阈值',fallback:'窗口预留',provider_rejection:'服务商拒绝',incomplete_summary:'摘要不完整，保留原文'});
+    if(body.delta){
+      const d=body.delta;
+      add('p',(zh?'消息':'Messages')+' '+d.items_before+' → '+d.items_after+' (+'+d.added+' −'+d.removed+') · '+d.bytes_before+' → '+d.bytes_after+' B · '+(zh?'图片':'Images')+' '+d.images_before+' → '+d.images_after);
+    }
+    for(const line of compactionReport(body,zh))add('p',line);
+    add('strong',[describe(names,body.event),body.reason&&describe(reasons,body.reason),body.local&&(zh?'本地摘录':'Local excerpts')].filter(Boolean).join(' · '));
+    if(Number.isFinite(body.before))add('p',(zh?'估算输入 ':'Estimated input ')+body.before+(Number.isFinite(body.after)?' → '+body.after:'')+(Number.isFinite(body.released)?(zh?' · 释放 ':' · Freed ')+body.released+' tokens':''));
+  }
   if(row.stage==='metrics.usage'){
     const ctx=body.context??{};
+    const zh=navigator.language.startsWith('zh');
+    if(body.purpose==='cache_refresh')add('strong',zh?'Anthropic 缓存保活':'Anthropic cache refresh');
+    if(ctx.text_sizes)add('p',Object.entries(ctx.text_sizes).map(([k,v])=>k+' '+v+' B').join(' · '));
     add('p','本次 '+(body.tokens??'—')+' tokens · 参考成本 '+(body.reference_usd==null?'未知':'$'+body.reference_usd.toFixed(6))+' · 上下文估算 '+(ctx.estimated_input_tokens??'—')+'/'+(ctx.capacity??'—'));
   }
   if(row.stage==='metrics.turn'){
+    const lane=body.summary;
+    if(lane?.requests){
+      const zh=navigator.language.startsWith('zh');
+      add('p',(zh?'摘要参考成本':'Summary reference cost')+' '+(Number.isFinite(lane.estimated_usd)?'$'+lane.estimated_usd.toFixed(6):'—')+' · '+(zh?'已计价':'Priced')+' '+lane.priced_responses+'/'+lane.requests);
+    }
+    const pair=body.folds?.provider_input_pair;
+    if(Array.isArray(pair))add('p',(navigator.language.startsWith('zh')?'前后实测输入（含新增消息）':'Reported input (includes new messages)')+' '+pair.join(' → '));
     add('p',turnReport(body));
     for(const line of contextTrend(body,navigator.language.startsWith('zh'))) add('p',line);
     const breakdown=costReport(body);
@@ -120,6 +187,9 @@ function append(row,first) {
   }
   if(body.failed && row.stage!=='metrics.turn') add('strong',body.invalid_arguments?'参数错误':'失败 · '+(body.phase??body.submission??''));
   if(row.stage.startsWith('tool.')){
+    if(typeof body.arguments?.description==='string')add('strong',body.arguments.description);
+    const usage=[...rows.values()].reverse().find(x=>x.row.sequence>=first&&x.row.turn===row.turn&&x.row.request===row.request&&x.row.stage==='metrics.usage'&&x.row.body?.purpose!=='cache_refresh')?.row.body;
+    if(Number.isFinite(usage?.reference_usd))add('p',(navigator.language.startsWith('zh')?'所属模型请求参考成本':'Parent request estimate')+' $'+usage.reference_usd.toFixed(6));
     add('p',body.name+' · '+body.elapsed_ms+' ms'+(body.exit_code==null?'':' · Exit '+body.exit_code));
     if(typeof body.arguments?.command==='string') add('pre',body.arguments.command).className='command';
     if(body.failed || category(row)==='verification') add('pre',typeof body.result==='string'?body.result:JSON.stringify(body.result,null,2));
@@ -150,7 +220,7 @@ function append(row,first) {
   const detail=add('details','');
   detail.className='payload';
   const summary=document.createElement('summary');
-  summary.textContent='查看 JSON';
+  summary.textContent=row.stage==='wire.request'?'查看请求元数据':'查看 JSON 预览';
   const viewer=document.createElement('div'),actions=document.createElement('div'),raw=document.createElement('div');
   viewer.className='viewer';
   actions.className='actions';
@@ -163,7 +233,7 @@ function append(row,first) {
     actions.append(button);
     return button;
   }
-  const expand=action('全部展开'), collapse=action('全部折叠'), copy=action('复制原文');
+  const expand=action('全部展开'), collapse=action('全部折叠'), copy=action('复制预览');
   viewer.append(actions,raw);
   detail.append(summary,viewer);
   const item={row,node,detail,raw,expand,collapse};
@@ -174,7 +244,7 @@ function append(row,first) {
       await navigator.clipboard.writeText(JSON.stringify(source(row),null,Number(el('format').value)));
       copy.textContent='已复制';
     }catch{copy.textContent='复制失败';}
-    setTimeout(()=>copy.textContent='复制原文',1600);
+    setTimeout(()=>copy.textContent='复制预览',1600);
   };
   detail.ontoggle=()=>{ if(detail.open) showJSON(item); else raw.textContent=''; };
   rows.set(row.sequence,item);

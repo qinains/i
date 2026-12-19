@@ -144,9 +144,13 @@ fn apply_after(
                 .as_array_mut()
                 .context("missing session messages")?;
             ensure!(keep <= messages.len(), "invalid session commit prefix");
+            let replaced = keep < messages.len();
             publish()?;
             messages.truncate(keep);
             messages.extend(tail);
+            if replaced {
+                state.as_object_mut().unwrap().remove("older_projections");
+            }
             if let Some(seed) = seed {
                 let runs = state
                     .as_object_mut()
@@ -169,6 +173,25 @@ fn apply_after(
                     && (!previous.is_null()
                         || folds.as_object().is_some_and(|rows| !rows.is_empty()))
                 {
+                    if !replaced
+                        && let Some(old) = state.as_object_mut().unwrap().remove("context_undo")
+                    {
+                        let mut versions = state
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("older_projections")
+                            .unwrap_or(json!([]));
+                        if let Some(rows) = versions.as_array_mut() {
+                            rows.push(old);
+                            rows.drain(..rows.len().saturating_sub(3));
+                            while !rows.is_empty()
+                                && rows.iter().map(message_len).sum::<usize>() > 512 * 1024
+                            {
+                                rows.remove(0);
+                            }
+                            state["older_projections"] = versions;
+                        }
+                    }
                     state["context_undo"] = previous;
                 }
                 state["context_folds"] = folds;
@@ -264,6 +287,13 @@ fn apply_after(
                 .remove("context_undo")
                 .context("no previous context projection")?;
             state["context_folds"] = previous;
+            if let Some(old) = state
+                .get_mut("older_projections")
+                .and_then(Value::as_array_mut)
+                .and_then(Vec::pop)
+            {
+                state["context_undo"] = old;
+            }
         }
         Change::FileMutation { value } => {
             ensure!(
@@ -479,6 +509,8 @@ pub fn is_busy(path: &Path) -> Result<bool> {
 
 /// The caller holds the session lock for the lifetime of the writer.
 pub struct Writer {
+    rewind_turn: uuid::Uuid,
+    rewind_index: usize,
     hidden: usize,
     seal: Option<String>,
     lazy_images: bool,
@@ -551,6 +583,8 @@ impl Writer {
             .map(message_len)
             .sum();
         Ok(Self {
+            rewind_turn: uuid::Uuid::new_v4(),
+            rewind_index: 0,
             hidden: 0,
             seal: None,
             lazy_images: lazy,
@@ -887,8 +921,13 @@ impl Writer {
     pub fn undo_context(&mut self) -> Result<()> {
         self.append(Change::UndoContext, true)
     }
-    pub fn file_change(&mut self, value: Value) -> Result<()> {
-        self.append(Change::FileMutation { value }, true)
+    pub fn file_change(&mut self, mut value: Value) -> Result<()> {
+        ensure!(value.is_object(), "invalid file change");
+        value["turn"] = json!(self.rewind_turn.simple().to_string());
+        value["position"] = json!(self.rewind_index);
+        self.append(Change::FileMutation { value }, true)?;
+        self.rewind_index += 1;
+        Ok(())
     }
 }
 

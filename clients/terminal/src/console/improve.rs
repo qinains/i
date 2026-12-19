@@ -131,7 +131,7 @@ pub(super) struct Editor {
 fn valid(text: &str) -> bool {
     !text.trim().is_empty()
         && !text.trim_start().starts_with(['!', '/'])
-        && text.len() <= crate::console_editor::LIMIT
+        && text.len() <= 64 * 1024
         && !text
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))

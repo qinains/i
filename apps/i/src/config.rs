@@ -24,6 +24,9 @@ impl Default for ShareLimits {
 #[serde(deny_unknown_fields)]
 pub(super) struct ApiConfig {
     #[serde(default)]
+    pub(super) anthropic_cache_refresh: bool,
+    pub(super) anthropic_cache_ttl: Option<String>,
+    #[serde(default)]
     pub(super) resources: task_usage::ResourcePolicy,
     #[serde(default)]
     pub(super) share_limits: ShareLimits,
@@ -76,6 +79,9 @@ pub(super) struct Args {
     pub(super) check_plugins: Option<PathBuf>,
     #[arg(long, exclusive = true, hide = true)]
     pub(super) check_plugin_schema: Option<PathBuf>,
+    // Keep a positional marker so every existing clap task conflict applies.
+    #[arg(long, hide = true, requires = "task")]
+    pub(super) console_input_bytes: Option<usize>,
     #[arg(trailing_var_arg = true, help = "Task (reads stdin if omitted)")]
     pub(super) task: Vec<String>,
     #[arg(short = 'C', long, default_value = ".", help = "Workspace directory")]
@@ -162,7 +168,7 @@ pub(super) struct Args {
     pub(super) export_to: Option<PathBuf>,
     #[arg(long, requires = "session_export")]
     pub(super) export_evidence: Vec<String>,
-    #[arg(long, value_parser=["show","undo"], conflicts_with_all=["task","images","sessions","fork_session","provider_action","analyze","task_card"])]
+    #[arg(long, value_parser=["show","undo","diff","diff1","diff2","diff3","diff4"], conflicts_with_all=["task","images","sessions","fork_session","provider_action","analyze","task_card"])]
     pub(super) session_context: Option<String>,
     #[arg(long, value_parser=["list","preview","apply"], conflicts_with_all=["task","images","sessions","fork_session","session_context","provider_action","analyze","task_card"])]
     pub(super) file_rewind: Option<String>,
@@ -239,7 +245,7 @@ pub(super) struct Args {
     pub(super) allow_unsandboxed_shell: bool,
     #[arg(
         long,
-        help = "Pre-approve tool prompts (including unsandboxed Shell) and allow local reads outside the workspace; denials and interrupted-batch recovery checks still apply"
+        help = "Pre-approve tool prompts (including unsandboxed Shell) and allow local reads, writes and edits outside the workspace in auto mode; denials and interrupted-batch recovery checks still apply"
     )]
     pub(super) allow_all: bool,
     #[arg(long, default_value_t = usize::MAX)]

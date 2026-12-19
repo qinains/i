@@ -1,6 +1,6 @@
 # Console editing and task controls
 
-## Editable working context (FreeHand experiment)
+## Editable working context
 
 See the [entry-point and recovery checks](freehand-context-parity.md).
 
@@ -27,6 +27,12 @@ items, not complete wire requests (no credentials or tool definitions).
 
 Before each model call the host checks for edits and appends any new tool
 batch and user input. An accepted request updates `transcript.last_good.json`.
+On filesystems without cloning, this private checkpoint can be an index
+into `transcript.last_good.pages/`. Keep the directory with its index when
+backing up a session. Edit only `transcript.json`. New private indexes use
+content-defined boundaries (16–64 KiB, with a possibly shorter last page).
+An insertion can reuse later pages once the boundaries realign. The first
+save of an old fixed-page index may rewrite the private checkpoint once.
 When an edit is loaded, the model sees the before/after item counts and
 how many newer items were kept. On acceptance the previous view including
 the new tail is saved as `transcript.before_edit.json` if it fits the 48 MiB
@@ -69,12 +75,12 @@ require a full write. The replacement is synced and renamed, never
 patched in place. To measure payload bytes (not device writes), run
 `cargo test -p i-session --lib state::snapshot -- --nocapture`.
 
-For windows large enough to hold both the reserve and recent tail, a
-tool-free summary may start within 16,384 tokens of the edge. The target
+The fallback threshold is max(1, window minus 16,384 tokens). The target
 tail is 20,000 estimated tokens, subject to safe turn boundaries and the
-hard request budget. Small windows fall back to normal budget checking.
+hard request budget. A soft pass without a safe cut leaves history intact.
+Only hard overflow or an explicit provider rejection permits a shorter tail.
 Set `budget.compaction` (Web: `context_budget.compaction`) to e.g.
-`{"reserve_tokens":16384,"keep_recent_tokens":20000,"model_overrides":{"responses/my-model":{"threshold_tokens":60000}}}`.
+`{"enabled":true,"reserve_tokens":16384,"keep_recent_tokens":20000,"model_overrides":{"responses/my-model":{"threshold_tokens":60000}}}`.
 Overrides use the protocol and model, not an account or endpoint. A
 threshold can trigger earlier but never enlarge the window. Existing
 `auto_summary:false` and request caps still apply.
@@ -86,14 +92,14 @@ The terminal shows five frequent commands first, then the rest alphabetically.
 Exact matches precede prefix matches. Only command names and counts are kept in
 the user cache (`command-counts.json`), not arguments or draft contents.
 Inside `/config`, ←/→ cycle through User, Project and Session. Session opens first.
-The first explicit strategy wins in that order. Inherit removes a session
+Session overrides Project, which overrides User. Inherit removes a session
 or project override; it does not copy a default. Session choices survive
 resume and model changes. Only the strategy is saved under the configuration
 directory in `session-contexts/`, keyed by a hash of the absolute session path.
 After selecting a session strategy, Apply to Project or Apply to User copies
 only that choice, leaving the session override in place. Project writes
-`.i/context.json` in the workspace with only `{"strategy":"freehand"}` or
-`{"strategy":"adaptive"}`. Opening settings alone creates no project files.
+`.i/context.json` in the workspace with just a strategy (model-managed,
+hybrid or adaptive). Opening settings alone creates no project files.
 User → Context sets the shared fallback in the active configuration
 (`--config` or `~/.i/config/config.json`); Restore default removes that setting.
 Changes apply next turn without restarting an active task. Appearance, status
@@ -117,6 +123,7 @@ The project file `.i/settings.json` accepts a flat allowlist, for example:
   "model": "example-main",
   "effort": "medium",
   "summary_model": "example-small",
+  "enabled": true,
   "threshold_tokens": 65536,
   "reserve_tokens": 16384,
   "keep_recent_tokens": 20000,
@@ -147,12 +154,16 @@ OS locale. A non-empty `I_LANG` overrides both. Strings without translations
 fall back to English. This does not instruct the model to change languages.
 
 ### Context strategy
-Inside that compaction object, `"strategy":"freehand"` leaves fitting
-history to the model: no soft folds, early summary or identical-read
-substitution. Hard limits, explicit user edits, output paging, and recovery
-from provider rejection still apply. `"strategy":"adaptive"` opts into
-soft folding even for editable sessions. Omitting the field preserves
-the previous per-entry behavior.
+Model-managed (`"strategy":"model-managed"`)
+is the default. It leaves fitting history to the model without soft folds
+or identical-read substitution. Fixed thresholds default to null and are
+ignored unless enabled (default false; explicit legacy `auto_summary:true`
+also opts in when enabled is absent). Window reserve, hard limits, explicit
+edits, output paging and provider rejection recovery still apply.
+`"strategy":"adaptive"` opts into soft folding, as does a legacy
+`compact_ratio` without a strategy. `"strategy":"hybrid"` defers soft folds
+until urgent pressure when the last measured cache discount exceeds 12%
+of full input cost. Unknown rates do not defer folding.
 
 Shell calls may include a short `description` in the user's language.
 It labels the disclosure, not the command or approval decision. Expand
@@ -328,7 +339,7 @@ requests; fewer schema bytes do not necessarily mean lower total cost.
 
 - For video outside the workspace, type `/video "../test clip.mp4"` or `/video --start 15 "/absolute/path/demo.mov"` in the local terminal. This is a user-initiated attachment even in ask mode, not a model-callable `view_video` tool. Staging frames does not send them.
 
-- Local `--allow-all` in auto mode lets `read`, `list`, `glob`, `search` and `view_image` use explicit absolute paths or `../` outside the workspace. This does not extend built-in writes, Share tasks, browser tools or ask mode. Shell is **not sandboxed**. Read content can be sent to the model.
+- Local `--allow-all` in auto mode lets `read`, `list`, `glob`, `search`, `view_image`, `write` and `edit` use explicit absolute paths or `../` outside the workspace. External structured writes use checked replacements, not symlinks. Eligible changes store the absolute path and prior text in session history; external rewind needs the same local authorization. This does not extend Share tasks, browser tools, ZIP destinations or ask mode. Shell is **not sandboxed**. Read content can be sent to the model.
 - macOS: run `python3 scripts/login_resume_macos.py enable "$(command -v i)"` from the checkout, then start a new bundled interactive console. Replace `enable` with `disable` to remove the login item. No resident daemon. At the next graphical login after a hard crash, Terminal opens the interrupted session in ask mode. Only eligible local text turns using default storage are checkpointed. An unchanged, committed checkpoint can trigger a new billable model request; commands are not replayed from the log. Unresolved tool effects or questions require review. Normal completion and explicit exit remove the ticket. This is not a restore of shell processes, environment variables or unsent drafts.
 
 - Local interactive console only: `/video "demo clip.mp4"` or `/video --start 15 demo.mov` stages up to six ordered PNG samples at approximately one frame per second, starting at the specified whole second. This is **not** native video upload or audio analysis. Short events between frames can be missed. Use another offset for later segments.
@@ -336,7 +347,7 @@ requests; fewer schema bytes do not necessarily mean lower total cost.
 - After a model change, the active model's input budget applies. If automatic summarization encounters a provider or response failure and another request is allowed, the console can use bounded local excerpts from previous turns. It checks the projected budget again before continuing. Original history remains available; excerpts are incomplete and not verification of prior work. If the current turn still cannot fit, switch back to a larger window or shorten the draft.
 
 - In the fixed composer, click an HTTP(S) Markdown link or its URL to open it. Dragging selects instead. Use `/search github rust-lang/rust`, `/search wikipedia Rust`, `/search wikipedia-zh Rust` or `/search configured QUERY` for a local picker without a model turn. The search provider receives the query. See [network settings](network.md) for a dedicated search proxy.
-- `/dashboard` starts local capture for subsequent turns. The page streams events over loopback with sequence-based catch-up. It follows at the bottom and preserves your position when reading earlier entries. The CLI keeps the latest 48 raw samples. If the entire window rolls over while you read, the tab can also keep the article at the top of your viewport. It is not paired with new requests across a gap. Jumping to the latest entry or switching captures releases that article. Model totals and ranked argument errors accumulate independently for this capture, even while the browser is closed. Each counter map has at most 32 named buckets plus overflow. Samples are redacted and size-limited (48 KiB); missing bodies are not evidence of empty requests. Treat the URL as private. `/net off` clears the panel and counters.
+- `/debug` starts local capture for subsequent turns. The page streams events over loopback with sequence-based catch-up. It follows at the bottom and preserves your position when reading earlier entries. The CLI keeps the latest 48 events. If the entire window rolls over while you read, the tab can also keep the article at the top of your viewport. It is not paired with new requests across a gap. Jumping to the latest entry or switching captures releases that article. Model totals and ranked argument errors accumulate independently for this capture, even while the browser is closed. Each counter map has at most 32 named buckets plus overflow. Previews are redacted and size-limited (48 KiB); raw request bodies are separate and unredacted; missing bodies are not evidence of empty requests. Treat the URL as private. `/net off` clears the panel and counters.
 - Model comparisons rank host-verified pass rate first, then lower per-turn cache-adjusted reference cost, request count, duration and finally higher paired-token cache hit rate. Incomplete prices never count as free. Models without verification follow, ordered first by runtime completion rate. Check coverage and task mix before comparing models: these are session observations, not controlled benchmarks.
 - Switch between Overview, Timeline, Network, Tools, Context, Cache and Verification. Filter failures, search JSON, compare consecutive visible requests of the same stage and inspect paired responses. The sample summary covers retained usage only; cumulative model costs cover the capture. Neither is an invoice. Prefix changes help explain cache misses but do not establish provider cache state. A proposed command is not proof of execution.
 - For large requests, match the turn and request number to `metrics.prefix`. When wire measurements are available, this records byte deltas, the first changed input or tool (zero-based), and whether the prefix scan reached its limit, even when the body was omitted. Section sizes are diagnostic estimates, not additive token counts.
@@ -652,11 +663,16 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   source. An index is zero-based and exclusive: the identified user input and
   later messages are not copied. Only referenced archived evidence follows the
   branch; approvals and queued work never do. Both sessions share the same files.
-- `/rewind list` lists recent structured text writes/edits. Preview with
-  `/rewind ID` and explicitly apply with `/rewind apply ID`. The preview and
-  apply check the current file against the recorded hash. Only small UTF-8
-  files are covered; Shell commands, plugin effects, and folders are not rewound.
-  The session can now retain previous file text; check it before sharing backups.
+- `/rewind list` lists recorded text changes and complete turn groups within
+  the last eight records. Preview a file or turn with `/rewind ID`, read the
+  next page with `/rewind ID@2`, then use `/rewind apply ID` for the whole
+  entry. Current contents are checked before applying and again per file.
+  A new conflict stops the operation; earlier files are not rolled back.
+  To include Shell writes, explicitly name up to eight small UTF-8 files,
+  e.g. `I_SHELL_REWIND_PATHS='["src/main.rs","README.md"]' i` in a local
+  session with change recording enabled. Previous contents are saved in
+  the session; exclude secrets. This restores text, not permissions,
+  directories, commands, plugin effects or other process state.
 - Repeated session images are written once per session. Keep the adjacent
   `.blobs` directory and active journal with the checkpoint, or use the session
   backup command to create a portable copy. Old inline checkpoints still load.
@@ -696,9 +712,13 @@ long/multiline text. Images wait for Enter and allow an optional caption.
 - `/help` and the menu use the same platform-filtered `clients/web/app/commands.json` catalog as the browser. Unknown commands, multiline slash commands and invalid arguments on argumentless commands never become model tasks or steering instructions. The old raw `i` readline fallback retains Tab prefix completion, not the full popup; its help no longer advertises placeholder setup/language/session operations or a fake resume action.
 - Ctrl-D on an empty draft closes input (the current task can finish); with a
   nonempty draft it deletes at the cursor. Ctrl-C aborts the current task/console.
-- The interactive draft is limited to 64 KiB. Oversized pastes are rejected as a
-  whole, not truncated or executed as separate commands. OS process-argument
-  limits can impose a smaller submission limit, particularly on Windows.
+- Local interactive drafts accept up to 1 MiB of UTF-8 after expanding folded
+  pastes. Larger pastes are rejected whole, never split into commands.
+  Above 8 KiB the bundled console sends a length-delimited task over stdin
+  instead of argv; later approvals and answers remain separate. This does
+  not raise limits for Ctrl+P, remote guests or shell commands. A saved
+  session can summarize an over-budget plain text task in up to eight
+  tool-free sections when the model and request budgets permit it.
 
 The draft wraps at the terminal width and displays up to six rows, depending
 on available height. Longer drafts scroll vertically around the cursor; display
@@ -722,18 +742,34 @@ already-started actions. See [replaceable approval contract](approval.md).
 
 ## Terminal choices
 
-`/dashboard` opens a local browser page with live usage and network samples.
+`/debug` opens a local browser page with live usage and model request samples.
 Search the samples and choose JSON indentation or a compact display in the
 browser. Opening the dashboard enables sampling for subsequent turns. The
 page binds to loopback only and stops when the console exits. Use `/net on`
-to enable sampling without opening a browser. `/dashboard network` lists the active or latest captured
-turn's samples; `/net NUMBER` opens one as formatted JSON. `/net off` clears
+to enable previews without opening a browser. `/debug network` lists the active or latest captured
+turn's samples; `/net NUMBER` opens a preview as formatted JSON. `/debug off` clears
 the view and disables future capture. Samples are bounded and held in local
 console memory; they are not saved to the session or sent through Share.
-Native samples show the prepared body and parsed response; managed connection
-samples are explicitly labeled as host-side input and normalized worker output,
-not the provider's raw HTTP traffic. Headers are not collected. Text inside
-prompts or tool output can still contain secrets; redaction is not exhaustive.
+For subsequent local turns, expand `wire.request` to see or copy the unredacted
+JSON body immediately before a send attempt, including inline images, tools and
+history. This is not a delivery receipt. Native providers and updated ChatGPT
+and Claude workers support it. A `before_plugin` event shows the input to the
+adapter, not the final payload; older workers may show only this input.
+Raw bodies are fetched on demand (16 MiB per body, 64 MiB total, latest 48
+events). Treat them as sensitive. The inspector does not capture HTTP auth
+headers, cookies, login exchanges or unrelated traffic. Expand `wire.response`
+for captured UTF-8 JSON or SSE before normalization. Interrupted streams, some
+HTTP failures, unsupported workers and oversized bodies may lack this event.
+
+`/debug record` also starts an append-only JSONL file under `~/.i/debug/`
+for the current session, starting now, not retroactively. It includes raw
+model and tool data, which can contain secrets. Keep it private. The live
+window still rolls over. At 512 MiB or a write error, recording stops but
+live inspection continues. `/debug off` stops capture without deleting files.
+Run `node scripts/debug_trace.mjs PATH_TO_JSONL` for a streaming report.
+Use turn, request and sequence to identify retries. Common prefix bytes are
+not provider cache hits. The final hit rate weights paired input tokens;
+known costs sum completed turn reports only, not a provider invoice.
 
 Turn samples compare the first and last reported main-model input token
 counts, excluding automatic summary requests. Missing endpoints omit the
@@ -845,6 +881,11 @@ precedence over `--allow-all`, which takes precedence over saved settings.
 Without an explicit override, corrupt settings fail closed to `ask`.
 After an interrupted tool batch, a local console started with `--allow-all`
 uses the live approval mode for new calls; it does not replay the old batch.
+On the recovery turn a command matching a started or finished command, a
+write/edit to the same relative path, or a matching external call still needs
+fresh approval. This does not detect equivalent commands written differently.
+Web requires fresh approval for mutations after a possibly executed batch
+until a normal task succeeds.
 Shared recovery and standalone batch checks are unchanged.
 `--allow-all` is never stored in the session; it must be explicitly supplied
 on each launch, including when using the suggested reconnect command.
@@ -892,9 +933,10 @@ it. These commands do not become conversation messages. During a running
 turn, `/context` shows the latest in-memory meter snapshot, which may be stale.
 Context undo and file rewinds still require an idle session. Non-interactive
 output remains plain text.
-The ChatGPT connection plugin fills a `Cache` metric slot with cached input
-tokens divided by total input tokens,
-weighted across responses that report both counts. A coverage label such as `(1/2)`
+The footer `Cache` is the latest main model response's cached input tokens
+divided by its total input tokens. Summary and cache refresh requests never
+replace it. Use `/meter` for weighted aggregates across responses that
+report both counts. A coverage label such as `(1/2)`
 means only one of two responses reported usable counts. `n/a` means the provider
 did not report enough information; it is not zero. `Stats:--` means a
 connection plugin has not sent any slot data yet.
@@ -937,8 +979,8 @@ workspace can open. No shell commands are involved.
 
 ## Output, fallback and cleanup
 
-With the default ChatGPT retry policy, a response interruption after one
-uncertain automatic replay pauses a local interactive request for a decision.
+With the default ChatGPT retry policy, the first transport interruption with
+uncertain submission pauses a local interactive request before any resend.
 Stop is the default. Explicitly choosing the second option permits one more
 attempt of that request, potentially billed again, not a replay of earlier
 tools. Existing limits still apply. Shared tasks, unattended runs, summary
@@ -1007,8 +1049,26 @@ of each tool result. Saved answers to questions are rendered eagerly. Other
 results are checked against the indexed content hash when expanded. Click a group
 or use `/tools saved NUMBER` (groups numbered from newest) to inspect the recorded
 arguments and results. New structured `edit` and `write` calls save
-a bounded diff; older calls without one cannot reconstruct it. Shell calls do
-not snapshot the workspace or produce structured diffs.
+a bounded diff; older calls without one cannot reconstruct it. Local Shell
+previews compare a bounded set of paths inferred from the command before
+and after execution, not a workspace snapshot. Indirect writes can be missed
+and concurrent writes can appear. Set `I_NO_SHELL_DIFF=1` to disable discovery.
+Click a file in the terminal's end-of-turn Δ list to review its changes.
+The list counts individual edits, not the net Git diff. Automatic previews
+do not enable rewind recording or send file contents to the model or Share.
+
+Structured reads and delivered search snippets record
+file hashes for checked writes. A later snippet cannot silently replace an
+earlier baseline. With external reads enabled, absolute paths into the workspace
+also protect relative writes. After 512 recent files, a bounded filter remembers
+evictions: a possible match requires a fresh read, never an unchecked retry.
+The native CLI saves these baselines at turn shutdown for ordinary saved
+sessions, under the session writer lock. The adjacent `.read-versions` file
+contains hashes and an eviction filter (under 66 KiB), not paths or text.
+An unchanged checkpoint is not rewritten. Private and shared turns do not
+load or save this file. Older sessions start tracking on their next read.
+An abrupt exit can lose observations made since the last checkpoint.
+This is not a lock on editors or arbitrary Shell commands.
 
 Local Share attachments wait for the next event rather than repeatedly asking
 for an event page. Keyboard input and child output wake the UI directly;

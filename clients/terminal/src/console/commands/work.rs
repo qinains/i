@@ -78,8 +78,11 @@ impl Work<'_> {
             lines.push(terminals.command(workspace, "list")?);
         }
         if let Some(task) = lifecycle.current() {
-            let (status, model_wait) = task.status(approval.load(Ordering::Acquire));
-            let timings = task.timing().phase_labels(session_elapsed, model_wait);
+            let pending = approval.load(Ordering::Acquire);
+            let (status, model_wait, _) = task.status(pending);
+            let timing = task.timing();
+            let mut timings = timing.phase_labels(session_elapsed, model_wait);
+            timings[2] = task.phase_label(pending, timing, model_wait);
             lines.push(format!(
                 "{} · {} · {} queued · {} held",
                 status,

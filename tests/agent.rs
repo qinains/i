@@ -290,6 +290,80 @@ fn console_edit_details_show_actual_changes_without_growing_model_history() {
 
 #[test]
 fn interactive_question_is_a_tool_result_not_an_approval() {
+    question_with_input(None);
+}
+
+#[test]
+fn framed_console_task_crosses_the_actual_launcher_and_is_not_in_argv() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, seen) = server(vec![(200, final_reply())]);
+    let text = format!("start {} end", "中".repeat(24000));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut cmd, dir.path());
+    let mut child = cmd
+        .args(["start", "--no-logo", "-C"])
+        .arg(dir.path())
+        .args(["--base-url", &base, "--model", "test-model"])
+        .env("no_proxy", "127.0.0.1")
+        .env("NO_PROXY", "127.0.0.1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{text}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = seen.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    let content = requests[0]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(content == text);
+}
+
+#[test]
+fn framed_console_task_refuses_short_or_invalid_frames_before_submission() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    for (size, marker, body) in [
+        (12, "@console-stdin", &b"partial"[..]),
+        (1, "@console-stdin", &[255][..]),
+        (1024 * 1024 + 1, "@console-stdin", b""),
+        (3, "other", b"abc"),
+    ] {
+        let draft = dir.path().join("draft");
+        fs::write(&draft, body).unwrap();
+        let out = run_with_stdin(
+            dir.path(),
+            &base,
+            &[&format!("--console-input-bytes={size}"), "--", marker],
+            fs::File::open(&draft).unwrap().into(),
+        );
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("console task"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn framed_console_task_preserves_the_next_question_response() {
+    question_with_input(Some(&format!(
+        "--allow-all\n{}\n/exit",
+        "多行草稿".repeat(6800)
+    )));
+}
+
+fn question_with_input(draft: Option<&str>) {
     let directory = tempfile::tempdir().unwrap();
     let session = directory.path().join("session.json");
     let (base, fixture) = server(vec![
@@ -304,12 +378,20 @@ fn interactive_question_is_a_tool_result_not_an_approval() {
     ]);
     let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
     support::isolate(&mut command, directory.path());
-    let mut child = command
+    command
         .arg("-C")
         .arg(directory.path())
         .arg("--session")
         .arg(&session)
-        .args(["--base-url", &base, "--model", "fixture", "Ask me first"])
+        .args(["--base-url", &base, "--model", "fixture"]);
+    if let Some(text) = draft {
+        command
+            .arg(format!("--console-input-bytes={}", text.len()))
+            .args(["--", "@console-stdin"]);
+    } else {
+        command.arg("Ask me first");
+    }
+    let mut child = command
         .env("I_APPROVAL_TOKEN", "fixture-channel")
         .env("I_CONSOLE_QUESTIONS", "1")
         .stdin(Stdio::piped())
@@ -317,6 +399,14 @@ fn interactive_question_is_a_tool_result_not_an_approval() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    if let Some(text) = draft {
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
     writeln!(
         child.stdin.take().unwrap(),
         r#"{{"text":"Consider option C"}}"#
@@ -328,6 +418,12 @@ fn interactive_question_is_a_tool_result_not_an_approval() {
     assert!(notes.contains("\x1efixture-channel:question:"));
     assert!(!notes.contains("Allow?"));
     let calls = fixture.join().unwrap();
+    if let Some(text) = draft {
+        assert_eq!(
+            calls[0]["messages"].as_array().unwrap().last().unwrap()["content"].as_str(),
+            Some(text)
+        );
+    }
     assert!(
         calls[0]["tools"]
             .as_array()
@@ -1420,6 +1516,35 @@ fn context_undo_refuses_a_projection_over_budget_and_never_submits() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let saved = fs::read(&session).unwrap();
+    for action in ["diff", "diff1", "diff2"] {
+        let result = run(
+            &root,
+            &base,
+            &[
+                "--session",
+                session.to_str().unwrap(),
+                "--session-context",
+                action,
+            ],
+        );
+        assert_eq!(
+            result.status.success(),
+            action != "diff2",
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if result.status.success() {
+            let diff: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(diff["before"]["rows"][0]["bytes"], 24000);
+            assert_eq!(
+                diff["before"]["rows"][0]["text"].as_str().unwrap().len(),
+                1024
+            );
+            assert!(!diff.to_string().contains("rules"));
+        }
+        assert_eq!(fs::read(&session).unwrap(), saved);
+    }
     let manifest = profile_manifest(&root, "lean");
     let args = [
         "--config",
@@ -1575,16 +1700,16 @@ fn split_summary_separates_old_and_current_evidence_before_resuming() {
 }
 
 #[test]
-fn freehand_strategy_defers_soft_summary_and_describes_shell_without_changing_execution() {
-    check_freehand_strategy(false);
+fn model_managed_strategy_defers_soft_summary_and_describes_shell_without_changing_execution() {
+    check_model_managed_strategy(false);
 }
 
 #[test]
 fn session_strategy_overrides_shared_policy_even_with_explicit_model() {
-    check_freehand_strategy(true);
+    check_model_managed_strategy(true);
 }
 
-fn check_freehand_strategy(session_override: bool) {
+fn check_model_managed_strategy(session_override: bool) {
     let dir = tempfile::tempdir().unwrap();
     let session = dir.path().join("session.json");
     let config = dir.path().join("api.json");
@@ -1601,12 +1726,12 @@ fn check_freehand_strategy(session_override: bool) {
         i_services::model_settings::set_session_strategy(
             &dir.path().join(".app/config"),
             &session,
-            Some(i_services::model_settings::Strategy::Freehand),
+            Some(i_services::model_settings::Strategy::ModelManaged),
         )
         .unwrap();
         "adaptive"
     } else {
-        "freehand"
+        "model-managed"
     };
     fs::write(&config, json!({"max_tokens":2048,"plugins":profile_manifest(dir.path(),"lean"),
         "budget":{"context_window":100000,"compaction":{"strategy":strategy,"threshold_tokens":5000}}}).to_string()).unwrap();
@@ -1639,6 +1764,19 @@ fn check_freehand_strategy(session_override: bool) {
     );
     let requests = seen.join().unwrap();
     assert_eq!(requests[0]["messages"][1]["content"], old);
+    let tail = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        tail.contains("[meter step 1 | ctx ~") && tail.contains("left before tool results"),
+        "{tail}"
+    );
+    assert!(
+        !i_session::session_log::inspect(&session)
+            .unwrap()
+            .to_string()
+            .contains("[meter step")
+    );
     assert!(
         requests[0]["tools"]
             .as_array()
@@ -1657,6 +1795,77 @@ fn check_freehand_strategy(session_override: bool) {
         result["content"].as_str().unwrap().contains("SAFE_RESULT"),
         "{result}"
     );
+}
+
+#[test]
+fn oversize_text_draft_is_segmented_before_tool_capable_request() {
+    check_draft_segments(false);
+}
+
+#[test]
+fn framed_console_task_over_argv_limit_is_segmented_before_tools() {
+    check_draft_segments(true);
+}
+
+fn check_draft_segments(framed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("api.json");
+    let session = dir.path().join("session.json");
+    let draft = dir.path().join("draft.txt");
+    let size = if framed { 80000 } else { 12000 };
+    let input = format!("HEAD{}MIDDLE{}END", "x".repeat(size), "y".repeat(size));
+    fs::write(&draft, &input).unwrap();
+    fs::write(
+        &config,
+        json!({
+            "max_tokens":2048,"plugins":profile_manifest(dir.path(),"lean"),
+            "budget":{"context_window":if framed{135000}else{22000},"auto_summary":true},
+            "resources":{"max_requests":3}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (base, seen) = server(vec![
+        (200, answer("openai", "FIRST_SECTION")),
+        (200, answer("openai", "SECOND_SECTION")),
+        (200, final_reply()),
+    ]);
+    let length = format!("--console-input-bytes={}", input.len());
+    let mut args = vec![
+        "--config",
+        config.to_str().unwrap(),
+        "--session",
+        session.to_str().unwrap(),
+    ];
+    if framed {
+        args.extend([length.as_str(), "--", "@console-stdin"]);
+    }
+    let output = run_with_stdin(
+        dir.path(),
+        &base,
+        &args,
+        fs::File::open(&draft).unwrap().into(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = seen.join().unwrap();
+    assert!(requests[..2].iter().all(|r| r.get("tools").is_none()));
+    assert_eq!(
+        requests[..2]
+            .iter()
+            .map(|r| r["messages"][1]["content"].as_str().unwrap())
+            .collect::<String>(),
+        input
+    );
+    let sent = requests[2]["messages"].to_string();
+    for label in ["HEAD", "FIRST_SECTION", "SECOND_SECTION", "END"] {
+        assert!(sent.contains(label), "missing {label}");
+    }
+    let saved = i_session::session_log::read(&session).unwrap();
+    assert_eq!(saved["messages"][1]["content"], input);
 }
 
 #[test]
@@ -1687,7 +1896,7 @@ fn lean_auto_summary_is_bounded_and_preserves_original_history() {
             &config,
             json!({"max_tokens":2048,"plugins":profile_manifest(dir.path(),"lean"),"budget":{
             "context_window":if matches!(mode,"provider"|"threshold"){100000}else{22000},"auto_summary":mode!="disabled",
-            "compaction": if mode=="threshold" { json!({"threshold_tokens":5000}) } else {json!({})}
+            "compaction": if mode=="threshold" { json!({"threshold_tokens":5000,"keep_recent_tokens":1}) } else {json!({})}
         },"resources":{"max_requests":if mode=="budget"{1}else if mode=="provider"{3}else{2}}})
             .to_string(),
         )
@@ -1827,7 +2036,7 @@ fn lean_pressure_ab_preserves_prefix_and_recovers_old_evidence() {
         }
         history.push(json!({"role":"assistant","content":"old result"}));
         fs::write(&session,json!({"version":1,"workspace":dunce::canonicalize(dir.path()).unwrap(),"messages":history}).to_string()).unwrap();
-        let mut budget = json!({"context_window":200000,"image_tokens":12000,"fold_old_outputs":fold_outputs,"auto_summary":false});
+        let mut budget = json!({"context_window":200000,"image_tokens":12000,"fold_old_outputs":fold_outputs,"auto_summary":false,"compaction":{"strategy":"adaptive"}});
         if legacy {
             budget["compact_ratio"] = json!(0.8);
         }
@@ -1889,7 +2098,15 @@ fn lean_pressure_ab_preserves_prefix_and_recovers_old_evidence() {
             );
         }
         let wire = sent[0].to_string();
-        let folded = wire.matches("Archived older tool output").count();
+        let folded = ["A", "B", "C"]
+            .iter()
+            .filter(|id| !wire.contains(&format!("PROOF_{id}")))
+            .count();
+        assert_eq!(
+            first.iter().filter(|row| row["role"] == "tool").count(),
+            3 - folded
+        );
+        assert_eq!(wire.contains("[Folded tool batch"), folded > 0);
         assert_eq!(
             first[1]["content"][1]["type"],
             if fold_outputs || legacy {
@@ -4451,6 +4668,15 @@ fn dashboard_only_counts_actual_host_verification() {
 
 #[test]
 fn dashboard_pairs_oversized_requests_with_their_own_wire_audit() {
+    inspect_oversized("1");
+}
+
+#[test]
+fn dashboard_debug_body_matches_each_oversized_model_request() {
+    inspect_oversized("debug");
+}
+
+fn inspect_oversized(mode: &str) {
     let dir = tempfile::tempdir().unwrap();
     let session = dir.path().join("session.json");
     let mut history = vec![json!({"role":"system","content":"offline fixture"})];
@@ -4489,13 +4715,34 @@ fn dashboard_pairs_oversized_requests_with_their_own_wire_audit() {
             "inspect note",
         ])
         .env("I_APPROVAL_TOKEN", "test-channel")
-        .env("I_CONSOLE_NET", "1")
+        .env("I_CONSOLE_NET", mode)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     let requests = worker.join().unwrap();
     assert_eq!(requests.len(), 2);
+    let wire: Vec<_> = dashboard_samples(&stderr)
+        .filter(|s| s["stage"] == "wire.request")
+        .collect();
+    if mode == "debug" {
+        assert_eq!(wire.len(), requests.len());
+        let responses: Vec<_> = dashboard_samples(&stderr)
+            .filter(|s| s["stage"] == "wire.response")
+            .collect();
+        assert_eq!(responses.len(), 2);
+        for (i, response) in responses.iter().enumerate() {
+            assert_eq!(response["body"]["status"], 200);
+            assert_eq!(response["request"], i + 1);
+            assert!(serde_json::from_str::<Value>(response["raw_body"].as_str().unwrap()).unwrap()["choices"].is_array());
+        }
+        for (i, row) in wire.iter().enumerate() {
+            assert_eq!(row["request"], i + 1);
+            assert_eq!(row["raw_body"], requests[i].to_string());
+        }
+    } else {
+        assert!(wire.is_empty());
+    }
     let samples: Vec<Value> = dashboard_samples(&stderr)
         .filter(|s: &Value| {
             matches!(
@@ -5336,6 +5583,128 @@ fn failed_compaction_keeps_full_history_and_can_be_disabled() {
         let requests = server.join().unwrap();
         assert_eq!(requests[0].get("tools").is_some(), disabled);
     }
+}
+
+#[test]
+fn turn_rewind_checks_all_files_before_reverting_any() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    let original = format!("{}last-line", "original\n".repeat(16));
+    fs::write(&a, &original).unwrap();
+    let mut batch = tool_reply("write", json!({"path":"a.txt","content":"first"}));
+    let calls = batch["choices"][0]["message"]["tool_calls"]
+        .as_array_mut()
+        .unwrap();
+    for (id, path) in [("second", "a.txt"), ("third", "b.txt")] {
+        let mut call = tool_reply("write",json!({"path":path,"content":"final"}))["choices"][0]["message"]["tool_calls"][0].take();
+        call["id"] = json!(id);
+        calls.push(call);
+    }
+    let (base, seen) = server(vec![(200, batch), (200, final_reply())]);
+    let path = session.to_str().unwrap();
+    let output = run(
+        dir.path(),
+        &base,
+        &["--session", path, "--yolo", "change files"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    seen.join().unwrap();
+    let list = run(
+        dir.path(),
+        &base,
+        &["--session", path, "--file-rewind", "list"],
+    );
+    let text = String::from_utf8(list.stdout).unwrap();
+    let id = text
+        .split_whitespace()
+        .find(|s| s.starts_with("turn-"))
+        .expect("turn key");
+    let rewind = |action: &str| {
+        run(
+            dir.path(),
+            &base,
+            &[
+                "--session",
+                path,
+                "--file-rewind",
+                action,
+                "--rewind-id",
+                id,
+            ],
+        )
+    };
+    let preview = rewind("preview");
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let next = format!("{id}@2");
+    let page = |action: &str| {
+        run(
+            dir.path(),
+            &base,
+            &[
+                "--session",
+                path,
+                "--file-rewind",
+                action,
+                "--rewind-id",
+                &next,
+            ],
+        )
+    };
+    assert!(String::from_utf8_lossy(&preview.stdout).contains(&next));
+    let second = page("preview");
+    assert!(second.status.success());
+    assert!(String::from_utf8_lossy(&second.stdout).contains("+last-line"));
+    assert!(!page("apply").status.success());
+    fs::write(&b, "external").unwrap();
+    assert!(!page("preview").status.success());
+    assert!(!rewind("apply").status.success());
+    assert_eq!(fs::read_to_string(&a).unwrap(), "final");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "external");
+    fs::write(&b, "final").unwrap();
+    let applied = rewind("apply");
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_eq!(fs::read_to_string(&a).unwrap(), original);
+    assert!(!b.exists());
+
+    // Simulate process loss after the first restore. Reopen the session in
+    // separate CLI processes for preview, conflict and explicit completion.
+    let journal = dir.path().join("session.json.rewind-pending");
+    assert!(!journal.exists());
+    let keys = [
+        i::workspace::rewind::FileChange::plan("a.txt", Some(original.clone()), "final")
+            .unwrap()
+            .id,
+        i::workspace::rewind::FileChange::plan("b.txt", None, "final")
+            .unwrap()
+            .id,
+    ];
+    fs::write(&journal, json!({"turn":id,"keys":keys}).to_string()).unwrap();
+    fs::write(&b, "external").unwrap();
+    assert!(!rewind("apply").status.success());
+    assert!(journal.exists());
+    assert_eq!(fs::read_to_string(&b).unwrap(), "external");
+    fs::write(&b, "final").unwrap();
+    let preview = rewind("preview");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Already restored: a.txt"));
+    assert!(journal.exists());
+    assert!(rewind("apply").status.success());
+    assert_eq!(fs::read_to_string(&a).unwrap(), original);
+    assert!(!b.exists());
+    assert!(!journal.exists());
 }
 
 #[test]

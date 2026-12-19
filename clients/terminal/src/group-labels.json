@@ -1,0 +1,19 @@
+{
+  "en": ["{count} tool call","{count} tool calls","{count} saved tool call","{count} saved tool calls","last {count}","Esc for mouse"],
+  "zh-CN": ["{count} 次工具调用","{count} 次工具调用","{count} 次历史工具调用","{count} 次历史工具调用","最近 {count} 次","按 Esc 启用鼠标"],
+  "zh-TW": ["{count} 次工具呼叫","{count} 次工具呼叫","{count} 次歷史工具呼叫","{count} 次歷史工具呼叫","最近 {count} 次","按 Esc 啟用滑鼠"],
+  "ja": ["ツール呼び出し {count} 件","ツール呼び出し {count} 件","保存済みのツール呼び出し {count} 件","保存済みのツール呼び出し {count} 件","直近 {count} 件","Esc でマウスを有効化"],
+  "ko": ["도구 호출 {count}회","도구 호출 {count}회","저장된 도구 호출 {count}회","저장된 도구 호출 {count}회","최근 {count}회","Esc로 마우스 활성화"],
+  "de": ["{count} Werkzeugaufruf","{count} Werkzeugaufrufe","{count} gespeicherter Werkzeugaufruf","{count} gespeicherte Werkzeugaufrufe","letzte {count}","Esc für Maus"],
+  "fr": ["{count} appel d’outil","{count} appels d’outil","{count} appel d’outil enregistré","{count} appels d’outil enregistrés","{count} derniers","Échap pour la souris"],
+  "es": ["{count} llamada a herramienta","{count} llamadas a herramientas","{count} llamada guardada","{count} llamadas guardadas","últimas {count}","Esc para usar el ratón"],
+  "pt": ["{count} chamada de ferramenta","{count} chamadas de ferramentas","{count} chamada salva","{count} chamadas salvas","últimas {count}","Esc para ativar o mouse"],
+  "it": ["{count} chiamata a strumento","{count} chiamate a strumenti","{count} chiamata salvata","{count} chiamate salvate","ultime {count}","Esc per il mouse"],
+  "ar": ["استدعاءات الأدوات: {count}","استدعاءات الأدوات: {count}","الاستدعاءات المحفوظة: {count}","الاستدعاءات المحفوظة: {count}","آخر {count}","Esc لتفعيل الماوس"],
+  "ru": ["Вызовы инструментов: {count}","Вызовы инструментов: {count}","Сохранённые вызовы: {count}","Сохранённые вызовы: {count}","последние {count}","Esc для мыши"],
+  "nl": ["{count} toolaanroep","{count} toolaanroepen","{count} opgeslagen toolaanroep","{count} opgeslagen toolaanroepen","laatste {count}","Esc voor muis"],
+  "pl": ["Wywołania narzędzi: {count}","Wywołania narzędzi: {count}","Zapisane wywołania: {count}","Zapisane wywołania: {count}","ostatnie {count}","Esc włącza mysz"],
+  "tr": ["{count} araç çağrısı","{count} araç çağrısı","{count} kayıtlı araç çağrısı","{count} kayıtlı araç çağrısı","son {count}","Fare için Esc"],
+  "th": ["เรียกเครื่องมือ {count} ครั้ง","เรียกเครื่องมือ {count} ครั้ง","การเรียกที่บันทึกไว้ {count} ครั้ง","การเรียกที่บันทึกไว้ {count} ครั้ง","ล่าสุด {count} ครั้ง","กด Esc เพื่อใช้เมาส์"],
+  "vi": ["{count} lần gọi công cụ","{count} lần gọi công cụ","{count} lần gọi đã lưu","{count} lần gọi đã lưu","{count} lần gần nhất","Esc để bật chuột"]
+}

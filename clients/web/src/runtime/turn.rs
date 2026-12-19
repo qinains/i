@@ -69,11 +69,13 @@ impl BrowserAgent {
             )
         };
         let mut run = harness::Run::new();
-        run.model_managed_context = config
-            .context_budget
-            .as_ref()
-            .and_then(|p| p.compaction.strategy)
-            == Some(i_context_budget::compaction::Strategy::Freehand);
+        run.model_managed_context = config.context_budget.as_ref().is_none_or(|p| {
+            p.compaction
+                .strategy
+                .map_or(p.compact_ratio.is_none(), |s| {
+                    s == i_context_budget::compaction::Strategy::ModelManaged
+                })
+        });
         if !config.read_hints {
             run.set_advisor(None);
         }
@@ -122,6 +124,7 @@ impl BrowserAgent {
             invoke,
             output_archive,
             file_history,
+            file_turn: Object::new(),
             question,
             output_batch: Vec::new(),
             output_bytes: 0,

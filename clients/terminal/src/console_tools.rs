@@ -1,3 +1,4 @@
+use i_protocol::tool_outcome::{Outcome, classify};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -10,6 +11,8 @@ pub(super) const LIMIT: usize = 48;
 
 #[derive(Clone)]
 pub(super) struct ToolLog {
+    pub changes_only: bool,
+    preview: String,
     pub input_note: Option<(&'static str, String)>,
     entries: VecDeque<Tool>,
     next: usize,
@@ -18,7 +21,9 @@ pub(super) struct ToolLog {
 impl Default for ToolLog {
     fn default() -> Self {
         Self {
+            changes_only: false,
             entries: VecDeque::new(),
+            preview: String::new(),
             next: 0,
             capacity: LIMIT,
             input_note: None,
@@ -27,19 +32,35 @@ impl Default for ToolLog {
 }
 #[derive(Clone)]
 struct Tool {
+    progress: Option<Arc<str>>,
     number: usize,
     call: Value,
     summary: String,
     // A group may be archived and opened while its last call is still running.
-    outcome: Arc<OnceLock<(String, Option<Value>)>>,
+    outcome: Arc<OnceLock<Settlement>>,
+}
+
+struct Settlement {
+    status: Outcome,
+    result: Option<Value>,
 }
 
 impl Tool {
-    fn state(&self) -> &str {
-        self.outcome.get().map_or(" [running]", |o| o.0.as_str())
+    fn state(&self) -> String {
+        self.outcome.get().map_or_else(
+            || {
+                format!(
+                    " [{}]",
+                    crate::console::tool_phase_label(
+                        self.call["name"].as_str().unwrap_or_default()
+                    )
+                )
+            },
+            |o| outcome_label(o.status),
+        )
     }
     fn result(&self) -> Option<&Value> {
-        self.outcome.get()?.1.as_ref()
+        self.outcome.get()?.result.as_ref()
     }
 }
 
@@ -55,7 +76,12 @@ fn safe(text: &str) -> String {
     result
 }
 
-fn summary(call: &Value) -> String {
+pub(crate) fn group_title(count: usize, saved: bool) -> String {
+    let index = 2 * usize::from(saved) + usize::from(count != 1);
+    crate::labels::GROUP[index].replace("{count}", &count.to_string())
+}
+
+pub(crate) fn summary(call: &Value) -> String {
     let args: Value =
         serde_json::from_str(call["arguments"].as_str().unwrap_or("")).unwrap_or_default();
     let target = args["description"]
@@ -89,81 +115,129 @@ fn summary(call: &Value) -> String {
     )
 }
 
-// Interpret only a simple final search. Pipelines, conditionals and redirections
-// can make exit 1 belong to a different command.
-fn last_search(command: &str) -> Option<&'static str> {
-    let mut quoted = false;
-    let mut start = 0;
-    for (i, c) in command.char_indices() {
-        match c {
-            '\'' => quoted = !quoted,
-            _ if quoted => {}
-            ';' => start = i + 1,
-            '|' | '&' | '<' | '>' | '\n' | '"' | '\\' | '$' | '`' | '#' | '(' | ')' => return None,
-            _ => {}
-        }
+fn status(call: &Value, result: &Value) -> Outcome {
+    if result["interrupted"] == true {
+        return Outcome::Interrupted;
     }
-    if quoted {
-        return None;
-    }
-    let mut words = command[start..].split_ascii_whitespace();
-    let program = words.next()?;
-    words.next()?;
-    match program {
-        "rg" => Some("rg"),
-        "grep" => Some("grep"),
-        _ => None,
+    classify(
+        call["name"].as_str().unwrap_or_default(),
+        &call["arguments"],
+        &result["display"],
+        result["text"].as_str().unwrap_or_default(),
+        result["failed"] == true,
+    )
+}
+
+fn outcome_label(status: Outcome) -> String {
+    let [cancelled, interrupted, timeout, signal, exit, no_match, ..] = &*crate::labels::OUTCOME;
+    match status {
+        Outcome::Done => String::new(),
+        Outcome::Cancelled => format!(" [{cancelled}]"),
+        Outcome::Interrupted => format!(" [{interrupted}]"),
+        Outcome::Timeout => format!(" [{timeout}]"),
+        Outcome::Signal => format!(" [{signal}]"),
+        Outcome::Exit(code) => format!(" [{exit} {code}]"),
+        Outcome::NoMatch(program) => format!(" [{}]", no_match.replace("{tool}", program)),
+        Outcome::Failed => format!(" [{}]", crate::labels::UI.failed),
     }
 }
 
-fn result_state(call: &Value, result: &Value) -> String {
-    let display = &result["display"];
-    let output = display["output"]
-        .as_str()
-        .or(result["text"].as_str())
-        .unwrap_or_default();
-    if call["name"] == "shell" {
-        let header = i_protocol::shell_status_header(output).unwrap_or_default();
-        if header.contains("cancelled: true") {
-            return " [cancelled]".into();
-        }
-        if header.contains("timed_out: true") {
-            return " [timeout]".into();
-        }
-        if header.starts_with("signal:") {
-            return " [signal]".into();
-        }
-        let code = display["exit_code"]
-            .as_i64()
-            .or_else(|| i_protocol::shell_status(output).0.map(i64::from));
-        if let Some(code) = code.filter(|&code| code != 0) {
-            if code == 1
-                && display["truncated"] != true
-                && output
-                    .split_once("\nstderr:\n")
-                    .is_some_and(|(_, err)| err.trim().is_empty())
-                && let Some(args) = call["arguments"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                && let Some(program) = args["command"].as_str().and_then(last_search)
+// A user message can split the display group before its last call settles.
+// Retain only diff payloads, never the command, arguments or stdout.
+#[derive(Default)]
+pub(super) struct TurnChanges {
+    files: std::collections::BTreeMap<String, Vec<Value>>,
+    bytes: usize,
+    partial: bool,
+}
+
+impl TurnChanges {
+    pub fn record(&mut self, number: usize, changes: &Value) {
+        for item in file_diffs(changes) {
+            let Some(path) = item["path"].as_str() else {
+                continue;
+            };
+            if path.is_empty()
+                || path.len() > 1024
+                || self.files.len() >= 128 && !self.files.contains_key(path)
             {
-                return format!(" [last {program}: no match, exit 1]");
+                self.partial = true;
+                continue;
             }
-            return format!(" [exit {code}]");
+            let rows = self.files.entry(path.to_owned()).or_default();
+            let size = item.to_string().len() + 32;
+            if self.bytes + size > 512 * 1024 || rows.len() >= 128 {
+                self.partial = true;
+                if rows.is_empty() {
+                    rows.push(serde_json::json!({"source":number,"path":path,"omitted":true}));
+                }
+                continue;
+            }
+            let mut item = item.clone();
+            item["source"] = serde_json::json!(number);
+            self.bytes += size;
+            rows.push(item);
         }
     }
-    if display["failed"] == true
-        || output.starts_with("ERROR:")
-        || result["text"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("ERROR:"))
-    {
-        return format!(" [{}]", crate::labels::UI.failed);
+
+    pub fn finish(self) -> Vec<ToolLog> {
+        self.finish_groups(true)
     }
-    String::new()
+
+    pub fn inline(self) -> Option<ToolLog> {
+        self.finish_groups(false).pop()
+    }
+
+    fn finish_groups(self, separate: bool) -> Vec<ToolLog> {
+        let mut files = self.files.into_values().collect::<Vec<_>>();
+        let visible = if separate { 5 } else { 1 };
+        if files.len() > visible {
+            let rest = files.drain(visible - 1..).flatten().collect();
+            files.push(rest);
+        }
+        files
+            .into_iter()
+            .map(|files| {
+                let outcome = OnceLock::new();
+                let mut result = Value::Null;
+                result["display"]["diff"]["files"] = Value::Array(files);
+                let _ = outcome.set(Settlement {
+                    status: Outcome::Done,
+                    result: Some(result),
+                });
+                let tool = Tool {
+                    progress: None,
+                    number: 1,
+                    call: Value::Null,
+                    summary: crate::labels::WORK[1].clone(),
+                    outcome: Arc::new(outcome),
+                };
+                ToolLog {
+                    changes_only: true,
+                    next: 1,
+                    entries: VecDeque::from([tool]),
+                    preview: if self.partial {
+                        "…".into()
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
 }
 
 impl ToolLog {
+    pub fn changes_title(&self, open: bool) -> String {
+        format!(
+            "  {} Δ {}{}{}",
+            if open { "▼" } else { "▸" },
+            crate::labels::WORK[1],
+            self.changes_since(0),
+            self.preview
+        )
+    }
     pub fn command(&self, number: usize) -> Option<String> {
         let call = &self
             .entries
@@ -180,6 +254,11 @@ impl ToolLog {
         };
         for event in events {
             log.apply(event.clone());
+            if event["type"] == "tool"
+                && let Some(progress) = event["_progress"].as_str()
+            {
+                log.attach_progress(progress.into());
+            }
         }
         log.interrupt_pending();
         log
@@ -190,6 +269,8 @@ impl ToolLog {
 
     pub fn snapshot_since(&self, number: usize) -> Self {
         Self {
+            changes_only: self.changes_only,
+            preview: String::new(),
             entries: self
                 .entries
                 .iter()
@@ -204,7 +285,23 @@ impl ToolLog {
 
     pub fn apply(&mut self, event: Value) -> Option<String> {
         match event["type"].as_str() {
+            Some("shell_preview") => {
+                if self
+                    .entries
+                    .back()
+                    .is_some_and(|t| t.call["name"] == "shell" && t.outcome.get().is_none())
+                {
+                    self.preview
+                        .push_str(&safe(event["delta"].as_str().unwrap_or_default()));
+                    let start = self
+                        .preview
+                        .ceil_char_boundary(self.preview.len().saturating_sub(6000));
+                    self.preview.drain(..start);
+                }
+                None
+            }
             Some("tool") => {
+                self.preview.clear();
                 if self.entries.len() >= self.capacity {
                     self.entries.pop_front();
                 }
@@ -212,6 +309,7 @@ impl ToolLog {
                 let summary = summary(&event);
                 let label = format!("  #{} {}", self.next, summary);
                 self.entries.push_back(Tool {
+                    progress: None,
                     number: self.next,
                     call: event,
                     summary,
@@ -227,18 +325,140 @@ impl ToolLog {
                     .rev()
                     .find(|tool| tool.outcome.get().is_none() && tool.call["id"] == *id)
                 {
-                    let _ = call
-                        .outcome
-                        .set((result_state(&call.call, &event), Some(event)));
+                    let _ = call.outcome.set(Settlement {
+                        status: status(&call.call, &event),
+                        result: Some(event),
+                    });
                 }
                 None
             }
             _ => None,
         }
     }
+    pub fn attach_progress(&mut self, text: Arc<str>) {
+        if let Some(tool) = self.entries.back_mut() {
+            tool.progress = Some(text);
+        }
+    }
+    pub fn settled_success(&self, number: usize) -> bool {
+        self.entries.iter().any(|t| {
+            t.number == number
+                && t.outcome
+                    .get()
+                    .is_some_and(|o| matches!(o.status, Outcome::Done | Outcome::NoMatch(_)))
+        })
+    }
+    pub fn pending_number(&self, id: &Value) -> Option<usize> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|t| t.outcome.get().is_none() && t.call["id"] == *id)
+            .map(|t| t.number)
+    }
+
+    pub fn file_entries_since(&self, start: usize) -> Vec<(usize, usize, String)> {
+        let mut files = std::collections::BTreeMap::new();
+        for tool in self.entries.iter().filter(|t| t.number > start) {
+            if let Some(result) = tool.result() {
+                for (i, item) in file_diffs(&result["display"]["diff"]).iter().enumerate() {
+                    if let Some(path) = item["path"].as_str() {
+                        files.insert(path, (tool.number, i));
+                    }
+                }
+            }
+        }
+        files
+            .into_iter()
+            .map(|(path, (id, i))| (id, i, safe(path).replace(['\n', '\t'], " ")))
+            .collect()
+    }
+
+    pub fn file_details(
+        &self,
+        start: usize,
+        id: usize,
+        index: usize,
+    ) -> Option<(String, impl Iterator<Item = String> + '_)> {
+        let result = self.entries.iter().find(|t| t.number == id)?.result()?;
+        let path = file_diffs(&result["display"]["diff"]).get(index)?["path"].as_str()?;
+        let chunks = self
+            .entries
+            .iter()
+            .filter(move |t| t.number > start)
+            .flat_map(move |tool| {
+                tool.result()
+                    .into_iter()
+                    .flat_map(|r| file_diffs(&r["display"]["diff"]))
+                    .filter(move |d| d["path"] == path)
+                    .map(move |change| {
+                        let number = if self.changes_only {
+                            change["source"].as_u64().unwrap_or_default() as usize
+                        } else {
+                            tool.number
+                        };
+                        let mut body = String::new();
+                        diff(&mut body, &format!("#{number} {path}"), change, false);
+                        body
+                    })
+            });
+        Some((safe(path).replace(['\n', '\t'], " "), chunks))
+    }
+
+    pub fn changes_since(&self, start: usize) -> String {
+        let mut files = std::collections::BTreeSet::new();
+        let (mut adds, mut removes, mut partial) = (0u64, 0u64, false);
+        for tool in self.entries.iter().rev().take_while(|t| t.number > start) {
+            let Some(changes) = tool.result().and_then(|r| r["display"].get("diff")) else {
+                continue;
+            };
+            for diff in file_diffs(changes) {
+                let Some(path) = diff["path"].as_str() else {
+                    continue;
+                };
+                files.insert(path);
+                if let (Some(a), Some(d)) = (diff["added"].as_u64(), diff["removed"].as_u64()) {
+                    adds = adds.saturating_add(a);
+                    removes = removes.saturating_add(d);
+                    continue;
+                }
+                partial |= diff["truncated"] == true || diff["omitted"] == true;
+                for row in diff["rows"].as_array().into_iter().flatten() {
+                    match row["kind"].as_str() {
+                        Some("add") => adds = adds.saturating_add(1),
+                        Some("remove") => removes = removes.saturating_add(1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if files.is_empty() {
+            return String::new();
+        }
+        let name = if files.len() == 1 {
+            safe(files.first().unwrap()).replace(['\n', '\t'], " ")
+        } else {
+            format!("{} {}", files.len(), crate::labels::WORK[3])
+        };
+        format!(
+            " · {name} +{adds} -{removes}{}",
+            if partial { "…" } else { "" }
+        )
+    }
+    pub fn latest_failed(&self) -> Option<usize> {
+        let t = self.entries.back()?;
+        (t.outcome.get()?.status.state() == "Failed").then_some(t.number)
+    }
+    pub fn live_shell(&self, id: usize) -> bool {
+        self.entries.back().is_some_and(|t| {
+            t.number == id && t.call["name"] == "shell" && t.outcome.get().is_none()
+        })
+    }
     pub fn interrupt_pending(&mut self) {
         for tool in &mut self.entries {
-            tool.outcome.get_or_init(|| (" [interrupted]".into(), None));
+            tool.outcome.get_or_init(|| Settlement {
+                status: Outcome::Interrupted,
+                result: None,
+            });
         }
     }
     pub fn list(&self) -> Vec<(usize, String)> {
@@ -301,17 +521,53 @@ impl ToolLog {
                 tool.summary.clone()
             }
         );
-        if let Some(result) = tool.result()
-            && let Some(path) = result["display"]["diff"]["path"].as_str()
+        if let Some(progress) = &tool.progress {
+            indented(&mut body, progress);
+        }
+        if let Some(result) = tool.result() {
+            let files = file_diffs(&result["display"]["diff"]);
+            if matches!(tool.call["name"].as_str(), Some("edit" | "write"))
+                && !files.iter().any(|item| item["path"].is_string())
+            {
+                let _ = writeln!(
+                    body,
+                    "  {}: {}",
+                    crate::labels::WORK[1],
+                    crate::labels::DIFF[4]
+                );
+            }
+            for item in files {
+                if let Some(path) = item["path"].as_str() {
+                    diff(&mut body, path, item, color);
+                }
+            }
+        } else if tool.call["name"] == "edit"
+            && tool.outcome.get().is_none()
+            && let Some(edits) = args.as_ref().and_then(|a| a["edits"].as_array())
         {
-            diff(&mut body, path, &result["display"]["diff"], color);
-        } else if matches!(tool.call["name"].as_str(), Some("edit" | "write"))
-            && tool.result().is_some()
-        {
-            let _ = writeln!(body, "  Changes: no diff was saved for this call.");
+            // These are requested replacements, not the result of reading a file.
+            let _ = writeln!(
+                body,
+                "  {}: [{}]",
+                crate::labels::WORK[1],
+                crate::labels::WORK[2]
+            );
+            let mut rows = 0;
+            'preview: for edit in edits {
+                for (key, mark) in [("old", '-'), ("new", '+')] {
+                    for line in edit[key].as_str().unwrap_or_default().lines() {
+                        if rows == 64 {
+                            let _ = writeln!(body, "                 ...");
+                            break 'preview;
+                        }
+                        let _ = writeln!(body, "                {mark} {}", safe(line));
+                        rows += 1;
+                    }
+                }
+            }
         }
         if let Some(Value::String(text)) = &command {
-            let _ = writeln!(body, "  Shell command:");
+            let _ = writeln!(body, "  {}:", crate::labels::ACTIVITY.shell_command);
             indented(&mut body, text);
         }
         if command.is_none()
@@ -320,7 +576,7 @@ impl ToolLog {
                 .and_then(Value::as_object)
                 .is_some_and(|fields| !fields.is_empty())
         {
-            let _ = writeln!(body, "  Arguments:");
+            let _ = writeln!(body, "  {}:", crate::labels::CONTEXT[4]);
             let formatted = args
                 .as_ref()
                 .and_then(|value| serde_json::to_string_pretty(value).ok());
@@ -331,9 +587,14 @@ impl ToolLog {
             if let Some(ms) = display["elapsed_ms"].as_u64() {
                 let exit = display["exit_code"]
                     .as_i64()
-                    .map(|code| format!(" · Exit {code}"))
+                    .map(|code| format!(" · {} {code}", crate::labels::OUTCOME[4]))
                     .unwrap_or_default();
-                let _ = writeln!(body, "  Duration: {ms} ms{exit}");
+                let _ = writeln!(
+                    body,
+                    "  {}: {ms} {}{exit}",
+                    crate::labels::OUTCOME[6],
+                    crate::labels::UI.timing.millisecond
+                );
             }
             let _ = writeln!(body, "  {}:", crate::labels::UI.result);
             indented(
@@ -346,16 +607,18 @@ impl ToolLog {
             if display["truncated"] == true
                 && let Some(archive) = result["text"].as_str().and_then(archive_id)
             {
-                let _ = writeln!(body, "    Continue with /outputs {}", safe(archive));
+                let _ = writeln!(body, "    → /outputs {}", safe(archive));
             }
+        } else if self.live_shell(number) && !self.preview.is_empty() {
+            indented(&mut body, &self.preview);
         } else {
             let _ = writeln!(
                 body,
                 "  {}",
                 if tool.outcome.get().is_some() {
-                    "Interrupted; no result recorded."
+                    &crate::labels::OUTCOME[8]
                 } else {
-                    "Waiting for result..."
+                    &crate::labels::OUTCOME[7]
                 }
             );
         }
@@ -376,8 +639,37 @@ fn indented(body: &mut String, value: &str) {
     }
 }
 
+fn file_diffs(value: &Value) -> &[Value] {
+    value["files"]
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
+}
+
 fn diff(body: &mut String, path: &str, diff: &Value, color: bool) {
-    let _ = writeln!(body, "  Changes: {}", safe(path));
+    if diff["status"] == "R"
+        && let Some(from) = diff["from"].as_str()
+    {
+        let _ = writeln!(
+            body,
+            "  {}: R {} → {}",
+            crate::labels::WORK[1],
+            safe(from).replace(['\n', '\t'], " "),
+            safe(path).replace(['\n', '\t'], " ")
+        );
+        return;
+    }
+    let status = match diff["status"].as_str() {
+        Some("A") => "A ",
+        Some("D") => "D ",
+        Some("M") => "M ",
+        _ => "",
+    };
+    let _ = writeln!(
+        body,
+        "  {}: {status}{}",
+        crate::labels::WORK[1],
+        safe(path).replace(['\n', '\t'], " ")
+    );
     for row in diff["rows"].as_array().into_iter().flatten() {
         let (mark, style) = match row["kind"].as_str() {
             Some("add") => ('+', "\x1b[32m"),
@@ -404,21 +696,23 @@ fn diff(body: &mut String, path: &str, diff: &Value, color: bool) {
         };
         let _ = writeln!(body, "    {style}{old:>5} {new:>5} {mark} {line}{reset}");
         if row["no_newline"] == true {
-            let _ = writeln!(body, "                 No newline at end of file");
+            let _ = writeln!(body, "                 {}", crate::labels::DIFF[5]);
         }
     }
     if diff["omitted"] == true {
-        let _ = writeln!(body, "    Diff unavailable for this file size or format.");
+        let _ = writeln!(body, "    {}", crate::labels::DIFF[6]);
     } else if diff["truncated"] == true {
-        let _ = writeln!(body, "    ... More changes omitted from this preview.");
+        let _ = writeln!(body, "    ... {}", crate::labels::DIFF[7]);
     } else if diff["rows"].as_array().is_some_and(Vec::is_empty) {
         let _ = writeln!(
             body,
             "    {}",
-            if diff["new_file"] == true {
-                "Created an empty file."
+            if diff["status"] == "D" {
+                &crate::labels::DIFF[8]
+            } else if diff["new_file"] == true {
+                &crate::labels::DIFF[9]
             } else {
-                "No text changes."
+                &crate::labels::DIFF[10]
             }
         );
     }
@@ -429,20 +723,33 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn live_shell_preview_is_bounded_and_replaced_on_failure() {
+        let mut log = ToolLog::default();
+        log.apply(json!({"type":"tool","id":"a","name":"shell","arguments":"{}"}));
+        log.apply(
+            json!({"type":"shell_preview","delta":format!("{}\x1b[2Jtail","文".repeat(5000))}),
+        );
+        let preview = log.details(1, false).unwrap();
+        assert!(preview.len() < 6200 && preview.contains("tail") && !preview.contains('\x1b'));
+        log.apply(json!({"type":"tool_result","id":"a","text":"ERROR: failed"}));
+        assert_eq!(log.latest_failed(), Some(1));
+        assert!(!log.details(1, false).unwrap().contains("tail"));
+    }
+    #[test]
     fn final_search_miss_does_not_hide_other_shell_failures() {
         let state = |cmd: &str, code: i32, stderr: &str| {
             let args = json!({"command":cmd});
             let output =
                 format!("status: exit status: {code}\nstdout:\nearlier output\nstderr:\n{stderr}");
-            result_state(
+            status(
                 &json!({"name":"shell","arguments":args.to_string()}),
                 &json!({"display":{"output":output,"failed":true}}),
             )
         };
         let cmd = "cd relay; sed -n '1,2p;5,8p' file; rg -n 'host|readFileSync' file";
-        assert_eq!(state(cmd, 1, ""), " [last rg: no match, exit 1]");
-        assert_eq!(state(cmd, 1, "permission denied"), " [exit 1]");
-        assert_eq!(state(cmd, 2, ""), " [exit 2]");
+        assert_eq!(state(cmd, 1, ""), Outcome::NoMatch("rg"));
+        assert_eq!(state(cmd, 1, "permission denied"), Outcome::Exit(1));
+        assert_eq!(state(cmd, 2, ""), Outcome::Exit(2));
         for cmd in [
             "rg x | false",
             "false && rg x",
@@ -450,19 +757,20 @@ mod tests {
             "rg x; false",
             "false # ; rg x",
         ] {
-            assert_eq!(state(cmd, 1, ""), " [exit 1]");
+            assert_eq!(state(cmd, 1, ""), Outcome::Exit(1));
         }
     }
     #[test]
     fn shell_status_precedes_the_command_and_ignores_stdout() {
         for (header, expected) in [
-            ("exit status: 1", " [exit 1]"),
-            ("exit status: 127", " [exit 127]"),
-            ("signal: 9; timed_out: true", " [timeout]"),
-            ("signal: 9; cancelled: true", " [cancelled]"),
-            ("signal: 9", " [signal]"),
-            ("exit status: 0", ""),
+            ("exit status: 1", Outcome::Exit(1)),
+            ("exit status: 127", Outcome::Exit(127)),
+            ("signal: 9; timed_out: true", Outcome::Timeout),
+            ("signal: 9; cancelled: true", Outcome::Cancelled),
+            ("signal: 9", Outcome::Signal),
+            ("exit status: 0", Outcome::Done),
         ] {
+            let expected = outcome_label(expected);
             let args = json!({"command":format!("rg {}", "x".repeat(300))});
             let output = format!(
                 "[Tool output abc]\nstatus: {header}\nstdout:\nstatus: exit status: 1; timed_out: true"
@@ -479,6 +787,33 @@ mod tests {
         }
     }
     #[test]
+    fn localized_edit_separates_requested_preview_from_missing_result_diff() {
+        let mut log = ToolLog::default();
+        log.apply(json!({"type":"tool","id":"a","name":"edit","arguments":r#"{"edits":[{"old":"old","new":"new"}]}"#}));
+        let preview = log.details(1, false).unwrap();
+        assert!(preview.contains(&format!(
+            "  {}: [{}]",
+            crate::labels::WORK[1],
+            crate::labels::WORK[2]
+        )));
+        log.apply(
+            json!({"type":"tool_result","id":"a","display":{"output":"unchanged","elapsed_ms":10}}),
+        );
+        let result = log.details(1, false).unwrap();
+        assert!(result.contains(&format!(
+            "  {}: {}",
+            crate::labels::WORK[1],
+            crate::labels::DIFF[4]
+        )));
+        assert!(result.contains(&format!(
+            "  {}: 10 {}",
+            crate::labels::OUTCOME[6],
+            crate::labels::UI.timing.millisecond
+        )));
+        assert!(!result.contains("+ new"));
+    }
+
+    #[test]
     fn groups_current_results_without_treating_tool_output_as_terminal_commands() {
         let mut log = ToolLog::default();
         assert!(log.apply(json!({"type":"tool","id":"a","name":"shell","arguments":"{\"command\":\"echo hi\"}"})).unwrap().contains("echo hi"));
@@ -486,14 +821,19 @@ mod tests {
         let details = log.details(1, true).unwrap();
         assert!(
             details.contains(&format!(
-                "Shell command:\n    echo hi\n  {}:",
+                "{}:\n    echo hi\n  {}:",
+                crate::labels::ACTIVITY.shell_command,
                 crate::labels::UI.result
             )) && !details.contains("\u{1b}")
         );
-        assert!(!details.contains("Arguments:"));
+        assert!(!details.contains(&format!("  {}:", crate::labels::CONTEXT[4])));
         log.apply(json!({"type":"tool","id":"a","name":"edit","arguments":"{}"}));
         log.interrupt_pending();
-        assert!(log.details(2, false).unwrap().contains("Interrupted"));
+        assert!(
+            log.details(2, false)
+                .unwrap()
+                .contains(&crate::labels::OUTCOME[8])
+        );
     }
 
     #[test]

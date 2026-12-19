@@ -1,7 +1,101 @@
 use super::*;
+use i::platform::FileSystem as _;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod shell_preview;
+
+// New call IDs and display-only descriptions are not evidence of a new effect.
+// Keep only identities, not another copy of file contents or shell arguments.
+#[derive(Default)]
+pub(super) struct InterruptedEffects(std::collections::HashSet<[u8; 32]>);
+
+impl InterruptedEffects {
+    fn key(name: &str, args: &Value) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        match name {
+            "write" | "edit" => {
+                hash.update(b"file\0");
+                let path = Path::new(args["path"].as_str().unwrap_or_default());
+                for part in path.components() {
+                    if let std::path::Component::Normal(component) = part {
+                        hash.update(component.as_encoded_bytes());
+                        hash.update([0]);
+                    }
+                }
+            }
+            "shell" => {
+                hash.update(b"command\0");
+                hash.update(args["command"].as_str().unwrap_or_default().trim());
+            }
+            _ => {
+                hash.update(b"other\0");
+                hash.update(name);
+                hash.update([0]);
+                hash.update(args.to_string());
+            }
+        }
+        hash.finalize().into()
+    }
+
+    pub(super) fn from_journal(journal: &Value) -> Result<Self> {
+        let mut effects = Self::default();
+        for call in i::agent::history::tool_calls(&journal["assistant"])? {
+            let status = journal["calls"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| r["id"] == call["id"]))
+                .and_then(|row| row["status"].as_str());
+            if matches!(status, Some("executing" | "started" | "finished")) {
+                let function = &call["function"];
+                let args = serde_json::from_str(field(function, "arguments")?)?;
+                effects.0.insert(Self::key(field(function, "name")?, &args));
+            }
+        }
+        Ok(effects)
+    }
+
+    fn repeated(&self, name: &str, args: &Value) -> bool {
+        !self.0.is_empty() && self.0.contains(&Self::key(name, args))
+    }
+}
+
+#[test]
+fn interruption_identifies_repeated_effects_even_with_new_ids() -> Result<()> {
+    let rows = [
+        ("edit", json!({"path":"note","edits":[]}), "executing"),
+        (
+            "shell",
+            json!({"command":"generate","timeout_seconds":10}),
+            "finished",
+        ),
+        ("write", json!({"path":"draft"}), "waiting_approval"),
+    ];
+    let journal = json!({
+        "assistant":{"role":"assistant","tool_calls":rows.iter().enumerate().map(|(i,(name,args,_))|
+            json!({"type":"function","id":i.to_string(),"function":{"name":name,"arguments":args.to_string()}})
+        ).collect::<Vec<_>>()},
+        "calls":rows.iter().enumerate().map(|(i,(_,_,status))|
+            json!({"id":i.to_string(),"status":status})
+        ).collect::<Vec<_>>()
+    });
+    let guard = InterruptedEffects::from_journal(&journal)?;
+    assert!(guard.repeated("write", &json!({"path":"./note","content":"new"})));
+    assert!(guard.repeated(
+        "shell",
+        &json!({"command":"generate","description":"retry"})
+    ));
+    assert!(!guard.repeated("shell", &json!({"command":"inspect"})));
+    assert!(!guard.repeated("write", &json!({"path":"draft"})));
+    Ok(())
+}
 
 // Re-read at dispatch: the owner can revoke a Control grant during a hook.
+pub(super) fn local_external_access(allow_all: bool) -> bool {
+    allow_all
+        && !share_sandbox::shared()
+        && env::var_os("I_CONSOLE_SHARED_TASK").is_none()
+        && !console_requires_ask(true)
+}
+
 fn console_requires_ask(allow_all: bool) -> bool {
     let path = env::var_os("I_CONSOLE_APPROVAL_MODE_FILE").map(std::path::PathBuf::from);
     i_services::approval::requires_ask(
@@ -15,6 +109,7 @@ pub(super) fn shell_program() -> &'static str {
     if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }
 }
 pub(super) struct ToolLifecycle<'a> {
+    pub(super) api: Option<&'a Api>,
     pub(super) load_output: &'a (dyn Fn(&str, usize) -> Result<String> + Sync),
     pub(super) waiting: &'a (dyn Fn() -> Result<()> + Sync),
     pub(super) executing: &'a (dyn Fn() -> Result<()> + Sync),
@@ -89,13 +184,28 @@ impl Workspace {
             blockers::Kind::PolicyDenied
         );
         let shell_opt_in = name == "shell" && plugin.is_none() && plugins.allow_unsandboxed_shell;
+        let file_confirmation = if plugin.is_none()
+            && matches!(name, "write" | "edit")
+            && local_external_access(plugins.allow_all)
+            && !self.recovering_effects
+        {
+            let fs = i::platform::native::NativeFs::new(self.root.clone())?.with_external_writes();
+            let path = fs.resolve_path(field(args, "path")?, false)?;
+            let full = self.root.join(&path);
+            plugins
+                .tool_policy
+                .file_aliases(name, args, &[&path, &full])?
+        } else {
+            false
+        };
         let mandatory = (if shell_opt_in {
             plugins
                 .tool_policy
                 .explicitly_requires_confirmation(name, args)
         } else {
             plugins.tool_policy.requires_confirmation(name, args)
-        }) || plugin.is_some_and(|plugin| plugin["risk"] == "high");
+        }) || file_confirmation
+            || plugin.is_some_and(|plugin| plugin["risk"] == "high");
         if plugin.is_some() && matches!(name, "browser_verify" | "mac_verify") {
             ensure!(!share_sandbox::shared(), "UI verification is local only");
         }
@@ -120,14 +230,22 @@ impl Workspace {
         } else {
             "not sandboxed"
         };
+        let repeated = (!read_only || plugin.is_some()) && self.interrupted.repeated(name, args);
+        let warning = if repeated {
+            "Potential repeat of an interrupted batch. Check the previous outcome first.\n"
+        } else {
+            ""
+        };
         let description =
-            format!("TOOL {name} ({boundary})\nArguments: {args}\nPlugin: {plugin:?}");
+            format!("{warning}TOOL {name} ({boundary})\nArguments: {args}\nPlugin: {plugin:?}");
         // A newly generated call may repeat an effect lost between execution
         // and journal commit, even if its ID or arguments have changed.
-        let ask = if self.recovering_effects || console_requires_ask(plugins.allow_all) {
+        let ask = if repeated || self.recovering_effects || console_requires_ask(plugins.allow_all)
+        {
             !read_only || plugin.is_some() || mandatory || decision == "ask"
         } else {
             ((decision == "ask" || mandatory) && !plugins.allow_all)
+                || file_confirmation
                 || plugins
                     .tool_policy
                     .explicitly_requires_confirmation(name, args)
@@ -152,6 +270,7 @@ impl Workspace {
             plugins,
             slots,
             ToolLifecycle {
+                api: None,
                 load_output: &|_, _| bail!("no retained outputs"),
                 waiting: &|| Ok(()),
                 executing: &|| Ok(()),
@@ -276,11 +395,24 @@ impl Workspace {
         let files = i::platform::native::NativeFs::new(self.root.clone())?;
         let files = if env::var_os("I_CONSOLE_SHARED_TASK").is_some() {
             files.restricted()
+        } else if plugin.is_none()
+            && matches!(name, "write" | "edit")
+            && !self.recovering_effects
+            && local_external_access(plugins.allow_all)
+        {
+            files.with_external_writes()
         } else {
             files
         };
-        let original = if name == "edit" {
-            Some(read_text(&files.path(Path::new(field(args, "path")?))?)?)
+        let target = if plugin.is_none() && matches!(name, "write" | "edit") {
+            Some(files.mutation_target(&files.resolve_path(field(args, "path")?, false)?)?)
+        } else {
+            None
+        };
+        let original = if name == "edit"
+            && let Some(target) = &target
+        {
+            Some(read_text(target)?)
         } else {
             None
         };
@@ -368,11 +500,26 @@ impl Workspace {
                 ensure!(slots > 0, "at most 8 images per tool batch");
                 shared.limits.file_bytes = 8 * 1024 * 1024;
             }
-            if let Some(original) = original {
+            if let Some(target) = target {
+                if !target.starts_with(&self.root) {
+                    ensure!(
+                        local_external_access(plugins.allow_all),
+                        "external write requires local --allow-all in auto mode"
+                    );
+                }
                 ensure!(
-                    read_text(&shared.fs.path(Path::new(field(args, "path")?))?)? == original,
-                    "file changed during approval; retry"
+                    shared
+                        .fs
+                        .mutation_target(&shared.fs.resolve_path(field(args, "path")?, false)?)?
+                        == target,
+                    "file target changed during approval"
                 );
+                if let Some(original) = original {
+                    ensure!(
+                        read_text(&target)? == original,
+                        "file changed during approval; retry"
+                    );
+                }
             }
             executing()?;
             return if let Some(record) = record {
@@ -399,14 +546,61 @@ impl Workspace {
             Stdio::from(file)
         };
         ensure!(!cancelled(), "cancelled");
+        let local = !self.recovering_effects
+            && !share_sandbox::shared()
+            && env::var_os("I_CONSOLE_SHARED_TASK").is_none()
+            && lifecycle
+                .api
+                .is_some_and(|api| !api.turn.private_turn && api.turn.private_context.is_none());
+        let snapshots = if local && record.is_some() {
+            shell_snapshots(&self.root).await?
+        } else {
+            Vec::new()
+        };
+        let preview = if local
+            && console_tools_enabled()
+            && !lifecycle
+                .api
+                .is_some_and(|api| api.plugins.handles("after_tool"))
+            && env::var_os("I_NO_SHELL_DIFF").is_none()
+        {
+            shell_preview::Capture::start(&self.root, field(args, "command")?, &snapshots).await
+        } else {
+            None
+        };
+        ensure!(!cancelled(), "cancelled");
         executing()?;
-        let (output, timed_out) = self.shell_with_stdin(
-            field(args, "command")?,
-            shell_limit.context("missing shell timeout policy")?,
-            cancelled,
-            stdin,
-        )?;
-        Ok(json!({"output":output,"_i_shell_timed_out":timed_out}))
+        let run = || {
+            self.shell_with_stdin(
+                field(args, "command")?,
+                shell_limit.context("missing shell timeout policy")?,
+                cancelled,
+                stdin,
+                local
+                    && console_tools_enabled()
+                    && !lifecycle
+                        .api
+                        .is_some_and(|api| api.plugins.handles("after_tool")),
+            )
+        };
+        let result = match lifecycle.api {
+            Some(api) => api.during_command(run),
+            None => run(),
+        };
+        // A cancelled or failed process may already have modified its files.
+        if let Some(record) = record {
+            for (path, before) in snapshots {
+                if let Err(e) = save_shell_change(&self.root, &path, before, record).await {
+                    eprintln!("[Shell rewind unavailable: {e}]");
+                }
+            }
+        }
+        let (output, timed_out) = result?;
+        let diff = match preview {
+            Some(capture) => capture.finish().await,
+            None => Value::Null,
+        };
+        Ok(json!({"output":output,"_i_shell_timed_out":timed_out,"_i_diff":diff}))
     }
     #[cfg(test)]
     pub(super) fn shell(
@@ -415,7 +609,7 @@ impl Workspace {
         limit: Duration,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(String, bool)> {
-        self.shell_with_stdin(command, limit, cancelled, Stdio::null())
+        self.shell_with_stdin(command, limit, cancelled, Stdio::null(), false)
     }
 
     fn shell_with_stdin(
@@ -424,6 +618,7 @@ impl Workspace {
         limit: Duration,
         cancelled: &(dyn Fn() -> bool + Sync),
         stdin: Stdio,
+        live: bool,
     ) -> Result<(String, bool)> {
         let (mut cmd, _snapshot) = share_sandbox::command(&self.root, shell_program())?;
         #[cfg(windows)]
@@ -445,19 +640,38 @@ impl Workspace {
         ensure!(!cancelled(), "cancelled");
         let mut child = cmd.group_spawn().context("start shell")?;
         let activity = Arc::new(AtomicBool::new(false));
-        let stdout = drain(
+        let preview = live.then(|| Arc::new(Mutex::new(Vec::new())));
+        let stdout = drain_live(
             child.inner().stdout.take().context("missing stdout")?,
             self.io_limit,
             activity.clone(),
+            preview.clone(),
         );
-        let stderr = drain(
+        let stderr = drain_live(
             child.inner().stderr.take().context("missing stderr")?,
             self.io_limit,
             activity.clone(),
+            preview.clone(),
         );
         let started = Instant::now();
         console_frame(&format!(":shell:{}", limit.as_secs()));
-        let outcome = wait_process(child, started, limit, cancelled, &activity);
+        let tick = std::cell::Cell::new(started);
+        let poll = || {
+            if let Some(preview) = &preview
+                && tick.get().elapsed() >= Duration::from_millis(300)
+            {
+                tick.set(Instant::now());
+                let bytes = std::mem::take(&mut *preview.lock().unwrap());
+                if !bytes.is_empty() {
+                    console_frame(&format!(
+                        ":tool-view:{}",
+                        json!({"type":"shell_preview","delta":String::from_utf8_lossy(&bytes)})
+                    ));
+                }
+            }
+            cancelled()
+        };
+        let outcome = wait_process(child, started, limit, &poll, &activity);
         let elapsed = started.elapsed();
         console_frame(":shell-done");
         let (status, timed_out, cancelled) = outcome?;
@@ -486,6 +700,299 @@ impl Workspace {
             timed_out,
         ))
     }
+}
+
+// Explicit owner-selected files only. Do not infer access from shell text.
+async fn shell_snapshots(root: &Path) -> Result<Vec<(String, Option<String>)>> {
+    let Ok(paths) = env::var("I_SHELL_REWIND_PATHS") else {
+        return Ok(Vec::new());
+    };
+    let paths: std::collections::BTreeSet<String> =
+        serde_json::from_str(&paths).context("I_SHELL_REWIND_PATHS expects a JSON array")?;
+    ensure!(paths.len() <= 8, "at most eight shell rewind files");
+    let files = i::platform::native::NativeFs::new(root.to_owned())?.restricted();
+    let mut snapshots = Vec::new();
+    for path in paths {
+        files.archive_target(Path::new(&path))?;
+        let before = i::workspace::rewind::read(&files, Path::new(&path)).await?;
+        snapshots.push((path, before));
+    }
+    Ok(snapshots)
+}
+
+async fn save_shell_change(
+    root: &Path,
+    path: &str,
+    before: Option<String>,
+    record: &(dyn Fn(i::workspace::rewind::FileChange) -> Result<()> + Sync),
+) -> Result<()> {
+    let files = i::platform::native::NativeFs::new(root.to_owned())?.restricted();
+    files.archive_target(Path::new(path))?;
+    let after = i::workspace::rewind::read(&files, Path::new(path)).await?;
+    if let Some(change) = i::workspace::rewind::FileChange::snapshot(path, before, after.as_deref())
+    {
+        record(change)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_protects_delivered_files_without_silently_refreshing_a_baseline() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = i::workspace::Workspace::new(
+        i::platform::native::NativeFs::new(temp.path().to_owned())?,
+        i::workspace::Limits::browser(),
+    );
+    let path = temp.path().join("first.txt");
+    let other = temp.path().join("second.txt");
+    std::fs::write(&path, "visible\nold")?;
+    std::fs::write(&other, "visible\nother")?;
+    let search = json!({"pattern":"visible","limit":1});
+    workspace.execute("search", &search).await?;
+    std::fs::write(&path, "visible\neditor")?;
+    workspace.execute("search", &search).await?;
+    let write = json!({"path":"first.txt","content":"new"});
+    let err = workspace.execute("write", &write).await.unwrap_err();
+    assert!(err.to_string().contains("changed since last read"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path)?, "visible\neditor");
+    workspace
+        .execute("read", &json!({"files":[{"path":"first.txt"}]}))
+        .await?;
+    workspace.execute("write", &write).await?;
+    workspace
+        .execute("search", &json!({"pattern":"visible","mode":"files"}))
+        .await?;
+    std::fs::write(&other, "changed")?;
+    workspace
+        .execute("write", &json!({"path":"second.txt","content":"new"}))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_mutation_checks_aliases_and_does_not_extend_archives() -> Result<()> {
+    use i::platform::native::NativeFs;
+    let dir = tempfile::tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    let project = root.join("project");
+    std::fs::create_dir(&project)?;
+    let note = root.join("note");
+    std::fs::write(&note, "before")?;
+    let ws = i::workspace::Workspace::new(
+        NativeFs::new(project.clone())?.with_external_writes(),
+        i::workspace::Limits::browser(),
+    );
+    ws.execute("read", &json!({"files":[{"path":"../note"}]}))
+        .await?;
+    std::fs::write(&note, "manual")?;
+    let edit = json!({"path":note,"edits":[{"old":"manual","new":"approved"}]});
+    assert!(
+        ws.execute("edit", &edit)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("changed since last read")
+    );
+    ws.execute("read", &json!({"files":[{"path":note}]}))
+        .await?;
+    let result = ws.execute("edit", &edit).await?;
+    assert_eq!(result["_i_diff"]["added"], 1);
+    assert_eq!(std::fs::read_to_string(&note)?, "approved");
+    assert!(ws.fs.archive_target(&note).is_err());
+    assert!(
+        NativeFs::new(project.clone())?
+            .restricted()
+            .with_external_writes()
+            .resolve_path("../note", false)
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&root, root.join("linked"))?;
+        assert!(
+            ws.execute("write", &json!({"path":"../linked/note","content":"bad"}))
+                .await
+                .is_err()
+        );
+        std::fs::hard_link(&note, root.join("hard"))?;
+        assert!(
+            ws.execute("write", &json!({"path":"../hard","content":"bad"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&note)?, "approved");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn absolute_reads_protect_relative_writes_even_after_cache_eviction() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.join("note.txt");
+    let workspace = i::workspace::Workspace::new(
+        i::platform::native::NativeFs::new(root.clone())?.with_external_reads(),
+        i::workspace::Limits::browser(),
+    );
+    std::fs::write(&path, "before")?;
+    let read = json!({"files":[{"path":path}]});
+    let write = json!({"path":"./note.txt","content":"new"});
+    workspace.execute("read", &read).await?;
+    let checkpoint = workspace.read_versions.checkpoint(&root);
+    assert!(!checkpoint.is_empty());
+    assert!(!checkpoint.windows(8).any(|s| s == b"note.txt"));
+    let workspace = i::workspace::Workspace::new(
+        i::platform::native::NativeFs::new(root.clone())?.with_external_reads(),
+        i::workspace::Limits::browser(),
+    );
+    workspace
+        .read_versions
+        .restore_checkpoint(&root, &checkpoint)?;
+    std::fs::write(&path, "editor")?;
+    assert!(
+        workspace
+            .execute("write", &write)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("changed since last read")
+    );
+    for batch in 0..32 {
+        let mut files = Vec::new();
+        for i in 0..16 {
+            let name = format!("file-{batch}-{i}");
+            std::fs::write(root.join(&name), "x")?;
+            files.push(json!({"path":name}));
+        }
+        workspace.execute("read", &json!({"files":files})).await?;
+    }
+    let mut full = workspace.read_versions.checkpoint(&root);
+    assert!(full.len() <= 66 * 1024);
+    let workspace = i::workspace::Workspace::new(
+        i::platform::native::NativeFs::new(root.clone())?.with_external_reads(),
+        i::workspace::Limits::browser(),
+    );
+    assert!(
+        workspace
+            .read_versions
+            .restore_checkpoint(&root.join("other"), &full)
+            .is_err()
+    );
+    full[45] ^= 1;
+    assert!(
+        workspace
+            .read_versions
+            .restore_checkpoint(&root, &full)
+            .is_err()
+    );
+    full[45] ^= 1;
+    workspace.read_versions.restore_checkpoint(&root, &full)?;
+    let err = workspace.execute("write", &write).await.unwrap_err();
+    assert!(err.to_string().contains("baseline expired"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path)?, "editor");
+    workspace.execute("read", &read).await?;
+    workspace.execute("write", &write).await?;
+    assert_eq!(std::fs::read_to_string(&path)?, "new");
+    assert!(
+        workspace
+            .execute("write", &json!({"path":path,"content":"no"}))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checked_mutations_guard_reads_and_commit_races() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.join("note.txt");
+    let workspace = i::workspace::Workspace::new(
+        i::platform::native::NativeFs::new(root)?,
+        i::workspace::Limits::browser(),
+    );
+    std::fs::write(&path, "original")?;
+    let read = json!({"files":[{"path":"note.txt"}]});
+    let write = json!({"path":"note.txt","content":"new"});
+    let edit = json!({"path":"note.txt","edits":[{"old":"original","new":"updated"}]});
+    workspace.execute("read", &read).await?;
+    std::fs::write(&path, "original plus editor changes")?;
+    workspace
+        .execute(
+            "read",
+            &json!({"files":[{"path":"note.txt","start_line":99}]}),
+        )
+        .await?;
+    for (name, args) in [("write", &write), ("edit", &edit)] {
+        let err = workspace.execute(name, args).await.unwrap_err();
+        assert!(err.to_string().contains("changed since last read"), "{err}");
+    }
+    workspace.execute("read", &read).await?;
+    workspace.execute("edit", &edit).await?;
+    assert_eq!(
+        std::fs::read_to_string(&path)?,
+        "updated plus editor changes"
+    );
+    let race =
+        |_| std::future::ready(std::fs::write(&path, "external").map_err(anyhow::Error::from));
+    assert!(
+        workspace
+            .execute_recorded("write", &write, Some(race))
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, "external");
+    std::fs::remove_file(&path)?;
+    assert!(workspace.execute("write", &write).await.is_err());
+    assert!(!path.exists());
+    let create = json!({"path":"other.txt","content":"new"});
+    let other = temp.path().join("other.txt");
+    let race =
+        |_| std::future::ready(std::fs::write(&other, "manual").map_err(anyhow::Error::from));
+    assert!(
+        workspace
+            .execute_recorded("write", &create, Some(race))
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(other)?, "manual");
+    Ok(())
+}
+
+#[tokio::test]
+async fn shell_rewind_refuses_intervening_edits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.join("note.txt");
+    std::fs::write(&path, "after")?;
+    let captured = std::sync::Mutex::new(None);
+    save_shell_change(&root, "note.txt", Some("before".to_owned()), &|change| {
+        *captured.lock().unwrap() = Some(change);
+        Ok(())
+    })
+    .await?;
+    let change = captured.into_inner().unwrap().unwrap();
+    let files = i::platform::native::NativeFs::new(root)?.restricted();
+    std::fs::write(&path, "manual")?;
+    assert!(change.apply(&files, true).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path)?, "manual");
+    std::fs::write(&path, "after")?;
+    change.apply(&files, true).await?;
+    assert_eq!(std::fs::read_to_string(&path)?, "before");
+    let deleted =
+        i::workspace::rewind::FileChange::snapshot("note.txt", Some("saved".into()), None).unwrap();
+    assert!(deleted.apply(&files, true).await.is_err());
+    std::fs::remove_file(&path)?;
+    assert!(
+        deleted
+            .apply(&files, false)
+            .await?
+            .starts_with("--- /dev/null")
+    );
+    assert!(!path.exists());
+    deleted.apply(&files, true).await?;
+    assert_eq!(std::fs::read_to_string(path)?, "saved");
+    Ok(())
 }
 
 pub(super) fn shell_call_timeout(args: &Value, host: Option<Duration>) -> Result<Duration> {
@@ -537,15 +1044,30 @@ pub(super) fn wait_process(
     }
 }
 pub(super) fn drain(
+    reader: impl Read + Send + 'static,
+    limit: usize,
+    activity: Arc<AtomicBool>,
+) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    drain_live(reader, limit, activity, None)
+}
+fn drain_live(
     mut reader: impl Read + Send + 'static,
     limit: usize,
     activity: Arc<AtomicBool>,
+    preview: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buffer = [0; 8192];
         while let n @ 1.. = reader.read(&mut buffer)? {
             activity.store(true, Ordering::Relaxed);
+            if let Some(preview) = &preview {
+                let mut tail = preview.lock().unwrap();
+                if tail.len() + n > 4096 {
+                    tail.clear();
+                }
+                tail.extend_from_slice(&buffer[n.saturating_sub(4096)..n]);
+            }
             let retain = n.min((limit + 1).saturating_sub(kept.len()));
             kept.extend_from_slice(&buffer[..retain]);
         }

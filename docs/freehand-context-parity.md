@@ -1,6 +1,6 @@
 # Working context: behavior and verification
 
-Reference: FreeHand f0e2395, `src/freehand/runtime/agent.py` (edit
+Reference: FreeHand 3a712af, `src/freehand/runtime/agent.py` (edit
 accounting, API errors and rollback), `providers.py` (message formats)
 and `compaction.py`. See [console](console.md) for the file and tool APIs.
 
@@ -99,7 +99,13 @@ compares 64 KiB blocks and rewrites only the changed span of each
 block plus the new tail. The sparse-edit regression changes three
 separate bytes and appends 64 bytes in each of 32 updates to a 1 MiB
 fixture (2,144 bytes of application writes after initialization).
-Without cloning, atomic replacement still writes a full copy.
+Without cloning, large accepted checkpoints switch to immutable SHA-256
+pages (64 KiB) and an atomically replaced index. The first conversion is
+a full write. Subsequent saves reuse identical pages, including repeated
+chunks; insertions that shift boundaries can still change many pages.
+The editable transcript stays ordinary JSON and still needs a full atomic
+replacement without cloning. Run the native `no_clone_sparse_edits_and_recovery`
+test to exercise the page format even on clone-capable filesystems.
 
 Browser tool discovery appends deferred file definitions after the
 existing tool prefix. Check `lean-harness.spec.mjs` for prefix stability
@@ -108,4 +114,9 @@ Use `node scripts/test_dashboard_filter.mjs` to check the distinction
 between reported input changes, local prefix observations and cache
 reads. The terminal groups consecutive calls across steps, splitting
 at user input. The archive uses visible dialogue, not replayed events.
-Browser and Share views can still separate model steps.
+During a turn, interim prose remains visible. Completed work can fold progress
+into the next call without hiding questions or user boundaries. History page
+limits, live selections and explicit disclosure choices take priority over grouping.
+Pending structured edits show proposed replacements marked [preview]. Only
+successful edit/write results provide the actual file diff with line numbers.
+Counts refer to retained preview hunks, not a Git diff of arbitrary shell work.

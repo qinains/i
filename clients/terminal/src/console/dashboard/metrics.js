@@ -1,4 +1,24 @@
 let captureTotals=null;
+function compactionReport(body,zh=true) {
+  const cost=body.summary_cost_usd, valid=n=>Number.isFinite(n)&&n>=0;
+  const usd=n=>(n<0?'−':'')+'$'+Math.abs(n).toFixed(6);
+  const lines=[];
+  if(valid(cost))lines.push((zh?'摘要参考成本':'Summary reference cost')+' '+usd(cost));
+  const cases=[
+    [body.uncached_input_usd,zh?'未命中':'Uncached'],
+    [body.cached_input_usd,zh?'全部命中':'Fully cached']
+  ];
+  for(const [gross,label] of cases){
+    if(!valid(gross))continue;
+    let line=label+' · '+(zh?'减少的输入成本':'Input avoided')+' '+usd(gross);
+    if(valid(cost))line+=' · '+(zh?'净收益':'Net')+' '+usd(gross-cost);
+    lines.push(line);
+  }
+  if(lines.length>Number(valid(cost)))lines.push(zh?
+    '仅估算下一次请求，假设其余前缀的缓存状态不变；不含缓存重建费用，并非实际节省。':
+    'One subsequent request, assuming unchanged cache hits elsewhere. Excludes cache rebuilds; not actual savings.');
+  return lines;
+}
 function contextTrend(body,zh=true) {
   const {first,last}=body.model_input_span??{}, stats=body.prefix_stats??{};
   const valid=n=>Number.isSafeInteger(n)&&n>=0, lines=[];

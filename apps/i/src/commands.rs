@@ -26,6 +26,7 @@ pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
         root,
         yes: args.yes,
         recovering_effects: false,
+        interrupted: Default::default(),
         timeout: args.timeout.map(Duration::from_secs),
         io_limit: 0,
         meter: meter.clone(),
@@ -64,12 +65,12 @@ pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
             &workspace.root,
         );
     }
-    if args.session_context.as_deref() == Some("show") {
+    if let Some(action) = args.session_context.as_deref().filter(|a| *a != "undo") {
         return session_maintenance::context_view(
             args.session
                 .as_deref()
                 .context("context requires a saved session")?,
-            "show",
+            action,
             &workspace.root,
             |_, _| Ok(()),
         );
@@ -82,6 +83,7 @@ pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
             action,
             args.rewind_id.as_deref(),
             &workspace.root,
+            execution::local_external_access(args.allow_all),
         )
         .await;
     }

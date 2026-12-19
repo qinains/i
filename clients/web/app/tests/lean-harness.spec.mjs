@@ -298,7 +298,7 @@ test('split summary keeps recent tool pairs and the exact task across browser re
         ];
         try {
             const config={base_url:location.origin+'/summary-split',model:'fixture',stream:false,max_tokens:2048,
-                resources:{max_requests:3},context_budget:{context_window:120000,compaction:{threshold_tokens:5000,keep_recent_tokens:200,summary_model:'small-handoff'}}};
+                resources:{max_requests:3},context_budget:{context_window:120000,compaction:{strategy:'hybrid',enabled:true,threshold_tokens:5000,keep_recent_tokens:200,summary_model:'small-handoff'}}};
             agent.configure(JSON.stringify(config));
             agent.import_history(JSON.stringify([{role:'system',content:'rules'},{role:'user',content:'Earlier evidence. '+'x'.repeat(22000)},
                 {role:'assistant',content:'Earlier answer.'},{role:'user',content:'Exact goal'},
@@ -324,7 +324,7 @@ test('split summary keeps recent tool pairs and the exact task across browser re
     }
 });
 
-test('freehand leaves fitting evidence alone even past a soft summary threshold',async({page})=>{
+test('model-managed leaves fitting evidence alone even past a soft summary threshold',async({page})=>{
     await page.goto('/');
     await expect(page.locator('#status')).toHaveText('Ready');
     const calls=[];
@@ -337,7 +337,7 @@ test('freehand leaves fitting evidence alone even past a soft summary threshold'
         const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},()=>{});
         try{
             agent.configure(JSON.stringify({base_url:location.origin+'/manual-context',model:'fixture',stream:false,
-                max_tokens:2048,context_budget:{context_window:120000,compaction:{strategy:'freehand',threshold_tokens:5000}}}));
+                max_tokens:2048,context_budget:{context_window:120000,compaction:{strategy:'model-managed',threshold_tokens:5000}}}));
             agent.import_history(JSON.stringify([{role:'system',content:'rules'},{role:'user',content:'x'.repeat(32000)},
                 {role:'assistant',content:'Previous answer.'}]));
             await agent.run('Continue');
@@ -485,6 +485,39 @@ test('tight browser output budget keeps an address and a usable continuation',as
     expect(turns).toBe(3);
 });
 
+test('oversized browser input uses tool-free segments and preserves the exact saved task',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const calls=[];
+    await page.route('**/draft-segments/**',route=>{
+        const body=route.request().postDataJSON();
+        calls.push(body);
+        const content=body.model==='summary'?'note-'+calls.length:'Done.';
+        return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content}}]}});
+    });
+    const original=await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        const agent=await BrowserAgent.create_workspace('default',()=>{},()=>false,()=>{},()=>{});
+        const task='First marker '+'文'.repeat(14000)+' Last marker';
+        try{
+            agent.configure(JSON.stringify({base_url:location.origin+'/draft-segments',model:'fixture',stream:false,
+                max_tokens:2048,context_budget:{context_window:32000,compaction:{summary_model:'summary'}}}));
+            await agent.run(task);
+            return JSON.parse(agent.export_history()).some(m=>m.role==='user'&&m.content===task);
+        }finally{await agent.close();agent.free();}
+    });
+    expect(original).toBe(true);
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    expect(calls.length).toBeLessThanOrEqual(9);
+    for(const body of calls.slice(0,-1)){
+        expect(body.model).toBe('summary');
+        expect(body.tools??[]).toHaveLength(0);
+    }
+    expect(calls.at(-1).model).toBe('fixture');
+    const submitted=JSON.stringify(calls.at(-1).messages);
+    for(const marker of ['First marker','Last marker','note-1','note-2'])expect(submitted).toContain(marker);
+});
+
 test('browser budgets are model scoped and approval is checkpointed before an effect', async ({page}) => {
     await page.goto('/');
     await expect(page.locator('#status')).toHaveText('Ready');
@@ -513,7 +546,7 @@ test('browser budgets are model scoped and approval is checkpointed before an ef
         });
         const base_url=location.origin+'/scoped-budget';
         const config={base_url,context_budget:{connections:{['direct:openai:'+base_url]:{known:32000}},
-            compact_ratio:0.01,tool_output_ratio:0.1,fold_old_outputs:false,fold_old_replies:false},stream:false};
+            compact_ratio:0.01,auto_summary:false,tool_output_ratio:0.1,fold_old_outputs:false,fold_old_replies:false},stream:false};
         try{
             agent.configure(JSON.stringify({...config,model:'known'}));await agent.run('Known window.');
             agent.configure(JSON.stringify({...config,model:'unknown'}));await agent.run('Unknown window.');
@@ -542,7 +575,12 @@ test('browser harness pages task-local output and reports only actual capabiliti
     await page.route('**/lean-model/**', async route => {
         const body = route.request().postDataJSON();
         const index = calls.push(body) - 1;
-        const last = body.messages.at(-1);
+        const afterTools = index !== 0 && index !== 7;
+        const notes = body.messages.filter(m => typeof m.content === 'string' && m.content.includes('[meter step '));
+        expect(notes).toHaveLength(afterTools ? 1 : 0);
+        if (afterTools) expect(body.messages.at(-1).content).toContain('last cache 25.00%');
+        const last = body.messages.at(afterTools ? -2 : -1);
+        if (afterTools) expect(last.role).toBe('tool');
         let reply;
         if (index === 0) {
             reply = tool('read', 'read', {files:[{path:'large-output.txt'}]});

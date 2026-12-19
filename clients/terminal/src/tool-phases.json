@@ -1,0 +1,5 @@
+{
+  "read":"Reading", "list":"Reading", "glob":"Reading", "search":"Reading",
+  "view_image":"Reading", "read_tool_output":"Reading",
+  "edit":"Editing", "write":"Editing", "shell":"Running", "unknown":"Running"
+}

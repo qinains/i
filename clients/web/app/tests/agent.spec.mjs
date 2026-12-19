@@ -2,6 +2,20 @@ import {test, expect} from './fixtures.mjs';
 import {readFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {pluginPackage} from './plugin-fixtures.mjs';
+test('saved tool outcomes render in Chinese without treating search misses as failures',async({page})=>{
+    await configure(page,'zh-CN');
+    const rows=await page.evaluate(async()=>{
+        const {renderMessage}=await import('./render.js');
+        const calls=['NoMatch','Interrupted','Failed'].map(outcome=>({
+            label:'shell · rg a',arguments:{command:'rg a'},outcome,failed:outcome==='Failed',
+            interrupted:outcome==='Interrupted',exit_code:1,expanded:true,output:'fixture'
+        }));
+        const group=renderMessage({type:'tool',expanded:true,calls});
+        return [...group.querySelectorAll('.tool-entry')].map(el=>[el.dataset.state,el.firstChild.textContent,el.textContent.includes('失败')]);
+    });
+    expect(rows).toEqual([['NoMatch','shell · rg a (未匹配)',false],['Interrupted','shell · rg a (已中断)',false],['Failed','shell · rg a (失败)',true]]);
+});
+
 test('assistant Markdown and raw copy survive a reload', async({page})=>{
     await configure(page);
     const raw='# Hello\n\n- **测试** [docs](https://example.org)\n\n<img src=x onerror=alert(1)>';
@@ -96,8 +110,14 @@ test('model files survive a 402 and can be recovered without overwriting newer f
     await submit(page,'Write a file');await page.locator('#approve').click();
     const tools=page.locator('.tool-group');
     await expect(tools.locator(':scope > summary')).toContainText(path);
+    await expect(tools.locator('.tool-entry .tool-diff')).toBeVisible();
+    await tools.locator(':scope > summary').click();
+    await expect(tools.locator('.tool-entry')).toBeHidden();
     await tools.locator(':scope > summary').click();
     await tools.locator('.tool-entry summary').click();
+    await expect(tools.locator('.tool-entry .tool-diff')).toBeHidden();
+    await tools.locator('.tool-entry summary').click();
+    await expect(tools.locator('.tool-entry .tool-diff')).toBeVisible();
     await expect(tools.locator('.tool-entry')).toContainText('Wrote 42717 bytes');
     await expect(page.locator('#output .line.error')).toContainText('402');
     await expect(page.locator('#status')).toHaveText('Ready');

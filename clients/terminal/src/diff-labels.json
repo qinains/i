@@ -1,0 +1,19 @@
+{
+  "en":["Prev","Next","Copy","Copied","No diff saved","No newline at end of file","Diff unavailable for this size or format","More changes omitted","Deleted an empty file","Created an empty file","No text changes"],
+  "zh-CN":["上页","下页","复制","已复制","未保存差异","文件末尾无换行","文件过大或格式不支持","已省略部分变更","已删除空文件","已创建空文件","文本未变更"],
+  "zh-TW":["上頁","下頁","複製","已複製","未儲存差異","檔案結尾沒有換行","檔案過大或格式不支援","已略過部分變更","已刪除空白檔案","已建立空白檔案","文字未變更"],
+  "ja":["前へ","次へ","コピー","コピー済み","差分の保存なし","末尾に改行なし","サイズまたは形式が非対応","残りの変更を省略","空のファイルを削除","空のファイルを作成","テキストの変更なし"],
+  "ko":["이전","다음","복사","복사됨","저장된 차이 없음","파일 끝에 줄바꿈 없음","지원하지 않는 크기 또는 형식","일부 변경 생략","빈 파일 삭제됨","빈 파일 생성됨","텍스트 변경 없음"],
+  "fr":["Préc.","Suiv.","Copier","Copié","Diff non enregistré","Pas de saut de ligne final","Taille ou format non pris en charge","Autres modifications masquées","Fichier vide supprimé","Fichier vide créé","Texte inchangé"],
+  "de":["Zurück","Weiter","Kopieren","Kopiert","Kein Diff gespeichert","Kein Umbruch am Dateiende","Größe oder Format nicht unterstützt","Weitere Änderungen ausgelassen","Leere Datei gelöscht","Leere Datei erstellt","Text unverändert"],
+  "es":["Ant.","Sig.","Copiar","Copiado","Diferencias no guardadas","Sin salto de línea final","Tamaño o formato no compatible","Otros cambios omitidos","Archivo vacío eliminado","Archivo vacío creado","Texto sin cambios"],
+  "pt":["Ant.","Próx.","Copiar","Copiado","Diferenças não salvas","Sem quebra de linha final","Tamanho ou formato não suportado","Outras alterações omitidas","Arquivo vazio excluído","Arquivo vazio criado","Texto inalterado"],
+  "it":["Prec.","Succ.","Copia","Copiato","Differenze non salvate","Nessun a capo finale","Dimensione o formato non supportato","Altre modifiche omesse","File vuoto eliminato","File vuoto creato","Testo invariato"],
+  "ru":["Назад","Далее","Копировать","Скопировано","Изменения не сохранены","Нет переноса в конце файла","Размер или формат не поддерживается","Часть изменений скрыта","Пустой файл удалён","Пустой файл создан","Текст не изменён"],
+  "ar":["السابق","التالي","نسخ","تم النسخ","لم تحفظ الفروق","لا يوجد سطر جديد في النهاية","الحجم أو التنسيق غير مدعوم","تم إخفاء تغييرات أخرى","تم حذف ملف فارغ","تم إنشاء ملف فارغ","لم يتغير النص"],
+  "nl":["Vorige","Volgende","Kopiëren","Gekopieerd","Geen verschil opgeslagen","Geen regeleinde aan het eind","Grootte of indeling niet ondersteund","Overige wijzigingen weggelaten","Leeg bestand verwijderd","Leeg bestand gemaakt","Tekst ongewijzigd"],
+  "pl":["Wstecz","Dalej","Kopiuj","Skopiowano","Nie zapisano różnic","Brak nowego wiersza na końcu","Nieobsługiwany rozmiar lub format","Pominięto inne zmiany","Usunięto pusty plik","Utworzono pusty plik","Tekst bez zmian"],
+  "tr":["Önceki","Sonraki","Kopyala","Kopyalandı","Fark kaydedilmedi","Dosya sonunda yeni satır yok","Boyut veya biçim desteklenmiyor","Diğer değişiklikler atlandı","Boş dosya silindi","Boş dosya oluşturuldu","Metin değişmedi"],
+  "th":["ก่อนหน้า","ถัดไป","คัดลอก","คัดลอกแล้ว","ไม่ได้บันทึกผลต่าง","ไม่มีบรรทัดใหม่ท้ายไฟล์","ไม่รองรับขนาดหรือรูปแบบนี้","ละการเปลี่ยนแปลงอื่น","ลบไฟล์ว่างแล้ว","สร้างไฟล์ว่างแล้ว","ข้อความไม่เปลี่ยน"],
+  "vi":["Trước","Sau","Sao chép","Đã chép","Chưa lưu khác biệt","Không có dòng mới cuối tệp","Không hỗ trợ kích thước hoặc định dạng này","Đã bỏ qua thay đổi khác","Đã xóa tệp trống","Đã tạo tệp trống","Văn bản không đổi"]
+}

@@ -5,6 +5,8 @@ use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ContextMeter {
+    changes: Option<u64>,
+    display_estimate: Option<u64>,
     used: u64,
     capacity: u64,
     state: Option<ContextState>,
@@ -14,6 +16,16 @@ pub struct ContextMeter {
     image_count_estimated: Option<u64>,
     usage_prefix_messages: Option<u64>,
     measured_image_tokens: Option<u64>,
+    pub text_sizes: Option<TextSizes>,
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TextSizes {
+    pub system: u64,
+    pub user: u64,
+    pub assistant: u64,
+    pub tool_arguments: u64,
+    pub tool: u64,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -47,9 +59,14 @@ impl ContextMeter {
             Some(ContextState::HardLimit) => " (hard limit)",
             _ => "",
         };
+        let folded = self
+            .changes
+            .filter(|n| *n > 0)
+            .map(|n| format!(" ↓{n}"))
+            .unwrap_or_default();
         format!(
-            "Ctx {:.0}%{suffix}",
-            self.used as f64 / self.capacity as f64 * 100.0
+            "Ctx {:.0}%{suffix}{folded}",
+            self.display_estimate.unwrap_or(self.used) as f64 / self.capacity as f64 * 100.0
         )
     }
 
@@ -66,6 +83,12 @@ impl ContextMeter {
             "Latest context estimate: {} / {} ({source})",
             self.used, self.capacity
         );
+        if let Some(display) = self.display_estimate {
+            line.push_str(&format!(
+                "\nCtx ≈ {display} / {} · UTF-8 ≤ {}",
+                self.capacity, self.used
+            ));
+        }
         if let Some(count) = self.image_count {
             line.push_str(&format!("\nImages in request history: {count}"));
             if count > 0
@@ -99,6 +122,7 @@ pub struct Resources {
     priced_responses: u64,
     price_limit_usd: Option<f64>,
     last_usage: Option<LastUsage>,
+    last_main_usage: Option<LastUsage>,
     model: Option<Lane>,
     summary: Option<Lane>,
     fold_stats: Option<FoldStats>,
@@ -108,6 +132,7 @@ pub struct Resources {
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 struct FoldStats {
+    provider_input_pair: Option<(u64, u64)>,
     changes: u64,
     estimated_reduced: Option<u64>,
     estimated_restored: Option<u64>,
@@ -189,6 +214,13 @@ struct LastUsage {
     output: Option<u64>,
 }
 impl Resources {
+    pub fn provider_input_pair(self) -> Option<(u64, u64)> {
+        self.fold_stats?.provider_input_pair
+    }
+    pub fn fold_totals(self) -> Option<(u64, Option<u64>, Option<u64>)> {
+        self.fold_stats
+            .map(|s| (s.changes, s.estimated_reduced, s.estimated_restored))
+    }
     #[cfg(unix)]
     pub fn share_meter(self, elapsed: std::time::Duration, slots: &[Slot]) -> Value {
         serde_json::json!({
@@ -250,13 +282,18 @@ pub fn detail(context: Option<ContextMeter>, resources: Option<Resources>) -> St
             input: Some(input),
             cached: Some(cached),
             ..
-        }) = resources.last_usage
+        }) = resources.last_main_usage.or(resources.last_usage)
             && input > 0
             && cached <= input
         {
             lines.push(format!(
-                "Last request: provider cache {:.1}% ({cached}/{input} input tokens)",
-                cached as f64 * 100.0 / input as f64
+                "Last request: provider cache {:.1}% ({cached}/{input} input tokens){}",
+                cached as f64 * 100.0 / input as f64,
+                if resources.last_main_usage.is_some() {
+                    " · main model"
+                } else {
+                    ""
+                }
             ));
         }
         if let Some(image) = resources.reported_image_input.and_then(|value| {
@@ -455,7 +492,17 @@ impl Slot {
     }
     fn display(&self) -> String {
         if let Some(bps) = self.bps {
-            let mut text = format!("{} {}%", self.label, (u32::from(bps) + 50) / 100);
+            let mut text = if self.label.eq_ignore_ascii_case("cache") && bps % 100 != 0 {
+                if bps >= 9995 {
+                    format!("{} <100%", self.label)
+                } else if bps < 5 {
+                    format!("{} <0.1%", self.label)
+                } else {
+                    format!("{} {:.1}%", self.label, f64::from(bps) / 100.0)
+                }
+            } else {
+                format!("{} {}%", self.label, (u32::from(bps) + 50) / 100)
+            };
             if self.paired < self.responses {
                 text.push_str(&format!(" ({}/{})", self.paired, self.responses));
             }
@@ -779,7 +826,8 @@ mod tests {
             )
             .join(" ")
         };
-        assert_eq!(slot("Cache", Some(2575), 1, 2), "Cache 26% (1/2)");
+        assert_eq!(slot("Cache", Some(2575), 1, 2), "Cache 25.8% (1/2)");
+        assert_eq!(slot("Cache", Some(9999), 1, 1), "Cache <100%");
         assert_eq!(slot("Cache", None, 0, 2), "Cache:n/a");
         assert_eq!(slot("Other", Some(0), 2, 2), "Other 0%");
         assert_eq!(slot("Cache", Some(13000), 1, 1), "");

@@ -1,0 +1,19 @@
+{
+  "en":["cancelled","interrupted","timeout","signal","exit","last {tool}: no match, exit 1","Duration","Waiting for result...","Interrupted; no result recorded."],
+  "zh-CN":["已取消","已中断","超时","信号终止","退出码","最后的 {tool} 未匹配，退出码 1","耗时","等待结果…","已中断，未记录结果。"],
+  "zh-TW":["已取消","已中斷","逾時","訊號終止","結束碼","最後的 {tool} 未匹配，結束碼 1","耗時","等待結果…","已中斷，未記錄結果。"],
+  "ja":["キャンセル","中断","タイムアウト","シグナル","終了コード","最後の {tool}：一致なし、終了コード 1","所要時間","結果待ち…","中断、結果の記録なし。"],
+  "ko":["취소됨","중단됨","시간 초과","신호","종료 코드","마지막 {tool}: 일치 없음, 종료 코드 1","소요 시간","결과 대기 중…","중단됨. 기록된 결과 없음."],
+  "fr":["annulé","interrompu","délai dépassé","signal","code","dernier {tool} : aucun résultat, code 1","Durée","En attente du résultat…","Interrompu, aucun résultat enregistré."],
+  "de":["abgebrochen","unterbrochen","Zeitüberschreitung","Signal","Exitcode","letztes {tool}: kein Treffer, Exitcode 1","Dauer","Warte auf Ergebnis…","Unterbrochen, kein Ergebnis gespeichert."],
+  "es":["cancelado","interrumpido","tiempo agotado","señal","salida","último {tool}: sin coincidencias, salida 1","Duración","Esperando resultado…","Interrumpido, sin resultado registrado."],
+  "pt":["cancelado","interrompido","tempo esgotado","sinal","saída","último {tool}: sem correspondências, saída 1","Duração","Aguardando resultado…","Interrompido, sem resultado registrado."],
+  "it":["annullato","interrotto","tempo scaduto","segnale","uscita","ultimo {tool}: nessuna corrispondenza, uscita 1","Durata","In attesa del risultato…","Interrotto, nessun risultato registrato."],
+  "ru":["отменено","прервано","тайм-аут","сигнал","код","последний {tool}: нет совпадений, код 1","Время","Ожидание результата…","Прервано, результат не записан."],
+  "ar":["ألغي","انقطع","انتهت المهلة","إشارة","رمز الخروج","آخر {tool}: لا تطابق، رمز الخروج 1","المدة","بانتظار النتيجة…","انقطع، لم تسجل نتيجة."],
+  "nl":["geannuleerd","onderbroken","time-out","signaal","exitcode","laatste {tool}: geen overeenkomst, exitcode 1","Duur","Wachten op resultaat…","Onderbroken, geen resultaat opgeslagen."],
+  "pl":["anulowano","przerwano","limit czasu","sygnał","kod","ostatnie {tool}: brak dopasowań, kod 1","Czas","Oczekiwanie na wynik…","Przerwano, nie zapisano wyniku."],
+  "tr":["iptal edildi","kesildi","zaman aşımı","sinyal","çıkış","son {tool}: eşleşme yok, çıkış 1","Süre","Sonuç bekleniyor…","Kesildi, sonuç kaydedilmedi."],
+  "th":["ยกเลิกแล้ว","ถูกขัดจังหวะ","หมดเวลา","สัญญาณ","รหัสออก","{tool} ล่าสุด: ไม่พบรายการ รหัสออก 1","ระยะเวลา","กำลังรอผล…","ถูกขัดจังหวะ ไม่มีผลที่บันทึกไว้"],
+  "vi":["đã hủy","gián đoạn","hết giờ","tín hiệu","mã thoát","{tool} cuối: không khớp, mã thoát 1","Thời gian","Đang chờ kết quả…","Bị gián đoạn, không có kết quả."]
+}

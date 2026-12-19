@@ -10,7 +10,7 @@ pub(super) fn unavailable(path: &str) -> Value {
     json!({"path":super::text::clip(path, 512),"rows":[],"omitted":true})
 }
 
-pub(super) fn preview(path: &str, before: Option<&str>, after: &str) -> Value {
+pub fn preview(path: &str, before: Option<&str>, after: &str) -> Value {
     let old = before.unwrap_or("");
     if old == after
         || old.len().max(after.len()) > MAX_INPUT
@@ -55,7 +55,14 @@ pub(super) fn preview(path: &str, before: Option<&str>, after: &str) -> Value {
             }
         }
     }
-    json!({"path":super::text::clip(path, 512),"rows":rows,"truncated":truncated,"new_file":before.is_none()})
+    let (mut added, mut removed) = (0, 0);
+    for op in diff.ops() {
+        if op.tag() != similar::DiffTag::Equal {
+            added += op.new_range().len();
+            removed += op.old_range().len();
+        }
+    }
+    json!({"path":super::text::clip(path, 512),"rows":rows,"truncated":truncated,"new_file":before.is_none(),"added":added,"removed":removed})
 }
 
 #[cfg(test)]

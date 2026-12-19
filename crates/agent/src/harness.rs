@@ -97,7 +97,7 @@ pub struct Run {
     entries: VecDeque<(String, String, bool)>,
     folds: super::folding::Folds,
     before_folds: Option<Box<super::folding::Folds>>,
-    summary_attempted: bool,
+    summary_attempt: Option<(usize, usize)>,
     pub context: Value,
     pub output_preview_bytes: usize,
     pub model_managed_context: bool,
@@ -176,7 +176,7 @@ impl Run {
             entries: VecDeque::new(),
             folds: super::folding::Folds::default(),
             before_folds: None,
-            summary_attempted: false,
+            summary_attempt: None,
             context: Value::Null,
             output_preview_bytes: PREVIEW,
             model_managed_context: false,
@@ -197,7 +197,12 @@ impl Run {
     // Keep structured tool responses parseable and original archives unchanged.
     pub fn begin_batch(&mut self, usage: &super::usage::TaskUsage) {
         self.advice = None;
-        self.pressure_note = usage.feedback(&self.context, self.elapsed(), &mut self.pressure);
+        self.pressure_note = usage.batch_feedback(
+            &self.context,
+            self.elapsed(),
+            &mut self.pressure,
+            self.model_managed_context,
+        );
     }
 
     // Advisory only. A matching signature never skips execution or approval.
@@ -828,6 +833,16 @@ impl Run {
         std::mem::replace(&mut self.folds.input_projection_enabled, enabled) != enabled
     }
 
+    pub fn segment_input(&mut self, index: usize, text: &str, notes: &[String]) {
+        let head = &text[..text.floor_char_boundary(1024.min(text.len()))];
+        let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(1024))..];
+        let brief = format!(
+            "{head}\n[Long input: model-generated section notes, not verbatim. Check the original with context_history search/read before relying on details or taking irreversible action.]\n{}\n[Original ending]\n{tail}",
+            notes.join("\n\n")
+        );
+        self.folds.segmented = Some((index, super::folding::fingerprint(text), brief));
+    }
+
     pub fn project<'a>(&self, history: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
         self.folds.project(history)
     }
@@ -837,23 +852,33 @@ impl Run {
     }
 
     pub fn summary_due(&self, settings: i_context_budget::compaction::Settings) -> bool {
-        !self.model_managed_context
-            && !self.summary_attempted
-            && self.context["window"]
-                .as_u64()
-                .zip(self.context["estimated_input_tokens"].as_u64())
-                .is_some_and(|(window, used)| settings.due(window, used))
+        self.context["window"]
+            .as_u64()
+            .zip(self.context["estimated_input_tokens"].as_u64())
+            .is_some_and(|(window, used)| settings.due(window, used) && used > settings.recent)
     }
 
     pub fn summary_cuts(&self, history: &[Value], capacity: u64, recent: u64) -> Vec<usize> {
-        if self.summary_attempted {
+        if self
+            .summary_attempt
+            .is_some_and(|(len, _)| len == history.len())
+        {
             return Vec::new();
         }
         let mut cuts =
             super::compression::cuts(history, self.folds.summary.as_ref(), capacity, recent);
         cuts.retain(|&cut| {
-            super::compression::split_start(history, cut)
-                .is_none_or(|start| self.folds.split_allowed(history, start))
+            if self.summary_attempt.is_some_and(|(_, last)| cut <= last) {
+                return false;
+            }
+            super::compression::split_start(history, cut).is_none_or(|start| {
+                self.folds.split_allowed(history, start)
+                    || self
+                        .folds
+                        .summary
+                        .as_ref()
+                        .is_some_and(|s| s.cut > start && s.valid(history))
+            })
         });
         cuts
     }
@@ -876,11 +901,20 @@ impl Run {
         let Some(start) = super::compression::split_start(history, cut) else {
             return vec![self.begin_summary(history, cut, limit)];
         };
+        // A prior cut inside this same long task already carries its prefix.
+        if self
+            .folds
+            .summary
+            .as_ref()
+            .is_some_and(|s| s.cut > start && s.valid(history))
+        {
+            return vec![self.begin_summary(history, cut, limit)];
+        }
         let mut requests = Vec::new();
         if start > 1 {
             requests.push(self.begin_summary(history, start, limit));
         }
-        self.summary_attempted = true;
+        self.summary_attempt = Some((history.len(), cut));
         let mut current =
             super::compression::request(&history[start - 1..cut], cut - start + 1, None, limit);
         current[0]["content"] = json!(
@@ -891,7 +925,7 @@ impl Run {
     }
 
     pub fn begin_summary(&mut self, history: &[Value], cut: usize, limit: usize) -> Vec<Value> {
-        self.summary_attempted = true;
+        self.summary_attempt = Some((history.len(), cut));
         if let Some(rows) = self.folds.edited_prefix(history, cut) {
             return super::compression::request(&rows, rows.len(), None, limit);
         }
@@ -1004,6 +1038,69 @@ pub fn schemas() -> [Value; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segmented_input_only_projects_an_exact_match_for_the_request() {
+        let mut run = Run::new();
+        let text = "甲".repeat(9000);
+        let mut rows = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":text}),
+        ];
+        run.segment_input(1, &text, &["first".into(), "second".into()]);
+        let projected = run.request_view(&rows);
+        assert!(
+            projected[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("first\n\nsecond")
+        );
+        assert_eq!(run.project_for_storage(&rows).as_ref(), rows);
+        rows[1]["content"] = json!("changed");
+        assert_eq!(run.request_view(&rows).as_ref(), rows);
+    }
+
+    #[test]
+    fn rolling_summary_advances_only_on_new_evidence() {
+        let mut run = Run::new();
+        run.model_managed_context = true;
+        run.context = json!({"window":100000,"estimated_input_tokens":6000});
+        let mut settings = i_context_budget::compaction::Policy::default().resolve("test", "m");
+        settings.recent = 100;
+        settings.threshold = Some(5000);
+        assert!(!run.summary_due(settings));
+        settings.enabled = true;
+        assert!(run.summary_due(settings));
+        let mut rows = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"one"}),
+            json!({"role":"assistant","content":"done"}),
+            json!({"role":"user","content":"two"}),
+        ];
+        run.summary_requests(&rows, 3, 4096);
+        assert!(run.summary_cuts(&rows, 100000, 1).is_empty());
+        run.commit_summary(&rows, 3, "previous decision".into())
+            .unwrap();
+        rows.extend([
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"user","content":"three"}),
+        ]);
+        assert_eq!(run.summary_cuts(&rows, 100000, 1), vec![5]);
+        assert!(
+            json!(run.summary_requests(&rows, 5, 4096))
+                .to_string()
+                .contains("previous decision")
+        );
+        assert!(run.summary_cuts(&rows, 100000, 1).is_empty());
+        run.commit_summary(&rows, 5, "next decision".into())
+            .unwrap();
+        assert!(
+            run.project(&rows)[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("next decision")
+        );
+    }
 
     #[test]
     fn status_flags_accept_explicit_defaults_but_not_unsupported_modes() {
@@ -1140,6 +1237,30 @@ mod tests {
                 advise
             );
             assert_eq!(run.project(&rows).as_ref(), rows.as_slice());
+        }
+    }
+
+    #[test]
+    fn managed_feedback_each_batch_is_transient_and_does_not_repeat_advice() {
+        let mut run = Run::new();
+        run.model_managed_context = true;
+        let rows = [json!({"role":"tool","content":"{}"})];
+        let mut usage = crate::usage::TaskUsage::default();
+        for (i, used) in [740, 750, 756].into_iter().enumerate() {
+            run.context = json!({"estimated_input_tokens":used,"capacity":1000});
+            usage.record(
+                &json!({"input_tokens":100,"input_tokens_details":{"cached_tokens":i}}),
+                "responses",
+            );
+            run.begin_batch(&usage);
+            let view = run.request_view(&rows);
+            assert_eq!(view.len(), 2);
+            let note = view[1]["content"].as_str().unwrap();
+            assert!(note.contains(&format!("step {}", i + 1)));
+            assert!(note.contains(&format!("{} left", 1000 - used)));
+            assert!(note.contains(&format!("last cache {i}.00%")));
+            assert_eq!(note.contains("folding recoverable"), i == 1);
+            assert_eq!(run.project_for_storage(&rows).as_ref(), rows);
         }
     }
 

@@ -286,13 +286,16 @@ impl ClaudeAuth {
         validate_body(&body)?;
         body["stream"] = json!(true);
         let token = self.token().await?;
+        let bytes = serde_json::to_vec(&body)?;
+        crate::inference::inspect_payload(&bytes)?;
         let response = tokio::time::timeout(
             Duration::from_secs(1800),
             self.client()?
                 .post("https://api.anthropic.com/v1/messages")
                 .bearer_auth(token)
                 .header("anthropic-version", "2023-06-01")
-                .json(&body)
+                .header("content-type", "application/json")
+                .body(bytes)
                 .send(),
         )
         .await
@@ -322,6 +325,7 @@ impl ClaudeAuth {
                 }
                 bytes.extend_from_slice(&chunk);
             }
+            crate::inference::inspect_response(response.status().as_u16(), &bytes);
             parse_sse(&bytes, &body)
         })
         .await
@@ -441,6 +445,17 @@ pub fn messages_body(data: Value) -> Result<Value> {
     }
     let mut body = json!({"model":field(&data,"model")?,"system":system,"messages":messages,"tools":tools,"max_tokens":data.get("max_tokens").and_then(Value::as_u64).unwrap_or(8192),"stream":true});
     if let Some(extra) = data.get("extra_body").and_then(Value::as_object) {
+        if let Some(cache) = extra.get("cache_control") {
+            if cache["type"] != "ephemeral"
+                || cache.get("ttl").is_some_and(|v| v != "5m" && v != "1h")
+                || cache
+                    .as_object()
+                    .is_none_or(|obj| obj.keys().any(|k| k != "type" && k != "ttl"))
+            {
+                bail!("Claude cache_control requires ephemeral and optional ttl 5m or 1h");
+            }
+            body["cache_control"] = cache.clone();
+        }
         for (key, value) in extra {
             if matches!(
                 key.as_str(),
@@ -863,6 +878,19 @@ mod tests {
             json!({"model":"test","history":[{"role":"assistant","content":"x","_responses_output":[]}]})
         )
         .is_err());
+    }
+
+    #[test]
+    fn claude_cache_duration_is_explicit_and_validated() {
+        let build = |ttl: &str| {
+            messages_body(
+                json!({"model":"test","history":[{"role":"user","content":"hello"}],"tools":[],"extra_body":{"cache_control":{"type":"ephemeral","ttl":ttl}}}),
+            )
+        };
+        for ttl in ["5m", "1h"] {
+            assert_eq!(build(ttl).unwrap()["cache_control"]["ttl"], ttl);
+        }
+        assert!(build("1d").is_err());
     }
 
     #[test]

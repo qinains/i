@@ -154,6 +154,8 @@ struct Header<'a> {
     context_folds: Option<&'a RawValue>,
     #[serde(borrow)]
     context_undo: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    older_projections: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -427,6 +429,11 @@ impl Index {
                 .context_folds
                 .map(|raw| fold_span(raw, &bytes, false));
             let mut undo = header.context_undo.map(|raw| fold_span(raw, &bytes, false));
+            let mut older: Vec<_> = header
+                .older_projections
+                .iter()
+                .map(|raw| Some(fold_span(raw, &bytes, false)))
+                .collect();
             let mut roles = Roles::default();
             let mut spans = header.messages.locate(&bytes, &mut roles, 0)?;
             let mut snapshot_count = spans.len();
@@ -465,10 +472,17 @@ impl Index {
                     let patch: Patch = serde_json::from_str(frame.change.get())?;
                     match patch.op {
                         "commit" => {
+                            let keep = patch.keep.context("missing commit prefix")?;
+                            if keep < spans.len() {
+                                older.clear();
+                            }
                             if let Some(raw) = patch.folds {
+                                if keep == spans.len() {
+                                    older.push(undo.take());
+                                    older.drain(..older.len().saturating_sub(3));
+                                }
                                 undo = folds.replace(fold_span(raw, &data, true));
                             }
-                            let keep = patch.keep.context("missing commit prefix")?;
                             ensure!(keep <= spans.len(), "invalid session commit prefix");
                             spans.truncate(keep);
                             snapshot_count = snapshot_count.min(keep);
@@ -488,7 +502,10 @@ impl Index {
                             check_shape(frame.change.get().as_bytes())?;
                             apply(&mut state, serde_json::from_str(frame.change.get())?)?
                         }
-                        "undo_context" => folds = undo.take(),
+                        "undo_context" => {
+                            folds = undo.take();
+                            undo = older.pop().flatten();
+                        }
                         "private_context_used" | "file_change" => {}
                         _ => bail!("unknown session log entry"),
                     }
@@ -559,8 +576,15 @@ mod tests {
         assert_eq!(changed.folded_tool_batches, 1);
         assert_eq!(changed.summary_cut, Some(2));
         assert!(!serde_json::to_string(&changed)?.contains("private"));
+        writer.commit(&history, &json!({"3":"private"}))?;
+        writer.undo_context()?;
+        assert_eq!(stats()?, changed);
         writer.undo_context()?;
         assert_eq!(stats()?, before);
+        assert_eq!(
+            super::super::read(&path)?["context_folds"]["image_folds"]["1:0"],
+            "private"
+        );
         Ok(())
     }
     #[test]

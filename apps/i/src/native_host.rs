@@ -74,39 +74,14 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                 let preflight = first && !uses_compactor;
                 let next = api.prepare_save(session, messages)?;
                 if let Some(work) = transcript.as_mut() {
-                    let tokens = api.turn.task_usage.lock().unwrap().last_provider_input();
-                    work.sync_with_usage(&next, tokens, !first, |id| {
-                        api.session_writer
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .is_some_and(|writer| writer.contains_image(id))
-                    })?;
-                    if work.pending() || (work.detached() && api.turn.archive_folds.get().is_none())
-                    {
-                        let _ = api
-                            .turn
-                            .archive_folds
-                            .get_or_init(|| api.turn.lean_run.lock().unwrap().fold_snapshot());
-                        api.turn
-                            .lean_run
-                            .lock()
-                            .unwrap()
-                            .restore_folds(work.rows(), Value::Null);
-                        if work.pending()
-                            && api.budget(&api.lean_context(work.rows()), 0, false)?["fits"]
-                                == false
-                        {
-                            work.reject_limit()?;
-                        }
-                    }
+                    api.sync_working(work, &next, !first)?;
                 }
                 let working = transcript
                     .as_ref()
                     .filter(|w| w.detached())
                     .map_or(next.as_slice(), |w| w.rows());
                 if preflight && !api.fit_context(working)?.1 {
-                    let summary = api.try_summary(working, transcript.as_ref()).await;
+                    let summary = api.try_summary(working, transcript.as_ref(), true).await;
                     if !matches!(summary, Ok(true)) {
                         console_frame(":draft-context-limit");
                         return Err(summary
@@ -158,7 +133,7 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                 let history = transcript.as_ref().filter(|w|w.detached()).map_or(original,|w|w.rows());
                 if !preflight_done {
                     let (mut changed, mut fits) = api.fit_context(history)?;
-                    if !fits && api.try_summary(history, transcript.as_ref()).await? {
+                    if !fits && api.try_summary(history, transcript.as_ref(),true).await? {
                         fits = true;
                         changed = true;
                     }
@@ -172,16 +147,21 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                         return Err(api.describe_local_context_limit());
                     }
                 }
-                api.turn.lean_run.lock().unwrap().measure_folds(history, &mut api.turn.task_usage.lock().unwrap());
-                let mut context = api.lean_context(history);
                 let settings = api.compaction_settings()?;
                 if !api.config.budget.is_null() && api.config.budget["auto_summary"] != false {
                     let due = api.turn.lean_run.lock().unwrap().summary_due(settings);
-                    if due && api.try_summary(history,transcript.as_ref()).await? {
-                        context = api.lean_context(history);
+                    if due && api.try_summary(history,transcript.as_ref(),false).await? {
                         if !api.turn.private_turn { api.write_checkpoint(session, original)?; }
+                    } else if due && !api.turn.private_turn && let Some(work)=transcript.as_mut()
+                        && !work.deferred() && !work.unchanged() {
+                        // Re-read through the same validator as a normal checkpoint.
+                        // Never send the stale pre-summary view over a concurrent edit.
+                        api.sync_working(work,original,true)?;
                     }
                 }
+                let history=transcript.as_ref().filter(|w|w.detached()).map_or(original,|w|w.rows());
+                api.turn.lean_run.lock().unwrap().measure_folds(history,&mut api.turn.task_usage.lock().unwrap());
+                let mut context=api.lean_context(history);
                 let failed = api.turn.disk_failure.swap(false, std::sync::atomic::Ordering::Relaxed) || snapshot_failed;
                 let warning = storage_wait::warning(disk_workspace, session, failed);
                 let notify = warning.filter(|_| failed || !*disk_warned);
@@ -214,7 +194,7 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                 ));
                 if recovery == Recovery::CompactPending && api.config.network_retries != Some(0)
                     && api.turn.network.lock().unwrap().can_start()
-                    && api.try_summary(history, transcript.as_ref()).await?
+                    && api.try_summary(history, transcript.as_ref(),true).await?
                 {
                     if !api.turn.private_turn {
                         api.write_checkpoint(session, original)?;
@@ -253,7 +233,7 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                     let relieved = api.relieve_rejected_context(history, &before);
                     let projected = api.lean_context(history);
                     let lossless_fits = relieved && api.budget(&projected, 0, false)?["fits"] == true;
-                    if lossless_fits || api.try_summary(history, transcript.as_ref()).await? {
+                    if lossless_fits || api.try_summary(history, transcript.as_ref(),true).await? {
                         let context = api.lean_context(history);
                         let after = api.budget(&context, 0, false)?;
                         api.update_context(&after);
@@ -481,6 +461,7 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                                 let record=|change|api.with_session_writer(session,|writer|writer.file_change(json!(change)));
                                 workspace
                                     .dispatch_tool(name, &args, &api.plugins, slots, ToolLifecycle {
+                                        api:Some(api),
                                         load_output: &|key, limit| {
                                             ensure!(!api.turn.private_turn, "output inputs unavailable in private turns");
                                             if let Some(path)=session
@@ -513,7 +494,7 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                     api.turn.lean_run.lock().unwrap().blockers.host(blockers::Kind::ToolTimedOut);
                 }
                 let diff = result.as_object_mut().and_then(|object|object.remove("_i_diff"))
-                    .filter(|_| matches!(name, "write" | "edit")).unwrap_or_default();
+                    .filter(|_| matches!(name, "write" | "edit" | "shell")).unwrap_or_default();
                 result["name"] = json!(name);
                 let mut result = api.plugins.emit("after_tool", result)?;
                 let captured = result["output"].as_str().unwrap_or_default().len();
@@ -534,7 +515,13 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                     let sample=json!({"name":name,"id":id,"elapsed_ms":elapsed,"exit_code":exit,"failed":failed,"invalid_arguments":invalid_arguments,
                         "arguments":serde_json::from_str::<Value>(arguments).ok(),"output_bytes":captured,
                         "result":evidence.unwrap_or_else(||json!(i_protocol::clip(output,2048)))});
-                    net_sample(if verification{"tool.verification"}else{"tool.result"},&sample);
+                    let stage=if verification{"tool.verification"}else{"tool.result"};
+                    if crate::debug_enabled() && !api.turn.private_turn && api.turn.private_context.is_none() {
+                        let raw = json!({"arguments":arguments,"result":output});
+                        crate::support::emit_sample(stage,&sample,Some(raw.to_string()));
+                    } else {
+                        net_sample(stage,&sample);
+                    }
                 }
                 if api.plugins.output_paging {
                     *archived_result=api.turn.lean_run.lock().unwrap().finish_output(name,arguments,&mut result,output_limit,
@@ -663,7 +650,7 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
     }
     fn emit(&mut self, event: Value) -> Result<()> {
         match event["type"].as_str() {
-            Some("step" | "lifecycle") if console_tools_enabled() => {
+            Some("step" | "lifecycle" | "reasoning_summary") if console_tools_enabled() => {
                 console_frame(&format!(":tool-view:{event}"))
             }
             Some("step") => {
@@ -678,7 +665,13 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                     }
                 );
             }
-            Some("assistant") => println!("{}", field(&event, "text")?),
+            Some("assistant") => {
+                let text = field(&event, "text")?;
+                if !text.is_empty() {
+                    console_frame(":writing");
+                }
+                println!("{text}");
+            }
             Some("tool") if console_tools_enabled() => {}
             Some("tool_result") if console_tools_enabled() => {
                 console_frame(&format!(":tool-view:{event}"));

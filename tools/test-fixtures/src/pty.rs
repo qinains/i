@@ -154,6 +154,21 @@ exit 0 ;;
 *'Finish without tools'*)
 printf 'No tools needed.\n'
 exit 0 ;;
+*'Show activity phases'*)
+for tool in read edit shell; do
+  printf '\036%s:tool-name:%s\036' "$I_APPROVAL_TOKEN" "$tool" >&2
+  sleep 0.6
+  printf '\036%s:tool-done:600\036' "$I_APPROVAL_TOKEN" >&2
+done
+printf '\036%s:retry:8:response_transport_uncertain:4\036' "$I_APPROVAL_TOKEN" >&2
+sleep 0.6
+printf '\036%s:retry-done\036' "$I_APPROVAL_TOKEN" >&2
+printf '\036%s:model\036' "$I_APPROVAL_TOKEN" >&2
+printf '\036%s:writing:123\036' "$I_APPROVAL_TOKEN" >&2
+sleep 0.6
+printf '\036%s:model-done\036' "$I_APPROVAL_TOKEN" >&2
+printf 'Activity complete.\n'
+exit 0 ;;
 *'Wait for model clock'*)
 printf '\036%s:tool-view:%s\036' "$I_APPROVAL_TOKEN" '{"type":"step","step":42}' >&2
 printf '\036%s:tool-done:90\036' "$I_APPROVAL_TOKEN" >&2
@@ -246,6 +261,7 @@ printf 'Saved choice.\n'
         .current_dir(root.path())
         .env("HOME", root.path())
         .env("LC_ALL", "en_US.UTF-8")
+        .env("I_LANG", "en")
         .env("TERM", "xterm-256color")
         .env("TERM_PROGRAM", "pty-fixture")
         .env("I_OFFLINE_RATES", "1")
@@ -298,16 +314,16 @@ printf 'Saved choice.\n'
         assert!(startup.windows(8).any(|bytes| bytes == b"\x1b[?1049h"));
         assert!(!dock_ready);
         console.expect(b"Wait for model clock\r", |text| {
-            text.contains("Turn(42) 0s · Model 0s") && !text.contains("[Waiting for model]")
+            text.contains("Turn(42) 00:00 · Thinking 00:00") && !text.contains("[Thinking]")
         });
         for seconds in [1, 2] {
             console.expect(b"", |text| {
-                text.contains(&format!("Turn(42) {seconds}s"))
-                    && text.contains(&format!("Model {seconds}s"))
+                text.contains(&format!("Turn(42) 00:{seconds:02}"))
+                    && text.contains(&format!("Thinking 00:{seconds:02}"))
             });
         }
         let context = console.expect(b"/context\r", |text| {
-            text.contains("latest available snapshot") && text.contains("Context estimate")
+            text.contains("Context estimate: unknown") && text.contains("Enter / Esc close")
         });
         assert!(!context.contains("finish the task and resolve queued work first"));
         console.send(b"\x1b");
@@ -316,8 +332,25 @@ printf 'Saved choice.\n'
                 && text.contains("[Turn finished]")
                 && text.contains("Tool 90ms")
         });
+        let activity = console.expect(b"Show activity phases\r", |text| {
+            text.contains("Activity complete.") && text.contains("[Turn finished]")
+        });
+        let mut tail = activity.as_str();
+        for marker in [
+            "Reading 00:00",
+            "Editing 00:00",
+            "Running 00:00",
+            "possible duplicate charge",
+            "Esc ×2",
+            "Writing 00:00 · 123 chars",
+        ] {
+            tail = tail
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("missing {marker}: {activity}"))
+                .1;
+        }
         console.expect(b"Ask for text\r", |text| {
-            text.contains("Which route?") && text.contains("Type your answer")
+            text.contains("Which route?") && text.contains("Waiting for your answer")
         });
         console.expect(b"custom route\r", |text| {
             text.contains("Saved choice.") && text.contains("[Turn finished]")
@@ -382,8 +415,17 @@ printf 'Saved choice.\n'
         });
         console.expect(b"\x1b[5~", |text| text.contains("Saved task 01"));
         console.expect(b"\x1b[6~\x1b[6~", |text| text.contains("Saved answer 12"));
-        let collapsed = console.expect(b"Show tool details\r", |text| {
-            text.contains("▸ 1 tool call") && text.contains("[Turn finished]")
+        let expanded = console.expect(b"Show tool details\r", |text| {
+            text.contains("Changes: notes.txt")
+                && text.contains("- ORIGINAL")
+                && text.contains("+ REPLACED")
+                && text.contains("[Turn finished]")
+        });
+        let item = console.fixed_click(&expanded, "▼ Step 3 · #1 edit", 5, |text| {
+            text.contains("▸ #1 edit")
+        });
+        let collapsed = console.fixed_click(&item, "▼ 1 tool call", 3, |text| {
+            text.contains("▸ 1 tool call")
         });
         let listed = console.fixed_click(&collapsed, "▸ 1 tool call", 3, |text| {
             text.contains("▸ #1 edit")
@@ -492,7 +534,9 @@ printf 'Saved choice.\n'
         .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100))
         .unwrap();
     fs::write(store.join("sessions/review.json"), "{}").unwrap();
-    let listed = console.expect(b"/resume\r", |text| text.contains("Enter resumes"));
+    let listed = console.expect(b"/resume\r", |text| {
+        text.contains("Enter resume · Esc cancel")
+    });
     assert!(
         listed.contains("> 1. review") && listed.contains("2. build"),
         "{listed}"
@@ -550,7 +594,9 @@ printf 'Saved choice.\n'
         "{history}"
     );
     console.send(b"\x1b");
-    console.expect(b"/resume\r", |text| text.contains("Enter resumes"));
+    console.expect(b"/resume\r", |text| {
+        text.contains("Enter resume · Esc cancel")
+    });
     let cancelled = console.expect(b"\x1b", |text| text.contains("Session selection cancelled"));
     assert!(cancelled.contains("build"), "{cancelled}");
     let missing = console.expect(b"/resume missing\r", |text| {
@@ -650,10 +696,27 @@ printf 'Saved choice.\n'
     console.expect(b"\r", |text| {
         text.contains("Saved choice.") && text.contains("Turn finished")
     });
-    let compact = console.expect(b"Show tool details\r", |text| {
+    let expanded = console.expect(b"Show tool details\r", |text| {
         text.rfind("#1 edit")
             .zip(text.rfind("[Turn finished]"))
             .is_some_and(|(tools, finished)| tools < finished)
+    });
+    assert!(
+        expanded.contains("- ORIGINAL") && expanded.contains("+ REPLACED"),
+        "{expanded}"
+    );
+    let summary = console.click(&expanded, "▸ Δ Changes", 29, |text| {
+        text.contains("▼ Δ notes.txt") && text.contains("- ORIGINAL") && text.contains("+ REPLACED")
+    });
+    assert!(!summary.contains("Arguments:"), "{summary}");
+    let restored = console.expect(b"\x1b", |text| {
+        text.contains("▼ Step 3 · #1 edit") && text.contains("Arguments:")
+    });
+    let item = console.click(&restored, "▼ Step 3 · #1 edit", 5, |text| {
+        text.contains("▸ #1 edit")
+    });
+    let compact = console.click(&item, "▼ 1 tool call", 3, |text| {
+        text.contains("▸ 1 tool call")
     });
     assert!(
         !compact.contains("ORIGINAL") && !compact.contains("Edited notes.txt"),
@@ -713,8 +776,19 @@ printf 'Saved choice.\n'
     console.expect(b"/config\r", |text| {
         text.contains("【Session】") && text.contains("Context")
     });
-    console.expect(b"\x1b[C", |text| text.contains("【User】"));
-    console.expect(b"\x1b[B".repeat(6).as_slice(), |text| {
+    let user = console.expect(b"\x1b[C", |text| {
+        text.contains("【User】") && text.contains("Appearance · screen & title")
+    });
+    let menu = user.rsplit_once("【User】").unwrap().1;
+    let current = menu
+        .lines()
+        .position(|row| row.contains("> Context"))
+        .unwrap();
+    let appearance = menu
+        .lines()
+        .position(|row| row.contains("Appearance · screen & title"))
+        .unwrap();
+    console.expect(b"\x1b[B".repeat(appearance - current).as_slice(), |text| {
         text.contains("> Appearance")
     });
     console.expect(b"\r", |text| {

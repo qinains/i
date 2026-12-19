@@ -2,6 +2,7 @@ use super::*;
 
 impl ToolPanel {
     pub(super) fn hit(&mut self, hit: ToolHit, column: usize) {
+        self.manual = true;
         match hit {
             ToolHit::CopyShell(id) => {
                 if let Some(command) = self.log.command(id) {
@@ -10,23 +11,37 @@ impl ToolPanel {
                 }
             }
             ToolHit::Group => {
+                self.selected_file = None;
                 self.open = !self.open;
                 if self.open {
                     self.list_page = usize::MAX;
                     self.selected = None;
                 }
             }
-            ToolHit::Item(id) => {
-                self.copy_status = None;
-                self.selected = (self.selected != Some(id)).then_some(id);
+            ToolHit::File(id, index) => {
+                self.selected = Some(id);
+                self.selected_file = Some((id, index));
                 self.detail_page = 0;
             }
+            ToolHit::Item(id) => {
+                self.selected_file = None;
+                self.copy_status = None;
+                self.selected = (self.selected != Some(id)).then_some(id);
+                self.detail_page = if self.log.live_shell(id) {
+                    usize::MAX
+                } else {
+                    0
+                };
+            }
             ToolHit::Page(current, pages) => {
-                self.scroll(current, pages, if column <= 11 { -1 } else { 1 });
+                let divider =
+                    7 + unicode_width::UnicodeWidthStr::width(crate::labels::DIFF[0].as_str());
+                self.scroll(current, pages, if column <= divider { -1 } else { 1 });
             }
         }
     }
     pub(super) fn scroll(&mut self, current: usize, pages: usize, delta: i8) {
+        self.manual = true;
         let page = if self.selected.is_some() {
             &mut self.detail_page
         } else {
@@ -39,6 +54,9 @@ impl ToolPanel {
 }
 
 impl Ui {
+    pub fn active_step(&self) -> u64 {
+        self.tools.current_step
+    }
     pub fn mark_tool_input(&mut self, text: &str, queued: bool) -> io::Result<()> {
         let last = self.tools.log.last_number();
         let count = last.saturating_sub(self.tools.previous_turn);
@@ -52,7 +70,7 @@ impl Ui {
         } else {
             &labels.user_input
         };
-        let noun = if count == 1 { "call" } else { "calls" };
+        let title = crate::console_tools::group_title(count, false);
         if let Some(id) = self.live_tool_group.take()
             && let Some(history) = &mut self.history
         {
@@ -70,10 +88,10 @@ impl Ui {
                 }
             }
             log.input_note = Some((label, preview));
-            history.update_group(id, format!("  ▸ {count} tool {noun} · ↳ {label}"));
+            history.update_group(id, format!("  ▸ {title} · ↳ {label}"));
             history.remember_group(id, log);
         } else {
-            self.text(&format!("  {count} tool {noun} · ↳ {label}\n"))?;
+            self.text(&format!("  {title} · ↳ {label}\n"))?;
         }
         // Split the display only: keep step numbering and pending calls intact.
         self.reset_group_view();
@@ -90,6 +108,23 @@ impl Ui {
             self.clear()?;
         }
         for mut event in events {
+            if event["type"] == "reasoning_summary" {
+                if let Some(text) = event["text"].as_str()
+                    && let Some(history) = &mut self.history
+                {
+                    let body: String = text
+                        .chars()
+                        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                        .collect();
+                    history.push_paste(&crate::labels::WORK[0], &body, self.markdown);
+                }
+                continue;
+            }
+            // Partial local stdout is not a Share event or part of saved history.
+            if event["type"] == "shell_preview" {
+                self.tools.log.apply(event);
+                continue;
+            }
             if event["type"] == "tool" {
                 event["step"] = serde_json::Value::from(self.tools.current_step);
             }
@@ -97,11 +132,21 @@ impl Ui {
             if let Some(host) = self.publisher.upgrade()
                 && let Ok(mut state) = host.lock()
             {
-                let _ = state.emit(crate::share::HostEvent::Tool {
-                    tool: event.clone(),
-                });
+                let mut tool = event.clone();
+                // Inferred shell snapshots are for the local owner only.
+                if tool["name"] == "shell" && tool["display"]["diff"].is_object() {
+                    tool["display"]["diff"] = serde_json::Value::Null;
+                }
+                let _ = state.emit(crate::share::HostEvent::Tool { tool });
             }
+            let automatic = !self.tools.manual
+                && self.tools.selection.is_none()
+                && self.tools.press.is_none()
+                && self.saved_tools.is_none()
+                && self.picker.is_none()
+                && !self.history.as_ref().is_some_and(History::is_scrolled);
             match event["type"].as_str() {
+                Some("lifecycle") if event["phase"] == "context.folded" => self.tools.folds += 1,
                 Some("lifecycle") => continue,
                 Some("step") => {
                     if let Some(step) = event["step"].as_u64() {
@@ -110,11 +155,81 @@ impl Ui {
                     }
                 }
                 Some("tool") => {
+                    let editing = event["name"] == "edit";
+                    let progress = if automatic && event["name"] != "ask_user" {
+                        self.history
+                            .as_mut()
+                            .and_then(|h| h.mark_progress(self.tools.log.last_number() + 1))
+                    } else {
+                        None
+                    };
+                    let reveal = automatic
+                        && !self.tools.open
+                        && event["name"] == "shell"
+                        && event["arguments"]
+                            .as_str()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                            .is_some_and(|args| {
+                                args["command"].is_string()
+                                    && args["description"]
+                                        .as_str()
+                                        .is_none_or(|d| d.trim().is_empty())
+                            });
                     if self.live_tool_group.is_none() && self.history.is_some() {
                         self.finish_tail()?;
                         self.live_tool_group = self.history.as_mut().map(History::new_group);
                     }
                     self.tools.log.apply(event);
+                    if let Some(text) = progress {
+                        self.tools.log.attach_progress(text);
+                    }
+                    if automatic && editing {
+                        self.tools.open = true;
+                        self.tools.selected = Some(self.tools.log.last_number());
+                        self.tools.detail_page = 0;
+                    } else if reveal {
+                        self.tools.open = true;
+                        self.tools.auto_shell = Some(self.tools.log.last_number());
+                        self.tools.selected = self.tools.auto_shell;
+                        self.tools.detail_page = usize::MAX;
+                    }
+                }
+                Some("tool_result") => {
+                    let diff = event["display"]["diff"].is_object();
+                    let number = self.tools.log.pending_number(&event["id"]);
+                    if diff && let Some(n) = number {
+                        self.turn_changes.record(n, &event["display"]["diff"]);
+                    }
+                    self.tools.log.apply(event);
+                    if automatic
+                        && diff
+                        && let Some(number) = number.filter(|id| *id > self.tools.previous_turn)
+                    {
+                        self.tools.open = true;
+                        self.tools.selected = Some(number);
+                        self.tools.detail_page = 0;
+                    }
+                    if let Some(id) = self.tools.auto_shell
+                        && self.tools.log.settled_success(id)
+                    {
+                        self.tools.auto_shell = None;
+                        if automatic && !diff && self.tools.selected == Some(id) {
+                            self.tools.open = false;
+                            self.tools.selected = None;
+                        }
+                    }
+                    if automatic
+                        && !self.tools.open
+                        && let Some(number) = self
+                            .tools
+                            .log
+                            .latest_failed()
+                            .filter(|n| *n > self.tools.previous_turn)
+                    {
+                        self.tools.open = true;
+                        self.tools.selected = Some(number);
+                        self.tools.detail_page = usize::MAX;
+                    }
                 }
                 _ => {
                     self.tools.log.apply(event);
@@ -140,16 +255,39 @@ impl Ui {
             self.note("[Saved tool details unavailable. Resume to refresh.]")?;
             return Ok(true);
         };
-        let panel = ToolPanel {
+        self.open_tool_panel(group, log)
+    }
+
+    pub(super) fn toggle_inline_changes(&mut self) -> io::Result<()> {
+        if self
+            .saved_tools
+            .as_ref()
+            .is_some_and(|(_, p)| p.log.changes_only)
+        {
+            self.close_saved_tools()?;
+        } else if let Some((_, log)) = &self.inline_changes {
+            self.open_tool_panel(0, log.clone())?;
+        }
+        Ok(())
+    }
+
+    fn open_tool_panel(&mut self, group: usize, log: ToolLog) -> io::Result<bool> {
+        let mut panel = ToolPanel {
             log,
             open: true,
             archived: true,
             list_page: usize::MAX,
             ..ToolPanel::default()
         };
+        if panel.log.changes_only {
+            panel.list_page = 0;
+            if let [(id, index, _)] = panel.log.file_entries_since(0).as_slice() {
+                panel.hit(ToolHit::File(*id, *index), 0);
+            }
+        }
         self.clear()?;
-        self.tools.open = false;
         if let Some(history) = &mut self.history {
+            self.tools.open = false;
             history.focus_group(group);
         }
         self.saved_tools = Some((group, panel));
@@ -192,11 +330,41 @@ impl Ui {
         self.draw()
     }
     pub fn finish_tool_turn(&mut self) -> io::Result<()> {
-        if self.mode.is_none() {
+        if self.mode.is_none() && self.history.is_none() {
             return self.note("[Turn finished]");
         }
         self.clear()?;
         self.task_finished = true;
+        if !self.tools.manual
+            && self.tools.selection.is_none()
+            && self.tools.press.is_none()
+            && self.saved_tools.is_none()
+            && let Some(history) = &mut self.history
+            && !history.is_scrolled()
+        {
+            let last = self.tools.log.last_number();
+            let retained = self.tools.log.list_since(self.tools.previous_turn).len();
+            history.fold_progress(last + 1 - retained, last);
+            // A successful shell already closed on its result. Leave the last
+            // edit visible even if the answer and diff arrive in one draw.
+        }
+        self.finish_tool_changes()
+    }
+
+    pub fn finish_tool_changes(&mut self) -> io::Result<()> {
+        let changes = std::mem::take(&mut self.turn_changes);
+        if self.history.is_some() {
+            self.finish_tail()?;
+            if let Some(history) = &mut self.history {
+                for log in changes.finish() {
+                    let group = history.new_group();
+                    history.update_group(group, log.changes_title(false));
+                    history.remember_group(group, log);
+                }
+            }
+        } else {
+            self.inline_changes = changes.inline().map(|log| (log.changes_title(false), log));
+        }
         self.draw()
     }
     pub(super) fn archive_turn_end(&mut self) -> io::Result<()> {
@@ -208,16 +376,17 @@ impl Ui {
                 .last_number()
                 .saturating_sub(self.tools.previous_turn);
             if count > 0 && self.live_tool_group.is_none() {
-                self.text(&format!(
-                    "  {count} tool {}\n",
-                    if count == 1 { "call" } else { "calls" }
-                ))?;
+                let title = crate::console_tools::group_title(count, false);
+                self.text(&format!("  {title}\n"))?;
             }
-            self.text("[Turn finished]\n")?;
+            self.text(&format!("[{}]\n", crate::labels::WORK[4]))?;
         }
         Ok(())
     }
     pub(super) fn reset_tool_view(&mut self) {
+        self.inline_changes = None;
+        self.inline_changes_hit = None;
+        self.turn_changes = Default::default();
         self.archive_live_group();
         self.saved_tools = None;
         self.tools.current_step = 0;
@@ -226,6 +395,12 @@ impl Ui {
     }
 
     fn reset_group_view(&mut self) {
+        if let Some(history) = &mut self.history {
+            history.discard_progress_marker();
+        }
+        self.tools.manual = false;
+        self.tools.auto_shell = None;
+        self.tools.folds = 0;
         self.tools.previous_turn = self.tools.log.last_number();
         self.tools.copy_status = None;
         self.tools.open = false;

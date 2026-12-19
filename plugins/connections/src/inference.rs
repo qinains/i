@@ -244,10 +244,10 @@ fn http_diagnostic(status: u16, request_id: Option<&str>, body: Option<&Value>) 
             ("invalid_tool_parameters" | "invalid_function_parameters", _) | (_, "tools" | "tools[*]" | "tool_choice") =>
                 "check tool definitions, parameter schemas and tool choice",
             (_, "input" | "input[*]") =>
-                "check input history, tool call/result pairing and attachments in /dashboard",
+                "check input history, tool call/result pairing and attachments in /debug",
             ("model_not_found", _) | (_, "model" | "reasoning" | "reasoning.mode" | "reasoning.effort" | "reasoning.*") =>
                 "check the selected model and thinking mode in /model",
-            _ => "request rejected; cause not identified; compare requests in /dashboard before retrying",
+            _ => "request rejected; cause not identified; compare requests in /debug before retrying",
         },
         401 => {
             "selected account or signed ChatGPT plan permission was not accepted; check login/scopes"
@@ -291,6 +291,7 @@ async fn rejected_response(mut response: reqwest::Response) -> SafeDiagnostic {
             }
             bytes.extend_from_slice(&chunk);
         }
+        inspect_response(status, &bytes);
         serde_json::from_slice::<Value>(&bytes).ok()
     })
     .await
@@ -535,6 +536,7 @@ async fn send_prepared(
     if let Some(id) = session_id {
         request = request.header("session_id", id.to_string());
     }
+    inspect_payload(&bytes)?;
     let response = tokio::time::timeout(
         DEADLINE,
         request
@@ -747,6 +749,39 @@ pub async fn complete_audited(
     ))
 }
 
+tokio::task_local! {pub(crate) static PROGRESS_ID: Option<u64>;}
+tokio::task_local! {pub(crate) static DEBUG_ID: Option<u64>;}
+tokio::task_local! {pub(crate) static RESPONSE_ID: Option<u64>;}
+
+pub(crate) fn inspect_response(status: u16, bytes: &[u8]) {
+    use std::io::Write;
+    let Ok(Some(id)) = RESPONSE_ID.try_with(|id| *id) else {
+        return;
+    };
+    let Ok(body) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    if bytes.len() <= MAX_REQUEST {
+        let frame = serde_json::json!({"id":id,"status":status,"debug_response":body}).to_string();
+        if frame.len() < 34 * 1024 * 1024 {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{frame}");
+            let _ = out.flush();
+        }
+    }
+}
+
+pub(crate) fn inspect_payload(bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    if let Ok(Some(id)) = DEBUG_ID.try_with(|id| *id) {
+        let body = std::str::from_utf8(bytes)?;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{}", serde_json::json!({"id":id,"debug_body":body}))?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 async fn read_complete(
     mut response: reqwest::Response,
     body: &Value,
@@ -754,6 +789,12 @@ async fn read_complete(
 ) -> Result<(Value, Vec<u8>)> {
     tokio::time::timeout(DEADLINE, async {
         let mut bytes = Vec::new();
+        let progress = PROGRESS_ID
+            .try_with(|id| *id)
+            .ok()
+            .flatten()
+            .filter(|_| mime != "application/json");
+        let mut signal = i_context_budget::request_audit::WritingSignal::default();
         // A successful HTTP status was received. Even a missing first chunk
         // is not a connector failure and must not trigger submission replay.
         while let Some(chunk) = response.chunk().await.map_err(|_| {
@@ -767,7 +808,15 @@ async fn read_complete(
                 .into());
             }
             bytes.extend_from_slice(&chunk);
+            if let Some((id, n)) = progress.and_then(|id| signal.observe(&bytes).map(|n| (id, n))) {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stdout().lock(),
+                    "{{\"id\":{id},\"writing_chars\":{n}}}"
+                );
+            }
         }
+        inspect_response(response.status().as_u16(), &bytes);
         Ok((decode_complete(&bytes, body, mime)?, bytes))
     })
     .await

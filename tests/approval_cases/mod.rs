@@ -1,7 +1,104 @@
 use super::*;
 
 #[test]
-fn outside_reads_require_local_explicit_allow_all_and_do_not_extend_writes() {
+fn external_mutation_cannot_bypass_absolute_rules_with_relative_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let target = dunce::canonicalize(temp.path()).unwrap().join("note");
+    let config = temp.path().join("config.json");
+    for rule in ["deny", "require_confirmation"] {
+        fs::write(
+            &config,
+            json!({"tool_policy":{(rule):[{"tool":"write","when":{"path":target}}]}}).to_string(),
+        )
+        .unwrap();
+        let (base, seen) = server(vec![
+            (
+                200,
+                tool_reply("write", json!({"path":"../note","content":"bad"})),
+            ),
+            (200, final_reply()),
+        ]);
+        let out = run(
+            &root,
+            &base,
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--allow-all",
+                "create",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            seen.join().unwrap()[1]["messages"]
+                .to_string()
+                .contains("ERROR:")
+        );
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn external_mutation_rewind_needs_local_opt_in_and_matching_contents() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let target = temp.path().join("sibling/src/created.txt");
+    let session = temp.path().join("session.json");
+    let path = session.to_str().unwrap();
+    let (base, seen) = server(vec![
+        (
+            200,
+            tool_reply(
+                "write",
+                json!({"path":"../sibling/src/created.txt","content":"new"}),
+            ),
+        ),
+        (200, final_reply()),
+    ]);
+    let out = run(&root, &base, &["--session", path, "--allow-all", "create"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    seen.join().unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+    let state = i_session::session_log::inspect(&session).unwrap();
+    let id = state["file_changes"][0]["id"].as_str().unwrap();
+    let rewind = |allow: bool, action: &str| {
+        let mut args = vec![
+            "--session",
+            path,
+            "--file-rewind",
+            action,
+            "--rewind-id",
+            id,
+        ];
+        if allow {
+            args.push("--allow-all");
+        }
+        run(&root, &base, &args).status.success()
+    };
+    assert!(!rewind(false, "preview"));
+    assert!(!rewind(false, "apply"));
+    assert!(rewind(true, "preview"));
+    fs::write(&target, "external").unwrap();
+    assert!(!rewind(true, "apply"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "external");
+    fs::write(&target, "new").unwrap();
+    assert!(rewind(true, "apply"));
+    assert!(!target.exists());
+}
+
+#[test]
+fn outside_reads_and_writes_require_local_explicit_allow_all() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     let other = dir.path().join("other project");
@@ -48,9 +145,26 @@ fn outside_reads_require_local_explicit_allow_all_and_do_not_extend_writes() {
                 "{policy}: {data}"
             );
         }
-        let denied = probe("write", json!({"path":path,"content":"changed"}), "local");
-        assert!(denied.contains("ERROR:"), "{denied}");
-        assert_eq!(fs::read_to_string(&note).unwrap(), "offline-sibling-marker");
+        for policy in ["default", "share", "ask", "local"] {
+            let data = probe("write", json!({"path":path,"content":"changed"}), policy);
+            assert_eq!(
+                fs::read_to_string(&note).unwrap(),
+                if policy == "local" {
+                    "changed"
+                } else {
+                    "offline-sibling-marker"
+                },
+                "{policy}: {data}"
+            );
+            if policy == "local" {
+                probe(
+                    "edit",
+                    json!({"path":path,"edits":[{"old":"changed","new":"offline-sibling-marker"}]}),
+                    policy,
+                );
+                assert_eq!(fs::read_to_string(&note).unwrap(), "offline-sibling-marker");
+            }
+        }
     }
     for (name, args, expected) in [
         ("list", json!({"path":other}), "note.txt"),

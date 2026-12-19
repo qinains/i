@@ -39,6 +39,10 @@ pub struct FileMetadata {
     pub is_dir: bool,
 }
 pub trait FileSystem {
+    // A read alias is only a comparison key, never a write destination.
+    fn observation_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        path.into()
+    }
     fn resolve_path(&self, name: &str, allow_root: bool) -> Result<PathBuf> {
         crate::workspace::path::validate(name, allow_root)
     }
@@ -47,6 +51,28 @@ pub trait FileSystem {
         self.read_file_limited(path, 64 * 1024 * 1024).await
     }
     async fn write_file(&self, path: &Path, content: &[u8]) -> Result<()>;
+    async fn write_checked(
+        &self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        content: &[u8],
+    ) -> Result<()> {
+        if let Some(old) = expected {
+            anyhow::ensure!(
+                self.read_file_limited(path, old.len()).await? == old,
+                "file changed during write; read again"
+            );
+        } else {
+            anyhow::ensure!(
+                self.metadata(path).await?.is_none(),
+                "file created during write; read again"
+            );
+        }
+        self.write_file(path, content).await
+    }
+    async fn restore_missing(&self, _path: &Path, _before: &[u8]) -> Result<()> {
+        anyhow::bail!("exclusive file restoration unavailable")
+    }
     async fn restore_file(
         &self,
         path: &Path,

@@ -61,7 +61,7 @@ impl RetryBudget {
     }
 
     fn allow_transport(&self, uncertain: bool, configured: Option<u8>) -> bool {
-        !uncertain || !self.transport_replayed || configured.is_some()
+        !uncertain || configured.is_some()
     }
 
     fn decide(
@@ -102,7 +102,7 @@ fn retry_limits_are_independent_and_unknown_submission_stops() {
         refreshes: 3,
         transport_replayed: true,
     };
-    assert!(RetryBudget::default().allow_transport(true, None));
+    assert!(!RetryBudget::default().allow_transport(true, None));
     assert!(!budget.allow_transport(true, None));
     assert!(budget.allow_transport(false, None));
     assert!(budget.allow_transport(true, Some(5)));
@@ -289,7 +289,7 @@ impl Api {
         } else {
             self.max_tokens
         };
-        let prepared = self
+        let mut prepared = self
             .prepare_for(
                 history,
                 compact,
@@ -302,6 +302,11 @@ impl Api {
             prepared["body"].is_object(),
             "provider body must be an object"
         );
+        if self.protocol == "anthropic"
+            && prepared["url"] == "https://api.anthropic.com/v1/messages"
+        {
+            self.set_cache_ttl(&mut prepared["body"])?;
+        }
         let data = self.plugins.emit(
             "before_request",
             json!({"url":prepared["url"],"provider_scope":self.scope(),
@@ -320,6 +325,7 @@ impl Api {
             }
         }
         let payload = serde_json::to_vec(&body)?;
+        let sent_at = std::time::Instant::now();
         if let Some(previous) = rejected_bytes {
             if payload.len() >= previous {
                 return Err(anyhow::Error::new(blockers::Kind::ContextLimit)
@@ -366,6 +372,12 @@ impl Api {
             &response,
         );
         self.observe_usage(&response["usage"], &Value::Null, ticket)?;
+        let refresh = !compact && !bounded_summary && self.cache_refresh_enabled(&plan);
+        *self.turn.refresh.lock().unwrap() = if refresh {
+            cache_refresh::Refresh::prepare(plan, body, &response["usage"], sent_at)
+        } else {
+            None
+        };
         let data = self.plugins.emit(
             "after_response",
             json!({"response":response,"compact":compact,"request_meta":data["request_meta"]}),
@@ -690,7 +702,7 @@ impl Api {
         if self.config.budget.is_null() {
             return Ok(json!({}));
         }
-        let data = self.plugins.emit(
+        let mut data = self.plugins.emit(
             "context_budget",
             json!({"history":self.wire_history(messages,&self.model),"model":self.model,"provider_scope":self.budget_scope(compact),"budget_connection":self.budget_connection,
             "reuse_budget_prefix":!self.turn.private_turn && self.turn.private_context.is_none(),
@@ -701,6 +713,7 @@ impl Api {
         )?;
         let reported = data["estimated_input_tokens"].is_u64() && data["fits"].is_boolean();
         ensure!(reported, "budget requires valid context_budget output");
+        data["text_sizes"] = json!(i::agent::session_ops::context_sizes(messages).2);
         Ok(data)
     }
 }

@@ -114,7 +114,7 @@ test('dashboard appends, decodes once, keeps scroll and clears on disable',async
   await detail.getByText('全部折叠').click();
   assert.equal(await tree.locator('details[open]').count(),0);
   await detail.getByText('全部展开').click();
-  await detail.getByText('复制原文').click();
+  await detail.getByText('复制预览').click();
   assert.deepEqual(JSON.parse(await page.evaluate(()=>window.copied)),rows[0].body);
   await page.emulateMedia({colorScheme:'dark'});
   assert.ok(await tree.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
@@ -131,6 +131,38 @@ test('dashboard appends, decodes once, keeps scroll and clears on disable',async
   assert.ok(await page.evaluate(()=>document.documentElement.scrollHeight-innerHeight-scrollY<2));
   count=0;
   await wait(0);
+});
+
+test('dashboard fetches exact wire JSON only on expansion and copies original bytes',async t=>{
+  const html=await dashboardPage();
+  const browser=await chromium.launch({headless:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:s=>window.copied=s}}));
+  const body=JSON.stringify({input:'<script>test</script>'+'x'.repeat(70000),arguments:'{"value":1}'});
+  let fetched=0;
+  await page.route('**/*',route=>{
+    if(route.request().url().endsWith('/raw/1')){
+      assert.equal(route.request().headers()['x-i-dashboard'],'fixture');
+      fetched++;
+      return route.fulfill({contentType:'application/json',body});
+    }
+    if(route.request().url().endsWith('/data')){
+      return route.fulfill({json:{enabled:true,first:1,samples:[{sequence:1,stage:'wire.request',raw_bytes:body.length}]}});
+    }
+    return route.fulfill({contentType:'text/html',body:html});
+  });
+  await page.goto('http://127.0.0.1:8080/#fixture');
+  const summary=page.getByText(/发送前原文/);
+  await summary.waitFor();
+  assert.equal(fetched,0);
+  await summary.click();
+  await page.getByText(/<script>test/).waitFor();
+  await page.getByText('格式化',{exact:true}).click();
+  await page.getByText('复制原文',{exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.copied),body);
+  assert.equal(fetched,1);
 });
 
 test('dashboard retains the reading position across ring rollover, never across sessions',async t=>{

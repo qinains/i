@@ -1,5 +1,97 @@
 use super::*;
 
+// Held under the existing session lock; never checkpoint private or Share reads.
+struct ReadCheckpoint {
+    path: PathBuf,
+    versions: i::workspace::ReadVersions,
+    before: Vec<u8>,
+}
+
+impl ReadCheckpoint {
+    fn open(session: &Path, workspace: &Workspace) -> Result<Self> {
+        let mut name = session.as_os_str().to_owned();
+        name.push(".read-versions");
+        let path = PathBuf::from(name);
+        let versions = workspace.read_versions.clone();
+        let before = if session.is_file() && path.try_exists()? {
+            ensure!(!path.is_symlink(), "invalid read checkpoint path");
+            let bytes = i_session::state::read_bounded(&path, 66 * 1024)?;
+            versions.restore_checkpoint(&workspace.root, &bytes)
+                .with_context(|| format!("invalid read baseline {}; preserve it for review before starting a fresh session", path.display()))?;
+            bytes
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            path,
+            versions,
+            before,
+        })
+    }
+
+    fn save(self, root: &Path) -> Result<()> {
+        let bytes = self.versions.checkpoint(root);
+        if bytes != self.before {
+            i_session::state::replace_snapshot(&self.path, &bytes)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn saved_baseline_blocks_next_turn_and_skips_unchanged_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    let session = root.join("session.json");
+    std::fs::write(&session, "{}")?;
+    let mut ws = Workspace {
+        root: root.clone(),
+        yes: true,
+        recovering_effects: false,
+        interrupted: Default::default(),
+        timeout: None,
+        io_limit: 24000,
+        meter: Default::default(),
+        read_versions: Default::default(),
+    };
+    let mut tools = i::workspace::Workspace::new(
+        i::platform::native::NativeFs::new(root.clone())?,
+        i::workspace::Limits::browser(),
+    );
+    let first = ReadCheckpoint::open(&session, &ws)?;
+    let path = first.path.clone();
+    tools.read_versions = ws.read_versions.clone();
+    std::fs::write(root.join("note"), "original")?;
+    tools
+        .execute("read", &json!({"files":[{"path":"note"}]}))
+        .await?;
+    first.save(&root)?;
+    let original = std::fs::metadata(&path)?;
+    assert!(original.len() < 256);
+    std::fs::write(root.join("note"), "external")?;
+    for _ in 0..32 {
+        ws.read_versions = Default::default();
+        let next = ReadCheckpoint::open(&session, &ws)?;
+        tools.read_versions = ws.read_versions.clone();
+        let failed = tools
+            .execute("write", &json!({"path":"note","content":"overwrite"}))
+            .await
+            .unwrap_err();
+        assert!(failed.to_string().contains("changed since last read"));
+        next.save(&root)?;
+        let current = std::fs::metadata(&path)?;
+        assert_eq!(current.modified()?, original.modified()?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(current.ino(), original.ino());
+        }
+    }
+    assert_eq!(std::fs::read_to_string(root.join("note"))?, "external");
+    Ok(())
+}
+
 pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I18n) -> Result<()> {
     let meter = workspace.meter.clone();
     let private_context = personal_memory::context(&workspace.root, &args.use_memory)?;
@@ -344,36 +436,44 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         && env::var_os("I_CONSOLE_SHARED_TASK").is_none()
         && !api.plugins.needs_inline_history();
     let mut resumed = None;
-    let (mut messages, folds, card) =
-        if let Some(path) = session_path.filter(|_| args.analyze.is_none() && !args.private_turn) {
-            let writer = if editable
-                && let Some((work, writer)) = transcript::Transcript::resume(path, &workspace.root)
-            {
-                resumed = Some(work);
-                writer
-            } else if api.plugins.needs_inline_history() {
-                i_session::session_log::Writer::open(path, &workspace.root)?
-            } else {
-                i_session::session_log::Writer::open_for_turn(path, &workspace.root)?
-            };
-            workspace.recovering_effects = !writer.state()["journal"].is_null();
-            let (messages, folds) = recovered_session(writer.state(), &workspace.root)?;
-            let card = task_card::TaskCard::parse(&writer.state()["task_card"])?;
-            *api.session_writer.lock().unwrap() = Some(writer);
-            (messages, folds, card)
-        } else if let Some(path) = session_path.filter(|path| args.private_turn && path.is_file()) {
-            let state = i_session::session_log::read(path)?;
-            workspace.recovering_effects = !state["journal"].is_null();
-            let (messages, folds) = recovered_session(&state, &workspace.root)?;
-            (
-                messages,
-                folds,
-                task_card::TaskCard::parse(&state["task_card"])?,
-            )
+    let (mut messages, folds, card) = if let Some(path) =
+        session_path.filter(|_| args.analyze.is_none() && !args.private_turn)
+    {
+        let writer = if editable
+            && let Some((work, writer)) = transcript::Transcript::resume(path, &workspace.root)
+        {
+            resumed = Some(work);
+            writer
+        } else if api.plugins.needs_inline_history() {
+            i_session::session_log::Writer::open(path, &workspace.root)?
         } else {
-            let (messages, folds) = load_session_checkpoint(session_path, &workspace.root)?;
-            (messages, folds, None)
+            i_session::session_log::Writer::open_for_turn(path, &workspace.root)?
         };
+        workspace.recovering_effects = !writer.state()["journal"].is_null();
+        let (messages, folds) = recovered_session(writer.state(), &workspace.root)?;
+        if workspace.recovering_effects {
+            workspace.interrupted =
+                execution::InterruptedEffects::from_journal(&writer.state()["journal"])?;
+        }
+        let card = task_card::TaskCard::parse(&writer.state()["task_card"])?;
+        *api.session_writer.lock().unwrap() = Some(writer);
+        (messages, folds, card)
+    } else if let Some(path) = session_path.filter(|path| args.private_turn && path.is_file()) {
+        let state = i_session::session_log::read(path)?;
+        workspace.recovering_effects = !state["journal"].is_null();
+        if workspace.recovering_effects {
+            workspace.interrupted = execution::InterruptedEffects::from_journal(&state["journal"])?;
+        }
+        let (messages, folds) = recovered_session(&state, &workspace.root)?;
+        (
+            messages,
+            folds,
+            task_card::TaskCard::parse(&state["task_card"])?,
+        )
+    } else {
+        let (messages, folds) = load_session_checkpoint(session_path, &workspace.root)?;
+        (messages, folds, None)
+    };
     let session_path = session_path.filter(|_| !args.private_turn);
     {
         let mut run = api.turn.lean_run.lock().unwrap();
@@ -384,7 +484,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         }
         run.output_preview_bytes = api.plugins.output_preview_bytes;
         run.model_managed_context = api.compaction_settings()?.strategy
-            == Some(i_context_budget::compaction::Strategy::Freehand);
+            == Some(i_context_budget::compaction::Strategy::ModelManaged);
         if !api.plugins.read_hints {
             run.set_advisor(None);
         }
@@ -450,7 +550,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     } else if workspace.recovering_effects {
         "Shell is not sandboxed. Interrupted batch: inspect outcomes first. Changes, shell and external tools require fresh approval."
     } else if args.allow_all {
-        "Shell is not sandboxed. In local auto mode, prompts are pre-approved and read, list, glob, search and view_image accept absolute paths or ../ outside the workspace. Writes stay workspace-relative. Denials still apply."
+        "Shell is not sandboxed. In local auto mode, prompts are pre-approved and read, list, glob, search, view_image, write and edit accept absolute paths or ../ outside the workspace. Read before editing; use explicit paths, not links. Denials still apply."
     } else if args.allow_unsandboxed_shell {
         "Shell is not sandboxed; default confirmation is disabled for this launch, but policy can still require approval or deny a call."
     } else {
@@ -564,6 +664,14 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         eprintln!("{}", i18n.t("status.warning_auto_approve"));
     }
     let disk_workspace = workspace.root.clone();
+    let read_checkpoint = session_path
+        .filter(|_| {
+            api.turn.private_context.is_none()
+                && !share_sandbox::shared()
+                && env::var_os("I_CONSOLE_SHARED_TASK").is_none()
+        })
+        .map(|path| ReadCheckpoint::open(path, &workspace))
+        .transpose()?;
     let application = i::application::AgentApplication::new(api.clone(), Arc::new(workspace))?;
     let start = messages.len();
     let started = std::time::Instant::now();
@@ -590,6 +698,9 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         .await;
     let timing = args.task_report.as_ref().map(|_| meter.snapshot());
     let report = application.shutdown().await;
+    let baseline_result = read_checkpoint
+        .map(|c| c.save(&host.disk_workspace))
+        .transpose();
     let result = api.finish_turn(
         result,
         report,
@@ -621,5 +732,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
             started.elapsed().as_millis() as u64,
         );
     }
-    result
+    result?;
+    baseline_result.context("save file read checkpoint; do not replay completed tools")?;
+    Ok(())
 }

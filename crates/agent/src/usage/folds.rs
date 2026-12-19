@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 pub(super) struct Stats {
     pending: bool,
     previous_read: Option<u64>,
+    previous_input: Option<u64>,
+    input_pair: Option<(u64, u64)>,
     changes: u64,
     measured: u64,
     reduced: u64,
@@ -31,11 +33,19 @@ impl Stats {
         }
     }
 
-    pub(super) fn response(&mut self, read: Option<u64>, prefix: Option<&Value>) {
+    pub(super) fn response(
+        &mut self,
+        input: Option<u64>,
+        read: Option<u64>,
+        prefix: Option<&Value>,
+    ) {
+        let previous_input = std::mem::replace(&mut self.previous_input, input);
         let previous = std::mem::replace(&mut self.previous_read, read);
         if !std::mem::take(&mut self.pending) {
             return;
         }
+        // Includes newly appended messages, not a counterfactual billing claim.
+        self.input_pair = previous_input.zip(input);
         if let Some((before, after)) = previous.zip(read) {
             self.paired += 1;
             self.read_decrease = self
@@ -67,6 +77,7 @@ impl Stats {
             return Value::Null;
         }
         json!({"changes":self.changes,"measured":self.measured,
+            "provider_input_pair":self.input_pair,
             "estimated_reduced":(self.measured>0).then_some(self.reduced),
             "estimated_restored":(self.measured>0).then_some(self.restored),
             "compared_prefixes":self.comparable,"changed_prefixes":self.changed_prefix,

@@ -108,8 +108,9 @@ fn elapsed_labels_switch_units_without_losing_seconds() {
         assert_eq!(elapsed_label(seconds), label);
     }
     let t = &crate::labels::UI.timing;
-    assert_eq!(elapsed_label(0), format!("0{}", t.second));
-    assert_eq!(elapsed_label(59), format!("59{}", t.second));
+    assert_eq!(elapsed_label(0), "00:00");
+    assert_eq!(elapsed_label(8), "00:08");
+    assert_eq!(elapsed_label(59), "00:59");
     assert_eq!(elapsed_label(86400), format!("1{} 00:00:00", t.day));
     assert_eq!(elapsed_label(1536845), format!("17{} 18:54:05", t.day));
 }
@@ -120,8 +121,8 @@ fn live_session_is_throttled_but_turn_and_tool_show_seconds() {
     let expected = |session: &str, turn: u64, phase: &str, seconds: u64| {
         [
             format!("{} {session}", ui.scope_session),
-            format!("{} {turn}{}", t.turn, t.second),
-            format!("{phase} {seconds}{}", t.second),
+            format!("{} 00:{turn:02}", t.turn),
+            format!("{phase} 00:{seconds:02}"),
         ]
     };
     let saved = Duration::from_secs(62);
@@ -190,6 +191,17 @@ fn reflection_slash_valid_scopes_are_explicit_analysis_flags() {
     ] {
         assert!(reflection_args(text).is_err(), "{text}");
     }
+}
+
+#[test]
+fn large_draft_uses_only_a_length_and_marker_on_argv() {
+    let text = "private task\n/exit\n".repeat(10000);
+    let command = task_command("i", &[], &Task::from(text.clone())).unwrap();
+    let length = format!("--console-input-bytes={}", text.len());
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [length.as_str(), "--", "@console-stdin"]
+    );
 }
 
 #[test]

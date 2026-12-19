@@ -1,5 +1,7 @@
 const DB='harness_state';
-import {openEvidence,prepareEvidence,writeEvidence,deleteEvidence,forgetEvidence} from './history-evidence.js';
+import {openEvidence,prepareEvidence,writeEvidence,deleteEvidence,forgetEvidence,needsEvidence} from './history-evidence.js';
+import {historyLineage,changeToken} from './history-checkpoint.js';
+import {transcriptStart,sealTranscript} from './transcript-checkpoint.js';
 import {canDeferSession,validateSession} from './records.js';
 import {archiveBatch,archiveFits,archiveWarns,archiveList,archiveMetadata,archivePage,archiveSearch} from './output-archive.js';
 import {detachHistoryImages,historyImageReferences,restoreHistoryImage} from './history-images.js';
@@ -79,6 +81,11 @@ export async function openStateStore() {
         return new Promise((resolve,reject)=>{const tx=db.transaction(name);const request=tx.objectStore(name).getAll();tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);});
     }
     const cache=new Map();
+    function rememberPages(id,digest){
+        cache.delete(id);
+        cache.set(id,digest);
+        if(cache.size>8)cache.delete(cache.keys().next().value);
+    }
     async function readSessions(id,defer,lazy=false){
         const checks=new Map(),invalid=new Set(),broken=new Set(),pages=new Map();
         const rows=await new Promise((resolve,reject)=>{
@@ -105,7 +112,7 @@ export async function openStateStore() {
             tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error);
         });
         for(const [row,verification] of pages){
-            try{cache.set(row.id,await verifyPages(verification));}
+            try{rememberPages(row.id,await verifyPages(verification));}
             catch{broken.add(row);}
             pages.delete(row);
         }
@@ -211,27 +218,50 @@ export async function openStateStore() {
                 return prepareImages(fresh,budget);
             }
         },
-        async commitSession(snapshot,expectedRevision,{clearOutputs=false,onNearLimit,fork}={}){
-            validateSession(snapshot);
+        async commitSession(snapshot,expectedRevision,{clearOutputs=false,onNearLimit,fork,trackCheckpoints=false}={}){
+            const prior=cache.get(snapshot.id);
+            const start=trackCheckpoints?transcriptStart(snapshot.transcript,prior?.transcript?.checkpoint,expectedRevision):0;
+            const pending=start?snapshot.transcript.slice(start):snapshot.transcript;
+            validateSession({...snapshot,transcript:pending});
             if(fork&&(expectedRevision!==0||clearOutputs||!fork.id||fork.id===snapshot.id||
                 !Array.isArray(fork.outputs)||fork.outputs.length>1024||
                 !fork.outputs.every(id=>typeof id==='string'&&/^[a-f0-9-]{1,96}$/u.test(id))))
                 throw new Error('Invalid archive fork.');
-            const copy=structuredClone(snapshot);
+            const view=trackCheckpoints?sealTranscript(snapshot.transcript,expectedRevision+1,start):undefined;
+            const marker=historyLineage(snapshot.history,trackCheckpoints);
+            const base=prior?.history?.checkpoint;
+            const append=!!(marker&&base&&base.revision===expectedRevision&&!clearOutputs&&!fork&&!needsEvidence(snapshot)
+                &&(marker.token===base.token||marker.parent===base.token&&marker.offset===base.length));
+            const length=snapshot.history.length;
+            const token=trackCheckpoints?changeToken(snapshot.fileChanges):undefined;
+            const input={...snapshot,transcript:pending,history:append?snapshot.history.slice(base.length):snapshot.history};
+            if(token)delete input.fileChanges;
+            const copy=structuredClone(input);
+            if(token)copy.fileChanges=snapshot.fileChanges;
             const original=copy.history;
             const evidence=await prepareEvidence(snapshot,copy,clearOutputs);
             const history=copy.history;
-            const {blobs,logicalBytes}=await detachHistoryImages(copy);
-            const {plan,nearLimit}=await paginate(copy,logicalBytes+(copy._evidence?.bytes??0));
-            if(plan.history)copy._pages.history.hasWrites=hasFileWrites(history);
+            const {blobs,logicalBytes,historyBytes}=await detachHistoryImages(copy);
+            const retained=append?base.imageBytes:0;
+            const hasWrites=(append&&base.hasWrites)||hasFileWrites(history);
+            const checkpoint=marker&&!copy._evidence?{token:marker.token,revision:expectedRevision+1,length,
+                append,imageBytes:retained+historyBytes,hasWrites}:undefined;
+            const changes=token?{token,revision:expectedRevision+1}:undefined;
+            const {plan,nearLimit}=await paginate(copy,logicalBytes+retained+(copy._evidence?.bytes??0),prior,checkpoint,view,changes);
+            if(plan.history)copy._pages.history.hasWrites=hasWrites;
             let next;
             const stores=['sessions','history_images','session_pages'];
             if(clearOutputs||fork)stores.push('outputs','output_metadata');
             return write(stores,(store,result,fail,tx)=>{
                 const get=store.get(copy.id);get.onsuccess=()=>{
                     if((get.result?.revision ?? 0)!==expectedRevision||fork&&get.result){fail(new SessionRevisionConflict());return;}
+                    if((append&&(get.result?._pages?.history?.root!==prior.history.root||get.result?._evidence))||
+                        (start&&get.result?._pages?.transcript?.root!==prior.transcript.root)||
+                        (plan.fileChanges?.unchanged&&get.result?._pages?.fileChanges?.root!==prior.fileChanges.root)){
+                        fail(new SessionRevisionConflict());return;
+                    }
                     writeEvidence(tx.objectStore('session_pages'),copy,get.result,evidence,original,clearOutputs,fail);
-                    next=writePages(tx.objectStore('session_pages'),copy.id,plan,get.result,cache.get(copy.id));
+                    next=writePages(tx.objectStore('session_pages'),copy.id,plan,get.result,prior);
                     if(fork)forkOutputs(tx,fork,copy,fail);
                     if(clearOutputs){
                         removeOutputs(tx,copy.id);
@@ -246,7 +276,7 @@ export async function openStateStore() {
                 };
             }).then(revision=>{
                 if(clearOutputs)forgetEvidence(snapshot);
-                if(Object.keys(next).length)cache.set(copy.id,next);
+                if(Object.keys(next).length)rememberPages(copy.id,next);
                 else cache.delete(copy.id);
                 if(nearLimit)onNearLimit?.();
                 return revision;

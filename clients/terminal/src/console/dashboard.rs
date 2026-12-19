@@ -219,6 +219,25 @@ fn serve(
                 delta(state, after).to_string(),
             )
         }
+        (true, path, true) if path.starts_with("GET /raw/") => {
+            let raw = path
+                .strip_prefix("GET /raw/")
+                .and_then(|s| s.strip_suffix(" HTTP/1.1"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .and_then(|seq| {
+                    let state = state.lock().unwrap();
+                    if !state.enabled {
+                        return None;
+                    }
+                    let samples = state.samples.as_ref()?;
+                    let capture = samples.lock().unwrap();
+                    capture.bodies.get(&seq).cloned()
+                });
+            match raw {
+                Some(body) => ("200 OK", "application/json", body),
+                None => ("404 Not Found", "text/plain", String::new()),
+            }
+        }
         _ => ("404 Not Found", "text/plain", String::new()),
     };
     write!(
@@ -269,7 +288,7 @@ fn delta(state: &Mutex<Snapshot>, after: u64) -> Value {
         let state = state.lock().unwrap();
         (state.usage.clone(), state.enabled, state.samples.clone())
     };
-    let (origin, first, samples, totals) = queue
+    let (origin, first, samples, totals, recording, recording_error) = queue
         .filter(|_| enabled)
         .map(|queue| {
             let capture = queue.lock().unwrap();
@@ -280,10 +299,17 @@ fn delta(state: &Mutex<Snapshot>, after: u64) -> Value {
                 .filter(|v| v["sequence"].as_u64().is_some_and(|id| id > after))
                 .cloned()
                 .collect::<Vec<_>>();
-            (capture.origin, first, delta, json!(capture.totals))
+            (
+                capture.origin,
+                first,
+                delta,
+                json!(capture.totals),
+                capture.recording(),
+                capture.recording_error.clone(),
+            )
         })
         .unwrap_or_default();
-    let mut frame = json!({"usage":usage,"enabled":enabled,"origin":origin,"first":first});
+    let mut frame = json!({"usage":usage,"enabled":enabled,"origin":origin,"first":first,"recording":recording,"recording_error":recording_error});
     frame["samples"] = Value::Array(samples);
     frame["totals"] = totals;
     frame
@@ -449,7 +475,24 @@ mod tests {
         let data: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(data["first"], 1);
         assert_eq!(data["samples"], json!([{"sequence":2}]));
+        let raw = json!({"prompt":"x".repeat(100_000),"signature":"synthetic"}).to_string();
+        queue.lock().unwrap().debug = true;
+        queue
+            .lock()
+            .unwrap()
+            .push(json!({"sequence":3,"raw_body":raw}));
+        assert!(!fetch("/data", token, host).contains("synthetic"));
+        assert!(fetch("/raw/3", "", host).starts_with("HTTP/1.1 404"));
+        assert!(fetch("/raw/3", token, "example.invalid").starts_with("HTTP/1.1 404"));
+        assert_eq!(
+            fetch("/raw/3", token, host)
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .1,
+            raw
+        );
         dashboard.sync(String::new(), false, Some(queue));
+        assert!(fetch("/raw/3", token, host).starts_with("HTTP/1.1 404"));
         assert!(!fetch("/data", token, host).contains("sequence"));
     }
 }

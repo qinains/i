@@ -13,7 +13,9 @@ use Level::*;
 #[cfg(test)]
 mod tests;
 pub const MODEL: &[&str] = &["model", "effort"];
+pub const CACHE: &[&str] = &["anthropic_cache_ttl", "anthropic_cache_refresh"];
 pub const COMPACT: &[&str] = &[
+    "enabled",
     "summary_model",
     "threshold_tokens",
     "reserve_tokens",
@@ -27,6 +29,8 @@ pub const EFFORTS: &[&str] = &[
 
 fn valid(key: &str, v: &Value) -> bool {
     match key {
+        "anthropic_cache_ttl" => v == "5m" || v == "1h",
+        "enabled" | "anthropic_cache_refresh" => v.is_boolean(),
         "model" => v
             .as_str()
             .is_some_and(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)),
@@ -59,7 +63,7 @@ fn read(path: &Path) -> Result<Value> {
     let data: Value = serde_json::from_slice(&state::read_bounded(path, 16384)?)?;
     for (key, value) in data.as_object().context("Expected preferences object")? {
         ensure!(
-            valid(key, value),
+            !CACHE.contains(&key.as_str()) && valid(key, value),
             "Invalid scoped preference in {}",
             path.display()
         );
@@ -116,6 +120,11 @@ impl Layers {
         }
         let (model, effort, _) = selected(config, &[]);
         let mut user = json!({});
+        for key in CACHE {
+            if let Some(v) = config.get(*key) {
+                user[*key] = v.clone();
+            }
+        }
         if !model.is_empty() {
             user["model"] = json!(model);
         }
@@ -298,6 +307,8 @@ impl Store<'_> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let mut values: Vec<Value> = match key {
+            "anthropic_cache_ttl" => vec![json!("5m"), json!("1h")],
+            "enabled" | "anthropic_cache_refresh" => vec![json!(false), json!(true)],
             "model" | "summary_model" => {
                 let mut ids = model_caps::prompt_models(self.paths, &config, self.flags);
                 if ids.is_empty() && config["provider"]["managed_connection"] == "chatgpt" {
@@ -394,9 +405,10 @@ impl Store<'_> {
     }
     pub fn set(&self, level: Level, key: &str, choice: Option<Value>) -> Result<()> {
         ensure!(
-            [MODEL, COMPACT, LIMITS, TOOLS]
-                .iter()
-                .any(|keys| keys.contains(&key))
+            (!CACHE.contains(&key) || level == User)
+                && [MODEL, COMPACT, LIMITS, TOOLS, CACHE]
+                    .iter()
+                    .any(|keys| keys.contains(&key))
                 && choice.as_ref().is_none_or(|v| valid(key, v)),
             "Invalid preference"
         );
@@ -490,7 +502,15 @@ impl Store<'_> {
 }
 
 fn update_user(data: &mut Value, key: &str, choice: Option<Value>) -> Result<()> {
-    if key == "model" {
+    if CACHE.contains(&key) {
+        if let Some(v) = choice {
+            data[key] = v;
+        } else {
+            data.as_object_mut()
+                .context("invalid configuration")?
+                .remove(key);
+        }
+    } else if key == "model" {
         bind_config_budget(data);
         if let Some(v) = choice {
             data["model"] = v;

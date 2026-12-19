@@ -42,6 +42,24 @@ test('runtime decisions accept supplements, isolate sessions and cancel without 
     assert.deepEqual(replies,[{choice:1,text:'quiet'},{text:'Shanghai'},null]);
 });
 
+test('auto mode cannot approve effects during interrupted recovery',async()=>{
+    const {tasks,record}=fixture(),waiting=Promise.withResolvers();
+    Object.assign(record,{mode:'auto',recoveryApproval:true});
+    const task=tasks.run(record,async()=>{
+        const answer=tasks.approve(record.id,'Write file');
+        waiting.resolve();
+        assert.equal(await answer,false);
+    });
+    await waiting.promise;
+    assert.equal(record.status,'approval');
+    tasks.cancel(record.id);
+    assert.equal(await task,false);
+    assert.equal(record.recoveryApproval,true);
+    assert.equal(await tasks.run(record,async()=>{}),true);
+    assert.equal(record.recoveryApproval,undefined);
+    assert.equal(record.mode,'auto');
+});
+
 test('approval belongs to the admitted task and only its session can accept it',async()=>{
     const {tasks,record}=fixture(),waiting=Promise.withResolvers();
     const task=tasks.run(record,async()=>{

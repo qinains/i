@@ -32,10 +32,11 @@ async function transform(record,archive){
         JSON.stringify(record.contextFolds??{}),archive));
 }
 
-export async function originals(record){
+export async function originals(record,previousHistory=record.history){
     const handle=handles.get(record);
     if(!handle)return record;
-    const {history,folds}=await transform(record,await handle.read());
+    const {history,folds}=await transform({...record,history:previousHistory},
+        handle.pending?JSON.stringify(handle.pending):await handle.read());
     return {...record,history,contextFolds:folds};
 }
 
@@ -90,6 +91,10 @@ export async function openEvidence(db,record,lazy){
         Object.assign(record,await originals(record));
         forgetEvidence(record);
     }
+}
+
+export function needsEvidence(record){
+    return handles.has(record)||!!(record.status==='idle'&&!record.journal&&record.contextFolds&&Object.keys(record.contextFolds).length);
 }
 
 export async function prepareEvidence(record,copy,clear){

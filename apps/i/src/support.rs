@@ -66,6 +66,18 @@ pub(super) fn provider_header(name: &str) -> Result<http::header::HeaderName> {
 }
 pub(super) struct ConsoleToolTiming(pub(super) Instant);
 pub(super) struct ConsoleModelWait;
+pub(super) struct ConsoleCompaction;
+impl ConsoleCompaction {
+    pub(super) fn start() -> Self {
+        console_frame(":compacting");
+        Self
+    }
+}
+impl Drop for ConsoleCompaction {
+    fn drop(&mut self) {
+        console_frame(":compacting-done");
+    }
+}
 impl ConsoleModelWait {
     pub(super) fn new() -> Self {
         console_frame(":model");
@@ -188,7 +200,41 @@ pub(super) fn console_frame(event: &str) {
         eprint!("\x1e{token}{event}\x1e");
     }
 }
+pub(super) fn debug_enabled() -> bool {
+    env::var_os("I_CONSOLE_NET").is_some_and(|s| s == "debug")
+        && env::var_os("I_APPROVAL_TOKEN").is_some()
+        && env::var_os("I_CONSOLE_SHARED_TASK").is_none()
+}
+
 pub(super) fn net_sample(stage: &str, body: &serde_json::Value) {
+    let raw = (debug_enabled() && stage.ends_with(".before_plugin")).then(|| body.to_string());
+    emit_sample(stage, body, raw);
+}
+
+pub(super) fn wire_response(status: u16, bytes: &[u8]) {
+    if debug_enabled() {
+        let raw = std::str::from_utf8(bytes).ok();
+        emit_sample(
+            "wire.response",
+            &serde_json::json!({"status":status,"failed":!(200..300).contains(&status),"bytes":bytes.len(),"utf8":raw.is_some()}),
+            raw.map(str::to_owned),
+        );
+    }
+}
+
+pub(super) fn wire_sample(bytes: &[u8]) {
+    if debug_enabled()
+        && let Ok(raw) = std::str::from_utf8(bytes)
+    {
+        emit_sample(
+            "wire.request",
+            &serde_json::Value::Null,
+            Some(raw.to_owned()),
+        );
+    }
+}
+
+pub(super) fn emit_sample(stage: &str, body: &serde_json::Value, raw: Option<String>) {
     if env::var_os("I_CONSOLE_NET").is_none() {
         return;
     }
@@ -259,14 +305,18 @@ pub(super) fn net_sample(stage: &str, body: &serde_json::Value) {
     let mut sample = serde_json::json!({"stage":stage,"body":redact(body),
         "turn":TURN.get_or_init(||format!("{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos())),
         "request":request,"time_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()});
-    let data = sample.to_string();
-    if data.len() <= 48 * 1024 {
-        console_frame(&format!(":net:{data}"));
-    } else {
+    if sample.to_string().len() > 48 * 1024 {
         sample.as_object_mut().unwrap().remove("body");
         sample["omitted"] = serde_json::json!("body exceeds 48 KiB inspection limit");
-        console_frame(&format!(":net:{sample}"));
     }
+    if let Some(raw) = raw {
+        if raw.len() <= 16 * 1024 * 1024 {
+            sample["raw_body"] = serde_json::Value::String(raw);
+        } else {
+            sample["raw_omitted"] = serde_json::json!(raw.len());
+        }
+    }
+    console_frame(&format!(":net:{sample}"));
 }
 pub(super) fn interactive_question() -> bool {
     env::var_os("I_APPROVAL_TOKEN").is_some() && env::var_os("I_CONSOLE_QUESTIONS").is_some()

@@ -169,7 +169,7 @@ impl Questions {
         self.id = id;
         if let Some(q) = prompt {
             ui.swap_editor(&mut self.draft);
-            ui.present_question(&q["spec"], "/answer B: details · /answer TEXT")?;
+            ui.present_question(&q["spec"], &crate::labels::PICKER.answer)?;
         }
         Ok(())
     }
@@ -181,13 +181,13 @@ impl Questions {
         send: impl FnOnce(Request) -> Result<Response>,
     ) -> Result<()> {
         let Some(id) = self.id else {
-            ui.note("[no pending question]")?;
+            ui.note(&format!("[{}]", crate::labels::PICKER.pending))?;
             return Ok(());
         };
         match send(Request::Answer { id, text }) {
             Ok(Response::AnswerAccepted) => {
                 self.update(None, ui)?;
-                ui.note("[answer accepted]")?;
+                ui.note(&format!("[{}]", crate::labels::PICKER.accepted))?;
             }
             Ok(_) => ui.note("[invalid or stale answer]")?,
             Err(_) => ui.note("[answer delivery unknown; not retried]")?,

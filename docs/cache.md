@@ -1,4 +1,45 @@
-# DeepSeek 缓存与会话前缀稳定性
+# 服务商缓存与会话前缀稳定性
+
+使用 cache hook 时，可在 `cache.json` 选择 `{"mode":"auto"}`。只有协议与官方 HTTPS
+端点同时匹配才写入参数：OpenAI Responses 和 Chat Completions 使用稳定的前缀键，
+Anthropic Messages 使用临时缓存（默认 5 分钟），已有分块缓存标记时不再叠加。
+ChatGPT/Codex、DeepSeek、第三方网关及缺少协议的请求仅观察，不增加请求或开启保活。
+未配置模式时仍为 `observe`。
+
+## Anthropic：普通缓存与可选保活
+
+在原生终端打开 `/config → 用户 → Anthropic 缓存`，选择缓存时长和是否保活，下一轮生效。
+这是用户级偏好，项目和会话不能自行打开额外计费请求。恢复默认仅移除这项偏好；
+不会删除模型显式的 cache_control 或 cache hook 配置。时长适用于官方直连和 Claude 托管连接。
+
+普通缓存不额外发请求。使用 cache hook 时，可在 `cache.json` 设置
+`{"mode":"anthropic","ttl":"5m"}`；也可在对应模型的 `extra_body` 显式指定
+`{"cache_control":{"type":"ephemeral","ttl":"1h"}}`。显式值优先。
+原生请求携带协议作用域时，切换到不匹配的协议不会沿用该模式的参数。
+
+原生 CLI 的 `config.json` 顶层 `"anthropic_cache_refresh":true` 单独开启保活（默认关闭）。
+它不会自行开启普通缓存。仅限官方 Messages API、x-api-key、5 分钟顶层缓存，
+且上次响应确认读写了缓存。Claude 托管连接、兼容网关、ChatGPT/Codex、
+私密任务、Share、受目标预算管理的任务和携带 thinking、MCP 或服务端工具的请求均不发送。
+
+仅在 Shell 运行中，距原请求发出 240 至 285 秒时尝试一次；每个任务最多一次，
+保留一次后续模型请求。需要在 `resources.rates` 配置当前模型的 input、cached、
+cache_write 和 output 费率。设有 max_estimated_usd、费率缺失或预计保活成本
+不低于一次重写与读取的差价时跳过。原请求前缀会重新发送，
+采用 [Anthropic 的零生成请求](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+（`max_tokens:0`），不运行工具，不重试，超时 5 秒。取消和超时也可能已计费。
+Dashboard 的 cache_refresh 记录与正常生成分开，参考费用不等于账单，也不保证节省。
+
+### 合成对照
+
+`node scripts/eval_anthropic_cache.mjs` 默认只离线自检，费用为 null，绝不访问网络。
+若另行授权实际测试，设置 ANTHROPIC_API_KEY 以及 I_AB_RATES（按每百万 token 的美元价，
+JSON 对象，字段 input、cached、cache_write、output），再运行
+`node scripts/eval_anthropic_cache.mjs --live MODEL`。最多四次官方请求，失败不重试。
+使用合成表格交错比较不加缓存与 5 分钟缓存的两道检索题，报告正确数和参考费用。
+这不是保活收益或生产任务质量的证明；实际是否命中以返回的 cached 为准。
+
+## DeepSeek
 
 依据 [DeepSeek 上下文硬盘缓存指南](https://api-docs.deepseek.com/zh-cn/guides/kv_cache)
 及 [Chat Completions 用量字段](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)。

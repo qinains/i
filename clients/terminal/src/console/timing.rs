@@ -8,7 +8,6 @@ pub(super) fn elapsed_label(seconds: u64) -> String {
         seconds / 60 % 60,
         seconds % 60,
     ) {
-        (0, 0, 0, s) => format!("{s}{}", UI.timing.second),
         (0, 0, m, s) => format!("{m:02}:{s:02}"),
         (0, h, m, s) => format!("{h:02}:{m:02}:{s:02}"),
         (d, h, m, s) => format!("{d}{} {h:02}:{m:02}:{s:02}", UI.timing.day),

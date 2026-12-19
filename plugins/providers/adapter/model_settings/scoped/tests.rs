@@ -24,6 +24,16 @@ fn merging_reset_and_promotion_preserve_secrets_and_constraints() -> Result<()> 
         "budget":{"compaction":{"model_overrides":{"openai/project":{"reserve_tokens":8150}}}}});
     state::atomic(&paths.config_dir.join("config.json"), &config)?;
     store.layers()?;
+    for (key, value) in [
+        ("anthropic_cache_ttl", json!("1h")),
+        ("anthropic_cache_refresh", json!(true)),
+    ] {
+        assert!(store.set(Project, key, Some(value.clone())).is_err());
+        store.set(User, key, Some(value.clone()))?;
+        assert_eq!(store.layers()?.get(User, key), Some(&value));
+        store.set(User, key, None)?;
+        assert!(store.layers()?.get(User, key).is_none());
+    }
     assert!(!root.join(".i").exists());
     store.set(Project, "model", Some(json!("project")))?;
     store.set(Project, "max_requests", Some(json!(20)))?;

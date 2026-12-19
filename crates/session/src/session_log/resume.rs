@@ -208,6 +208,8 @@ impl Writer {
             "messages":[{"role":"system","content":""}],"message_runs":[],"task_card":seal.task_card});
         apply(&mut state, record.change)?;
         Ok(Self {
+            rewind_turn: uuid::Uuid::new_v4(),
+            rewind_index: 0,
             path: path.into(),
             lazy_images: true,
             poisoned: false,

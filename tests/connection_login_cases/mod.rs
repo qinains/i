@@ -274,11 +274,7 @@ fn local_retry_confirmation_resumes_only_the_interrupted_request() {
     fs::write(&config, settings.to_string()).unwrap();
     let path = root.path().join(".app/data/connect-failure-once");
     for (answer, success) in [(0, false), (1, true)] {
-        fs::write(
-            &path,
-            "response_transport_uncertain\nresponse_transport_uncertain",
-        )
-        .unwrap();
+        fs::write(&path, "response_transport_uncertain").unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
         support::isolate(&mut command, root.path());
         let mut child = command
@@ -306,7 +302,7 @@ fn local_retry_confirmation_resumes_only_the_interrupted_request() {
 
 #[cfg(feature = "bundled")]
 #[test]
-fn network_switch_does_not_reset_the_uncertain_replay_budget() {
+fn network_switch_stops_at_first_uncertain_submission_without_consent() {
     let root = tempfile::tempdir().unwrap();
     let config = setup(root.path(), false);
     assert!(
@@ -320,16 +316,20 @@ fn network_switch_does_not_reset_the_uncertain_replay_budget() {
     fs::write(config, serde_json::to_vec(&settings).unwrap()).unwrap();
     let data = root.path().join(".app/data");
     let path = data.join("connect-failure-once");
-    fs::write(&path, "response_transport_uncertain\nconnect_interrupted\nresponse_transport_uncertain\nnot_expected").unwrap();
+    fs::write(
+        &path,
+        "connect_interrupted\nresponse_transport_uncertain\nnot_expected",
+    )
+    .unwrap();
     let output = console(root.path(), b"one logical request\n/exit\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     let resources = meter(&output);
     let net = &resources["network"];
-    assert_eq!(net["managed_worker_attempts"], 3, "{stderr}");
-    assert_eq!(net["uncertain_retries"], 1);
+    assert_eq!(net["managed_worker_attempts"], 2, "{stderr}");
+    assert_eq!(net["uncertain_retries"], 0);
     assert_eq!(net["safe_retries"], 1);
-    assert_eq!(net["attempts"][2]["stage"], "submission_unknown");
+    assert_eq!(net["attempts"][1]["stage"], "submission_unknown");
     assert_eq!(fs::read_to_string(path).unwrap(), "not_expected");
 }
 

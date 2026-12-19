@@ -10,6 +10,7 @@ pub struct NativeFs {
     root: PathBuf,
     restricted: bool,
     external_reads: bool,
+    external_writes: bool,
 }
 
 fn private_name(name: &std::ffi::OsStr) -> bool {
@@ -81,16 +82,73 @@ impl NativeFs {
             root,
             restricted: false,
             external_reads: false,
+            external_writes: false,
         })
     }
     pub fn restricted(mut self) -> Self {
         self.restricted = true;
         self.external_reads = false;
+        self.external_writes = false;
         self
     }
     pub fn with_external_reads(mut self) -> Self {
         self.external_reads = !self.restricted;
         self
+    }
+
+    pub fn with_external_writes(mut self) -> Self {
+        self.external_writes = !self.restricted;
+        self.with_external_reads()
+    }
+
+    // Keep archive extraction and unchecked writes workspace-only. Only the
+    // staged replacement/restore path accepts an explicit external target.
+    pub fn mutation_target(&self, path: &Path) -> Result<PathBuf> {
+        if !self.external_writes || !path.is_absolute() {
+            return self.archive_target(path);
+        }
+        use std::path::Component;
+        let mut current = PathBuf::new();
+        ensure!(path.file_name().is_some(), "expected a file path");
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    ensure!(current.is_dir(), "expected an existing parent directory");
+                    ensure!(current.pop(), "path above filesystem root");
+                    continue;
+                }
+                Component::Normal(name) => {
+                    ensure!(
+                        !name.to_string_lossy().contains(':'),
+                        "invalid file component"
+                    );
+                    current.push(name);
+                }
+                _ => {
+                    current.push(component);
+                    continue;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if matches!(current.to_str(), Some("/tmp" | "/var" | "/etc")) {
+                let expected = Path::new("/private").join(current.file_name().unwrap());
+                ensure!(
+                    dunce::canonicalize(&current)? == expected,
+                    "unexpected system link"
+                );
+                current = expected;
+            }
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => ensure!(
+                    !restricted_entry(&meta),
+                    "external file must not be a link or special file"
+                ),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        ensure!(current.file_name().is_some(), "expected a file path");
+        Ok(current)
     }
     fn read_path(&self, path: &Path) -> Result<PathBuf> {
         if self.external_reads && path.is_absolute() {
@@ -141,6 +199,17 @@ impl NativeFs {
     }
 }
 impl FileSystem for NativeFs {
+    fn observation_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        if self.external_reads && path.is_absolute() {
+            let full = dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            if let Ok(relative) = full.strip_prefix(&self.root) {
+                return relative.to_owned().into();
+            }
+            return full.into();
+        }
+        path.into()
+    }
+
     fn resolve_path(&self, name: &str, allow_root: bool) -> Result<PathBuf> {
         let path = Path::new(name);
         if self.external_reads
@@ -157,7 +226,15 @@ impl FileSystem for NativeFs {
                     Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))),
                 "expected a local disk path"
             );
-            return Ok(self.root.join(path));
+            let full = self.root.join(path);
+            if self.external_writes {
+                let target = self.mutation_target(&full)?;
+                return Ok(target
+                    .strip_prefix(&self.root)
+                    .map(Path::to_owned)
+                    .unwrap_or(target));
+            }
+            return Ok(full);
         }
         crate::workspace::path::validate(name, allow_root)
     }
@@ -179,13 +256,50 @@ impl FileSystem for NativeFs {
         fs::write(target, content)?;
         Ok(())
     }
+    async fn write_checked(
+        &self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        content: &[u8],
+    ) -> Result<()> {
+        let target = self.mutation_target(path)?;
+        if let Some(old) = expected {
+            let meta = fs::symlink_metadata(&target)?;
+            ensure!(
+                meta.is_file() && !meta.permissions().readonly() && !restricted_entry(&meta),
+                "expected writable regular file without hard links"
+            );
+            fs::OpenOptions::new().write(true).open(&target)?;
+            self.restore_file(path, old, Some(content))
+                .await
+                .context("checked replacement failed; read again before retrying")
+        } else {
+            fs::create_dir_all(target.parent().context("missing parent")?)?;
+            self.restore_missing(path, content)
+                .await
+                .context("exclusive creation failed; check whether the file already exists")
+        }
+    }
+    async fn restore_missing(&self, path: &Path, before: &[u8]) -> Result<()> {
+        let target = self.mutation_target(path)?;
+        let mut pending =
+            tempfile::NamedTempFile::new_in(target.parent().context("missing parent")?)?;
+        pending.write_all(before)?;
+        pending.as_file().sync_all()?;
+        ensure!(
+            self.mutation_target(path)? == target,
+            "rewind target changed"
+        );
+        pending.persist_noclobber(target)?;
+        Ok(())
+    }
     async fn restore_file(
         &self,
         path: &Path,
         expected: &[u8],
         before: Option<&[u8]>,
     ) -> Result<()> {
-        let target = self.archive_target(path)?;
+        let target = self.mutation_target(path)?;
         let metadata = fs::symlink_metadata(&target)?;
         ensure!(metadata.is_file(), "not a regular file; rewind refused");
         let temporary = if let Some(before) = before {
@@ -199,7 +313,7 @@ impl FileSystem for NativeFs {
             None
         };
         ensure!(
-            self.archive_target(path)? == target
+            self.mutation_target(path)? == target
                 && self.read_file_limited(path, expected.len()).await? == expected,
             "file changed after preview; rewind refused"
         );

@@ -41,6 +41,7 @@ mod process;
 use process::Running;
 #[cfg(test)]
 use process::task_command;
+pub(crate) use process::tool_phase_label;
 #[cfg(test)]
 pub(crate) use process::{RunSignals, ToolClock, relay};
 
@@ -193,7 +194,7 @@ fn report_local(ui: &mut Ui, child: &mut Command) -> Result<()> {
     Ok(())
 }
 fn reflection_args(text: &str) -> Result<Option<Vec<String>>> {
-    let words: Vec<_> = text.split_whitespace().collect();
+    let words: Vec<_> = text.split_whitespace().take(3).collect();
     if words.first().copied() != Some("/reflect") {
         return Ok(None);
     }
@@ -745,6 +746,8 @@ fn console_run(
             }
             if status == 0 {
                 ui.finish_tool_turn()?;
+            } else {
+                ui.finish_tool_changes()?;
             }
             let _ = console_sessions::remember_title(&store, &current_session);
             update_footer(&mut ui, &backend, &current_session, footer::Event::Finish)?;
@@ -927,7 +930,7 @@ fn console_run(
             {
                 host.state()?.ask(spec)?;
             }
-            ui.present_question(spec, "Type your answer. Esc twice stops the task.")?;
+            ui.present_question(spec, &crate::labels::PICKER.waiting)?;
         }
         if ui.is_interactive() {
             let pending = approval.load(Ordering::Acquire);
@@ -1678,7 +1681,7 @@ fn console_run(
             ui.note("[unknown or multiline slash command; type /help]")?;
             continue;
         }
-        if matches!(command_name, Some("/net" | "/dashboard")) {
+        if matches!(command_name, Some("/net" | "/debug")) {
             inspection.command(
                 &mut ui,
                 &command,
@@ -1805,6 +1808,7 @@ fn console_run(
                 &backend,
                 &meters,
                 &mut rewind_preview,
+                allow_all && approval::mode(&mode)? == "auto",
             )? {
                 refresh_footer(&mut ui, &backend, &current_session)?;
             }

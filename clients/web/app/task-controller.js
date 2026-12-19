@@ -2,6 +2,7 @@ import {claimTurn,withWorkspaceLock} from './state/store.js';
 import {connectionIdentity} from './sessions.js';
 import {composeDraft,imageDataUrls} from './composer.js';
 import {enqueueMessage,removeMessage} from './pending.js';
+import {summarizeChanges} from './rewind.js';
 import {runPluginTask} from './plugins/agent.js';
 import {interruptToolViews} from './state/records.js';
 import {reviewGoal} from './goal.js';
@@ -36,7 +37,16 @@ export class TaskController {
     activity(id,event){
         const task=this.#current;if(task?.record.id!==id)return;
         if(event.type==='resources'&&!event.internal)task.resources=event.data;
-        if(event.type==='tool')task.activity=`Tool running: ${event.name}`;
+        if(event.type==='tool'){
+            task.intent=null;
+            if(event.name==='shell'){
+                try{
+                    const args=typeof event.arguments==='string'?JSON.parse(event.arguments):event.arguments;
+                    if(typeof args?.description==='string')task.intent=args.description.replace(/\s+/gu,' ').trim().slice(0,120);
+                }catch{}
+            }
+            task.activity=`Tool running: ${event.name}`;
+        }
         if(event.type==='tool_result')task.activity=null;
         if(event.type==='stream_start')task.activity='Waiting for model';
         if(event.type==='assistant_delta'||event.type==='reasoning_delta')task.activity='Receiving model response';
@@ -54,7 +64,7 @@ export class TaskController {
             ?'No live job. Previous execution was interrupted; it was not reattached.':'No live job in this conversation.';
         const descriptions={approval:'Waiting for approval',question:'Waiting for your answer',preparing:'Preparing task',admitting:'Preparing model request',finishing:'Saving result'};
         const seconds=Math.floor((performance.now()-task.started)/1000),minutes=Math.floor(seconds/60);
-        return `${descriptions[task.phase]??task.activity??'Working'} · ${minutes?minutes+'m ':''}${seconds%60}s · ${queued} queued`;
+        return `${descriptions[task.phase]??task.activity??'Working'} · ${minutes?minutes+'m ':''}${seconds%60}s · ${queued} queued`+(task.intent?' · '+task.intent:'');
     }
     ask(id,spec){
         const task=this.#current;
@@ -82,7 +92,7 @@ export class TaskController {
         const task=this.#current;
         if(!task||task.record.id!==id||task.signal.aborted||task.pluginAbort?.signal.aborted||task.phase==='approval')return false;
         const {record}=task,sessions=this.#view.sessions();
-        if(record.mode==='auto'&&!force){await sessions.save(record);return !task.signal.aborted&&!task.pluginAbort?.signal.aborted;}
+        if(record.mode==='auto'&&!force&&!record.recoveryApproval){await sessions.save(record);return !task.signal.aborted&&!task.pluginAbort?.signal.aborted;}
         record.status='approval';task.phase='approval';
         await sessions.save(record);
         if(task.signal.aborted||task.pluginAbort?.signal.aborted)return false;
@@ -141,6 +151,7 @@ export class TaskController {
                 await fn(task.agent,task.signal);
             });
             succeeded=!task.signal.aborted;
+            if(succeeded&&!readOnly)delete record.recoveryApproval;
         }catch(error){
             if(task.goal&&record.goal&&!task.signal.aborted)record.goal.halt='Task failed. Review the error before /goal resume.';
             record.queuePaused=true;abort.abort();view.append(record,`Error: ${error.message??error}`,'error');
@@ -151,7 +162,7 @@ export class TaskController {
             if(!readOnly)try{await sessions.save(record);}catch(error){succeeded=false;record.queuePaused=true;view.report(error);}
             if(!task.signal.aborted)try{await view.refresh(task.signal);}catch(error){view.report(error);}
             const backgroundRefresh=task.signal.aborted;
-            abort.abort();this.#current=null;view.changed();view.focus(record);
+            abort.abort();this.#current=null;view.changed();view.transcriptChanged?.(record);view.focus(record);
             if(backgroundRefresh)view.refresh().catch(view.report);
             if(runQueue&&succeeded&&!record.queuePaused)setTimeout(()=>this.drain(record).catch(view.report),0);
         }
@@ -238,12 +249,16 @@ export class TaskController {
             const invoke=async(text,attachments=[],notes=[])=>{
                 // Adapter disposal cancels its own plugins even after a successful turn.
                 const controller=new AbortController();task.pluginAbort=controller;
+                const previous=record.fileChanges?.at(-1)?.turn;
                 try{
                     await runPluginTask({agent,manager,store,record,text,images:attachments,memory:notes,completionPlan,
                         signal:AbortSignal.any([signal,controller.signal]),
                         approve:(description,options)=>this.approve(record.id,description,options),
                         beforeEffect:()=>sessions.flush(record.id),onUnavailable:id=>view.append(record,`Plugin unavailable: ${id}`,'error')});
-                }finally{controller.abort();task.pluginAbort=null;}
+                }finally{
+                    controller.abort();task.pluginAbort=null;
+                    summarizeChanges(record,previous,view.redact);
+                }
             };
             try{await invoke(composed.text,images,memory);}
             catch(error){

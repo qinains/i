@@ -1,5 +1,138 @@
 import {test,expect} from './fixtures.mjs';
 
+test('draft saves neither copy nor rewrite the eight retained rewind bodies',async({page})=>{
+    await page.goto('/commands.json');
+    const result=await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js');
+        const store=await openStateStore(),body='x'.repeat(128*1024-1);
+        const record={id:'rewind',workspaceId:'default',name:'test',titleSource:'manual',
+            connectionId:'',connectionIdentity:'',draft:'',revision:0,transcript:[],history:[],status:'idle',
+            fileChanges:Array.from({length:8},(_,i)=>({id:String(i),path:i+'.txt',before:body+i}))};
+        const save=async()=>{record.revision=await store.commitSession(record,record.revision,{trackCheckpoints:true});};
+        const clone=window.structuredClone,encode=JSON.stringify,put=IDBObjectStore.prototype.put;
+        const stats={clones:0,encodes:0,pages:0,inline:0};
+        let drafts,modified;
+        try{
+            await save();
+            window.structuredClone=function(data,...rest){
+                if(data?.fileChanges?.length||data?.[0]?.before)stats.clones++;
+                return clone(data,...rest);
+            };
+            JSON.stringify=function(data,...rest){
+                if(data?.fileChanges?.length||data?.[0]?.before)stats.encodes++;
+                return encode(data,...rest);
+            };
+            IDBObjectStore.prototype.put=function(data,key){
+                if(this.name==='session_pages'&&key[1]==='fileChanges')stats.pages++;
+                if(this.name==='sessions'&&data.fileChanges?.length)stats.inline++;
+                return put.apply(this,arguments);
+            };
+            for(let i=0;i<8;i++){record.draft='draft '+i;await save();}
+            drafts={...stats};
+            record.fileChanges=record.fileChanges.map((row,i)=>i===4?{...row,before:body+'!'}:row);
+            await save();
+            modified={...stats};
+        }finally{
+            window.structuredClone=clone;JSON.stringify=encode;IDBObjectStore.prototype.put=put;
+        }
+        const saved=await store.readSession(record.id);
+        record.fileChanges=[];await save();
+        const cleared=await store.readSession(record.id);
+        store.close();
+        return {drafts,modified,ok:saved.fileChanges[4].before===body+'!',draft:saved.draft,cleared:cleared.fileChanges};
+    });
+    expect(result).toEqual({drafts:{clones:0,encodes:0,pages:0,inline:0},
+        modified:{clones:0,encodes:1,pages:1,inline:0},ok:true,draft:'draft 7',cleared:[]});
+});
+
+test('sealed transcript pages are not reserialized while streaming or editing a draft',async({page})=>{
+    await page.goto('/commands.json');
+    const result=await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js');
+        const {setDisclosure}=await import('/state/transcript-checkpoint.js');
+        const store=await openStateStore();
+        const old={type:'tool',text:'read',calls:[{id:'one',label:'read',arguments:'{}',pending:false}]};
+        const live={type:'assistant',text:'start',pending:true};
+        const rows=[old,{type:'assistant',text:'中'.repeat(720000)},live];
+        const record={id:'ui',workspaceId:'default',name:'test',titleSource:'manual',
+            connectionId:'',connectionIdentity:'',draft:'',revision:0,transcript:rows,history:[{role:'system',content:'x'.repeat(80000)}],status:'running'};
+        const save=async()=>{record.revision=await store.commitSession(record,record.revision,{trackCheckpoints:true});};
+        await save();
+        const copies=[],clone=window.structuredClone;
+        try{
+            window.structuredClone=function(data,...rest){
+                if(data?.id==='ui')copies.push([data.transcript.length,data.history.length]);
+                return clone(data,...rest);
+            };
+            live.text+=' end';delete live.pending;
+            await save();
+            record.draft='draft';
+            await save();
+            rows.push({type:'system',text:'finished'});
+            await save();
+        }finally{window.structuredClone=clone;}
+        const frozen=Object.isFrozen(old.calls[0])&&!Object.getOwnPropertyDescriptor(rows,'0').writable;
+        const persisted=await store.readSession(record.id);
+        const changed=setDisclosure(record,old.calls[0],true);
+        await save();
+        const updated=await store.readSession(record.id);
+        store.close();
+        return {copies,frozen,changed,draft:persisted.draft,text:persisted.transcript.slice(-2).map(row=>row.text),
+            length:persisted.transcript[1].text.length,expanded:updated.transcript[0].calls[0].expanded};
+    });
+    expect(result).toEqual({copies:[[1,0],[0,0],[1,0]],frozen:true,changed:true,draft:'draft',text:['start end','finished'],
+        length:720000,expanded:true});
+});
+
+test('WASM checkpoint appends encode only the new rows and commit with the journal',async({page})=>{
+    await page.goto('/commands.json');
+    const result=await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js');
+        const {historyCheckpoint}=await import('/state/history-checkpoint.js');
+        const store=await openStateStore();
+        const record={id:'delta',workspaceId:'default',name:'test',titleSource:'manual',
+            connectionId:'',connectionIdentity:'',draft:'',revision:0,transcript:[],status:'running'};
+        const commit=historyCheckpoint(record,async state=>{
+            record.journal=state.journal??null;
+            record.revision=await store.commitSession(record,record.revision);
+        });
+        const prefix='😀'.repeat(540000);
+        const image={type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}};
+        await commit({history:[{role:'system',content:prefix},{role:'user',content:[image]}]});
+        const clone=window.structuredClone,encode=JSON.stringify,put=IDBObjectStore.prototype.put;
+        const copies=[],serialized=[],pages=[];
+        try{
+            window.structuredClone=function(data,...rest){
+                if(Array.isArray(data?.history))copies.push(data.history.length);
+                return clone(data,...rest);
+            };
+            JSON.stringify=function(data,...rest){
+                if(Array.isArray(data)&&data[0]?.role)serialized.push(data.length);
+                return encode(data,...rest);
+            };
+            IDBObjectStore.prototype.put=function(data,key){
+                if(this.name==='session_pages'&&key[1]==='history')pages.push(key[2]);
+                return put.apply(this,arguments);
+            };
+            await commit({history_offset:2,history_append:[{role:'assistant',content:'新增'}],journal:{state:'pending'}});
+            await commit({history_offset:3,history_append:[],journal:{state:'finished'}});
+        }finally{
+            window.structuredClone=clone;JSON.stringify=encode;IDBObjectStore.prototype.put=put;
+        }
+        const saved=await store.readSession(record.id);
+        await commit({history:[{role:'system',content:'replacement'}]});
+        const reset=await store.readSession(record.id);
+        store.close();
+        return {copies,serialized,pages,original:saved.history[0].content===prefix,
+            url:saved.history[1].content[0].image_url.url,last:saved.history[2].content,
+            journal:saved.journal,revision:saved.revision,reset:reset.history};
+    });
+    expect(result).toMatchObject({copies:[1,0],serialized:[1],original:true,url:'data:image/png;base64,AAAA',
+        last:'新增',journal:{state:'finished'},revision:3,reset:[{role:'system',content:'replacement'}]});
+    expect(result.pages).toHaveLength(1);
+    expect(result.pages[0]).toBeGreaterThan(60);
+});
+
 test('corrupt detached text cannot replace a different session or enter a fork',async({page})=>{
     await page.goto('/commands.json');
     const result=await page.evaluate(async()=>{
@@ -60,7 +193,7 @@ test('active session reads archived tool evidence only on demand and preserves t
         ];
         await store.commitSession({id:'hot',workspaceId:'default',name:'hot',titleSource:'manual',
             connectionId:'',connectionIdentity:'',draft:'',revision:0,history,contextFolds:{2:{ids:['one'],note:'older evidence'}},
-            transcript:[{type:'assistant',text:'Prior reply'}],status:'idle'},0);
+            contextUndo:{folds:null},transcript:[{type:'assistant',text:'Prior reply'}],status:'idle'},0);
         await store.commitUi({openedSessionIds:['hot'],activeSessionId:'hot',activeWorkspaceId:'default'});
         store.close();
     });
@@ -120,4 +253,30 @@ test('active session reads archived tool evidence only on demand and preserves t
         finally{store.close();}
     });
     expect(original).toBe('ORIGINAL_PROOF');
+    await page.reload();
+    await expect(page.locator('#output')).toContainText('THIRD_OK');
+    await send('/context diff');
+    const preview=page.locator('dialog.rewind-review');
+    await expect(preview).toContainText('older evidence');
+    await page.keyboard.press('Escape');
+    await expect(preview).toHaveCount(0);
+    await expect(page.locator('#output')).not.toContainText('"version": 1');
+    await send('/context diff 2');
+    await expect(preview).toContainText('"version": 2');
+    await page.keyboard.press('Escape');
+    await page.locator('#settings-btn').click();
+    await page.locator('#base-url').fill('http://127.0.0.1:4173/mock/v1');
+    await page.locator('#model').fill('fixture');
+    await page.locator('[data-settings-tab=connection]').click();
+    await page.locator('summary').filter({hasText:'Harness controls'}).click();
+    await page.locator('#harness-controls').fill(JSON.stringify({context_budget:{context_window:180000}}));
+    await page.locator('#save-config').click();await page.locator('#close-settings').click();
+    for(const depth of [1,0]){
+        await send('/context undo');
+        await expect(preview).toBeVisible();
+        expect(JSON.parse(await preview.locator('pre').innerText()).undo_depth??0).toBe(depth);
+        await page.keyboard.press('Escape');
+        await expect(preview).toHaveCount(0);
+    }
+    expect(calls).toHaveLength(5);
 });

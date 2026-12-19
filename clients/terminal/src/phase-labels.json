@@ -1,0 +1,19 @@
+{
+  "en":["Thinking","Writing","Running","Compacting","Retrying","Approval","Waiting","Reading","Editing"],
+  "zh-CN":["思考中","回复中","执行中","压缩中","重试中","等待授权","等待回答","读取中","编辑中"],
+  "zh-TW":["思考中","回覆中","執行中","壓縮中","重試中","等待授權","等待回答","讀取中","編輯中"],
+  "ja":["思考中","回答中","実行中","圧縮中","再試行中","承認待ち","回答待ち","読み込み中","編集中"],
+  "ko":["생각 중","작성 중","실행 중","압축 중","재시도 중","승인 대기","답변 대기","읽는 중","편집 중"],
+  "fr":["Réflexion","Rédaction","Exécution","Compression","Nouvel essai","Approbation","En attente","Lecture","Modification"],
+  "de":["Denken","Schreiben","Ausführung","Komprimierung","Neuer Versuch","Freigabe","Warten","Lesen","Bearbeiten"],
+  "es":["Pensando","Escribiendo","Ejecutando","Comprimiendo","Reintentando","Aprobación","Esperando","Leyendo","Editando"],
+  "pt":["Pensando","Escrevendo","Executando","Compactando","Tentando novamente","Aprovação","Aguardando","Lendo","Editando"],
+  "it":["Riflessione","Scrittura","Esecuzione","Compressione","Nuovo tentativo","Approvazione","Attesa","Lettura","Modifica"],
+  "ru":["Размышление","Ответ","Выполнение","Сжатие","Повтор","Одобрение","Ожидание","Чтение","Редактирование"],
+  "ar":["تفكير","كتابة","تنفيذ","ضغط","إعادة المحاولة","الموافقة","انتظار","قراءة","تحرير"],
+  "nl":["Denken","Schrijven","Uitvoeren","Comprimeren","Opnieuw proberen","Goedkeuring","Wachten","Lezen","Bewerken"],
+  "pl":["Myślenie","Pisanie","Wykonywanie","Kompresja","Ponawianie","Zgoda","Oczekiwanie","Odczyt","Edycja"],
+  "tr":["Düşünüyor","Yazıyor","Çalışıyor","Sıkıştırıyor","Yeniden deniyor","Onay","Bekliyor","Okuyor","Düzenliyor"],
+  "th":["กำลังคิด","กำลังเขียน","กำลังทำงาน","กำลังย่อ","ลองใหม่","รออนุมัติ","รอคำตอบ","กำลังอ่าน","กำลังแก้ไข"],
+  "vi":["Đang nghĩ","Đang viết","Đang chạy","Đang nén","Đang thử lại","Chờ duyệt","Đang chờ","Đang đọc","Đang chỉnh sửa"]
+}

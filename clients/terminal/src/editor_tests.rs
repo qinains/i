@@ -1,5 +1,17 @@
 use super::*;
 use crate::console_editor::LIMIT;
+
+#[test]
+fn combining_marks_do_not_bloat_paste_preview_or_change_the_body() {
+    let mut ui = decoder();
+    let text = format!("a{}\nend", "\u{301}".repeat(50_000));
+    assert!(ui.editor.paste(&text));
+    assert!(ui.editor.text.len() < 200);
+    ui.editor.cursor = 0;
+    assert!(ui.editor.expand_paste(&[]).unwrap());
+    assert_eq!(ui.editor.text, text);
+}
+
 #[test]
 fn input_row_fills_the_width_with_the_user_panel_color() {
     let mut output = Vec::new();
@@ -65,7 +77,7 @@ fn long_paste_is_a_compact_token_and_submits_full_text_with_caption() {
     let pasted = "中文\n".repeat(500);
     assert!(editor.paste(&pasted));
     assert!(editor.text.contains(&crate::labels::UI.paste));
-    assert!(editor.text.len() < 100);
+    assert!(unicode_width::UnicodeWidthStr::width(editor.text.as_str()) < 80);
     assert!(editor.insert(" explain this"));
     assert_eq!(editor.submit(), format!("{pasted} explain this"));
 }
@@ -605,6 +617,31 @@ fn bracketed_paste_never_submits_embedded_newlines_or_control_c() {
     assert_eq!(keys.feed(b"\r"), vec![Key::Enter]);
 }
 #[test]
+fn large_bracketed_paste_is_one_folded_draft_even_with_split_utf8() {
+    let mut keys = Keys::default();
+    let mut editor = Editor::default();
+    let input = "段落\n/exit\n".repeat(15000);
+    assert!(keys.feed(b"\x1b[200~").is_empty());
+    for chunk in input.as_bytes().chunks(4093) {
+        assert!(keys.feed(chunk).is_empty());
+    }
+    let events = keys.feed(b"\x1b[201~");
+    let [Key::Paste(text)] = events.as_slice() else {
+        panic!("expected a single paste")
+    };
+    assert!(editor.paste(text));
+    assert!(editor.text.len() < 256);
+    assert_eq!(editor.submit(), input);
+    let current = "unfinished\nmore";
+    assert!(editor.paste(current));
+    editor.edit(Key::Previous);
+    assert!(editor.text.len() < 256);
+    assert_eq!(editor.draft_text(), input);
+    editor.edit(Key::Next);
+    assert_eq!(editor.submit(), current);
+}
+
+#[test]
 fn oversized_paste_is_rejected_not_split_into_commands() {
     let mut keys = Keys::default();
     keys.feed(b"\x1b[200~");
@@ -793,6 +830,8 @@ pub(crate) fn decoder() -> Ui {
         dock: None,
         history: None,
         inline_saved: None,
+        inline_changes: None,
+        inline_changes_hit: None,
         size: (80, 24),
         task_status: None,
         task_finished: false,
@@ -809,6 +848,7 @@ pub(crate) fn decoder() -> Ui {
         alerts: Default::default(),
         images: Vec::new(),
         tools: ToolPanel::default(),
+        turn_changes: Default::default(),
         saved_tools: None,
         live_tool_group: None,
     }
@@ -871,6 +911,193 @@ fn typing_keeps_clicks_enabled_and_disarms_escape_confirmation() {
 }
 
 #[test]
+fn completed_edit_opens_colored_diff_at_first_page() {
+    use serde_json::json;
+    let mut ui = decoder();
+    ui.history = Some(History::new(100));
+    let args = json!({"path":"a.rs","edits":[{"old":"old","new":"new"}]});
+    ui.tool_events(
+        [json!({"type":"tool","id":"a","name":"edit","arguments":args.to_string()})].into(),
+    )
+    .unwrap();
+    let pending = ui.tools.rows(100, 14);
+    let preview = format!("[{}]", crate::labels::WORK[2]);
+    assert!(pending.iter().any(|r| r.text.contains(&preview)));
+    assert!(
+        pending
+            .iter()
+            .any(|r| r.text.contains("+ new") && r.color == "\x1b[32m")
+    );
+    ui.tool_events([
+        json!({"type":"tool_result","id":"a","display":{"output":"ok","diff":{"path":"a.rs","rows":[
+            {"kind":"remove","old":1,"text":"old"},
+            {"kind":"add","new":1,"text":"new"}
+        ]}}})
+    ].into()).unwrap();
+    let rows = ui.tools.rows(100, 14);
+    assert!(rows[0].text.contains("a.rs +1 -1"));
+    assert!(!rows.iter().any(|r| r.text.contains(&preview)));
+    assert!(
+        rows.iter()
+            .any(|r| r.text.contains("+ new") && r.color == "\x1b[32m")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.text.contains("- old") && r.color == "\x1b[31m")
+    );
+}
+
+#[test]
+fn turn_changes_cross_input_and_eviction_without_leaking_command_output() {
+    use serde_json::json;
+    let mut ui = decoder();
+    ui.history = Some(History::new(100));
+    let call = |id| json!({"type":"tool","id":id,"name":"shell","arguments":"{}"});
+    let result = |id, text| {
+        json!({"type":"tool_result","id":id,"name":"shell","display":{"output":"private output","diff":{"files":[
+            {"path":"a.rs","rows":[{"kind":"add","new":1,"text":text}]}
+        ]}}})
+    };
+    ui.tool_events([call(1)].into()).unwrap();
+    ui.mark_tool_input("interrupt", false).unwrap();
+    ui.tool_events([result(1, "first")].into()).unwrap();
+    for id in 2..53 {
+        ui.tool_events(
+            [
+                call(id),
+                json!({"type":"tool_result","id":id,"display":{"output":"ok"}}),
+            ]
+            .into(),
+        )
+        .unwrap();
+    }
+    ui.tool_events([call(53), result(53, "second")].into())
+        .unwrap();
+    ui.finish_tool_turn().unwrap();
+    let group = usize::MAX - 2;
+    assert!(ui.open_saved_tools(group).unwrap());
+    let rows = ui.saved_tools.as_ref().unwrap().1.rows(100, 18);
+    assert!(rows[0].text.contains("a.rs +2 -0"));
+    assert!(rows[1].text.contains("Δ a.rs"));
+    assert!(rows.iter().any(|r| r.text.contains("+ first")));
+    assert!(rows.iter().any(|r| r.text.contains("+ second")));
+    assert!(!rows.iter().any(|r| r.text.contains("private output")));
+    ui.begin_tool_turn().unwrap();
+    assert!(std::mem::take(&mut ui.turn_changes).finish().is_empty());
+}
+
+#[test]
+fn shell_files_remain_open_and_clickable_after_success() {
+    use serde_json::json;
+    let mut ui = decoder();
+    ui.history = Some(History::new(100));
+    ui.tool_events([
+        json!({"type":"tool","id":"a","name":"shell","arguments":"{}"}),
+        json!({"type":"tool_result","id":"a","name":"shell","display":{"output":"ok","diff":{"files":[
+            {"path":"a.rs","status":"M","rows":[{"kind":"remove","old":1,"text":"first"}]},
+            {"path":"b.rs","status":"A","rows":[{"kind":"add","new":1,"text":"second"}]}
+        ]}}})
+    ].into()).unwrap();
+    assert!(ui.tools.open);
+    let rows = ui.tools.rows(100, 18);
+    assert!(
+        rows[0]
+            .text
+            .contains(&format!("2 {} +1 -1", crate::labels::WORK[3]))
+    );
+    ui.tools.hit(ToolHit::Item(1), 0);
+    let file = ui
+        .tools
+        .rows(100, 18)
+        .into_iter()
+        .find(|r| r.text.contains("Δ b.rs"))
+        .unwrap();
+    ui.tools.hit(file.hit.unwrap(), 0);
+    let rows = ui.tools.rows(100, 18);
+    assert!(rows.iter().any(|r| r.text.contains("+ second")));
+    assert!(!rows.iter().any(|r| r.text.contains("- first")));
+}
+
+#[test]
+fn failed_turn_keeps_paginated_changes_without_success_banner() {
+    let mut ui = decoder();
+    ui.history = Some(History::new(100));
+    for i in 1..=24 {
+        ui.turn_changes.record(i,&serde_json::json!({"path":format!("{i:02}.rs"),"rows":[{"kind":"add","new":1,"text":"content"}]}));
+    }
+    ui.finish_tool_changes().unwrap();
+    assert!(!ui.task_finished);
+    ui.open_saved_tools(usize::MAX - 4).unwrap();
+    let panel = &mut ui.saved_tools.as_mut().unwrap().1;
+    let rows = panel.rows(100, 10);
+    assert!(
+        rows[0]
+            .text
+            .contains(&format!("20 {}", crate::labels::WORK[3]))
+    );
+    let first = rows.iter().find(|r| r.text.contains("Δ 05.rs")).unwrap();
+    panel.hit(first.hit.unwrap(), 0);
+    assert!(
+        panel
+            .rows(100, 10)
+            .iter()
+            .any(|r| r.text.contains("+ content"))
+    );
+}
+
+#[test]
+fn inline_changes_survive_failure_and_clear_when_a_new_turn_begins() {
+    let mut ui = decoder();
+    for i in 1..=24 {
+        ui.turn_changes.record(i,&serde_json::json!({"path":format!("{i:02}.rs"),"rows":[{"kind":"add","new":1,"text":"content"}]}));
+    }
+    ui.finish_tool_changes().unwrap();
+    assert!(!ui.task_finished);
+    ui.toggle_inline_changes().unwrap();
+    let panel = &mut ui.saved_tools.as_mut().unwrap().1;
+    assert_eq!(panel.log.file_entries_since(0).len(), 24);
+    assert!(panel.rows(90, 10).iter().any(|r| r.text.contains("01.rs")));
+    ui.toggle_inline_changes().unwrap();
+    assert!(ui.saved_tools.is_none());
+    ui.begin_tool_turn().unwrap();
+    assert!(ui.inline_changes.is_none());
+}
+
+#[test]
+fn shell_disclosure_respects_manual_close_and_keeps_progress() {
+    use serde_json::json;
+    let mut ui = decoder();
+    let mut history = History::new(100);
+    history.assistant_output = true;
+    history.push("Checking status".into());
+    history.assistant_output = false;
+    ui.history = Some(history);
+    let shell =
+        |id| json!({"type":"tool","id":id,"name":"shell","arguments":r#"{"command":"ls"}"#});
+    ui.tool_events([shell(1)].into()).unwrap();
+    assert!(ui.tools.open);
+    assert!(
+        ui.tools
+            .log
+            .details(1, false)
+            .unwrap()
+            .contains("Checking status")
+    );
+    ui.tool_events([json!({"type":"tool_result","id":1,"text":"ok"})].into())
+        .unwrap();
+    assert!(!ui.tools.open);
+    ui.tool_events([shell(2)].into()).unwrap();
+    assert!(ui.tools.open);
+    ui.tools.hit(ToolHit::Group, 0);
+    ui.tool_events(
+        [json!({"type":"tool_result","id":2,"text":"ERROR: failed","failed":true})].into(),
+    )
+    .unwrap();
+    assert!(!ui.tools.open);
+    assert_eq!(ui.tools.log.latest_failed(), Some(2));
+}
+
+#[test]
 fn input_splits_tools_without_moving_late_results_or_resetting_steps() {
     use serde_json::json;
     let mut ui = decoder();
@@ -923,7 +1150,7 @@ fn input_splits_tools_without_moving_late_results_or_resetting_steps() {
         ui.tools
             .group_label(false)
             .unwrap()
-            .contains("2 tool calls")
+            .contains(&crate::console_tools::group_title(2, false))
     );
     let steps: Vec<_> = ui
         .tools
@@ -945,7 +1172,11 @@ fn input_splits_tools_without_moving_late_results_or_resetting_steps() {
         log.input_note.as_ref().unwrap().0,
         crate::labels::UI.queued_input
     );
-    assert!(log.details(3, false).unwrap().contains("Interrupted"));
+    assert!(
+        log.details(3, false)
+            .unwrap()
+            .contains(&crate::labels::OUTCOME[8])
+    );
 }
 
 #[test]
@@ -961,16 +1192,26 @@ fn tool_group_counts_evicted_calls_but_pages_only_retained_rows() {
             .apply(serde_json::json!({"type":"tool","id":n,"name":"read","step":n}));
     }
     let rows = panel.rows(80, 5);
-    assert!(rows[0].text.contains("60 tool calls (last 48)"));
+    let title = crate::console_tools::group_title(60, false);
+    let last = crate::labels::GROUP[4].replace("{count}", "48");
+    assert!(rows[0].text.contains(&format!("{title} ({last})")));
     assert!(rows[1].text.contains("#23 "));
     panel.selected = Some(70);
-    assert!(panel.rows(80, 5)[1].text.contains("Step 70 · #70 "));
+    assert!(
+        panel.rows(80, 5)[1]
+            .text
+            .contains(&format!("{} 70 · #70 ", crate::labels::UI.timing.step))
+    );
     let archived = ToolPanel {
         archived: true,
         log: panel.log.snapshot_since(65),
         ..ToolPanel::default()
     };
-    assert!(archived.rows(80, 5)[0].text.contains("5 saved tool calls"));
+    assert!(
+        archived.rows(80, 5)[0]
+            .text
+            .contains(&crate::console_tools::group_title(5, true))
+    );
 }
 
 #[test]
@@ -1009,10 +1250,11 @@ fn tools_open_directly_and_details_keep_the_dispatch_step() {
     assert!(rows[1].text.contains("#1"));
     assert!(rows[2].text.contains("#2"));
     assert!(rows[3].text.contains("#3"));
-    assert!(rows.iter().all(|row| !row.text.contains("Step")));
+    let step = &crate::labels::UI.timing.step;
+    assert!(rows.iter().all(|row| !row.text.contains(step)));
     panel.hit(ToolHit::Item(3), 8);
     let rows = panel.rows(80, 10);
-    assert!(rows[1].text.contains("Step 3 · #3"));
+    assert!(rows[1].text.contains(&format!("{step} 3 · #3")));
 }
 #[test]
 fn terminal_mouse_and_cursor_reports_are_not_editor_text() {

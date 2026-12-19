@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.1.5 - 2026-12-18
+## 0.1.5 - Release candidate
 
 - Add per-field user, project and session settings, including model, reasoning
   effort, compaction, prompt improvement, resource caps and tool restrictions.
@@ -10,8 +10,13 @@
   tool inspection, session recovery and upgrade handoff.
 - Separate editable working context from the original session journal,
   with reversible history folds and incremental persistence.
-- Add live request inspection and clearer recovery prompts for interrupted
-  model requests whose submission status is unknown.
+- Replace `/dashboard` with `/debug` for local request and response inspection.
+  Use `/debug record` for an opt-in JSONL trace including sensitive model and
+  tool content. Update connection helpers for final wire payloads.
+- Add clearer recovery prompts for interrupted requests whose submission
+  status is unknown, model-managed compaction, cache diagnostics, shell
+  change previews and conflict-aware undo.
+- Support explicit cross-workspace file edits in local `--allow-all` mode.
 
 - Add durable task handoffs with acceptance and result receipts, plus a native
   adapter interface and a read-only Codex reference adapter.

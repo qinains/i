@@ -414,12 +414,44 @@ impl BrowserAgent {
         };
         Ok(agent::session_ops::context_report(&history, folds, prior).to_string())
     }
+    pub fn inspect_versions(
+        text: &str,
+        snapshots: &str,
+        index: Option<u32>,
+    ) -> std::result::Result<String, JsValue> {
+        (|| -> Result<String> {
+            let history = ensure_history(text)?;
+            ensure!(
+                snapshots.len() <= 3 * 512 * 1024 + 16,
+                "context versions too large"
+            );
+            let versions: Vec<Value> = serde_json::from_str(snapshots)?;
+            ensure!(
+                (1..=5).contains(&versions.len()),
+                "invalid context versions"
+            );
+            for version in &versions {
+                ensure_fold_size(&version.to_string())?;
+            }
+            let refs = versions.iter().collect::<Vec<_>>();
+            let report =
+                agent::session_ops::version_report(&history, &refs, index.map(|i| i as usize))?;
+            Ok(serde_json::to_string_pretty(&report)?)
+        })()
+        .map_err(failure)
+    }
+
     pub fn validate_projection(&self, text: &str, folds: &str) -> std::result::Result<(), JsValue> {
         let result = (|| -> Result<()> {
             let history = ensure_history(text)?;
             ensure_fold_size(folds)?;
             let mut run = harness::Run::new();
-            run.restore_folds(&history, serde_json::from_str(folds)?);
+            let snapshot: Value = serde_json::from_str(folds)?;
+            run.restore_folds(&history, snapshot.clone());
+            ensure!(
+                snapshot.is_null() || run.fold_snapshot() == snapshot,
+                "saved projection no longer matches this history"
+            );
             let state = self.state.borrow();
             let limits = state
                 .config
@@ -458,6 +490,38 @@ impl BrowserAgent {
         })();
         result.map_err(failure)
     }
+    pub async fn review_changes(
+        &self,
+        records: &str,
+        id: &str,
+        apply: bool,
+    ) -> std::result::Result<JsValue, JsValue> {
+        use crate::workspace::rewind::plan;
+        let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
+        let rows: Vec<Value> =
+            serde_json::from_str(records).map_err(|error| failure(error.into()))?;
+        if rows.len() > 8 {
+            return Err(failure(anyhow::anyhow!("too many rewind records")));
+        }
+        if !apply && id.is_empty() {
+            return to_js(&json!({"text":plan::list(&rows)})).map_err(failure);
+        }
+        let signal = Reflect::get(&controller(), &"signal".into())
+            .map_err(js_error)
+            .map_err(failure)?;
+        let lease = self
+            .workspace
+            .fs
+            .transaction(if apply { "exclusive" } else { "shared" }, &signal)
+            .await
+            .map_err(failure)?;
+        let result = plan::review(&lease, &rows, id, apply, |_| Ok(())).await;
+        let release = lease.release().await;
+        let result = result.map_err(failure)?;
+        release.map_err(failure)?;
+        to_js(&json!(result)).map_err(failure)
+    }
+
     pub async fn rewind_file(
         &self,
         change: &str,
@@ -772,6 +836,7 @@ struct BrowserHost {
     invoke: Option<Function>,
     output_archive: Option<Function>,
     file_history: Option<Function>,
+    file_turn: Object,
     question: Option<Function>,
     output_batch: Vec<Value>,
     output_bytes: usize,
@@ -848,7 +913,7 @@ impl AgentHost for BrowserHost {
                     return Err(error);
                 }
                 self.unsent_context = first;
-                if let Some(body) = self.try_summary(history, &definitions).await? {
+                if let Some(body) = self.try_summary(history, &definitions, true).await? {
                     self.unsent_context = false;
                     (body, true)
                 } else {
@@ -857,13 +922,16 @@ impl AgentHost for BrowserHost {
             }
         };
         let due = self.config.context_budget.as_ref().is_some_and(|budget| {
-            let settings = budget
+            let mut settings = budget
                 .compaction
                 .resolve(&self.config.protocol, &self.config.model);
+            if budget.compaction.enabled.is_none() && budget.auto_summary == Some(true) {
+                settings.enabled = true;
+            }
             self.run.summary_due(settings)
         });
         let (body, folded) =
-            if due && let Some(shorter) = self.try_summary(history, &definitions).await? {
+            if due && let Some(shorter) = self.try_summary(history, &definitions, false).await? {
                 (shorter, true)
             } else {
                 (body, folded)
@@ -883,7 +951,7 @@ impl AgentHost for BrowserHost {
             )
         });
         let response = if recovery == Recovery::CompactPending
-            && let Some(shorter) = self.try_summary(history, &definitions).await?
+            && let Some(shorter) = self.try_summary(history, &definitions, true).await?
         {
             self.persist(history, None).await?;
             self.run.measure_folds(history, &mut self.usage);
@@ -907,12 +975,12 @@ impl AgentHost for BrowserHost {
         } else if recovery == Recovery::Compact && !self.cancelled() {
             let shorter = match self.relieve_rejected_context(history, &definitions, &body) {
                 Ok(Some(body)) => Some(body),
-                Ok(None) => self.try_summary(history, &definitions).await?,
+                Ok(None) => self.try_summary(history, &definitions, true).await?,
                 Err(error)
                     if error.downcast_ref::<blockers::Kind>()
                         == Some(&blockers::Kind::ContextLimit) =>
                 {
-                    self.try_summary(history, &definitions).await?
+                    self.try_summary(history, &definitions, true).await?
                 }
                 Err(error) => return Err(error),
             };
@@ -1353,8 +1421,9 @@ impl BrowserHost {
                 self.download.call1(&JsValue::NULL, &archive_value(&archive)?).map_err(js_error)?;
                 Ok(json!({"output":format!("ZIP ready: {} ({} entries). Use the download link to save it.",archive.filename,archive.entries)}))
             } else if let Some(file_history)=&self.file_history{
+                let file_turn=&self.file_turn;
                 workspace.execute_recorded(name,args,Some(|change|async move {
-                    let pending=file_history.call1(&JsValue::NULL,&to_js(&json!(change))?).map_err(js_error)?;
+                    let pending=file_history.call2(&JsValue::NULL,&to_js(&json!(change))?,file_turn).map_err(js_error)?;
                     JsFuture::from(Promise::resolve(&pending)).await.map_err(js_error)?;
                     Ok(())
                 })).await

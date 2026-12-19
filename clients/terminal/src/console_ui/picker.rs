@@ -125,7 +125,10 @@ impl Ui {
             .map(|(index, label)| (label, (index + 1).to_string()))
             .collect();
         if kind == PickerKind::Question {
-            options.push(("   手动输入…".into(), String::new()));
+            options.push((
+                format!("   {}…", crate::labels::PICKER.manual),
+                String::new(),
+            ));
         }
         self.open_picker(kind, options, 0)
     }

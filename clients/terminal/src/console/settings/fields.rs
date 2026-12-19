@@ -8,6 +8,7 @@ type Row = (String, String);
 const GROUPS: &[(&str, &[&str])] = &[
     ("Models", MODEL),
     ("Compression", COMPACT),
+    ("Anthropic cache", CACHE),
     ("Resource limits", LIMITS),
     ("Tool permissions", TOOLS),
     ("Language", &["language"]),
@@ -44,7 +45,7 @@ pub(super) fn is_panel(name: &str) -> bool {
 pub(super) fn categories(scope: Scope) -> impl Iterator<Item = Row> {
     GROUPS
         .iter()
-        .filter(move |g| scope == Scope::User || g.0 != "Language")
+        .filter(move |g| scope == Scope::User || !matches!(g.0, "Language" | "Anthropic cache"))
         .map(|g| (label(g.0).into(), format!("section:{}", g.0)))
 }
 impl From<Scope> for Level {
@@ -65,6 +66,14 @@ fn source(level: Level) -> &'static str {
     .label()
 }
 fn display(key: &str, v: &Value) -> String {
+    if key == "anthropic_cache_refresh" {
+        return label(if v == true {
+            "Refresh on"
+        } else {
+            "Refresh off"
+        })
+        .into();
+    }
     match v.as_str() {
         Some(s) if TOOLS.contains(&key) => label(s).into(),
         Some(s) => s.into(),
@@ -82,6 +91,8 @@ fn effective(layers: &Layers, level: Level, key: &str) -> String {
         return format!("{} · {}", display(key, v), source(origin));
     }
     let fallback = match key {
+        "anthropic_cache_refresh" => "Refresh off",
+        "enabled" => "false",
         "reserve_tokens" => "16384",
         "keep_recent_tokens" => "20000",
         "summary_model" => "Main model",

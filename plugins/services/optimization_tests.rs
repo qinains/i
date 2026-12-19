@@ -345,6 +345,55 @@ fn unchanged_prefix_does_not_imply_a_provider_cache_hit() {
     assert_eq!(report["phases"]["append"]["target_met"], false);
 }
 #[test]
+fn cache_auto_matches_both_endpoint_and_protocol_without_rewriting_explicit_breakpoints() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = root.path().join("cache.json");
+    fs::write(&cfg, r#"{"mode":"auto"}"#).unwrap();
+    let args = vec!["--config".into(), cfg.to_string_lossy().into_owned()];
+    let prepare = |url: &str, protocol: &str, history: Value| {
+        let mut data = request(history);
+        data["url"] = json!(url);
+        data["provider_scope"] = json!([url, protocol]);
+        cache::handle("before_request", data, root.path(), &args).unwrap()["body"].clone()
+    };
+    for (url, protocol) in [
+        ("https://api.openai.com/v1/responses", "responses"),
+        ("https://api.openai.com/v1/chat/completions", "openai"),
+    ] {
+        let body = prepare(url, protocol, json!([]));
+        assert!(body["prompt_cache_key"].is_string());
+        assert!(body.get("prompt_cache_retention").is_none());
+    }
+    let claude = "https://api.anthropic.com/v1/messages";
+    assert_eq!(
+        prepare(claude, "anthropic", json!([]))["cache_control"]["ttl"],
+        "5m"
+    );
+    let explicit = json!([{"role":"user","content":[{"type":"text","text":"test","cache_control":{"type":"ephemeral"}}]}]);
+    assert!(
+        prepare(claude, "anthropic", explicit)
+            .get("cache_control")
+            .is_none()
+    );
+    for (url, protocol) in [
+        (claude, "responses"),
+        ("https://api.openai.com/v1/responses", "openai"),
+        ("https://api.deepseek.com/v1/chat/completions", "openai"),
+        (
+            "https://api.openai.com.example.org/v1/responses",
+            "responses",
+        ),
+        (
+            "https://chatgpt.com/backend-api/codex/responses",
+            "responses",
+        ),
+        ("https://gateway.invalid/v1/messages", "anthropic"),
+    ] {
+        let body = prepare(url, protocol, json!([]));
+        assert!(body.get("cache_control").is_none() && body.get("prompt_cache_key").is_none());
+    }
+}
+#[test]
 fn cache_controls_are_explicit_stable_and_preserve_user_overrides() {
     let root = tempfile::tempdir().unwrap();
     let cfg = root.path().join("cache.json");
@@ -367,11 +416,18 @@ fn cache_controls_are_explicit_stable_and_preserve_user_overrides() {
         64
     );
     assert_eq!(next["body"]["prompt_cache_retention"], "24h");
+    let mut switched = request(json!([]));
+    switched["provider_scope"] = json!(["https://api.anthropic.com", "anthropic"]);
+    let unchanged = cache::handle("before_request", switched.clone(), root.path(), &args).unwrap();
+    assert_eq!(unchanged["body"], switched["body"]);
     let mut custom = request(json!([]));
     custom["body"]["prompt_cache_key"] = json!("explicit-key");
     let custom = cache::handle("before_request", custom, root.path(), &args).unwrap();
     assert_eq!(custom["body"]["prompt_cache_key"], "explicit-key");
     fs::write(&cfg, r#"{"mode":"anthropic","ttl":"1h"}"#).unwrap();
+    switched["provider_scope"] = json!(["https://api.openai.com", "responses"]);
+    let unchanged = cache::handle("before_request", switched.clone(), root.path(), &args).unwrap();
+    assert_eq!(unchanged["body"], switched["body"]);
     let claude = cache::handle("before_request", request(json!([])), root.path(), &args).unwrap();
     assert_eq!(
         claude["body"]["cache_control"],

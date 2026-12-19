@@ -1,0 +1,19 @@
+{
+  "en":["Context","System","User","Assistant","Arguments","Results","Fold changes","Freed","Restored"],
+  "zh-CN":["上下文","系统","用户","助手","工具参数","工具结果","折叠变更","释放","恢复"],
+  "zh-TW":["上下文","系統","使用者","助理","工具參數","工具結果","摺疊變更","釋放","還原"],
+  "ja":["コンテキスト","システム","ユーザー","応答","引数","結果","折りたたみ変更","削減","復元"],
+  "ko":["컨텍스트","시스템","사용자","응답","인수","결과","접기 변경","절약","복원"],
+  "fr":["Contexte","Système","Utilisateur","Assistant","Arguments","Résultats","Replis modifiés","Libéré","Restauré"],
+  "de":["Kontext","System","Benutzer","Assistent","Argumente","Ergebnisse","Faltungsänderungen","Frei","Wiederhergestellt"],
+  "es":["Contexto","Sistema","Usuario","Asistente","Argumentos","Resultados","Cambios de plegado","Liberado","Restaurado"],
+  "pt":["Contexto","Sistema","Usuário","Assistente","Argumentos","Resultados","Alterações de recolhimento","Liberado","Restaurado"],
+  "it":["Contesto","Sistema","Utente","Assistente","Argomenti","Risultati","Modifiche compressione","Liberato","Ripristinato"],
+  "ru":["Контекст","Система","Пользователь","Ассистент","Аргументы","Результаты","Изменения свёртки","Освобождено","Восстановлено"],
+  "ar":["السياق","النظام","المستخدم","المساعد","المعاملات","النتائج","تغييرات الطي","تم تحريره","تمت استعادته"],
+  "nl":["Context","Systeem","Gebruiker","Assistent","Argumenten","Resultaten","Vouw wijzigingen","Vrijgemaakt","Hersteld"],
+  "pl":["Kontekst","System","Użytkownik","Asystent","Argumenty","Wyniki","Zmiany zwijania","Zwolniono","Przywrócono"],
+  "tr":["Bağlam","Sistem","Kullanıcı","Asistan","Argümanlar","Sonuçlar","Katlama değişiklikleri","Boşaltılan","Geri yüklenen"],
+  "th":["บริบท","ระบบ","ผู้ใช้","ผู้ช่วย","พารามิเตอร์","ผลลัพธ์","การเปลี่ยนแปลงการพับ","คืนพื้นที่","กู้คืน"],
+  "vi":["Ngữ cảnh","Hệ thống","Người dùng","Trợ lý","Tham số","Kết quả","Thay đổi thu gọn","Giải phóng","Khôi phục"]
+}

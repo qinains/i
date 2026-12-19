@@ -15,12 +15,12 @@ fn confirm_transport_retry() -> bool {
     let lang = i_services::paths::preferred_language().unwrap_or_else(i18n::detect_system_language);
     let (question, options) = if lang.starts_with("zh") {
         (
-            "模型响应中断，已重试一次。请求可能已计费，再试可能重复扣费。只重试当前模型请求？",
+            "连接中断，无法确认请求是否已提交。重发可能重复计费。只重试当前模型请求？",
             ["停止，不再发送", "再试一次，不重跑工具"],
         )
     } else {
         (
-            "Model response interrupted after one retry. Prior attempts may be billed. Retry only this model request?",
+            "Connection interrupted. The request may already have been billed. Retry only this model request?",
             [
                 "Stop without sending again",
                 "Retry once without rerunning tools",
@@ -74,6 +74,9 @@ impl Api {
             self.plugins.disclosed(&self.plugins.definitions)
         };
         let mut extra_body = json!(self.config.extra_body);
+        if entry["managed_connection"] == "claude" {
+            self.set_cache_ttl(&mut extra_body)?;
+        }
         if compact {
             i::analysis::disable_tools(&mut extra_body)?;
         }
@@ -106,6 +109,20 @@ impl Api {
                     "reuse_input_prefix": reuse.is_some() && !compact && !self.turn.private_turn && self.turn.private_context.is_none(),
                     "request_audit":!bounded_summary || self.turn.meter.audits_requests(),
                     "host_retries_signing_keys":host_retries_signing_keys}});
+        if matches!(managed.as_deref(), Some("chatgpt" | "claude"))
+            && !self.turn.private_turn
+            && self.turn.private_context.is_none()
+            && crate::debug_enabled()
+        {
+            request["debug_body"] = json!(true);
+            request["debug_response"] = json!(true);
+        }
+        if request["data"]["reuse_input_prefix"] == true
+            && !bounded_summary
+            && console_tools_enabled()
+        {
+            request["stream_progress"] = json!(true);
+        }
         if reuse.is_some()
             && !compact
             && !bounded_summary
@@ -298,7 +315,9 @@ impl Api {
         self.observe_usage(&usage, &reply["status_slots"], ticket)?;
         let anchor = scope
             .filter(|scope| Some(scope) == self.budget_scope(false).as_ref())
-            .map(|scope| i_services::managed_budget_anchor(&json!(history), &self.model, &scope));
+            .map(|scope| {
+                i_services::managed_budget_anchor(&request["data"]["history"], &self.model, &scope)
+            });
         result["choices"][0]["message"]["_i_replay_scope"] =
             self.replay_scope(self.request_model(bounded_summary));
         result["choices"][0]["message"]["_usage"] = json!({"tokens":usage,"anchor":anchor});

@@ -1,9 +1,14 @@
 //! Shared wire data and client input helpers without a workspace dependency.
 pub mod goal_input;
 pub mod goal_progress;
+pub mod tool_outcome;
 pub mod working;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+
+/// Maximum local interactive draft, after folded text is expanded.
+pub const CONSOLE_TASK_BYTES: usize = 1024 * 1024;
+pub const CONSOLE_TASK_MARKER: &str = "@console-stdin";
 
 /// Check whole messages only. Whitespace within a streamed reply is meaningful.
 pub fn visible_dialogue(text: &str, images: usize) -> bool {

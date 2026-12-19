@@ -10,6 +10,59 @@ pub const METER_LABEL: &str = "[Host telemetry only; not a user instruction]";
 
 const ORIGIN: &str = "_i_projection_origin";
 
+// Inspect complete SSE lines without copying the response or rescanning
+// partial lines. Only signal the phase; do not emit unvalidated model text.
+#[derive(Default)]
+pub struct WritingSignal {
+    scanned: usize,
+    start: usize,
+    characters: usize,
+    last: Option<std::time::Instant>,
+}
+
+impl WritingSignal {
+    pub fn observe(&mut self, body: &[u8]) -> Option<usize> {
+        let before = self.characters;
+        for &byte in &body[self.scanned..] {
+            self.scanned += 1;
+            if byte != b'\n' {
+                continue;
+            }
+            let line = &body[self.start..self.scanned - 1];
+            self.start = self.scanned;
+            if line.len() > 64 * 1024 {
+                continue;
+            }
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_slice::<Value>(data) else {
+                continue;
+            };
+            let delta = match event["type"].as_str() {
+                Some("response.output_text.delta") => &event["delta"],
+                Some("content_block_delta") if event["delta"]["type"] == "text_delta" => {
+                    &event["delta"]["text"]
+                }
+                None => &event["choices"][0]["delta"]["content"],
+                _ => continue,
+            };
+            if let Some(text) = delta.as_str() {
+                self.characters += text.chars().count();
+            }
+        }
+        if before == self.characters
+            || self
+                .last
+                .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(250))
+        {
+            return None;
+        }
+        self.last = Some(std::time::Instant::now());
+        Some(self.characters)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputOrigin {
     User,

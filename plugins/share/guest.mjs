@@ -397,6 +397,9 @@ function state(data) {
     return;
   }
   const wasRunning = Boolean(turn);
+  // Showing an approval gate shrinks the transcript before the next live
+  // event. Preserve tail following only for readers already at the bottom.
+  const following = main.scrollHeight - main.clientHeight - main.scrollTop < 30;
   const now = performance.now();
   if (turn !== data.turn || permission !== "control" || data.localOnly || now - lastState >= 8000)
     revokeTools();
@@ -421,6 +424,8 @@ function state(data) {
       else revokeTools();
     }
   }
+  if (following && main.scrollHeight-main.clientHeight-main.scrollTop>1)
+    main.scrollTop=main.scrollHeight;
 }
 stop.onclick = () => {
   if (control && turn && confirm(tr("confirm"))) {
@@ -526,20 +531,31 @@ function networkRows() {
     ["netCodec", s.binary ? (s.gzip ? "Binary + gzip" : "Binary") : "JSON"],
     ["netSaved", size(s.saved)],
   ];
-  $("#netRows").replaceChildren(...rows.flatMap(([key,value]) => {
-    const dt = document.createElement("dt"), dd = document.createElement("dd");
-    dt.textContent = tr(key);
-    dd.textContent = value;
-    dd.style.cssText = "text-align:end;margin:0";
-    return [dt,dd];
-  }));
+  const list=$("#netRows");
+  rows.forEach(([key,value],i)=>{
+    if(!list.children[2*i]){
+      const dd=document.createElement("dd");
+      dd.style.cssText="text-align:end;margin:0";
+      list.append(document.createElement("dt"),dd);
+    }
+    const dt=list.children[2*i],dd=list.children[2*i+1],name=tr(key);
+    if(dt.textContent!==name)dt.textContent=name;
+    if(dd.textContent!==String(value))dd.textContent=String(value);
+  });
 }
+let networkTimer;
+function watchNetwork(){
+  clearTimeout(networkTimer);
+  if(!network.open||document.hidden)return;
+  networkRows();
+  networkTimer=setTimeout(watchNetwork,1000);
+}
+document.addEventListener("visibilitychange",watchNetwork);
+network.onclose=()=>clearTimeout(networkTimer);
 label.onclick = () => {
   if (!session?.stats || network.open) return;
-  networkRows();
   network.showModal();
-  const timer = setInterval(networkRows, 1000);
-  network.onclose = () => clearInterval(timer);
+  watchNetwork();
 };
 label.onkeydown = e => {
   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); label.click(); }
@@ -795,6 +811,7 @@ if (new URL(link).hash)
         image.onclick();
         input.value = "";
         updateDraft();
+        main.scrollTop=main.scrollHeight;
         input.focus();
       }
     };

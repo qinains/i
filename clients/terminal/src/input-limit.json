@@ -1,0 +1,19 @@
+{
+  "en": "Input exceeds 1 MiB; insertion rejected",
+  "zh-CN": "输入超过 1 MiB，未插入",
+  "zh-TW": "輸入超過 1 MiB，未插入",
+  "ja": "入力が 1 MiB を超えたため、挿入できません",
+  "ko": "입력이 1 MiB를 초과하여 삽입하지 않았습니다",
+  "fr": "Saisie supérieure à 1 MiB, insertion refusée",
+  "de": "Eingabe über 1 MiB, nicht eingefügt",
+  "es": "La entrada supera 1 MiB; no se insertó",
+  "pt": "A entrada excede 1 MiB; não foi inserida",
+  "it": "Il testo supera 1 MiB; inserimento rifiutato",
+  "ru": "Ввод превышает 1 MiB; вставка отклонена",
+  "ar": "تجاوز الإدخال 1 MiB؛ لم يتم الإدراج",
+  "nl": "Invoer groter dan 1 MiB; niet ingevoegd",
+  "pl": "Tekst przekracza 1 MiB; nie wstawiono",
+  "tr": "Girdi 1 MiB sınırını aştı; eklenmedi",
+  "th": "ข้อมูลเกิน 1 MiB จึงไม่ได้แทรก",
+  "vi": "Nội dung vượt quá 1 MiB; không được chèn"
+}

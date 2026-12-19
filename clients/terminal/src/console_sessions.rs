@@ -89,16 +89,28 @@ impl DialogueReader {
             {
                 self.output_end = self.end;
             }
+            let fold_progress = message["tool_calls"].as_array().is_some_and(|calls| {
+                !calls.is_empty() && calls.iter().all(|c| c["function"]["name"] != "ask_user")
+            });
             for entry in dialogue_entries(message, &mut results) {
                 match entry {
-                    DialogueEntry::Tool { .. } => {
+                    DialogueEntry::Tool { call, .. } => {
                         if pending.count == 0 {
+                            pending.description = crate::console_tools::summary(&call);
                             pending.range.end = output_end;
                         }
                         pending.range.start = self.end;
                         pending.count += 1;
                     }
                     DialogueEntry::Message(message) => {
+                        if fold_progress
+                            && pending.count > 0
+                            && !message.is_user
+                            && !message.text.contains(['?', '？'])
+                            && message.text.len() <= 8192
+                        {
+                            continue;
+                        }
                         pending.flush(&mut page, groups, &self.index);
                         turns += usize::from(message.is_user);
                         page.push(message);
@@ -165,7 +177,9 @@ fn recall_pages_filtered_rows_without_losing_the_draft() -> Result<()> {
     let path = dir.path().join("session.json");
     let mut writer = super::session_log::Writer::open(&path, dir.path())?;
     let mut messages = vec![json!({"role":"user","content":"older"})];
-    messages.extend((0..17).map(|_| json!({"role":"user","content":"x".repeat(LIMIT + 1)})));
+    // One filtered entry already fills an entire history page at today's limit.
+    let rows = Index::DIALOGUE_PAGE_BYTES / (LIMIT + 1) + 1;
+    messages.extend((0..rows).map(|_| json!({"role":"user","content":"x".repeat(LIMIT + 1)})));
     writer.commit(&messages, &Value::Null)?;
     let mut editor = Editor::default();
     editor.restore_inputs(saved_dialogue(&path, dir.path())?.inputs);
@@ -323,10 +337,23 @@ impl SavedGroup {
         let mut results = HashMap::new();
         let mut events = Vec::new();
         for pos in self.range.clone().rev() {
-            for entry in dialogue_entries(self.index.read(pos)?, &mut results) {
+            let row = self.index.read(pos)?;
+            let allow = row["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().all(|c| c["function"]["name"] != "ask_user"));
+            let start = events.len();
+            for entry in dialogue_entries(row, &mut results) {
                 if let DialogueEntry::Tool { call, result } = entry {
                     events.extend(result);
                     events.push(call);
+                } else if let DialogueEntry::Message(msg) = entry
+                    && events.len() > start
+                    && allow
+                    && !msg.is_user
+                    && !msg.text.contains(['?', '？'])
+                    && msg.text.len() <= 8192
+                {
+                    events.last_mut().unwrap()["_progress"] = Value::String(msg.text);
                 }
             }
         }
@@ -337,6 +364,7 @@ impl SavedGroup {
 
 #[derive(Default)]
 struct SavedToolGroup {
+    description: String,
     count: usize,
     range: std::ops::Range<usize>,
 }
@@ -354,8 +382,9 @@ impl SavedToolGroup {
         }
         page.push(SavedMessage {
             text: format!(
-                "  ▸ {count} saved tool {}",
-                if count == 1 { "call" } else { "calls" }
+                "  ▸ {} · {}",
+                crate::console_tools::group_title(count, true),
+                std::mem::take(&mut self.description)
             ),
             is_user: false,
             group: Some(groups.len()),
@@ -388,27 +417,19 @@ fn restored_tool_batches_merge_until_visible_dialogue_resumes() {
         .iter()
         .map(|message| message.text.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(
-        rows,
-        [
-            "> start",
-            "  ▸ 1 saved tool call",
-            "an interim update",
-            "  ▸ 2 saved tool calls",
-            "done"
-        ]
-    );
-    assert_eq!(pages[0][1].group, Some(1));
-    assert_eq!(pages[0][3].group, Some(0));
+    let title = crate::console_tools::group_title(3, true);
+    assert_eq!(rows, ["> start", &format!("  ▸ {title} · shell"), "done"]);
+    assert_eq!(pages[0][1].group, Some(0));
     let newest = &groups[0];
     assert_eq!(
         newest
             .iter()
             .map(|event| event["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["first", "first", "second", "second"]
+        ["before", "before", "first", "first", "second", "second"]
     );
-    assert_eq!(newest[3]["text"], "result second");
+    assert_eq!(newest[2]["_progress"], "an interim update");
+    assert_eq!(newest[5]["text"], "result second");
 }
 
 #[cfg(test)]

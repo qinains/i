@@ -27,6 +27,10 @@ function visit(value,fn){
 
 export async function detachHistoryImages(record){
     const data=new Map(),updates=[];let logicalBytes=0;
+    let historyBytes=0;
+    visit(record.history,image=>{
+        if(typeof image.url==='string'&&image.url.startsWith('data:image/'))historyBytes+=image.url.length;
+    });
     visit(record,image=>{
         const url=image.url;
         if(typeof url!=='string'||!url.startsWith('data:image/'))return;
@@ -36,7 +40,7 @@ export async function detachHistoryImages(record){
         updates.push(data.get(url).then(hash=>{image.url={_i_image_blob:hash};}));
     });
     await Promise.all(updates);
-    return {logicalBytes,blobs:await Promise.all(Array.from(data,async([url,hash])=>({sessionId:record.id,hash:await hash,url})))};
+    return {logicalBytes,historyBytes,blobs:await Promise.all(Array.from(data,async([url,hash])=>({sessionId:record.id,hash:await hash,url})))};
 }
 
 export function historyImageReferences(record){

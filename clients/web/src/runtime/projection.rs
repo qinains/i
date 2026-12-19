@@ -154,6 +154,12 @@ impl BrowserHost {
         let image_tokens = policy.image_tokens;
         let trigger = if self.run.model_managed_context {
             limits.capacity
+        } else if policy.compaction.strategy == Some(i_context_budget::compaction::Strategy::Hybrid)
+            && self.usage.valuable_prefix()
+        {
+            limits
+                .trigger
+                .max((limits.capacity * u64::from(limits.pressure.urgent)).div_ceil(100))
         } else {
             limits.trigger
         };

@@ -130,7 +130,11 @@ impl Menu {
                         if let Some(shared) = self.inherited {
                             *label +=
                                 &format!(" · {} · {}", strategy_name(shared), self.origin.label());
+                        } else {
+                            *label += &format!(" · {}", l.context_model_managed);
                         }
+                    } else if choice.is_none() {
+                        *label += &format!(" · {}", l.context_model_managed);
                     }
                     *label = format!(
                         "[{}] {label}",
@@ -329,7 +333,8 @@ impl Menu {
 fn strategy_name(strategy: Strategy) -> &'static str {
     match strategy {
         Strategy::Adaptive => "Adaptive",
-        Strategy::Freehand => "FreeHand",
+        Strategy::ModelManaged => &crate::labels::UI.context_model_managed,
+        Strategy::Hybrid => "Hybrid",
     }
 }
 
@@ -359,7 +364,7 @@ fn scope_filters_choices_and_offers_explicit_promotion() {
     assert!(has(&menu, "prompt-model"));
     menu.section = Some("context");
     assert!(!has(&menu, "apply:user"));
-    menu.strategy = Some(Strategy::Freehand);
+    menu.strategy = Some(Strategy::ModelManaged);
     assert!(has(&menu, "apply:project") && has(&menu, "apply:user"));
     menu.scope = menu.scope.previous();
     assert!(!has(&menu, "apply:project") && !has(&menu, "section:appearance"));
@@ -373,7 +378,8 @@ fn strategy_choice(key: &str) -> Option<Option<Strategy>> {
     match key {
         "reset_context" => Some(None),
         "context:adaptive" => Some(Some(Strategy::Adaptive)),
-        "context:freehand" => Some(Some(Strategy::Freehand)),
+        "context:hybrid" => Some(Some(Strategy::Hybrid)),
+        "context:model-managed" => Some(Some(Strategy::ModelManaged)),
         _ => None,
     }
 }
@@ -402,12 +408,20 @@ pub(super) fn config_options(
             ("‹ Categories".into(), "back".into()),
             (labels.context_default.clone(), "reset_context".into()),
             (
-                format!("Adaptive · {}", labels.context_adaptive),
-                "context:adaptive".into(),
+                labels.context_model_managed.clone(),
+                "context:model-managed".into(),
             ),
             (
-                format!("FreeHand · {}", labels.context_freehand),
-                "context:freehand".into(),
+                labels
+                    .config
+                    .get("context:hybrid")
+                    .cloned()
+                    .unwrap_or_else(|| "Hybrid".into()),
+                "context:hybrid".into(),
+            ),
+            (
+                format!("Adaptive · {}", labels.context_adaptive),
+                "context:adaptive".into(),
             ),
         ],
         Some(section) => std::iter::once(("‹ Categories".into(), "back".into()))

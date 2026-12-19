@@ -1,4 +1,5 @@
 import {originals,replaceWorking} from './state/history-evidence.js';
+import {contextVersions,popProjection} from './state/history-checkpoint.js';
 import {meterDetails} from './meter.js';
 import {goalCommand} from './goal.js';
 import {downloadBlob,publishArchive} from './download.js';
@@ -8,6 +9,7 @@ import {cachePwaLocale,registerPwa} from './pwa.js';
 import {requestCompletion,normalizeEndpoint,validateCustomHeaders} from './transport.js';
 import {consumePairingFragment,connectionPluginDraft,configurationForManifest,validateConnectionPlugin,validateConnectionManifest,localHelperRequest,visiblePluginModels,loginAccount} from './connection-plugin.js';
 import {openStateStore,withWorkspaceLock} from './state/store.js';
+import {changeButtons,showReview} from './rewind.js';
 import {recoverableFiles} from './file-recovery.js';
 import {draftBackup} from './state/draft-backup.js';
 import {displayName,listWorkspaceDirectories,isTemporaryWorkspace} from './workspaces.js';
@@ -20,7 +22,9 @@ import {mountCommands,searchUserInputs} from './commands.js';
 import {updateTitle,compactTitleFromHistory} from './titles.js';
 import {TaskController} from './task-controller.js';
 import {createBrowserApplication} from './application.js';
-import {node,renderMessage,renderModelBalanceError,toolLabel} from './render.js';
+import {node,renderMessage,renderModelBalanceError,toolLabel,projectWork} from './render.js';
+import {toolState} from './chat-ui.js';
+import {setDisclosure} from './state/transcript-checkpoint.js';
 import {legacyWorkspace} from './state/migration.js';
 import {applyWorkspaceTranslations,detectLanguage,loadLanguage,populateLanguageSelect,uiText} from './i18n.js';
 import {openPluginStore} from './plugins/store.js';
@@ -124,11 +128,126 @@ function append(record,text,type='system'){
     if(!record)return;
     record.transcript.push({type,text:redact(text)});controller.later(record);if(record.id===activeId)renderTerminal(true);
 }
-function renderTerminal(follow=false){
+async function reviewChanges(record,id,apply=false){
+    const check=()=>{
+        if(active()!==record||tasks.runningId||record.pendingMessages?.length||record.composerBlocks?.length)
+            throw appError('Finish the current task and resolve queued work or attachments first.');
+        if(id&&record.journal)throw appError('Resolve the interrupted tool batch first.');
+    };
+    const load=target=>withWorkspaceLock(record.workspaceId,async()=>{
+        check();
+        const agent=await controller.agent(record);
+        check();
+        const rows=JSON.stringify(record.fileChanges??[]);
+        const diff=await agent.review_changes(rows,target,false);
+        check();
+        if(!apply)return diff;
+        const question=uiText(id.startsWith('turn-')?'Rewind all recorded changes in this turn?':'Rewind this file?');
+        const pages=diff.pages>1?' [1/'+diff.pages+']':'';
+        if(!confirm(redact(diff.text)+'\n\n'+question+pages))return;
+        check();
+        return agent.review_changes(rows,target,true);
+    });
+    const result=await load(id);
+    if(apply){
+        if(result)await refresh();
+    }else if(active()===record)showReview(id,result,load,redact);
+}
+let deferredRecord;
+const pageStarts=new WeakMap(),renderedLines=new WeakMap();
+const pageLength=120;
+let displayedRecord;
+let historyMove;
+function scrollHistory(){
+    const record=active(),output=$('output');
+    if(!record||record!==displayedRecord)return;
+    const lines=record.transcript,range=pageStarts.get(lines);
+    if(!range)return;
+    const top=output.scrollTop,down=top>range.top;
+    record.scroll=top;
+    if(top===range.top)return;
+    range.top=top;
+    clearTimeout(historyMove);
+    const distance=()=>down?output.scrollHeight-output.clientHeight-output.scrollTop:output.scrollTop;
+    if(!(down?range.paging:range.start>0)||distance()>96)return;
+    // Let wheel/touch inertia settle. Streaming may redraw the same page;
+    // a page change, a tab change or an active selection cancels navigation.
+    historyMove=setTimeout(()=>{
+        if(active()!==record||record.transcript!==lines||pageStarts.get(lines)?.start!==range.start||
+            distance()>96||!document.getSelection()?.isCollapsed||
+            output.contains(document.activeElement))return;
+        const next=Math.max(0,range.start+(down?pageLength:-pageLength));
+        pageStarts.set(lines,{start:next});
+        renderTerminal(false,true);
+    },100);
+}
+document.addEventListener('selectionchange',()=>{
+    if(deferredRecord && document.getSelection()?.isCollapsed){
+        if(deferredRecord===active())renderTerminal(true);
+        deferredRecord=null;
+    }
+});
+function renderTerminal(follow=false,navigate=false){
     const record=active();if(!record)return;
     const output=$('output'),previous=output.scrollTop;
-    output.replaceChildren(...record.transcript.map(line=>renderMessage(line,{onChange:()=>controller.later(record),onConfigure:openConnectionSettings})));
-    output.scrollTop=follow ? output.scrollHeight : record.scroll ?? previous;
+    const selected=document.getSelection();
+    if(follow&&!selected?.isCollapsed&&output.contains(selected?.anchorNode)){deferredRecord=record;return;}
+    const pinned=output.scrollHeight-output.clientHeight-previous<32;
+    const switched=displayedRecord!==record;
+    const top=output.getBoundingClientRect().top;
+    const anchor=!switched&&(navigate||!pinned)&&Array.from(output.children).find(el=>renderedLines.has(el)&&el.getBoundingClientRect().bottom>top);
+    const offset=anchor&&anchor.getBoundingClientRect().top;
+    const lines=record.transcript;
+    const prior=pageStarts.get(lines);
+    let start=Math.min(prior?.start??Infinity,Math.max(0,lines.length-pageLength));
+    if(pinned&&follow&&!prior?.paging&&lines.length-start>pageLength*2)start=lines.length-pageLength;
+    const end=Math.min(lines.length,start+pageLength*2);
+    const range={start,paging:end<lines.length};
+    pageStarts.set(lines,range);
+    const move=next=>{
+        pageStarts.set(lines,{start:next});
+        renderTerminal(false,true);
+    };
+    let replacement;
+    const nodes=projectWork(lines.slice(start,end),end===lines.length&&tasks.runningId===record.id).map(line=>{
+        const el=renderMessage(line,{onChange:(target,expanded)=>{
+            if(target&&Object.isFrozen(target)&&setDisclosure(record,target,expanded)){
+                pageStarts.set(record.transcript,pageStarts.get(lines));
+                renderTerminal(true);
+            }
+            controller.later(record);
+        },onConfigure:openConnectionSettings});
+        if(line.type==='system'&&line.changeTurn)
+            changeButtons(el,record,line.changeTurn,redact,safe(id=>reviewChanges(record,id)));
+        renderedLines.set(el,line.source??line);
+        if(anchor&&renderedLines.get(anchor)===(line.source??line))replacement=el;
+        return el;
+    });
+    if(start){
+        const older=node('button','↑ '+start+' · '+uiText('Load earlier messages'),'copy-btn');
+        older.type='button';
+        older.onclick=()=>move(Math.max(0,start-pageLength));
+        nodes.unshift(older);
+    }
+    if(end<lines.length){
+        const newer=node('button','↓ '+(lines.length-end)+' · '+uiText('Load newer messages'),'copy-btn');
+        newer.type='button';
+        newer.onclick=()=>move(start+pageLength);
+        const latest=node('button',uiText('Back to bottom'),'copy-btn');
+        latest.type='button';
+        latest.onclick=()=>{
+            move(Math.max(0,lines.length-pageLength));
+            output.scrollTop=output.scrollHeight;
+            pageStarts.get(lines).top=record.scroll=output.scrollTop;
+        };
+        nodes.push(newer,latest);
+    }
+    output.replaceChildren(...nodes);
+    displayedRecord=record;
+    if(replacement?.isConnected)output.scrollTop+=replacement.getBoundingClientRect().top-offset;
+    else if(navigate)output.scrollTop=0;
+    else output.scrollTop=follow?(pinned?output.scrollHeight:previous):record.scroll??(switched&&start?output.scrollHeight:previous);
+    range.top=output.scrollTop;
 }
 function renderTabs(){
     const record=active();if(!record)return;
@@ -296,6 +415,16 @@ function renderPending(){
     });
     $('queue-list').replaceChildren(...rows);
 }
+let streamFrame;
+function scheduleStreamDraw(){
+    if(streamFrame!=null)return;
+    streamFrame=requestAnimationFrame(()=>{
+        streamFrame=undefined;
+        if(!streams.get(activeId)?.requestId)return;
+        renderTerminal(true);
+        renderStreamStatus();
+    });
+}
 function renderStreamStatus(){
     const stream=streams.get(activeId),element=$('stream-status');
     element.hidden=!stream?.requestId;
@@ -353,7 +482,7 @@ function publish(id,archive){
 }
 function onEvent(id,event){
     const record=controller.records.get(id);if(!record)return;
-    tasks.activity(id,event);
+    tasks.activity(id,event.type==='tool'?{...event,arguments:redact(event.arguments)}:event);
     if(event.type==='lifecycle'){
         if(id===activeId)$('step-counter').dataset.lifecycle=event.phase;
         return;
@@ -385,7 +514,24 @@ function onEvent(id,event){
             stream.savedAt=now;
             controller.later(record);
         }
-        if(id===activeId){renderTerminal(true);renderStreamStatus();}return;
+        if(id===activeId){
+            if(stream.requestId)scheduleStreamDraw();
+            else {
+                if(streamFrame!=null)cancelAnimationFrame(streamFrame);
+                streamFrame=undefined;
+                renderTerminal(true);
+                renderStreamStatus();
+            }
+        }
+        return;
+    }
+    if(event.type==='reasoning_summary'){
+        if(!streams.get(id)?.reasoningLine&&event.text){
+            record.transcript.push({type:'reasoning',text:redact(event.text),expanded:false});
+            controller.later(record);
+            if(id===activeId)renderTerminal(true);
+        }
+        return;
     }
     if(event.type==='assistant'&&streams.get(id)?.text===event.text){streams.delete(id);return;}
     if(event.type==='step'){record.step=event.step;if(event.step===1)delete record.resourceMeter;if(id===activeId)renderStep(record);return;}
@@ -407,12 +553,12 @@ function onEvent(id,event){
     if(event.type==='cancelled'){tasks.adapterCancelled(id);return;}
     if(event.type==='tool'&&event.id!=null){
         if(event.name==='ask_user')return;
-        const args=redact(event.arguments),label=toolLabel(redact(event.name),redact(event.subject??''));
+        const args=redact(event.arguments),label=toolLabel(redact(event.name),redact(event.subject??''),args);
         let group=record.transcript.at(-1);
-        if(!group?.calls||group.step!==record.step||group.calls.length>=64){
+        if(!group?.calls||Object.isFrozen(group)||group.calls.length>=64||record.step===1&&group.step!==1){
             group={type:'tool',step:record.step,text:label,calls:[]};record.transcript.push(group);
         }
-        group.calls.push({id:event.id,label,arguments:args,pending:true,started:Date.now()});
+        group.calls.push({id:event.id,label,step:record.step,arguments:args,pending:true,started:Date.now()});
         group.text=label;controller.later(record);if(id===activeId)renderTerminal(true);return;
     }
     if(event.type==='tool_result'&&event.id!=null&&event.name!=='ask_user'){
@@ -423,7 +569,11 @@ function onEvent(id,event){
             if(Number.isFinite(call.started)) call.elapsed_ms=Math.max(0,Date.now()-call.started);
             delete call.started;
             call.output=redact(display.output??event.text??'');call.pending=false;
-            call.failed=display.failed===true||event.failed===true||call.output.startsWith('ERROR:');call.truncated=display.truncated===true;
+            call.outcome=toolState({display,failed:event.failed,text:event.text,interrupted:event.interrupted});
+            call.failed=call.outcome==='Failed';call.truncated=display.truncated===true;
+            if(call.outcome==='Interrupted')call.interrupted=true;
+            if(Number.isInteger(display.exit_code))call.exit_code=display.exit_code;
+            if(Number.isFinite(display.elapsed_ms))call.elapsed_ms=display.elapsed_ms;
             if(call.truncated){
                 const archive=/\[Tool output ([a-z\d-]{1,96}):/iu.exec(event.text??'')?.[1];
                 if(archive)call.retained=`Continue with /outputs ${archive}`;
@@ -486,6 +636,18 @@ async function submit(text){
         if(tasks.runningId||record.pendingMessages?.length||record.composerBlocks?.length)
             throw appError('Finish the current task and resolve queued work or attachments first.');
         const [command,...args]=text.trim().split(/\s+/u);
+        if(command==='/rewind'){
+            const listing=!args.length||args.length===1&&args[0]==='list';
+            const apply=args[0]==='apply'&&args.length===2;
+            if(!listing&&!apply&&args.length!==1)throw appError('Usage: /rewind [list|ID[@PAGE]|apply ID]');
+            const id=listing?'':args[apply?1:0];
+            if(apply&&id.includes('@'))throw appError('Page numbers are for preview only.');
+            await reviewChanges(record,id,apply);
+            if(active()===record&&$('input').value===text){
+                $('input').value='';$('input').dispatchEvent(new Event('input',{bubbles:true}));commandMenu?.hide();
+            }
+            return;
+        }
         const result=await withWorkspaceLock(record.workspaceId,async()=>{
             if(command==='/fork'){
                 if(args[0]==='--worktree')throw appError('Git worktree forks are available only in the native console.');
@@ -493,7 +655,10 @@ async function submit(text){
                 return {branch:await controller.fork(await originals(record),args.length?Number(args[0]):undefined,redact)};
             }
             if(command==='/context'){
-                if(args.length>1||args.length&&!['show','undo'].includes(args[0]))throw appError('Usage: /context [show|undo]');
+                const diff=args[0]==='diff';
+                if(diff?args.length>2||!(/^[1-4]$/u.test(args[1]??'1')):
+                    args.length>1||args.length&&!['show','undo'].includes(args[0]))
+                    throw appError('Usage: /context [show|diff [1-4]|undo]');
                 if(args[0]==='undo'){
                     if(!record.contextUndo)throw appError('No previous context projection.');
                     if(record.journal)throw appError('Resolve the interrupted tool batch first.');
@@ -502,31 +667,18 @@ async function submit(text){
                     const history=JSON.stringify(source.history),candidate=JSON.stringify(record.contextUndo.folds??null);
                     agent.validate_projection(history,candidate);
                     const previous=record.contextFolds,undo=record.contextUndo;
-                    record.contextFolds=undo.folds;delete record.contextUndo;
+                    popProjection(record);
                     try{await replaceWorking(record,source,()=>controller.save(record));}catch(error){record.contextFolds=previous;record.contextUndo=undo;throw error;}
                     agent.import_context(history,candidate);
                 }
                 const source=await originals(record);
-                const report=JSON.parse(controller.Agent.inspect_context(JSON.stringify(source.history),JSON.stringify(source.contextFolds??null),!!record.contextUndo,JSON.stringify(record.contextUndo?.folds??null)));
-                return {text:JSON.stringify(report,null,2)};
+                return {text:controller.Agent.inspect_versions(JSON.stringify(source.history),
+                    JSON.stringify(contextVersions(source)),diff?Number(args[1]??1):undefined)};
             }
-            const rows=record.fileChanges??[];
-            if(!args.length||args.length===1&&args[0]==='list')
-                return {text:rows.slice().reverse().map(row=>`${row.id}  ${row.path}`).join('\n')||'No saved structured file changes.'};
-            const apply=args[0]==='apply'&&args.length===2;
-            if(!apply&&args.length!==1)throw appError('Usage: /rewind [list|ID|apply ID]');
-            if(record.journal)throw appError('Resolve the interrupted tool batch first.');
-            const row=rows.findLast(item=>item.id===args[apply?1:0]);
-            if(!row)throw appError('Unknown file change ID.');
-            const agent=await controller.agent(record);
-            const plan=JSON.stringify(row),diff=await agent.rewind_file(plan,false);
-            if(!apply)return {text:diff};
-            if(!confirm(`${diff}\n\nApply this rewind? Only this file will change.`))return {};
-            return {text:await agent.rewind_file(plan,true)};
         });
         $('input').value='';$('input').dispatchEvent(new Event('input',{bubbles:true}));commandMenu?.hide();
         if(result.branch)await selectSession(result.branch.id);
-        else if(result.text)append(record,result.text,'system');
+        else if(result.text&&active()===record)showReview('',result,null,redact,text.trim());
         return;
     }
     if(['/meter','/cache'].includes(text.trim())){
@@ -902,7 +1054,7 @@ function bind(){
     $('input-line').addEventListener('submit',event=>{event.preventDefault();if(!event.isComposing)safe(()=>submit($('input').value))();});
     $('input').addEventListener('keydown',event=>{if(event.key==='Tab'&&event.shiftKey&&!event.isComposing&&!event.repeat&&$('command-menu')?.hidden){event.preventDefault();if($('execution-mode').disabled)return;safe(async()=>{const mode=active().mode==='auto'?'ask':'auto';if(mode==='auto'&&!confirm(uiText('Automatically approve file changes in this conversation? Shell remains disabled. Pending approvals still require your decision.')))return;await changeMode(mode);})();}});
     $('input').addEventListener('input',()=>{const record=active();if(record){record.draft=$('input').value;controller.later(record);}updateComposerAction();});
-    $('output').addEventListener('scroll',()=>{const record=active();if(record)record.scroll=$('output').scrollTop;});
+    $('output').addEventListener('scroll',scrollHistory,{passive:true});
     $('btn-new-session').addEventListener('click',safe(()=>newSession()));
     $('btn-clear').addEventListener('click',safe(async()=>{if(tasks.runningId===activeId)return;const record=active();record.transcript=[];await controller.save(record);renderTerminal();}));
     $('btn-reset').addEventListener('click',safe(async()=>{if(tasks.runningId)return;if(!confirm(uiText('Reset this conversation context and clear archived tool output? Workspace files are retained.')))return;const record=active(),agent=await controller.agent(record);agent.new_session();record.history=JSON.parse(agent.export_history());record.connectionIdentity='';record.journal=null;record.contextFolds=null;await controller.save(record,{clearOutputs:true});append(record,uiText('Conversation context reset. Workspace files retained.'));}));

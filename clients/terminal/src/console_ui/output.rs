@@ -217,6 +217,10 @@ impl Ui {
                     _ => {}
                 }
             }
+            if let Some(history) = &mut self.history {
+                history.assistant_output =
+                    self.markdown && matches!(&event, Output::Bytes(0, _) | Output::End(0));
+            }
             match event {
                 Output::Bytes(stream, bytes) if self.mode.is_some() => {
                     self.decode(stream, &bytes, false)?
@@ -237,6 +241,9 @@ impl Ui {
                     io::stderr().flush()?;
                 }
                 _ => {}
+            }
+            if let Some(history) = &mut self.history {
+                history.assistant_output = false;
             }
         }
         self.draw()

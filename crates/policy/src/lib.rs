@@ -47,6 +47,33 @@ impl Rule {
 }
 
 impl ToolPolicy {
+    /// Also compare structured file rules against resolved targets. A caller
+    /// can supply another spelling of the same workspace path under allow-all.
+    pub fn file_aliases(
+        &self,
+        tool: &str,
+        args: &Value,
+        paths: &[&std::path::Path],
+    ) -> Result<bool> {
+        let matches = |rule: &Rule| {
+            rule.tool == tool
+                && rule
+                    .when
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| paths.contains(&std::path::Path::new(p)))
+                && rule
+                    .when
+                    .iter()
+                    .all(|(k, v)| k == "path" || args.get(k) == Some(v))
+        };
+        ensure!(
+            !self.deny.iter().any(matches),
+            "file target denied by host policy"
+        );
+        Ok(self.require_confirmation.iter().any(matches))
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.require_confirmation.len() + self.deny.len() <= 128,
@@ -81,6 +108,24 @@ impl ToolPolicy {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn file_aliases_check_only_matching_rules() {
+        let policy: ToolPolicy = serde_json::from_value(json!({
+            "require_confirmation":[{"tool":"edit","when":{"path":"note"}}],
+            "deny":[{"tool":"write","when":{"path":"note","content":"bad"}}]
+        }))
+        .unwrap();
+        let paths = &[std::path::Path::new("note")];
+        let args = json!({"path":"/root/note","content":"bad"});
+        assert!(policy.file_aliases("write", &args, paths).is_err());
+        assert!(policy.file_aliases("edit", &args, paths).unwrap());
+        assert!(
+            !policy
+                .file_aliases("write", &json!({"content":"other"}), paths)
+                .unwrap()
+        );
+    }
 
     #[test]
     fn trusted_rules_match_exact_arguments_and_cannot_disable_shell_confirmation() {

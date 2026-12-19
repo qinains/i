@@ -123,7 +123,7 @@ export class SessionController {
         const next=previous.catch(()=>{}).then(async()=>{
             if(this.conflicts.has(record.id))throw this.conflicts.get(record.id);
             // The store snapshots synchronously before its first await.
-            try{record.revision=await this.store.commitSession(record,record.revision,{...options,
+            try{record.revision=await this.store.commitSession(record,record.revision,{...options,trackCheckpoints:true,
                 onNearLimit:()=>this.nearLimit.add(record)});this.failed.delete(record.id);}
             catch(error){this.failed.set(record.id,error);if(error instanceof SessionRevisionConflict)this.conflicts.set(record.id,error);throw error;}
         });
@@ -225,6 +225,7 @@ export class SessionController {
                 let recovered=record.history;
                 if(record.journal){
                     stage='recovery';recovered=JSON.parse(this.Agent.recover_history(JSON.stringify(record.history),JSON.stringify(record.journal)));
+                    if(record.journal.calls.some(call=>['started','executing','finished'].includes(call.status)))record.recoveryApproval=true;
                 }else if(recovered.length){
                     stage='history';this.Agent.validate_history(JSON.stringify(recovered));
                 }

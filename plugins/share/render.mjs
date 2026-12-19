@@ -1,16 +1,28 @@
 import { markdown, replyView, visibleReply } from "./markdown.mjs";
 
-import {node,toolEntry,toolGroup,toolGroupTitle,renderDiff,toolArguments,toolResult} from './chat-ui.mjs';
+import {node,toolEntry,toolGroup,toolGroupTitle,toolLabel,renderDiff,toolArguments,toolResult,revealTool,editPreview,toolState} from './chat-ui.mjs';
 export {node};
 export function renderer({ tr, notice, canControl, send }) {
   const replies = new WeakMap();
+  const manual = new WeakSet();
+  const pendingNotes = new WeakMap();
+  function watch(box){
+    box.firstElementChild.addEventListener('click',()=>manual.add(box));
+  }
+  function reading(target){
+    const selection=document.getSelection();
+    const scroll=target.closest('main')??target;
+    return (!selection?.isCollapsed && target.contains(selection?.anchorNode)) ||
+      scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight>32;
+  }
   function appendTool(target,box) {
     const last=target.lastElementChild;
-    if(last?.dataset.step!==box.dataset.step){target.append(box);return;}
+    if(!last||(!box.dataset.step&&last.dataset.step)||Number(box.dataset.step)<Number(last.dataset.step)){target.append(box);return;}
     if(last?.matches('details.tool-group') && last.lastElementChild.childElementCount<32){
       last.lastElementChild.append(box);
     }else if(last?.matches('details[data-id]')){
       const {group,contents}=toolGroup();
+      watch(group);
       // Only child disclosures own pending result IDs and block page sealing.
       group.dataset.done='1';
       if(box.dataset.step)group.dataset.step=box.dataset.step;
@@ -29,9 +41,19 @@ export function renderer({ tr, notice, canControl, send }) {
     }
     if (!box) {
       box = toolEntry(t.name || tr("result"));
+      watch(box);
       box.dataset.id = id;
       if(Number.isSafeInteger(t.step))box.dataset.step=String(t.step);
       if (!t.name) box.firstChild.dataset.t = "result";
+      const progress=target.lastElementChild;
+      if(t.type==='tool' && t.step>1 && progress?.matches('.reply') && !reading(target)
+          && !/[?？]/u.test(progress.textContent) && !progress.contains(document.activeElement)){
+        if(target.dataset.live){
+          const previous=progress.previousElementSibling;
+          if(previous?.matches("details.tool-group,details[data-id]"))target.insertBefore(progress,previous);
+          pendingNotes.set(box,progress);
+        }else box.append(progress);
+      }
       appendTool(target,box);
     }
     if (t.type === "tool") {
@@ -40,28 +62,37 @@ export function renderer({ tr, notice, canControl, send }) {
         try {
           args = JSON.parse(args);
         } catch {}
-      const description=t.name==="shell" && typeof args?.description==="string"
-        ? args.description.trim().replace(/\s+/gu," ").slice(0,120) : "";
-      box.firstChild.textContent = [t.name, description || args?.command || args?.path]
-        .filter(Boolean)
-        .join(" · ");
-      toolArguments(box,t.name,args);
+      box.dataset.state=toolState({name:t.name,pending:true});
+      box.dataset.label=toolLabel(t.name,t.subject,args);
+      box.firstChild.textContent = box.dataset.label+' ('+tr(box.dataset.state)+')';
+      if(!reading(target) && revealTool(t.name,args,true,false))box.open=true;
+      const preview=t.name==='edit'&&editPreview(args);
+      if(preview)box.append(renderDiff(preview,tr));
+      toolArguments(box,t.name,args,tr);
     } else {
       box.dataset.done = "1";
+      box.querySelector(':scope > .tool-diff')?.remove();
       const d = t.display?.diff;
       if (d) box.append(renderDiff(d,tr));
       const output=String(t.display?.output ?? t.text ?? "");
-      const failed=Boolean(t.display?.failed||t.failed||output.startsWith("ERROR:"));
-      toolResult(box,output,{...t.display,failed},tr);
+      box.dataset.state=toolState({display:t.display,failed:t.failed,text:t.text,interrupted:t.interrupted});
+      if(box.dataset.label)box.firstChild.textContent=box.dataset.label+(box.dataset.state==='Done'?'':' ('+tr(box.dataset.state)+')');
+      const failed=box.dataset.state==='Failed';
+      toolResult(box,output,{...t.display,failed,outcome:box.dataset.state},tr);
       if (t.display?.truncated) box.append("…");
-      if (failed) box.dataset.failed='1';
+      if(failed)box.dataset.failed='1';
+      if(!manual.has(box)&&!reading(target)&&!box.contains(document.activeElement))box.open=failed||!!d;
     }
     const group=box.closest('details.tool-group');
     if(group){
+      if(!manual.has(group)&&!reading(target)&&!group.contains(document.activeElement)){
+        group.open=!!group.querySelector('.tool-entry[open]');
+      }
+      if(t.type==="tool"&&box.dataset.step)group.dataset.step=box.dataset.step;
       const entries=group.lastElementChild;
       const failed=entries.querySelectorAll('details[data-failed]').length;
       const suffix=failed?' · ⚠ '+failed:'';
-      group.firstElementChild.textContent=toolGroupTitle(entries.childElementCount,entries.lastElementChild.firstElementChild.textContent.slice(0,160))+suffix;
+      group.firstElementChild.textContent=toolGroupTitle(entries.childElementCount,entries.lastElementChild.firstElementChild.textContent.slice(0,160),tr)+suffix;
     }
   }
   const imageReads = new Map();
@@ -148,6 +179,17 @@ export function renderer({ tr, notice, canControl, send }) {
     target.append(button, canvas);
   }
   function render(target, msg) {
+    if(Number.isInteger(msg.finished)){
+      delete target.dataset.live;
+      if(!reading(target)){
+        for(const box of target.querySelectorAll(".tool-entry")){
+          const note=pendingNotes.get(box);
+          if(note?.parentNode===target&&!note.contains(document.activeElement))box.firstChild.after(note);
+          pendingNotes.delete(box);
+        }
+      }
+      return;
+    }
     if (msg.meter) {
       const m = msg.meter;
       const stats = (m.slots ?? []).map(({ label, bps, paired, responses }) => {

@@ -3,6 +3,7 @@
 use super::*;
 use i_protocol::working::{EditStats, Format};
 use i_session::state::{atomic, read_bounded, replace_snapshot};
+mod pages;
 
 #[derive(serde::Serialize)]
 struct Working<'a> {
@@ -35,6 +36,9 @@ pub(super) struct Transcript {
     rows: Vec<Value>,
     cursor: usize,
     published: String,
+    // Cold and interrupted opens may need to rebuild without importing
+    // the old projection. Pin its identity before preparing the new one.
+    initial_base: String,
     deferred: bool,
     disk_failure: bool,
     pending: bool,
@@ -105,7 +109,15 @@ fn parse(raw: &[u8], system: &Value) -> Result<Vec<Value>> {
 }
 
 fn parse_view(raw: &[u8], system: &Value, format: Format, known: &[Value]) -> Result<Vec<Value>> {
-    let mut value: Value = serde_json::from_slice(raw)?;
+    decode_view(serde_json::from_slice(raw)?, system, format, known)
+}
+
+fn decode_view(
+    mut value: Value,
+    system: &Value,
+    format: Format,
+    known: &[Value],
+) -> Result<Vec<Value>> {
     let mut items = if value.is_array() {
         value
     } else {
@@ -152,6 +164,21 @@ impl Transcript {
         dir.into()
     }
 
+    pub fn sealed_sizes(path: &Path, workspace: &Path, history: &[Value]) -> Option<Value> {
+        let dir = Self::directory(path);
+        if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+            return None;
+        }
+        let raw = pages::load(&dir.join("transcript.last_good.json")).ok()?;
+        let writer = i_session::session_log::Writer::resume_suffix(path, workspace, &digest(&raw))?;
+        if writer.hidden_rows() + 1 != history.len() {
+            return None;
+        }
+        let rows = parse(&raw, history.first()?).ok()?;
+        let (bytes, images, roles) = i::agent::session_ops::context_sizes(&rows);
+        Some(json!({"text_bytes":bytes,"by_role":roles,"images":images,"messages":rows.len()}))
+    }
+
     pub fn resume(path: &Path, workspace: &Path) -> Option<(Self, i_session::session_log::Writer)> {
         // An existing inbox may contain a delivered but unacknowledged ID.
         // Reconcile it against real inputs, never the editable transcript.
@@ -165,16 +192,18 @@ impl Transcript {
             return None;
         }
         let good = dir.join("transcript.last_good.json");
-        let raw = read(&good).ok()?;
+        let raw = pages::load(&good).ok()?;
         let writer = i_session::session_log::Writer::resume_suffix(path, workspace, &digest(&raw))?;
         let meta: Value = serde_json::from_slice(&raw).ok()?;
         let hidden = writer.hidden_rows();
         if meta["cursor"].as_u64()? != (hidden + 1) as u64 {
             return None;
         }
-        let rows = parse(&raw, &writer.state()["messages"][0]).ok()?;
+        let format = serde_json::from_value(meta["format"].clone()).unwrap_or_default();
+        let published = meta["published"].as_str()?.to_owned();
+        let rows = decode_view(meta, &writer.state()["messages"][0], Format::Chat, &[]).ok()?;
         let mut work = Self {
-            format: serde_json::from_value(meta["format"].clone()).unwrap_or_default(),
+            format,
             target: Format::Chat,
             hidden,
             detached: true,
@@ -182,7 +211,8 @@ impl Transcript {
             good,
             rows,
             cursor: 1,
-            published: meta["published"].as_str()?.into(),
+            published,
+            initial_base: String::new(),
             deferred: false,
             disk_failure: false,
             pending: false,
@@ -222,13 +252,14 @@ impl Transcript {
             rows: Vec::new(),
             cursor: history.len(),
             published: String::new(),
+            initial_base: String::new(),
             deferred: false,
             disk_failure: false,
             pending: false,
             backup: None,
             edit: None,
         };
-        if let Ok(raw) = read(&this.good)
+        if let Ok(raw) = pages::load(&this.good)
             && let Ok(meta) = serde_json::from_slice::<Value>(&raw)
             && let Some(n) = meta["cursor"].as_u64().map(|n| n as usize)
             && let Some(expected) = anchor(history, n)
@@ -241,6 +272,9 @@ impl Transcript {
             this.rows = rows;
             this.published = meta["published"].as_str().unwrap_or_default().into();
             this.check_interrupted_publish();
+        }
+        if this.published.is_empty() && this.initial_base.is_empty() && this.file.try_exists()? {
+            this.initial_base = digest(&read(&this.file)?);
         }
         // A fold undo invalidates the fast-resume seal. On a full open the
         // journal wins over a clean projection cache, never over a user edit.
@@ -269,7 +303,7 @@ impl Transcript {
         if !good.try_exists()? && !file.try_exists()? {
             return Ok(());
         }
-        let meta: Value = serde_json::from_slice(&read(&good)?)?;
+        let meta: Value = serde_json::from_slice(&pages::load(&good)?)?;
         ensure!(
             meta["detached"] == false && meta["published"] == digest(&read(&file)?),
             "independent or edited transcript.json; merge the required items from transcript.before_edit.json or context_history instead"
@@ -285,6 +319,7 @@ impl Transcript {
             && self.published != hash
             && read(&self.file).is_ok_and(|raw| digest(&raw) == hash)
         {
+            self.initial_base = hash;
             self.published.clear();
         }
     }
@@ -351,6 +386,10 @@ impl Transcript {
         );
         Ok(())
     }
+    pub fn unchanged(&self) -> bool {
+        read(&self.file).is_ok_and(|raw| digest(&raw) == self.published)
+    }
+
     pub fn pending(&self) -> bool {
         self.pending
     }
@@ -474,9 +513,22 @@ impl Transcript {
                         })?
                         .len()
                     );
+                    crate::support::net_sample(
+                        "metrics.compaction",
+                        &json!({"event":"edit","delta":edit}),
+                    );
                     self.edit = Some(edit);
+                    let estimate = stats
+                        .tokens_before
+                        .zip(stats.tokens_after_est)
+                        .map(|(old, new)| {
+                            format!(
+                                " Edited prefix: {old} -> ~{new} tokens (excluding appended items)."
+                            )
+                        })
+                        .unwrap_or_default();
                     edit_note = Some(format!(
-                        "[harness] Loaded edited transcript.json ({before} -> {after} items; {kept} new items appended)."
+                        "[harness] Loaded edited transcript.json ({before} -> {after} items; {kept} new items appended).{estimate}"
                     ));
                     self.backup = Some(std::mem::replace(&mut self.rows, rows));
                     self.pending = true;
@@ -547,10 +599,10 @@ impl Transcript {
         if self.published != hash || !self.file.try_exists()? || self.pending || self.deferred {
             let expected = if self.deferred {
                 self.published.clone()
+            } else if self.published.is_empty() {
+                self.initial_base.clone()
             } else if !self.file.try_exists()? {
                 String::new()
-            } else if self.published.is_empty() {
-                digest(&read(&self.file)?)
             } else {
                 self.published.clone()
             };
@@ -568,6 +620,7 @@ impl Transcript {
             }
         }
         self.deferred = false;
+        self.initial_base.clear();
         self.published = hash;
         Ok(())
     }
@@ -679,7 +732,7 @@ impl Transcript {
                 )?;
             }
         }
-        replace_snapshot(&self.good, &raw)?;
+        pages::save(&self.good, &raw)?;
         Ok(digest(&raw))
     }
 }
@@ -718,6 +771,43 @@ mod tests {
         work.sync(&history)?;
         assert!(work.accept(&history)?.is_some());
         assert_eq!(parse(&read(&work.good)?, &history[0])?, history);
+        Ok(())
+    }
+
+    #[test]
+    fn first_and_interrupted_publications_pin_the_file_before_sync() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut history = vec![
+            json!({"role":"system","content":"host"}),
+            json!({"role":"user","content":"goal"}),
+        ];
+        let mut work = Transcript::open(&path, &history, || history.clone())?;
+        fs::write(&work.file, "new external file")?;
+        assert!(
+            work.sync(&history)
+                .unwrap_err()
+                .to_string()
+                .contains("concurrent edit")
+        );
+        assert_eq!(read(&work.file)?, b"new external file");
+        fs::remove_file(&work.file)?;
+        work.sync(&history)?;
+        work.accept(&history)?;
+        history.push(json!({"role":"assistant","content":"not accepted yet"}));
+        work.sync(&history)?;
+        drop(work);
+        let mut resumed = Transcript::open(&path, &history, || history.clone())?;
+        assert!(resumed.published.is_empty());
+        fs::write(&resumed.file, "changed after resume")?;
+        assert!(
+            resumed
+                .sync(&history)
+                .unwrap_err()
+                .to_string()
+                .contains("concurrent edit")
+        );
+        assert_eq!(read(&resumed.file)?, b"changed after resume");
         Ok(())
     }
 
@@ -786,6 +876,10 @@ mod tests {
             work.sync(&original)?;
             writer.seal_working_copy(work.accept(&original)?.unwrap());
             writer.record_turn(&json!({"resources":{"requests":1}}), None)?;
+            assert_eq!(
+                Transcript::sealed_sizes(&path, tmp.path(), &original).unwrap()["messages"],
+                2
+            );
             drop((writer, work, original));
             let mut times = vec![];
             for _ in 0..25 {

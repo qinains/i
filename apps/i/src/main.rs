@@ -24,6 +24,7 @@ mod capabilities;
 use capabilities::*;
 mod execution;
 use execution::*;
+mod cache_refresh;
 mod inference;
 use inference::*;
 mod native_host;
@@ -74,7 +75,22 @@ async fn main() -> Result<()> {
     let i18n = i18n::I18n::load(&lang, Path::new("locales"));
     let t = |key: &str| i18n.t(key);
 
-    let args = Args::parse_from(std::iter::once(env::args().next().unwrap()).chain(bundled_args));
+    let mut args =
+        Args::parse_from(std::iter::once(env::args().next().unwrap()).chain(bundled_args));
+    if let Some(size) = args.console_input_bytes.take() {
+        ensure!(
+            args.task == [i_protocol::CONSOLE_TASK_MARKER]
+                && (1..=i_protocol::CONSOLE_TASK_BYTES).contains(&size),
+            "invalid console task frame"
+        );
+        // Consume only the draft; the same stdin carries subsequent decisions.
+        let mut bytes = vec![0; size];
+        io::stdin()
+            .lock()
+            .read_exact(&mut bytes)
+            .context("incomplete console task frame")?;
+        args.task[0] = String::from_utf8(bytes).context("invalid console task encoding")?;
+    }
     if args.build_version {
         println!("{}", i_services::build_version(env!("CARGO_PKG_VERSION")));
         return Ok(());

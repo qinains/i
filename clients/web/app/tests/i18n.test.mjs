@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {detectLanguage,loadLanguage,t} from '../i18n.js';
 import {languages} from '../locale-index.js';
+import {toolGroupTitle} from '../chat-ui.js';
+import {words} from '../../../../plugins/share/labels.mjs';
 const catalogs=Object.fromEntries(await Promise.all(languages.map(async({code})=>[code,
     JSON.parse(await readFile(new URL(`../../../../locales/web/${code}.json`,import.meta.url))) ])));
 
@@ -15,6 +17,19 @@ test('all workspace catalogs have the same keys and placeholders as English',()=
         for(const key of keys){
             assert.equal(typeof catalog[key],'string',`${code}: ${key}`);
             assert.deepEqual(placeholders(catalog[key]),placeholders(catalogs.en[key]),`${code}: ${key}`);
+        }
+    }
+});
+
+test('tool group counts match Terminal, Web and the Share viewer',async()=>{
+    const groups=JSON.parse(await readFile(new URL('../../../terminal/src/group-labels.json',import.meta.url)));
+    for(const {code} of languages){
+        for(const count of [1,42]){
+            const title=toolGroupTitle(count,'shell',key=>catalogs[code][key]);
+            assert.equal(title,groups[code][count===1?0:1].replace('{count}',String(count))+' · shell');
+            if(code==='en'||code==='zh-CN'){
+                assert.equal(toolGroupTitle(count,'shell',key=>words[key][code==='en'?1:0]),title);
+            }
         }
     }
 });

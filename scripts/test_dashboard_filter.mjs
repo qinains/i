@@ -3,6 +3,19 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
+test('compaction estimates expose opposite outcomes without double-counting cache discounts',()=>{
+  const source=readFileSync(new URL('../clients/terminal/src/console/dashboard/metrics.js',import.meta.url),'utf8');
+  const report=runInNewContext(source+'\ncompactionReport');
+  const body={uncached_input_usd:.002,cached_input_usd:.0001,summary_cost_usd:.001,cache_read_discount_usd:4};
+  const lines=report(body,false);
+  assert.ok(lines[1].endsWith('Net $0.001000'));
+  assert.ok(lines[2].endsWith('Net −$0.000900'));
+  assert.match(lines.at(-1),/not actual savings/);
+  assert.ok(report({...body,summary_cost_usd:0})[2].endsWith('净收益 $0.000100'));
+  assert.doesNotMatch(report({...body,summary_cost_usd:null}).join(' '),/净收益/);
+  assert.equal(report({cached_input_usd:-1,summary_cost_usd:NaN}).length,0);
+});
+
 test('reference costs show coverage and reconcile components without a second discount',()=>{
   const source=readFileSync(new URL('../clients/terminal/src/console/dashboard/metrics.js',import.meta.url),'utf8');
   const costReport=runInNewContext(source+'\ncostReport');

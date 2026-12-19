@@ -1,6 +1,29 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+struct Recorder {
+    file: File,
+    path: PathBuf,
+    remaining: usize,
+}
+
+impl Recorder {
+    fn append(&mut self, row: &Value) -> io::Result<()> {
+        let mut line = serde_json::to_vec(row)?;
+        line.push(b'\n');
+        self.remaining = self
+            .remaining
+            .checked_sub(line.len())
+            .ok_or_else(|| io::Error::other("512 MiB recording limit reached"))?;
+        self.file.write_all(&line)
+    }
+}
 
 #[derive(Default, Serialize)]
 struct Model {
@@ -39,6 +62,10 @@ fn bucket<'a, T: Default>(map: &'a mut BTreeMap<String, T>, name: &str) -> &'a m
 
 #[derive(Default)]
 pub(crate) struct Capture {
+    recorder: Option<Recorder>,
+    pub(super) recording_error: Option<String>,
+    pub(crate) debug: bool,
+    pub(super) bodies: BTreeMap<u64, String>,
     // Process-wide sequence of the first sample, even after ring eviction.
     pub(crate) origin: Option<u64>,
     pub(crate) rows: VecDeque<Value>,
@@ -46,7 +73,47 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    pub(crate) fn push(&mut self, row: Value) {
+    pub(crate) fn record(&mut self, directory: &Path) -> io::Result<PathBuf> {
+        if let Some(active) = &self.recorder {
+            return Ok(active.path.clone());
+        }
+        std::fs::create_dir_all(directory)?;
+        let (file, path) = tempfile::Builder::new()
+            .prefix("trace-")
+            .suffix(".jsonl")
+            .tempfile_in(directory)?
+            .keep()?;
+        self.recording_error = None;
+        self.recorder = Some(Recorder {
+            file,
+            path: path.clone(),
+            remaining: 512 * 1024 * 1024,
+        });
+        Ok(path)
+    }
+
+    pub(super) fn recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    pub(crate) fn push(&mut self, mut row: Value) {
+        if self.debug
+            && let Some(recorder) = &mut self.recorder
+            && let Err(error) = recorder.append(&row)
+        {
+            self.recording_error = Some(error.to_string());
+            self.recorder = None;
+        }
+        if let Some(Value::String(raw)) = row.as_object_mut().and_then(|o| o.remove("raw_body"))
+            && self.debug
+            && let Some(sequence) = row["sequence"].as_u64()
+        {
+            row["raw_bytes"] = Value::from(raw.len());
+            self.bodies.insert(sequence, raw);
+            while self.bodies.values().map(String::len).sum::<usize>() > 64 * 1024 * 1024 {
+                self.bodies.pop_first();
+            }
+        }
         if self.origin.is_none() {
             self.origin = row["sequence"].as_u64();
         }
@@ -111,11 +178,39 @@ impl Capture {
             }
             _ => {}
         }
-        if self.rows.len() >= 48 {
-            self.rows.pop_front();
+        if self.rows.len() >= 48
+            && let Some(old) = self.rows.pop_front()
+            && let Some(seq) = old["sequence"].as_u64()
+        {
+            self.bodies.remove(&seq);
         }
         self.rows.push_back(row);
     }
+}
+
+#[test]
+fn recording_appends_raw_events_beyond_the_live_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut capture = Capture {
+        debug: true,
+        ..Default::default()
+    };
+    let path = capture.record(dir.path()).unwrap();
+    for sequence in 1..=55 {
+        capture.push(serde_json::json!({"sequence":sequence,"raw_body":"data: test\n\n"}));
+    }
+    let data = std::fs::read_to_string(path).unwrap();
+    assert_eq!(data.lines().count(), 55);
+    assert_eq!(
+        serde_json::from_str::<Value>(data.lines().next().unwrap()).unwrap()["raw_body"],
+        "data: test\n\n"
+    );
+    assert_eq!(capture.rows.len(), 48);
+    assert!(capture.rows[0].get("raw_body").is_none());
+    capture.recorder.as_mut().unwrap().remaining = 0;
+    capture.push(serde_json::json!({"sequence":56}));
+    assert!(capture.recording_error.is_some() && !capture.recording());
+    assert_eq!(capture.rows.back().unwrap()["sequence"], 56);
 }
 
 #[test]

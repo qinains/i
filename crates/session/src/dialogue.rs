@@ -98,6 +98,40 @@ pub fn interrupted_question(journal: &Value) -> Option<Value> {
     None
 }
 
+#[test]
+fn restored_calls_use_protocol_outcomes_without_replaying() {
+    let mut pending = HashMap::new();
+    for (text, state) in [
+        ("INTERRUPTED: execution outcome unknown.", "Interrupted"),
+        ("status: exit status: 1\nstdout:\n\nstderr:\n", "NoMatch"),
+        (
+            "status: exit status: 1\nstdout:\n\nstderr:\npermission denied",
+            "Failed",
+        ),
+        (
+            "status: exit status: 0\nstdout:\nINTERRUPTED: example",
+            "Done",
+        ),
+    ] {
+        let output = json!({"role":"tool","tool_call_id":"abc","content":text});
+        assert!(dialogue_entries(output, &mut pending).is_empty());
+        let call = json!({"role":"assistant","tool_calls":[{"id":"abc","function":{"name":"shell","arguments":json!({"command":"rg abc file"}).to_string()}}]});
+        let entries = dialogue_entries(call, &mut pending);
+        let [
+            DialogueEntry::Tool {
+                result: Some(event),
+                ..
+            },
+        ] = entries.as_slice()
+        else {
+            panic!("expected a saved result")
+        };
+        assert_eq!(event["display"]["outcome"], state);
+        assert_eq!(event["text"], text);
+        assert!(pending.is_empty());
+    }
+}
+
 pub fn dialogue_entries(
     mut message: Value,
     results: &mut HashMap<String, Value>,
@@ -161,6 +195,7 @@ pub fn dialogue_entries(
                                 display["elapsed_ms"]=json!(elapsed);
                                 display["failed"]=json!(failed||trimmed.starts_with("ERROR:"));
                             }
+                            i_protocol::tool_outcome::annotate(name,&call["arguments"],&mut display,&trimmed);
                             json!({"type":"tool_result","id":id,"text":trimmed,"display":display})
                         });
                     entries.push(DialogueEntry::Tool { call, result });

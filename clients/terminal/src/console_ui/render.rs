@@ -12,44 +12,6 @@ fn append_prompt_hint(line: &mut String, columns: usize, label: &str) {
     }
 }
 
-fn compact_model_wait(
-    status: Option<&str>,
-    timings: &[String],
-    step: u64,
-    columns: usize,
-) -> Option<String> {
-    use unicode_width::UnicodeWidthStr;
-    let t = &crate::labels::UI.timing;
-    if status != Some("[Waiting for model]")
-        || !timings
-            .iter()
-            .any(|s| s.split_once(' ').is_some_and(|(name, _)| name == t.model))
-    {
-        return None;
-    }
-    let mut line = String::new();
-    let mut numbered = false;
-    for label in timings {
-        if !line.is_empty() {
-            line.push_str(" · ");
-        }
-        if step > 0
-            && let Some(time) = label
-                .strip_prefix(&t.turn)
-                .and_then(|s| s.strip_prefix(' '))
-        {
-            line.push_str(&format!("{}({step}) {time}", t.turn));
-            numbered = true;
-        } else {
-            line.push_str(label);
-        }
-    }
-    if step > 0 && !numbered {
-        line.push_str(&format!(" · {} {step}", t.step));
-    }
-    (line.width() < columns).then_some(line)
-}
-
 struct ReturnHint {
     label: String,
     columns: std::ops::RangeInclusive<usize>,
@@ -159,7 +121,7 @@ impl Selection {
                 self.restore(row, out)?;
             }
             if let Some(row) = next {
-                let hint = clip_row("Esc: cancel selection · release to copy", columns);
+                let hint = clip_row(&crate::labels::PICKER.selection, columns);
                 write!(out, "\x1b[{row};1H\x1b[2K\x1b[7m{hint}\x1b[0m")?;
             }
             self.hint_row = next;
@@ -357,7 +319,8 @@ impl Ui {
             .filter(|_| rows >= 3 && columns > 1);
         let footer = self.footer.as_deref().filter(|_| rows >= 4 && columns > 1);
         let picker = self.picker.as_ref();
-        let finished = self.task_finished && rows >= 5 && columns > 1;
+        let finished =
+            (self.task_finished || self.inline_changes.is_some()) && rows >= 5 && columns > 1;
         let show_bottom = self
             .history
             .as_ref()
@@ -365,21 +328,14 @@ impl Ui {
             && self.picker.is_none()
             && rows >= 7
             && columns >= 20;
-        let compact = if rows >= 5 && picker.is_none() && !finished {
-            compact_model_wait(
-                status,
-                self.timings.as_deref().unwrap_or_default(),
-                self.tools.current_step,
-                columns,
-            )
-        } else {
-            None
-        };
-        let status = status.filter(|_| compact.is_none());
         let status_line = status.map(|value| {
             if self.tools.current_step > 0 && self.task_status.is_some() {
                 clip_row(
-                    &format!("{value} · Step {}", self.tools.current_step),
+                    &format!(
+                        "{value} · {} {}",
+                        crate::labels::UI.timing.step,
+                        self.tools.current_step
+                    ),
                     columns,
                 )
             } else {
@@ -392,14 +348,12 @@ impl Ui {
             + usize::from(finished)
             + usize::from(return_button.as_ref().is_some_and(|button| !button.merged));
         let mut timing_rows: Vec<String> = Vec::new();
-        if let Some(line) = compact {
-            timing_rows.push(line);
-        } else if columns > 1
+        if columns > 1
             && let Some(timings) = &self.timings
         {
             let mut used = 0;
             for label in timings {
-                let width = label.len();
+                let width = unicode_width::UnicodeWidthStr::width(label.as_str());
                 if let Some(line) = timing_rows.last_mut()
                     && used + 3 + width < columns
                 {
@@ -556,10 +510,12 @@ impl Ui {
             }
             DIM
         };
-        let mouse_enabled = self
-            .tools
-            .mouse_mode
-            .enabled(self.history.is_some() || !tool_rows.is_empty() || footer.is_some());
+        let mouse_enabled = self.tools.mouse_mode.enabled(
+            self.history.is_some()
+                || !tool_rows.is_empty()
+                || self.inline_changes.is_some()
+                || footer.is_some(),
+        );
         (self.drawn, self.tools.editor_hits) = view_with_hits(
             &self.editor,
             &self.tail,
@@ -581,8 +537,23 @@ impl Ui {
                 )
             })
             .collect();
+        self.inline_changes_hit = None;
         if finished {
-            header.push(clip_row("[Turn finished]", columns));
+            use unicode_width::UnicodeWidthStr;
+            let mut line = if self.task_finished {
+                format!("[{}] · /copy", crate::labels::WORK[4])
+            } else {
+                String::new()
+            };
+            if let Some((title, _)) = &self.inline_changes {
+                let start = line.width() + 1;
+                line.push_str(title);
+                let end = clip_row(&line, columns).width();
+                if end >= start {
+                    self.inline_changes_hit = Some((header.len(), start..=end));
+                }
+            }
+            header.push(clip_row(&line, columns));
         }
         if let Some(line) = status_line {
             header.push(line);
@@ -694,6 +665,12 @@ impl Ui {
                 self.panel.as_deref().unwrap_or(USER_PANEL)
             };
             let fill = index >= header_count || style == SELECTED_PANEL;
+            let highlighted = if style.is_empty() {
+                None
+            } else {
+                ToolRow::highlight(&tool_rows, index, line)
+            };
+            let line = highlighted.as_deref().unwrap_or(line);
             if let Some(lines) = &mut fixed {
                 let mut bytes = Vec::new();
                 paint_row(&mut bytes, line, style, fill)?;
@@ -780,25 +757,6 @@ impl Ui {
 }
 
 #[test]
-fn compact_wait_keeps_step_and_never_hides_warnings_or_unrepresented_waits() {
-    let t = &crate::labels::UI.timing;
-    let timings = [format!("{} 37:03", t.turn), format!("{} 01:00", t.model)];
-    let waiting = Some("[Waiting for model]");
-    assert_eq!(
-        compact_model_wait(waiting, &timings, 42, 80).as_deref(),
-        Some(format!("{}(42) 37:03 · {} 01:00", t.turn, t.model).as_str())
-    );
-    assert_eq!(
-        compact_model_wait(waiting, &timings[1..], 42, 80).as_deref(),
-        Some(format!("{} 01:00 · {} 42", t.model, t.step).as_str())
-    );
-    assert!(compact_model_wait(waiting, &timings, 42, 15).is_none());
-    assert!(compact_model_wait(waiting, &timings[..1], 42, 80).is_none());
-    assert!(compact_model_wait(Some("[Waiting for model] · retry"), &timings, 42, 80).is_none());
-    assert!(compact_model_wait(Some("[Shell running]"), &timings, 42, 80).is_none());
-}
-
-#[test]
 fn prompt_hint_respects_cell_width_and_never_wraps() {
     let mut line = "Turn --".to_owned();
     append_prompt_hint(&mut line, 16, "完善提示词");
@@ -843,16 +801,18 @@ fn drag_repaints_only_crossed_rows_and_moves_hint_outside_selection() {
         selection.highlight(end, 80, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     };
-    assert!(drag((38, 2)).contains("\x1b[40;1H\x1b[2K\x1b[7mEsc:"));
+    let hint = &crate::labels::PICKER.selection;
+    let bottom = format!("\x1b[40;1H\x1b[2K\x1b[7m{hint}");
+    assert!(drag((38, 2)).contains(&bottom));
     let delta = drag((38, 4));
     assert_eq!(delta.matches("\x1b[2K").count(), 1);
-    assert!(!delta.contains("Esc:"));
-    assert!(drag((40, 3)).contains("\x1b[1;1H\x1b[2K\x1b[7mEsc:"));
+    assert!(!delta.contains(hint));
+    assert!(drag((40, 3)).contains(&format!("\x1b[1;1H\x1b[2K\x1b[7m{hint}")));
     let back = drag((39, 3));
     assert!(back.contains("\x1b[1;1H\x1b[2Krow-1"));
-    assert!(back.contains("\x1b[40;1H\x1b[2K\x1b[7mEsc:"));
+    assert!(back.contains(&bottom));
     assert_eq!(selection.text().lines().count(), 38);
-    assert!(!selection.text().contains("Esc:"));
+    assert!(!selection.text().contains(hint));
 }
 
 #[test]

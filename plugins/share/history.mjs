@@ -48,11 +48,18 @@ export function transcript({ main, older, tr, render, displayPhase, send, canCon
       while (main.childNodes.length > 1000) main.firstChild.remove();
       return;
     }
+    if(Number.isInteger(msg.finished)&&livePage){
+      render(livePage,{finished:msg.finished});
+      completedExtras.push(msg);
+      sealLive();
+      return;
+    }
     if (!(msg.user || msg.output || msg.tool || msg.notice || msg.meter)) return;
     if (livePage && (liveItems.length >= 32 || liveSize >= 128 * 1024) &&
         !livePage.querySelector("details:not([data-done])")) sealLive();
     if (!livePage) {
       livePage = node("div", "", "history-page");
+      livePage.dataset.live="1";
       liveItems = [];
       main.append(livePage);
     }
@@ -61,10 +68,6 @@ export function transcript({ main, older, tr, render, displayPhase, send, canCon
     if (msg.output && liveItems.at(-1)?.output) liveItems.at(-1).output += msg.output;
     else liveItems.push(msg);
     if (msg.meter) completedExtras = [msg];
-    if (Number.isInteger(msg.finished)) {
-      completedExtras.push(msg);
-      sealLive();
-    }
   }
   let recovery, completedExtras = [];
   function invalidateRequest() {

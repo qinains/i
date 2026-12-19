@@ -52,12 +52,12 @@ for(const method of ['import_history','import_context','validate_projection','ne
     'notify_goal','goal_review','goal_limits']){
     Object.defineProperty(AdapterService.prototype,method,{value(...args){return this._invoke(method,args);}});
 }
-for(const method of ['upload','list_files','export_zip','rewind_file']){
+for(const method of ['upload','list_files','export_zip','rewind_file','review_changes']){
     Object.defineProperty(AdapterService.prototype,method,{value(...args){return this._operation(method,args);}});
 }
 
-import {historyCheckpoint} from './state/history-checkpoint.js';
-import {acceptOriginals,evidenceReader} from './state/history-evidence.js';
+import {historyCheckpoint,rememberProjection} from './state/history-checkpoint.js';
+import {acceptOriginals,evidenceReader,originals} from './state/history-evidence.js';
 
 const SessionComponent={
     name:'browser-session',inject:['workspace','sessionRecord','model'],
@@ -69,12 +69,13 @@ const SessionComponent={
                 event=>scope.hooks.event(record.id,event),
                 (description,force)=>scope.hooks.approve(record.id,description,{force:force===true}),
                 archive=>scope.hooks.download(record.id,archive),
-                historyCheckpoint(record,async snapshot=>{
-                    const restored=acceptOriginals(record);
-                    record.journal=snapshot.journal;
+                historyCheckpoint(record,async(snapshot,previous)=>{
                     const next=snapshot.context_folds??null,old=record.contextFolds??null;
-                    if(!restored&&JSON.stringify(old)!==JSON.stringify(next)&&(Object.keys(old??{}).length||Object.keys(next??{}).length))
-                        record.contextUndo={folds:old};
+                    // Retain original evidence hashes, not the packed working placeholders.
+                    if(JSON.stringify(old)!==JSON.stringify(next))
+                        rememberProjection(record,(await originals(record,previous)).contextFolds??null,next);
+                    acceptOriginals(record);
+                    record.journal=snapshot.journal;
                     record.contextFolds=next;
                     if(!record.journal)scope.hooks.committed?.(record);
                     await scope.save(record);
@@ -96,7 +97,15 @@ const SessionComponent={
             state.agent.set_output_archive(scope.outputArchive);
         if(scope.hooks.question&&typeof state.agent.set_question_handler==='function')
             state.agent.set_question_handler(spec=>scope.hooks.question(record.id,spec));
-        if(typeof state.agent.set_file_history==='function')state.agent.set_file_history(async change=>{
+        // The host gives each invocation a distinct object, including retries
+        // and queued turns. Never infer a group from the last visible message.
+        const turns=new WeakMap();
+        if(typeof state.agent.set_file_history==='function')state.agent.set_file_history(async (change,marker)=>{
+            if(marker){
+                if(!turns.has(marker))turns.set(marker,{id:crypto.randomUUID().replaceAll('-',''),next:0});
+                const turn=turns.get(marker);
+                change={...change,turn:turn.id,position:turn.next++};
+            }
             record.fileChanges=[...(record.fileChanges??[]),change].slice(-8);
             await scope.save(record);
         });

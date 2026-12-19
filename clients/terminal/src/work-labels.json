@@ -1,0 +1,19 @@
+{
+  "en":["Thinking summary","Changes","preview","files","Turn finished"],
+  "zh-CN":["思考摘要","变更","预览","个文件","本轮完成"],
+  "zh-TW":["思考摘要","變更","預覽","個檔案","本輪完成"],
+  "ja":["思考の要約","変更","プレビュー","ファイル","ターン完了"],
+  "ko":["사고 요약","변경 사항","미리보기","파일","턴 완료"],
+  "fr":["Résumé du raisonnement","Modifications","aperçu","fichiers","Tour terminé"],
+  "de":["Denkzusammenfassung","Änderungen","Vorschau","Dateien","Runde beendet"],
+  "es":["Resumen del razonamiento","Cambios","vista previa","archivos","Turno terminado"],
+  "pt":["Resumo do raciocínio","Alterações","prévia","arquivos","Turno concluído"],
+  "it":["Riepilogo del ragionamento","Modifiche","anteprima","file","Turno completato"],
+  "ru":["Краткое рассуждение","Изменения","просмотр","файлов","Ход завершён"],
+  "ar":["ملخص التفكير","التغييرات","معاينة","ملفات","اكتملت الجولة"],
+  "nl":["Samenvatting","Wijzigingen","voorbeeld","bestanden","Beurt voltooid"],
+  "pl":["Podsumowanie rozumowania","Zmiany","podgląd","plików","Tura zakończona"],
+  "tr":["Düşünce özeti","Değişiklikler","önizleme","dosya","Tur tamamlandı"],
+  "th":["สรุปการคิด","การเปลี่ยนแปลง","ตัวอย่าง","ไฟล์","จบรอบ"],
+  "vi":["Tóm tắt suy luận","Thay đổi","xem trước","tệp","Đã hoàn thành lượt"]
+}

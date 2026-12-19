@@ -225,8 +225,13 @@ async fn worker(backend: Backend) -> Result<()> {
             .cloned()
             .ok_or_else(|| anyhow!("Worker request needs an id"))?;
         let result = if request["event"] == "provider_complete" {
-            backend
-                .complete(request["data"].clone(),&mut prefix)
+            crate::inference::PROGRESS_ID.scope(
+                id.as_u64().filter(|_|request["stream_progress"]==true),
+                crate::inference::DEBUG_ID.scope(
+                    id.as_u64().filter(|_|request["debug_body"]==true),
+                    crate::inference::RESPONSE_ID.scope(
+                        id.as_u64().filter(|_|request["debug_body"]==true && request["debug_response"]==true),
+                        backend.complete(request["data"].clone(),&mut prefix))))
                 .await
                 .map(|(response, audit)| {
                     let slots = backend.status_slots(&response);

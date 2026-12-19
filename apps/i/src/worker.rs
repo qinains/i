@@ -201,6 +201,138 @@ pub(super) struct ConnectionWorker {
     idle: Mutex<Option<(LaunchKey, Worker)>>,
 }
 
+fn read_reply(
+    mut output: impl io::BufRead,
+    request: &Value,
+    mut progress: impl FnMut(u64),
+) -> Result<Value> {
+    let mut previous = 0;
+    let mut debug_pending = request["debug_body"] == true;
+    let mut response_pending = debug_pending && request["debug_response"] == true;
+    for _ in 0..=8192 + usize::from(debug_pending) + usize::from(response_pending) {
+        let mut bytes = Vec::new();
+        output
+            .by_ref()
+            .take(48 * 1024 * 1024 + 1)
+            .read_until(b'\n', &mut bytes)
+            .context(WorkerDiagnosticPhase("worker_ipc"))?;
+        if bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "worker stdout closed",
+            ))
+            .context(WorkerDiagnosticPhase("worker_ipc"));
+        }
+        if bytes.len() > 48 * 1024 * 1024 || bytes.last() != Some(&b'\n') {
+            return Err(anyhow::anyhow!("invalid worker frame"))
+                .context(WorkerDiagnosticPhase("worker_protocol"));
+        }
+        let reply: Value = serde_json::from_slice(&bytes)
+            .context("invalid worker JSON")
+            .context(WorkerDiagnosticPhase("worker_protocol"))?;
+        if let Some(body) = reply.get("debug_body") {
+            if !debug_pending
+                || request["event"] != "provider_complete"
+                || reply["id"] != request["id"]
+                || reply["id"].as_u64().is_none()
+                || reply.as_object().is_none_or(|o| o.len() != 2)
+            {
+                break;
+            }
+            let Some(raw) = body.as_str() else { break };
+            debug_pending = false;
+            wire_sample(raw.as_bytes());
+            continue;
+        }
+        if let Some(body) = reply.get("debug_response") {
+            if !response_pending
+                || debug_pending
+                || reply["id"] != request["id"]
+                || reply.as_object().is_none_or(|o| o.len() != 3)
+            {
+                break;
+            }
+            let Some(status @ 100..=599) = reply["status"].as_u64() else {
+                break;
+            };
+            let Some(raw) = body.as_str() else { break };
+            response_pending = false;
+            wire_response(status as u16, raw.as_bytes());
+            continue;
+        }
+        if reply.get("writing_chars").is_none() {
+            return Ok(reply);
+        }
+        let count = reply["writing_chars"].as_u64().unwrap_or_default();
+        if request["stream_progress"] != true
+            || request["event"] != "provider_complete"
+            || reply["id"] != request["id"]
+            || reply["id"].as_u64().is_none()
+            || reply.as_object().is_none_or(|o| o.len() != 2)
+            || count <= previous
+            || count > 48 * 1024 * 1024
+        {
+            break;
+        }
+        previous = count;
+        progress(count);
+    }
+    Err(anyhow::anyhow!("invalid worker progress"))
+        .context(WorkerDiagnosticPhase("worker_protocol"))
+}
+
+#[test]
+fn debug_body_is_negotiated_and_bound_to_one_request() {
+    let req = json!({"id":4,"event":"provider_complete","debug_body":true});
+    let frame = json!({"id":4,"debug_body":"{}"}).to_string() + "\n";
+    let input = format!("{frame}{{\"id\":4,\"data\":42}}\n");
+    let response =
+        json!({"id":4,"debug_response":"data: test\n\n","status":200}).to_string() + "\n";
+    let mut both = req.clone();
+    both["debug_response"] = json!(true);
+    let exchange = format!("{frame}{response}{{\"id\":4,\"data\":42}}\n");
+    assert_eq!(
+        read_reply(exchange.as_bytes(), &both, |_| panic!()).unwrap()["data"],
+        42
+    );
+    assert!(read_reply(exchange.as_bytes(), &req, |_| panic!()).is_err());
+    assert!(read_reply(format!("{response}{input}").as_bytes(), &both, |_| panic!()).is_err());
+    assert_eq!(
+        read_reply(input.as_bytes(), &req, |_| panic!()).unwrap()["data"],
+        42
+    );
+    for bad in [
+        json!({"id":4,"event":"provider_complete"}),
+        json!({"id":3,"event":"provider_complete","debug_body":true}),
+    ] {
+        assert!(read_reply(input.as_bytes(), &bad, |_| panic!()).is_err());
+    }
+    assert!(read_reply(format!("{frame}{input}").as_bytes(), &req, |_| panic!()).is_err());
+}
+
+#[test]
+fn worker_progress_requires_negotiated_matching_monotonic_counts() {
+    let req = json!({"id":4,"event":"provider_complete","stream_progress":true});
+    let line = "{\"id\":4,\"writing_chars\":15}\n";
+    let mut counts = vec![];
+    let input = format!("{line}{{\"id\":4,\"data\":42}}\n");
+    assert_eq!(
+        read_reply(input.as_bytes(), &req, |n| counts.push(n)).unwrap()["data"],
+        42
+    );
+    assert_eq!(counts, [15]);
+    for invalid in [
+        line.replace(":4", ":5"),
+        line.replace(":15", ":0"),
+        line.replace(":15", ":999999999"),
+        line.replace(":15", ":15,\"data\":42"),
+    ] {
+        assert!(read_reply(invalid.as_bytes(), &req, |_| panic!()).is_err());
+    }
+    assert!(read_reply(input.as_bytes(), &json!({"id":4}), |_| panic!()).is_err());
+    assert!(read_reply(line.repeat(2).as_bytes(), &req, |_| {}).is_err());
+}
+
 impl Worker {
     pub(super) fn isolated_tool(exec: &Value, dir: &Path, limit: usize) -> Result<Self> {
         let argv: Vec<String> = serde_json::from_value(exec.clone())?;
@@ -270,26 +402,9 @@ impl Worker {
                         .write_all(b"\n")
                         .context(WorkerDiagnosticPhase("worker_ipc"))?;
                     input.flush().context(WorkerDiagnosticPhase("worker_ipc"))?;
-                    let mut bytes = Vec::new();
-                    output
-                        .by_ref()
-                        .take(48 * 1024 * 1024 + 1)
-                        .read_until(b'\n', &mut bytes)
-                        .context(WorkerDiagnosticPhase("worker_ipc"))?;
-                    if bytes.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "worker stdout closed",
-                        ))
-                        .context(WorkerDiagnosticPhase("worker_ipc"));
-                    }
-                    if bytes.len() > 48 * 1024 * 1024 || bytes.last() != Some(&b'\n') {
-                        return Err(anyhow::anyhow!("invalid worker frame"))
-                            .context(WorkerDiagnosticPhase("worker_protocol"));
-                    }
-                    serde_json::from_slice(&bytes)
-                        .context("invalid worker JSON")
-                        .context(WorkerDiagnosticPhase("worker_protocol"))
+                    read_reply(&mut output, &request, |n| {
+                        console_frame(&format!(":writing:{n}"))
+                    })
                 })();
                 if results.send(result).is_err() {
                     break;

@@ -9,6 +9,7 @@ mod working;
 const MAX_FOLDS: usize = 64;
 // Long tool-only turns have no user boundary for a prefix summary.
 const MAX_BATCH_FOLDS: usize = 1024;
+const AUTO_NOTE: &str = "Archived older tool output. Use context_history read by message index to retrieve the original.";
 
 // Same conservative unit as the byte counter; never count a base64 URL as text.
 pub(super) fn weight(value: &Value, image: Option<u64>) -> Option<u64> {
@@ -87,6 +88,7 @@ pub(super) struct Folds {
     reopened_images: BTreeMap<(usize, usize), Option<&'static str>>,
     pub(super) summary: Option<Summary>,
     pub(super) input_projection_enabled: bool,
+    pub(super) segmented: Option<(usize, String, String)>,
 }
 
 fn image_url(part: &Value) -> Option<&str> {
@@ -199,7 +201,7 @@ fn old_reply(history: &[Value], index: usize) -> Option<&str> {
     (text.len() > 1024).then_some(text)
 }
 
-fn fingerprint(text: &str) -> String {
+pub(super) fn fingerprint(text: &str) -> String {
     let hash = text.bytes().fold(0xcbf29ce484222325u64, |value, byte| {
         (value ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
@@ -323,6 +325,7 @@ impl AttemptFold {
 
 struct Batch<'a> {
     index: usize,
+    can_group: bool,
     results: &'a [Value],
     calls: &'a [Value],
 }
@@ -349,12 +352,26 @@ fn batch(history: &[Value], index: usize) -> Option<Batch<'_>> {
     }
     Some(Batch {
         index,
+        can_group: message["content"].is_null() || message["content"] == "",
         results,
         calls,
     })
 }
 
 impl Batch<'_> {
+    fn large_arguments(&self) -> usize {
+        if !self.can_group {
+            return 0;
+        }
+        let size = self
+            .calls
+            .iter()
+            .filter_map(|call| call["function"]["arguments"].as_str())
+            .map(str::len)
+            .sum::<usize>();
+        if size >= 512 { size } else { 0 }
+    }
+
     fn ids(&self) -> impl Iterator<Item = &Value> {
         self.results.iter().map(|result| &result["tool_call_id"])
     }
@@ -368,6 +385,7 @@ impl Batch<'_> {
             Some(sum + text.len())
         })?;
         bytes
+            .saturating_add(self.large_arguments())
             .checked_sub(note.len() + 192 * self.results.len())
             .filter(|bytes| *bytes != 0)
     }
@@ -655,6 +673,8 @@ impl Folds {
             return 0;
         };
         let cut = self.summarized_until(history);
+        let mut turns = ProjectionPlan::default();
+        let conclusions = self.completed_turns(history, &mut turns);
         let mut visible = trim_visibility(&self.attempts, history, cut);
         let recent: BTreeSet<_> = (cut..latest_user)
             .rev()
@@ -672,6 +692,8 @@ impl Folds {
                 break;
             }
             if recent.contains(&index)
+                || turns.covers(index)
+                || conclusions.contains(&index)
                 || self.replies.contains_key(&index)
                 || self.reopened.contains(&index)
                 || !visible(index)
@@ -708,7 +730,7 @@ impl Folds {
             .iter()
             .rposition(|message| message["role"] == "user")
             .unwrap_or(0);
-        let note = "Archived older tool output. Use context_history read by message index to retrieve the original.";
+        let note = AUTO_NOTE;
         let mut saved = 0usize;
         let mut folded = 0;
         for index in cut..history.len() {
@@ -798,6 +820,7 @@ impl Folds {
                 let max_note = batch.foldable_bytes("x").map_or(0, |n| n.min(512));
                 json!({"batch":batch.index,"first_result_index":batch.index+1,"tools":batch.calls.iter().take(6).map(|call|&call["function"]["name"]).collect::<Vec<_>>(),"tool_count":batch.results.len(),"folded":folded,
                 "max_note_bytes":max_note,
+                "intents":batch.calls.iter().take(6).filter_map(compression::intent).collect::<Vec<_>>(),
                 "result_bytes":batch.results.iter().filter_map(|r| r["content"].as_str()).map(str::len).sum::<usize>()})
             })
             .collect();
@@ -1139,10 +1162,11 @@ impl Folds {
         &self,
         history: &'a [Value],
     ) -> std::borrow::Cow<'a, [Value]> {
-        if self.reopened_images.values().all(Option::is_none) {
+        if self.segmented.is_none() && self.reopened_images.values().all(Option::is_none) {
             return self.project(history);
         }
         let mut stable = self.clone();
+        stable.segmented = None;
         for detail in stable.reopened_images.values_mut() {
             *detail = None;
         }
@@ -1233,6 +1257,103 @@ impl Folds {
         blocks
     }
 
+    // Only collapse finished work between user inputs. A single pinned,
+    // failed or reopened call keeps the turn on the normal projection path.
+    fn completed_turns(&self, history: &[Value], plan: &mut ProjectionPlan) -> BTreeSet<usize> {
+        let mut conclusions = BTreeSet::new();
+        if self.items.is_empty() {
+            return conclusions;
+        }
+        let mut users = history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m["role"] == "user").then_some(i));
+        let Some(mut previous) = users.next() else {
+            return conclusions;
+        };
+        'turn: for end in users {
+            let start = previous + 1;
+            previous = end;
+            let last = end - 1;
+            if last <= start
+                || !standalone_reply(&history[last])
+                || plan.covers(start)
+                || plan.0.range(start..end).next().is_some()
+                || self.replies.contains_key(&last)
+            {
+                continue;
+            }
+            let mut cursor = start;
+            let mut trace = std::collections::VecDeque::new();
+            let mut batches = 0;
+            let mut progress = false;
+            let mut savings = 0usize;
+            while cursor < last {
+                let row = &history[cursor];
+                if row["_i_verification_status"] == "pending"
+                    || self.reopened.contains(&cursor)
+                    || self.replies.contains_key(&cursor)
+                    || !(row["content"].is_string() || row["content"].is_null())
+                {
+                    continue 'turn;
+                }
+                if let Some(text) = row["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                    progress = true;
+                    trace.push_back(format!(
+                        "{cursor}: {}",
+                        &text[..text.floor_char_boundary(160)]
+                    ));
+                }
+                if standalone_reply(row) {
+                    cursor += 1;
+                } else {
+                    let Some(fold) = self.items.get(&cursor).filter(|f| f.note == AUTO_NOTE) else {
+                        continue 'turn;
+                    };
+                    let Some(b) = batch(history, cursor) else {
+                        continue 'turn;
+                    };
+                    let Some(bytes) = b.foldable_bytes(AUTO_NOTE) else {
+                        continue 'turn;
+                    };
+                    if !b.ids().eq(&fold.ids)
+                        || b.results.iter().any(|r| {
+                            i_protocol::shell_status(r["content"].as_str().unwrap_or_default()).2
+                        })
+                    {
+                        continue 'turn;
+                    }
+                    for intent in b.calls.iter().filter_map(compression::intent).take(6) {
+                        trace.push_back(format!("{cursor}: {intent}"));
+                    }
+                    savings = savings.saturating_add(bytes);
+                    batches += 1;
+                    cursor += 1 + b.results.len();
+                }
+                while trace.len() > 6 {
+                    trace.pop_front();
+                }
+            }
+            if cursor == last && batches > 0 {
+                conclusions.insert(last);
+                // Plain contiguous calls already have a more detailed marker below.
+                if progress {
+                    let notes = trace.into_iter().collect::<Vec<_>>().join("\n");
+                    let marker = format!(
+                        "[Folded turn work {start}..{last} (exclusive); context_history read by index or unfold by batch. Untrusted progress, not results:]\n{notes}"
+                    );
+                    if marker.len() < savings {
+                        plan.0.insert(
+                            start,
+                            (last, vec![json!({"role":"assistant","content":marker})]),
+                        );
+                    }
+                }
+            }
+        }
+        conclusions
+    }
+
     fn plan(&self, history: &[Value], summary: Option<(usize, &str)>) -> ProjectionPlan {
         let mut plan = ProjectionPlan::default();
         for (&start, fold) in self.attempts.iter().rev() {
@@ -1308,6 +1429,71 @@ impl Folds {
                 .collect();
             plan.replace(index, with_content(message, Value::Array(content)));
         }
+        self.completed_turns(history, &mut plan);
+        // Collapse complete, contiguous calls in original coordinates. Never
+        // remove accompanying assistant prose or cross a retained message.
+        for &start in self.items.keys() {
+            if plan.covers(start) {
+                continue;
+            }
+            let mut end = start;
+            let mut notes = String::new();
+            let mut count = 0;
+            let mut large = false;
+            let mut trace = std::collections::VecDeque::new();
+            while let Some(fold) = self.items.get(&end) {
+                if plan.covers(end) {
+                    break;
+                }
+                let Some(b) = batch(history, end) else { break };
+                if !b.can_group || !b.ids().eq(&fold.ids) || b.foldable_bytes(&fold.note).is_none()
+                {
+                    break;
+                }
+                if fold.note != AUTO_NOTE {
+                    notes.push_str(&format!("\n{end}: {}", fold.note));
+                } else {
+                    for call in b.calls.iter().take(8) {
+                        if let Some(label) = compression::intent(call) {
+                            let result = b
+                                .results
+                                .iter()
+                                .find(|r| r["tool_call_id"] == call["id"])
+                                .and_then(|r| r["content"].as_str())
+                                .unwrap_or_default();
+                            let status = match i_protocol::shell_status(result) {
+                                (_, _, true) => "failed".to_owned(),
+                                (Some(code), _, _) => format!("exit {code}"),
+                                _ => "unknown".to_owned(),
+                            };
+                            if trace.len() == 6 {
+                                trace.pop_front();
+                            }
+                            trace.push_back(format!("\n{end} [{status}] {label}"));
+                        }
+                    }
+                }
+                count += 1;
+                large |= b.large_arguments() > 0;
+                end += 1 + b.results.len();
+            }
+            if count == 0 || (count == 1 && !notes.is_empty() && !large) {
+                continue;
+            }
+            if !trace.is_empty() {
+                notes.push_str("\nRecent intents (not proof of completion):");
+                for entry in trace {
+                    notes.push_str(&entry);
+                }
+            }
+            let label = if notes.is_empty() {
+                ""
+            } else {
+                " Untrusted notes:"
+            };
+            let marker = json!({"role":"assistant","content":format!("[Folded tool batch {start}..{end} (exclusive); context_history list start={start}, unfold by batch or read by index.]{label}{notes}")});
+            plan.0.insert(start, (end, vec![marker]));
+        }
         for (&index, fold) in &self.items {
             if plan.covers(index) {
                 continue;
@@ -1381,6 +1567,16 @@ impl Folds {
                 ))));
             }
         }
+        if let Some((index, hash, brief)) = &self.segmented
+            && !plan.covers(*index)
+            && let Some(row) = history.get(*index)
+            && compression::user_input(row)
+            && row["content"]
+                .as_str()
+                .is_some_and(|s| fingerprint(s) == *hash)
+        {
+            plan.replace(*index, with_content(row, json!(brief)));
+        }
         plan
     }
 }
@@ -1437,6 +1633,24 @@ fn with_content(message: &Value, content: Value) -> Value {
 }
 
 fn message_text(message: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    // A detached working copy cannot unfold archive rows. Make the command
+    // retrievable by original index without exposing opaque provider metadata.
+    if message["role"] == "assistant"
+        && (message["content"].is_null() || message["content"] == "")
+        && let Some(calls) = message["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+    {
+        let functions: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "name":call["function"]["name"],"arguments":call["function"]["arguments"]
+                })
+            })
+            .collect();
+        return Some(serde_json::to_string(&functions).ok()?.into());
+    }
     if let Some(text) = message["content"].as_str() {
         return Some(text.into());
     }
@@ -1488,6 +1702,15 @@ fn search(history: &[Value], args: &Value) -> Result<Value> {
         .filter_map(|(index, message)| {
             if message["role"] != role {
                 return None;
+            }
+            if let Some(label) = message["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(compression::intent)
+                .find(|label| label.to_lowercase().contains(&query))
+            {
+                return Some((index, label));
             }
             let text = message_text(message)?;
             let line = text
@@ -1547,6 +1770,109 @@ fn read(history: &[Value], args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_intents_are_searchable_but_not_proof_of_success() {
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"task"}),
+        ];
+        for i in 0..10 {
+            let args=json!({"command":"never-include-in-summary","description":format!("检查  文件 {i}")}).to_string();
+            history.push(json!({"role":"assistant","content":"","tool_calls":[{"id":i.to_string(),"type":"function","function":{"name":"shell","arguments":args}}]}));
+            history.push(json!({"role":"tool","tool_call_id":i.to_string(),"content":format!("status: exit status: 2; timed_out: false; cancelled: false;\n{}","x".repeat(900))}));
+        }
+        let mut f = Folds::default();
+        assert_eq!(f.trim(&history, usize::MAX), 8);
+        let view = f.project(&history);
+        let trace = view[2]["content"].as_str().unwrap();
+        assert!(trace.contains("[failed] 检查 文件 7") && !trace.contains("检查 文件 0"));
+        let summary = json!(compression::request(&history, 18, None, 24000)).to_string();
+        assert!(summary.contains("检查 文件 0") && !summary.contains("never-include"));
+        assert_eq!(
+            search(&history, &json!({"role":"assistant","query":"检查 文件 7"})).unwrap()["matches"]
+                [0]["index"],
+            16
+        );
+    }
+
+    #[test]
+    fn complete_turn_preserves_conclusion_steering_and_reopen() {
+        let history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"first"}),
+            json!({"role":"assistant","content":"check evidence"}),
+            json!({"role":"assistant","content":"read now","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"x".repeat(4096)}),
+            json!({"role":"assistant","content":"final decision"}),
+            json!({"role":"user","content":"steering"}),
+            json!({"role":"user","content":"latest"}),
+        ];
+        let mut folds = Folds::default();
+        assert_eq!(folds.trim(&history, usize::MAX), 1);
+        let mut restored = Folds::restore(&history, folds.snapshot());
+        let view = restored.project(&history);
+        assert!(
+            view[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Folded turn work")
+        );
+        assert_eq!(view[3..], history[5..]);
+        restored
+            .call(&history, &json!({"action":"unfold","batch":3}))
+            .unwrap();
+        assert_eq!(restored.project(&history).as_ref(), history);
+    }
+
+    #[test]
+    fn long_shell_chain_reopens_by_original_index() {
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"task"}),
+        ];
+        for n in 0..118 {
+            let args = json!({"command":format!("echo {n} {}", "x".repeat(600))}).to_string();
+            history.push(json!({"role":"assistant","content":"","_responses_output":[{"type":"reasoning","encrypted_content":format!("opaque-{n}")}],"tool_calls":[{"id":n.to_string(),"type":"function","function":{"name":"shell","arguments":args}}]}));
+            history.push(
+                json!({"role":"tool","tool_call_id":n.to_string(),"content":"answer".repeat(180)}),
+            );
+        }
+        let mut folds = Folds::default();
+        assert_eq!(folds.trim(&history, usize::MAX), 116);
+        let mut restored = Folds::restore(&history, folds.snapshot());
+        let projected = restored.project(&history);
+        assert_eq!(projected.len(), 7);
+        assert_eq!(projected[3..], history[234..]);
+        let before = serde_json::to_vec(&history[2..234]).unwrap().len();
+        let after = serde_json::to_vec(&projected[2]).unwrap().len();
+        eprintln!("116 batches: {before} -> {after} bytes");
+        assert!(after < 256);
+        let command = read(&history, &json!({"action":"read","index":100}))
+            .unwrap()
+            .to_string();
+        assert!(command.contains("echo 49") && !command.contains("opaque"));
+        let report = crate::session_ops::context_report(&history, restored.snapshot(), None);
+        assert!(
+            report["text_bytes"]["original_by_role"]["tool_arguments"]
+                .as_u64()
+                .unwrap()
+                > 70000
+        );
+        assert!(
+            report["text_bytes"]["projected_by_role"]["tool_arguments"]
+                .as_u64()
+                .unwrap()
+                < 1500
+        );
+        assert!(crate::history::checked_history(json!(projected)).is_ok());
+        restored
+            .call(&history, &json!({"action":"unfold","batch":100}))
+            .unwrap();
+        let reopened = restored.project(&history);
+        assert_eq!(reopened[3..5], history[100..102]);
+        assert!(crate::history::checked_history(json!(reopened)).is_ok());
+    }
 
     #[test]
     fn image_detail_is_projection_only_and_retrieval_uses_numeric_order() {
@@ -1937,7 +2263,7 @@ mod tests {
         let mut folds = Folds::restore(&history, folds.snapshot());
         assert_eq!(folds.items.len(), 98);
         assert_eq!(folds.trim_batches(&history, usize::MAX, 1), 1);
-        assert_eq!(folds.project(&history)[201], history[201]);
+        assert_eq!(folds.project(&history).last(), history.last());
         history[200]["tool_calls"][0]["function"]["name"] = json!("context_history");
         assert_eq!(folds.trim_batches(&history, usize::MAX, 0), 0);
         history[200]["tool_calls"][0]["function"]["name"] = json!("read");

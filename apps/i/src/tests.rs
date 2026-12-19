@@ -182,6 +182,7 @@ fn workspace() -> (TempDir, Workspace) {
         root: dunce::canonicalize(dir.path()).unwrap(),
         yes: true,
         recovering_effects: false,
+        interrupted: Default::default(),
         timeout: Some(Duration::from_millis(100)),
         io_limit: 24000,
         meter: Default::default(),
@@ -678,6 +679,7 @@ fn native_file_reads_reject_pipes_without_blocking() {
             root,
             yes: false,
             recovering_effects: false,
+            interrupted: Default::default(),
             io_limit: 24000,
             timeout: Some(Duration::from_secs(1)),
             meter: Default::default(),
@@ -978,6 +980,7 @@ async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
     };
     let check = || cancelled.load(Ordering::Relaxed);
     let lifecycle = || ToolLifecycle {
+        api: None,
         waiting: &|| Ok(()),
         executing: &|| Ok(()),
         cancelled: &check,

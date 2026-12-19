@@ -255,13 +255,49 @@ pub(super) fn context_view(
         i_session::session_log::Writer::open(lock.path(), workspace)?.undo_context()?;
         state = i_session::session_log::read(lock.path())?;
     }
-    let report = i::agent::session_ops::context_report(
-        state["messages"].as_array().context("missing history")?,
-        state["context_folds"].clone(),
-        state.get("context_undo").cloned(),
-    );
+    let history = state["messages"].as_array().context("missing history")?;
+    let versions: Vec<_> = std::iter::once(&state["context_folds"])
+        .chain(state.get("context_undo"))
+        .chain(
+            state["older_projections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev(),
+        )
+        .collect();
+    let index = action
+        .strip_prefix("diff")
+        .map(|n| if n.is_empty() { Ok(1) } else { n.parse() })
+        .transpose()?;
+    let mut report = i::agent::session_ops::version_report(history, &versions, index)?;
+    if index.is_some() {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if let Some(sizes) =
+        crate::transcript::Transcript::sealed_sizes(lock.path(), workspace, history)
+    {
+        report["sealed_working_copy"] = sizes;
+    }
+    if report["can_undo"] == true {
+        report["restore"] = if state["journal"].is_null()
+            && crate::transcript::Transcript::check_projection_undo(lock.path()).is_ok()
+        {
+            json!({"command":"/context undo","requires_budget_check":true})
+        } else {
+            json!({"blocked":"pending tool batch or independent working copy"})
+        };
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RewindIntent {
+    turn: String,
+    keys: Vec<String>,
 }
 
 pub(super) async fn file_rewind(
@@ -269,6 +305,7 @@ pub(super) async fn file_rewind(
     action: &str,
     id: Option<&str>,
     workspace: &Path,
+    external: bool,
 ) -> Result<()> {
     let lock = SessionLock::acquire(path)?;
     let state = i_session::session_log::inspect(lock.path())?;
@@ -284,32 +321,98 @@ pub(super) async fn file_rewind(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let mut name = lock.path().as_os_str().to_owned();
+    name.push(".rewind-pending");
+    let journal = PathBuf::from(name);
+    let pending = if absent(&journal)? {
+        None
+    } else {
+        let intent: RewindIntent = serde_json::from_slice(&read_file(&journal, 4096)?)?;
+        ensure!(
+            intent.turn.starts_with("turn-")
+                && intent
+                    .turn
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid rewind journal"
+        );
+        Some(intent)
+    };
     if action == "list" {
-        if changes.is_empty() {
-            println!("No saved structured file changes.");
-        }
-        for record in changes.iter().rev() {
+        if let Some(intent) = &pending {
             println!(
-                "{}  {}",
-                record["id"].as_str().unwrap_or_default(),
-                i::workspace::rewind::display(record["path"].as_str().unwrap_or_default())
+                "Unfinished rewind: /rewind {} (preview before applying again)",
+                intent.turn
             );
         }
+        println!("{}", i::workspace::rewind::plan::list(changes));
         return Ok(());
     }
     let id = id.context("rewind requires a file change ID")?;
-    let change: i::workspace::rewind::FileChange = serde_json::from_value(
-        changes
-            .iter()
-            .rev()
-            .find(|value| value["id"] == id)
-            .context("unknown file change ID")?
-            .clone(),
-    )?;
     let fs = i::platform::native::NativeFs::new(workspace.into())?;
-    let diff = change.apply(&fs, action == "apply").await?;
-    println!("{diff}");
+    let fs = if external {
+        fs.with_external_writes()
+    } else {
+        fs
+    };
+    let matching = pending
+        .as_ref()
+        .filter(|p| p.turn == id.split('@').next().unwrap());
+    if action == "apply"
+        && matching.is_none()
+        && let Some(p) = &pending
+    {
+        anyhow::bail!(
+            "unfinished rewind {}; inspect /rewind {} first. If resolving manually, archive {} after reviewing the workspace",
+            p.turn,
+            p.turn,
+            journal.display()
+        );
+    }
+    let mut recorded = matching.is_some();
+    let result = i::workspace::rewind::plan::review_with_intent(
+        &fs,
+        changes,
+        id,
+        action == "apply",
+        |name| {
+            let target = fs.mutation_target(Path::new(name))?;
+            ensure!(
+                target.parent().is_some_and(Path::is_dir),
+                "rewind parent directory missing"
+            );
+            Ok(())
+        },
+        matching.map(|p| p.keys.as_slice()),
+        |keys| {
+            let intent = RewindIntent {
+                turn: id.to_owned(),
+                keys: keys.to_vec(),
+            };
+            write_new(&journal, &serde_json::to_vec(&intent)?)?;
+            sync_dir(parent(&journal))?;
+            recorded = true;
+            Ok(())
+        },
+    )
+    .await?;
+    if recorded && action == "apply" {
+        fs::remove_file(&journal)?;
+        sync_dir(parent(&journal))?;
+    }
+    println!("{}", result.text);
     if action == "preview" {
+        let id = id.split('@').next().unwrap();
+        let (page, pages) = (result.page, result.pages);
+        if pages > 1 {
+            println!("[{page}/{pages}]");
+            if page > 1 {
+                println!("‹ /rewind {id}@{}", page - 1);
+            }
+            if page < pages {
+                println!("› /rewind {id}@{}", page + 1);
+            }
+        }
         println!("Apply explicitly with /rewind apply {id}.");
     }
     Ok(())
@@ -905,6 +1008,71 @@ mod tests {
             1
         );
         assert!(fork(&source, &root.join("invalid.json"), Some(3), &root).is_err());
+    }
+
+    #[tokio::test]
+    async fn rewind_intent_recovers_after_partial_apply_without_clobbering_edits() -> Result<()> {
+        use i::workspace::rewind::{FileChange, plan::review_with_intent};
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let native = i::platform::native::NativeFs::new(root.clone())?;
+        let turn = "a".repeat(32);
+        let id = format!("turn-{turn}-3");
+        let mut rows = Vec::new();
+        for (i, path) in ["a", "b", "c"].iter().enumerate() {
+            fs::write(root.join(path), "new")?;
+            let mut item = json!(FileChange::plan(path, Some("old".into()), "new").unwrap());
+            item["turn"] = json!(turn);
+            item["position"] = json!(i);
+            rows.push(item);
+        }
+        let journal = root.join("intent");
+        let result = review_with_intent(
+            &native,
+            &rows,
+            &id,
+            true,
+            |_| Ok(()),
+            None,
+            |keys| {
+                write_new(&journal, &serde_json::to_vec(keys)?)?;
+                fs::write(root.join("b"), "editor")?;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(root.join("a"))?, "old");
+        assert_eq!(fs::read_to_string(root.join("b"))?, "editor");
+        let saved: Vec<String> = serde_json::from_slice(&fs::read(&journal)?)?;
+        let resume = |keys| {
+            review_with_intent(
+                &native,
+                &rows,
+                &id,
+                true,
+                |_| Ok(()),
+                Some(keys),
+                |_| panic!("duplicate intent"),
+            )
+        };
+        assert!(resume(&saved).await.is_err());
+        assert_eq!(fs::read_to_string(root.join("c"))?, "new");
+        fs::write(root.join("b"), "new")?;
+        assert!(resume(&saved[..2]).await.is_err());
+        assert!(resume(&saved).await?.text.contains("Already restored: a"));
+        assert_eq!(
+            resume(&saved)
+                .await?
+                .text
+                .matches("Already restored")
+                .count(),
+            3
+        );
+        for path in ["a", "b", "c"] {
+            assert_eq!(fs::read_to_string(root.join(path))?, "old");
+        }
+        Ok(())
     }
 
     #[tokio::test]

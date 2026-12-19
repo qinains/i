@@ -19,6 +19,7 @@ impl WorkspaceTools {
 }
 pub mod archive;
 mod change_preview;
+pub use change_preview::preview as file_preview;
 mod inspect;
 pub mod path;
 #[cfg(any(feature = "native", feature = "wasm"))]
@@ -94,30 +95,47 @@ impl<F: FileSystem> Workspace<F> {
                     fields(args, &["path", "edits"])?;
                 }
                 let path = self.fs.resolve_path(field(args, "path")?, false)?;
-                let relative = field(args, "path")?;
+                let relative = path.to_str().context("expected a UTF-8 path")?;
+                #[cfg(windows)]
+                let normalized = relative.replace('\\', "/");
+                #[cfg(windows)]
+                let relative = normalized.as_str();
                 if name == "write" {
                     let content = field(args, "content")?;
                     ensure!(
                         content.len() <= self.limits.write_bytes,
                         "file exceeds byte limit"
                     );
-                    let previous = rewind::read(&self.fs, &path).await;
+                    let original = match self.fs.metadata(&path).await? {
+                        None => None,
+                        Some(meta) => {
+                            ensure!(meta.is_file, "expected regular file");
+                            Some(
+                                self.fs
+                                    .read_file_limited(&path, self.limits.file_bytes)
+                                    .await
+                                    .context("cannot verify original file; overwrite refused")?,
+                            )
+                        }
+                    };
+                    self.read_versions.check(&path, original.as_deref())?;
+                    let previous = original.as_deref().map(std::str::from_utf8).transpose();
                     if let Some(record) = record.take()
                         && let Ok(previous) = &previous
+                        && previous.is_none_or(|s| s.len() <= rewind::LIMIT)
                         && let Some(change) =
-                            rewind::FileChange::plan(relative, previous.clone(), content)
+                            rewind::FileChange::plan(relative, previous.map(str::to_owned), content)
                     {
                         record(change).await?;
-                        ensure!(
-                            rewind::read(&self.fs, &path).await? == *previous,
-                            "file changed while preparing write"
-                        );
                     }
-                    self.fs.write_file(&path, content.as_bytes()).await?;
+                    self.fs
+                        .write_checked(&path, original.as_deref(), content.as_bytes())
+                        .await?;
+                    self.read_versions.observe(&path, content.as_bytes());
                     Ok(json!({
                         "output":text::clip(&format!("Wrote {} bytes to {}", content.len(), path.display()), self.limits.output_bytes),
-                        "_i_diff": if let Ok(previous) = previous {
-                            change_preview::preview(relative, previous.as_deref(), content)
+                        "_i_diff": if let Ok(previous) = previous && previous.is_none_or(|s| s.len() <= rewind::LIMIT) {
+                            change_preview::preview(relative, previous, content)
                         } else {
                             change_preview::unavailable(relative)
                         },
@@ -139,6 +157,7 @@ impl<F: FileSystem> Workspace<F> {
                         );
                     }
                     let original = String::from_utf8(bytes).context("expected UTF-8 text")?;
+                    self.read_versions.check(&path, Some(original.as_bytes()))?;
                     let edits = args["edits"].as_array().context("edits must be an array")?;
                     ensure!(
                         (1..=64).contains(&edits.len()),
@@ -167,14 +186,10 @@ impl<F: FileSystem> Workspace<F> {
                     {
                         record(change).await?;
                     }
-                    ensure!(
-                        self.fs
-                            .read_file_limited(&path, self.limits.file_bytes)
-                            .await?
-                            == original.as_bytes(),
-                        "file changed during edit; retry"
-                    );
-                    self.fs.write_file(&path, updated.as_bytes()).await?;
+                    self.fs
+                        .write_checked(&path, Some(original.as_bytes()), updated.as_bytes())
+                        .await?;
+                    self.read_versions.observe(&path, updated.as_bytes());
                     Ok(json!({
                         "output":text::clip(&format!("Edited {}", path.display()), self.limits.output_bytes),
                         "_i_diff":change_preview::preview(relative, Some(&original), &updated),

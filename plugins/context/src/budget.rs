@@ -1,8 +1,45 @@
 use anyhow::{Context, Result, ensure};
 use i_context_budget::{Limits, PressureThresholds, SAFETY_RATIO, TOOL_RATIO};
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeMap, SerializeSeq},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+// Hash inline images as their journal references. This keeps resumed and
+// outgoing prefixes identical without loading blobs or copying base64 data.
+struct Content<'a>(&'a [Value]);
+impl Serialize for Content<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for part in self.0 {
+            if part["type"] == "image_url"
+                && let Some(url) = part["image_url"]["url"].as_str()
+                && url.starts_with("data:image/")
+            {
+                let mut canonical = json!({});
+                for (key, value) in part.as_object().unwrap() {
+                    if key == "image_url" {
+                        for (field, option) in value.as_object().unwrap() {
+                            canonical[key][field] = if field == "url" {
+                                json!({"_i_image_blob":i_protocol::image_blob_id(url)})
+                            } else {
+                                option.clone()
+                            };
+                        }
+                    } else {
+                        canonical[key] = value.clone();
+                    }
+                }
+                seq.serialize_element(&canonical)?;
+            } else {
+                seq.serialize_element(part)?;
+            }
+        }
+        seq.end()
+    }
+}
 
 struct Message<'a>(&'a Value);
 impl Serialize for Message<'_> {
@@ -13,7 +50,11 @@ impl Serialize for Message<'_> {
         let mut out = serializer.serialize_map(None)?;
         // Preserve provider replay state; other message metadata never reaches the wire.
         for (key, value) in fields {
-            if !key.starts_with('_')
+            if key == "content"
+                && let Some(parts) = value.as_array()
+            {
+                out.serialize_entry(key, &Content(parts))?;
+            } else if !key.starts_with('_')
                 || matches!(key.as_str(), "_responses_output" | "_anthropic_content")
             {
                 out.serialize_entry(key, value)?;
@@ -535,6 +576,24 @@ fn managed_budget_uses_a_matched_prefix_without_double_counting_tools_or_old_ima
         "provider_scope":scope,"history":history,"tools":[{"name":"read"}]});
     let result = budget(data.clone()).unwrap();
     assert_eq!(result["source"], "usage+estimate");
+    // The session keeps a verified blob reference while the provider saw a data URL.
+    let mut resumed = data.clone();
+    let url = &mut resumed["history"][0]["content"][1]["image_url"]["url"];
+    *url = json!({"_i_image_blob":i_protocol::image_blob_id(url.as_str().unwrap())});
+    for reuse in [false, true, true] {
+        resumed["reuse_budget_prefix"] = json!(reuse);
+        let next = budget(resumed.clone()).unwrap();
+        assert_eq!(next["source"], "usage+estimate");
+        assert_eq!(
+            next["estimated_input_tokens"],
+            result["estimated_input_tokens"]
+        );
+    }
+    resumed["history"][0]["content"][1]["image_url"]["detail"] = json!("high");
+    assert_eq!(budget(resumed.clone()).unwrap()["source"], "estimate");
+    resumed["history"][0]["content"][1]["image_url"] =
+        json!({"url":{"_i_image_blob":i_protocol::image_blob_id("data:image/png;base64,other")}});
+    assert_eq!(budget(resumed).unwrap()["source"], "estimate");
     let mut cached = data.clone();
     cached["reuse_budget_prefix"] = json!(true);
     for _ in 0..2 {

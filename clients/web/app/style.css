@@ -487,6 +487,7 @@ min-height:0
 #output {
 flex:1;
 overflow:auto;
+overflow-anchor:none;
 padding:20px 24px;
 line-height:1.65;
 overflow-wrap:anywhere
@@ -598,6 +599,10 @@ border-radius:6px
 @keyframes question-pulse { 50% { opacity:.3; } }
 @media (prefers-reduced-motion: reduce) { .question-alert { animation:none; } }
 #session-export { max-width:min(50rem,90vw); }
+.turn-changes { display:flex; flex-wrap:wrap; gap:.4rem; align-items:center; }
+.turn-changes button,.rewind-review h1 { overflow-wrap:anywhere; }
+.rewind-review pre { max-height:56dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding:0 1rem; }
+.rewind-review .dialog-footer[hidden] { display:none; }
 #session-export-text { max-height:58vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
 #approval-description {
 white-space:pre-wrap;

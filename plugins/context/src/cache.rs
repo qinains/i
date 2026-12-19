@@ -122,6 +122,17 @@ pub fn report(root: &Path, args: &[String]) -> Result<Value> {
     );
     Ok(data)
 }
+fn has_explicit_cache(body: &Value) -> bool {
+    let marked = |v: &Value| v.get("cache_control").is_some();
+    let blocks = |v: &Value| v.as_array().is_some_and(|items| items.iter().any(marked));
+    marked(body)
+        || blocks(&body["tools"])
+        || blocks(&body["system"])
+        || body["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|m| blocks(&m["content"])))
+}
+
 pub(crate) fn handle(event: &str, mut data: Value, root: &Path, args: &[String]) -> Result<Value> {
     let (config, _) = configured(args)?;
     if config["enabled"] == false {
@@ -145,16 +156,34 @@ pub(crate) fn handle(event: &str, mut data: Value, root: &Path, args: &[String])
             data["request_meta"]["cache"].is_null(),
             "duplicate cache before_request hook"
         );
-        let origin = url::Url::parse(super::text(&data, "url")?)?
-            .origin()
-            .ascii_serialization();
+        let endpoint = url::Url::parse(super::text(&data, "url")?)?;
+        let origin = endpoint.origin().ascii_serialization();
         let prefix = digest(
             &json!({"model":data["body"]["model"],"system":data["body"]["system"],
             "instructions":data["body"]["instructions"],"tools":data["body"]["tools"],
             "history_system":data["history"][0]["content"],"origin":origin,"namespace":config["namespace"]}),
         );
-        match config["mode"].as_str().unwrap_or("observe") {
+        // A shared cache.json survives switching provider within a session.
+        let protocol = data["provider_scope"][1].as_str();
+        let mode = match config["mode"].as_str().unwrap_or("observe") {
+            "auto" => match (origin.as_str(), endpoint.path(), protocol) {
+                ("https://api.openai.com", "/v1/responses", Some("responses"))
+                | ("https://api.openai.com", "/v1/chat/completions", Some("openai")) => "openai",
+                ("https://api.anthropic.com", "/v1/messages", Some("anthropic"))
+                    if !has_explicit_cache(&data["body"]) =>
+                {
+                    "anthropic"
+                }
+                _ => "observe",
+            },
+            explicit => explicit,
+        };
+        match mode {
             "observe" => {}
+            "anthropic" if protocol.is_some_and(|p| p != "anthropic") => {}
+            "openai"
+                if protocol.is_some_and(|p| !matches!(p, "openai" | "responses"))
+                    || origin == "https://api.deepseek.com" => {}
             "openai" => {
                 let body = data["body"]
                     .as_object_mut()
@@ -182,7 +211,7 @@ pub(crate) fn handle(event: &str, mut data: Value, root: &Path, args: &[String])
                     .entry("cache_control")
                     .or_insert_with(|| json!({"type":"ephemeral","ttl":ttl}));
             }
-            _ => anyhow::bail!("cache mode must be observe, openai or anthropic"),
+            _ => anyhow::bail!("cache mode must be observe, auto, openai or anthropic"),
         }
         // Observe the transformed request, never rewrite history text to improve a local score.
         let mut settings = data["body"].clone();

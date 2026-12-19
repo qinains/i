@@ -58,11 +58,7 @@ pub fn replace_snapshot_checked(
     bytes: &[u8],
     check: impl FnOnce() -> Result<()>,
 ) -> Result<usize> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if bytes.len() >= 64 * 1024
-        && let Ok(mut tmp) = clone_snapshot(path)
-    {
-        let written = update_tail(tmp.as_file_mut(), bytes)?;
+    if let Some((tmp, written)) = stage_clone(path, bytes)? {
         check()?;
         commit_temp(tmp, path)?;
         return Ok(written);
@@ -72,6 +68,28 @@ pub fn replace_snapshot_checked(
     check()?;
     commit_temp(tmp, path)?;
     Ok(bytes.len())
+}
+
+/// None means staging a clone is unavailable; no commit took place.
+pub fn try_replace_cloned(path: &Path, bytes: &[u8]) -> Result<Option<usize>> {
+    let Some((tmp, written)) = stage_clone(path, bytes)? else {
+        return Ok(None);
+    };
+    commit_temp(tmp, path)?;
+    Ok(Some(written))
+}
+
+fn stage_clone(path: &Path, bytes: &[u8]) -> Result<Option<(NamedTempFile, usize)>> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (path, bytes);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if bytes.len() >= 64 * 1024
+        && let Ok(mut tmp) = clone_snapshot(path)
+    {
+        let written = update_tail(tmp.as_file_mut(), bytes)?;
+        return Ok(Some((tmp, written)));
+    }
+    Ok(None)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
