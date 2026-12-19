@@ -828,7 +828,7 @@ async fn external_mutation_checks_aliases_and_does_not_extend_archives() -> Resu
 #[tokio::test]
 async fn absolute_reads_protect_relative_writes_even_after_cache_eviction() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let root = temp.path().canonicalize()?;
+    let root = dunce::canonicalize(temp.path())?;
     let path = root.join("note.txt");
     let workspace = i::workspace::Workspace::new(
         i::platform::native::NativeFs::new(root.clone())?.with_external_reads(),

@@ -99,7 +99,10 @@ async fn reads_reuse_one_snapshot_and_edits_detect_concurrent_changes() {
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("file changed during edit"));
+    assert!(
+        error.to_string().contains("file changed during edit"),
+        "{error:#}"
+    );
     assert_eq!(ws.fs.writes.get(), 0);
     assert_eq!(
         ws.fs.inner.read_file(Path::new("a")).await.unwrap(),

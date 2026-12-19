@@ -180,7 +180,7 @@ export function renderer({ tr, notice, canControl, send }) {
   }
   function render(target, msg) {
     if(Number.isInteger(msg.finished)){
-      delete target.dataset.live;
+      target.removeAttribute("data-live");
       if(!reading(target)){
         for(const box of target.querySelectorAll(".tool-entry")){
           const note=pendingNotes.get(box);

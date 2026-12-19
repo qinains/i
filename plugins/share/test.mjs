@@ -1069,7 +1069,8 @@ test(
       for (let i = 0; i < 80 && !transcript.includes("answer-2"); i++)
         await delay(100);
     } catch (e) {
-      console.log(await page.locator("body").innerText(), count, transcript);
+      console.log("reader", await reader.locator("body").innerText());
+      console.log("writer", await page.locator("body").innerText(), count, transcript);
       throw e;
     }
     assert.equal(count, 2);

@@ -372,8 +372,8 @@ function reset() {
   loading = false;
   control = false;
   turn = gateId = null;
-  delete main.dataset.phase;
-  delete main.dataset.queued;
+  main.removeAttribute("data-phase");
+  main.removeAttribute("data-queued");
   stop.hidden = gate.hidden = older.hidden = attach.hidden = true;
 }
 const originalTitle = document.title;

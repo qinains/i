@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -58,10 +58,11 @@ pub trait FileSystem {
         content: &[u8],
     ) -> Result<()> {
         if let Some(old) = expected {
-            anyhow::ensure!(
-                self.read_file_limited(path, old.len()).await? == old,
-                "file changed during write; read again"
-            );
+            let current = self
+                .read_file_limited(path, old.len())
+                .await
+                .context("file changed during edit or could not be rechecked; read again")?;
+            anyhow::ensure!(current == old, "file changed during edit; read again");
         } else {
             anyhow::ensure!(
                 self.metadata(path).await?.is_none(),
