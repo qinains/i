@@ -58,7 +58,8 @@ pub fn welcome(color: bool) -> String {
         ("█       ", "▄", "       █", format!("i {version}")),
         ("█ ▗▄█▄▖ ", "▄", " ▗▄█▄▖ █", String::new()),
         ("█ █   █ ", "█", " █   █ █", "/resume  History".into()),
-        ("      ▀▄", "▄", "▄▀      ", "/help    Commands".into()),
+        ("      ▄ ", " ", " ▄      ", "/help    Commands".into()),
+        ("       ▝", "▀", "▘       ", String::new()),
     ] {
         let line = if color && left.starts_with('█') {
             format!("  {left}\x1b[38;2;56;203;203m{middle}\x1b[0m{right}    {detail}")
