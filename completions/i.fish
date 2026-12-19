@@ -57,7 +57,12 @@ complete -c i -n "__fish_i_needs_command" -l fork-worktree -r
 complete -c i -n "__fish_i_needs_command" -l export-to -r -F
 complete -c i -n "__fish_i_needs_command" -l export-evidence -r
 complete -c i -n "__fish_i_needs_command" -l session-context -r -f -a "show\t''
-undo\t''"
+undo\t''
+diff\t''
+diff1\t''
+diff2\t''
+diff3\t''
+diff4\t''"
 complete -c i -n "__fish_i_needs_command" -l file-rewind -r -f -a "list\t''
 preview\t''
 apply\t''"
@@ -99,7 +104,7 @@ complete -c i -n "__fish_i_needs_command" -l report-blockers -d 'Allow the model
 complete -c i -n "__fish_i_needs_command" -l private-turn -d 'Read existing session context but do not save this task to session history or output archives'
 complete -c i -n "__fish_i_needs_command" -l yolo -l dangerously-skip-permissions -d 'Default to auto approval; trusted environments ONLY'
 complete -c i -n "__fish_i_needs_command" -l allow-unsandboxed-shell -d 'Allow unsandboxed Shell without default confirmation for this launch; explicit policy still applies'
-complete -c i -n "__fish_i_needs_command" -l allow-all -d 'Pre-approve tool prompts (including unsandboxed Shell) and allow local reads outside the workspace; denials and interrupted-batch recovery checks still apply'
+complete -c i -n "__fish_i_needs_command" -l allow-all -d 'Pre-approve tool prompts (including unsandboxed Shell) and allow local reads, writes and edits outside the workspace in auto mode; denials and interrupted-batch recovery checks still apply'
 complete -c i -n "__fish_i_needs_command" -s h -l help -d 'Print help'
 complete -c i -n "__fish_i_needs_command" -s V -l version -d 'Print version'
 complete -c i -n "__fish_i_needs_command" -f -a "start" -d 'Open the interactive console'
@@ -146,7 +151,12 @@ complete -c i -n "__fish_i_using_subcommand start" -l fork-worktree -r
 complete -c i -n "__fish_i_using_subcommand start" -l export-to -r -F
 complete -c i -n "__fish_i_using_subcommand start" -l export-evidence -r
 complete -c i -n "__fish_i_using_subcommand start" -l session-context -r -f -a "show\t''
-undo\t''"
+undo\t''
+diff\t''
+diff1\t''
+diff2\t''
+diff3\t''
+diff4\t''"
 complete -c i -n "__fish_i_using_subcommand start" -l file-rewind -r -f -a "list\t''
 preview\t''
 apply\t''"
@@ -190,7 +200,7 @@ complete -c i -n "__fish_i_using_subcommand start" -l report-blockers -d 'Allow 
 complete -c i -n "__fish_i_using_subcommand start" -l private-turn -d 'Read existing session context but do not save this task to session history or output archives'
 complete -c i -n "__fish_i_using_subcommand start" -l yolo -l dangerously-skip-permissions -d 'Default to auto approval; trusted environments ONLY'
 complete -c i -n "__fish_i_using_subcommand start" -l allow-unsandboxed-shell -d 'Allow unsandboxed Shell without default confirmation for this launch; explicit policy still applies'
-complete -c i -n "__fish_i_using_subcommand start" -l allow-all -d 'Pre-approve tool prompts (including unsandboxed Shell) and allow local reads outside the workspace; denials and interrupted-batch recovery checks still apply'
+complete -c i -n "__fish_i_using_subcommand start" -l allow-all -d 'Pre-approve tool prompts (including unsandboxed Shell) and allow local reads, writes and edits outside the workspace in auto mode; denials and interrupted-batch recovery checks still apply'
 complete -c i -n "__fish_i_using_subcommand start" -l ask
 complete -c i -n "__fish_i_using_subcommand start" -l no-logo
 complete -c i -n "__fish_i_using_subcommand start" -l no-statusline
@@ -212,7 +222,7 @@ complete -c i -n "__fish_i_using_subcommand resume" -l ask
 complete -c i -n "__fish_i_using_subcommand resume" -l no-logo
 complete -c i -n "__fish_i_using_subcommand resume" -l no-statusline
 complete -c i -n "__fish_i_using_subcommand resume" -l allow-unsandboxed-shell -d 'Allow unsandboxed Shell without default confirmation for this launch; explicit policy still applies'
-complete -c i -n "__fish_i_using_subcommand resume" -l allow-all -d 'Pre-approve tool prompts (including unsandboxed Shell) and allow local reads outside the workspace; denials and interrupted-batch recovery checks still apply'
+complete -c i -n "__fish_i_using_subcommand resume" -l allow-all -d 'Pre-approve tool prompts (including unsandboxed Shell) and allow local reads, writes and edits outside the workspace in auto mode; denials and interrupted-batch recovery checks still apply'
 complete -c i -n "__fish_i_using_subcommand resume" -s h -l help -d 'Print help'
 complete -c i -n "__fish_i_using_subcommand plugins; and not __fish_seen_subcommand_from list install enable disable update remove status models logout serve reconnect" -s h -l help -d 'Print help'
 complete -c i -n "__fish_i_using_subcommand plugins; and not __fish_seen_subcommand_from list install enable disable update remove status models logout serve reconnect" -f -a "list"

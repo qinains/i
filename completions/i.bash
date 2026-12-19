@@ -196,7 +196,7 @@ _i() {
                     return 0
                     ;;
                 --session-context)
-                    COMPREPLY=($(compgen -W "show undo" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "show undo diff diff1 diff2 diff3 diff4" -- "${cur}"))
                     return 0
                     ;;
                 --file-rewind)
@@ -800,7 +800,7 @@ _i() {
                     return 0
                     ;;
                 --session-context)
-                    COMPREPLY=($(compgen -W "show undo" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "show undo diff diff1 diff2 diff3 diff4" -- "${cur}"))
                     return 0
                     ;;
                 --file-rewind)

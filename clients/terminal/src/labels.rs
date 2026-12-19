@@ -85,8 +85,11 @@ pub(crate) struct PickerLabels {
     pub selection: String,
     pub approval: String,
     pub waiting: String,
+    #[cfg(any(unix, test))]
     pub answer: String,
+    #[cfg(any(unix, test))]
     pub pending: String,
+    #[cfg(any(unix, test))]
     pub accepted: String,
 }
 pub(crate) static PICKER: LazyLock<PickerLabels> =
@@ -104,6 +107,7 @@ pub(crate) struct ActivityLabels {
     pub loading: String,
     pub stop: String,
     pub exit: String,
+    #[cfg(any(unix, test))]
     pub share: String,
     pub background: String,
     pub unlimited: String,
@@ -150,11 +154,14 @@ fn terminal_locales() {
     assert!(activity.values().all(|a| a.stop.contains("Esc")
         && a.exit.contains("Esc")
         && a.loading.contains("Esc")
+        && !a.share.is_empty()
         && !a.uncertain.is_empty()));
     let pickers: std::collections::BTreeMap<String, PickerLabels> =
         serde_json::from_str(include_str!("picker-labels.json")).unwrap();
     assert!(pickers.keys().eq(work.keys()));
     assert!(pickers.values().all(|p| p.answer.contains("/answer")
+        && !p.pending.is_empty()
+        && !p.accepted.is_empty()
         && p.submit.contains("Esc")
         && p.selection.contains("Esc")));
     let groups: std::collections::BTreeMap<String, [String; 6]> =

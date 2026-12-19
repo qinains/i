@@ -40,7 +40,7 @@ _i() {
 '(--image --sessions --clean-disk --fork-session --provider-action --analyze --task-card)--fork-worktree[]:FORK_WORKTREE:_default' \
 '--export-to[]:EXPORT_TO:_files' \
 '*--export-evidence[]:EXPORT_EVIDENCE:_default' \
-'(--image --sessions --fork-session --provider-action --analyze --task-card)--session-context[]:SESSION_CONTEXT:(show undo)' \
+'(--image --sessions --fork-session --provider-action --analyze --task-card)--session-context[]:SESSION_CONTEXT:(show undo diff diff1 diff2 diff3 diff4)' \
 '(--image --sessions --fork-session --session-context --provider-action --analyze --task-card)--file-rewind[]:FILE_REWIND:(list preview apply)' \
 '--rewind-id[]:REWIND_ID:_default' \
 '(--sessions --clean-disk --provider-action --analyze)--verify[Run an explicitly selected JSON verification plan after the proposed final answer]:VERIFY:_files' \
@@ -72,7 +72,7 @@ _i() {
 '--yolo[Default to auto approval; trusted environments ONLY]' \
 '--dangerously-skip-permissions[Default to auto approval; trusted environments ONLY]' \
 '--allow-unsandboxed-shell[Allow unsandboxed Shell without default confirmation for this launch; explicit policy still applies]' \
-'--allow-all[Pre-approve tool prompts (including unsandboxed Shell) and allow local reads outside the workspace; denials and interrupted-batch recovery checks still apply]' \
+'--allow-all[Pre-approve tool prompts (including unsandboxed Shell) and allow local reads, writes and edits outside the workspace in auto mode; denials and interrupted-batch recovery checks still apply]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '-V[Print version]' \
@@ -113,7 +113,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--task --image --sessions --clean-disk --fork-session --provider-action --analyze --task-card)--fork-worktree[]:FORK_WORKTREE:_default' \
 '--export-to[]:EXPORT_TO:_files' \
 '*--export-evidence[]:EXPORT_EVIDENCE:_default' \
-'(--task --image --sessions --fork-session --provider-action --analyze --task-card)--session-context[]:SESSION_CONTEXT:(show undo)' \
+'(--task --image --sessions --fork-session --provider-action --analyze --task-card)--session-context[]:SESSION_CONTEXT:(show undo diff diff1 diff2 diff3 diff4)' \
 '(--task --image --sessions --fork-session --session-context --provider-action --analyze --task-card)--file-rewind[]:FILE_REWIND:(list preview apply)' \
 '--rewind-id[]:REWIND_ID:_default' \
 '(--sessions --clean-disk --provider-action --analyze)--verify[Run an explicitly selected JSON verification plan after the proposed final answer]:VERIFY:_files' \
@@ -147,7 +147,7 @@ _arguments "${_arguments_options[@]}" : \
 '--yolo[Default to auto approval; trusted environments ONLY]' \
 '--dangerously-skip-permissions[Default to auto approval; trusted environments ONLY]' \
 '--allow-unsandboxed-shell[Allow unsandboxed Shell without default confirmation for this launch; explicit policy still applies]' \
-'--allow-all[Pre-approve tool prompts (including unsandboxed Shell) and allow local reads outside the workspace; denials and interrupted-batch recovery checks still apply]' \
+'--allow-all[Pre-approve tool prompts (including unsandboxed Shell) and allow local reads, writes and edits outside the workspace in auto mode; denials and interrupted-batch recovery checks still apply]' \
 '--ask[]' \
 '--no-logo[]' \
 '--no-statusline[]' \
@@ -170,7 +170,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-logo[]' \
 '--no-statusline[]' \
 '--allow-unsandboxed-shell[Allow unsandboxed Shell without default confirmation for this launch; explicit policy still applies]' \
-'--allow-all[Pre-approve tool prompts (including unsandboxed Shell) and allow local reads outside the workspace; denials and interrupted-batch recovery checks still apply]' \
+'--allow-all[Pre-approve tool prompts (including unsandboxed Shell) and allow local reads, writes and edits outside the workspace in auto mode; denials and interrupted-batch recovery checks still apply]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::session-id:_default' \
