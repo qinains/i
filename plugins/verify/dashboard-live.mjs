@@ -51,17 +51,26 @@ async function checkStringJSON(page){
     arguments:'{"action":"search","query":"build"}',
     text:'{"matches":[{"preview":"<b>literal</b>"}],"next_start":null}',
     error:'ERROR: invalid input\nExample: {"start":0}.',
-    items:'[]', broken:'{oops}', id:'123', enabled:true, count:5, missing:null
+    items:'[]', broken:'{oops}', id:'123', enabled:true, count:5, missing:null,
+    answer:'### Title\n**bold**\n```bash\nls -la\n```\n> note\n<img src=x>',
+    lines:'first\nsecond', literal:'abc\\ndef'
   });
   await page.route('**/raw/999',route=>route.fulfill({body:wire}));
   await page.evaluate(text=>{
     append({sequence:999,stage:'wire.response',raw_bytes:text.length,body:JSON.parse(text)},1);
   },wire);
   const card=page.locator('#feed article').last();
+  const raw=card.locator(':scope > details > .json');
+  await card.scrollIntoViewIfNeeded();
+  await raw.locator('.reply-md').waitFor();
+  assert.equal(await raw.locator('.reply-md h3').textContent(),'Title');
+  assert.equal(await raw.locator('.reply-md pre').textContent(),'ls -la');
+  assert.equal(await raw.locator('.reply-md img').count(),0);
+  assert.equal(await raw.locator('.multiline').textContent(),'first\nsecond');
   await card.locator('.payload > summary').click();
   const preview=card.locator('.payload .json');
   await preview.locator('.str-tag').first().waitFor();
-  assert.deepEqual(await preview.locator('.str-tag').allTextContents(),Array(4).fill('str'));
+  assert.deepEqual(await preview.locator('.str-tag').allTextContents(),[...Array(4).fill('str · JSON'),'str · Markdown','str · Text']);
   assert.match(await preview.innerText(),/ERROR: invalid input/);
   assert.match(await preview.innerText(),/"start": 0/);
   assert.match(await preview.innerText(),/"id": "123"/);
@@ -73,10 +82,10 @@ async function checkStringJSON(page){
     assert.equal(new Set(colors).size,5);
   }
   await page.check('#tree');
-  await card.locator(':scope > details > summary').first().click();
-  const raw=card.locator(':scope > details > .json');
-  await card.getByText('格式化',{exact:true}).click();
-  assert.equal(await raw.locator('.str-tag').count(),4);
+  assert.equal(await raw.locator('.str-tag').count(),6);
+  await card.getByText('查看原始 JSON',{exact:true}).click();
+  assert.equal(await preview.textContent(),wire);
+  await card.locator('.payload').getByText('格式化',{exact:true}).click();
   await page.uncheck('#decode');
   assert.equal(await card.locator('.str-tag').count(),0);
   await page.check('#decode');

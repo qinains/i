@@ -190,6 +190,11 @@ fn serve(
                 .replace("@NONCE@", nonce)
                 .replace("@STYLE@", include_str!("dashboard/style.css"))
                 .replace(
+                    "@MARKDOWN@",
+                    &include_str!("../../../web/app/markdown.js")
+                        .replace("export function ", "function "),
+                )
+                .replace(
                     "@SCRIPT@",
                     concat!(
                         include_str!("dashboard/metrics.js"),

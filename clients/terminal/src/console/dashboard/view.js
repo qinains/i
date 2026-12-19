@@ -11,7 +11,13 @@ function parseArgs(value) {
 function source(row){
   return el('body').checked ? (row.body ?? row) : row;
 }
-function showJSON({row,raw,expand,collapse},mode='auto') {
+function showJSON({row,raw,expand,collapse,original},mode='auto') {
+  if(original){
+    expand.hidden=collapse.hidden=true;
+    raw.className='json plain';
+    raw.textContent=JSON.stringify(source(row));
+    return;
+  }
   const tree=renderJSON(raw,source(row),mode);
   expand.hidden=collapse.hidden=!tree;
 }
@@ -30,6 +36,16 @@ function jsonToken(kind,text){
   span.className=kind;
   span.textContent=text;
   return span;
+}
+function textKind(text){
+  if(typeof text!=='string') return;
+  if(text.length<=131072 && /^(?:#{1,6} |>| {0,3}(?:`{3}|~{3}|[-*+] |\d+\. )|\|? *:?-{3,}:? *\|)|\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]{1,512}\]\(https?:\/\//m.test(text)) return 'Markdown';
+  if(/[\r\n]/.test(text)) return 'Text';
+}
+function stringTag(kind){
+  const badge=jsonToken('str-tag','str · '+kind);
+  badge.title='原始类型为字符串，复制时保留原文';
+  return badge;
 }
 function renderJSON(raw,value,mode='auto') {
   const indent=Number(el('format').value);
@@ -61,11 +77,23 @@ function renderJSON(raw,value,mode='auto') {
     const prefix=key===null?[]:[jsonToken('key',JSON.stringify(key)),': '];
     const embedded=decode && stringJSON(v);
     if(embedded){
-      const badge=jsonToken('str-tag','str');
-      badge.title='原始类型为字符串，复制时保留原文';
-      prefix.push(badge);
+      prefix.push(stringTag('JSON'));
       if(embedded.lead) prefix.push(jsonToken('string',embedded.lead+'\n'));
       v=embedded.parsed;
+    }
+    const kind=decode && textKind(v);
+    if(kind){
+      const node=document.createElement('details'), title=document.createElement('summary');
+      title.append(...prefix,stringTag(kind),comma);
+      node.append(title);
+      const populate=()=>{
+        if(node.open && node.childElementCount===1)
+          node.append(kind==='Markdown'?markdown(v):jsonToken('multiline',v));
+      };
+      node.ontoggle=populate;
+      node.open=mode!=='none';
+      populate();
+      return node;
     }
     const array=Array.isArray(v);
     const keys=v!==null && typeof v==='object'?Object.keys(v):[];
@@ -108,16 +136,28 @@ function category(row){
   if(row.stage==='metrics.usage'||row.stage==='metrics.turn'||row.stage==='metrics.compaction') return 'context';
   return 'network';
 }
+// Avoid fetching the entire retained history on first paint.
+const visibleWire=new IntersectionObserver(entries=>{
+  for(const entry of entries){
+    const panel=entry.target;
+    if(entry.isIntersecting && panel.isConnected && !panel.touched){
+      visibleWire.unobserve(panel);
+      panel.open=true;
+    }
+  }
+});
 function rawPanel(add,row){
   const detail=add('details','');
   const summary=document.createElement('summary');
-  const label=row.stage==='wire.request'?'发送前原文':row.stage==='wire.response'?'响应原文 · HTTP '+row.body.status:row.stage.startsWith('tool.')?'工具参数和结果':'插件转换前 · 非最终请求';
+  const label=row.stage==='wire.request'?'请求正文':row.stage==='wire.response'?'响应正文 · HTTP '+row.body.status:row.stage.startsWith('tool.')?'工具参数和结果':'插件转换前 · 非最终请求';
   summary.textContent=label+' · '+row.raw_bytes+' B';
   const pretty=document.createElement('button'),copy=document.createElement('button'),block=document.createElement('div');
   block.className='json plain';
   detail.append(summary,pretty,copy,block);
   let controller;
   detail.ontoggle=async()=>{
+    detail.touched=true;
+    visibleWire.unobserve(detail);
     controller?.abort();
     pretty.onclick=copy.onclick=detail.redraw=null;
     block.className='json plain';
@@ -126,32 +166,31 @@ function rawPanel(add,row){
     controller=new AbortController();
     const {signal}=controller;
     block.textContent='加载中…';
-    pretty.textContent='格式化';
+    pretty.hidden=true;
     copy.textContent='复制原文';
     try {
       const response=await fetch('/raw/'+row.sequence,{headers:{'X-i-Dashboard':token},cache:'no-store',signal});
       if(!response.ok) throw Error();
       const text=await response.text();
       if(signal.aborted) return;
-      block.textContent=text;
-      pretty.hidden=!/^[\s\uFEFF]*[\[{]/.test(text);
-      let formatted=false;
-      pretty.onclick=()=>{
-        formatted=!formatted;
-        try {
-          if(formatted){
-            const value=JSON.parse(text);
+      const value=parseArgs(text);
+      if(value && typeof value==='object'){
+        pretty.hidden=false;
+        const toggle=()=>{
+          if(!detail.redraw){
             detail.redraw=()=>renderJSON(block,value);
             detail.redraw();
+            pretty.textContent='查看原文';
           }else{
             detail.redraw=null;
             block.className='json plain';
             block.textContent=text;
+            pretty.textContent='格式化';
           }
-        }
-        catch { pretty.hidden=true; return; }
-        pretty.textContent=formatted?'查看原文':'格式化';
-      };
+        };
+        pretty.onclick=toggle;
+        toggle();
+      }else block.textContent=text;
       copy.onclick=async()=>{
         try { await navigator.clipboard.writeText(text); copy.textContent='已复制'; }
         catch { copy.textContent='复制失败'; }
@@ -287,10 +326,15 @@ function append(row,first) {
     actions.append(button);
     return button;
   }
-  const expand=action('全部展开'), collapse=action('全部折叠'), copy=action('复制预览');
+  const expand=action('全部展开'), collapse=action('全部折叠'), original=action('查看原始 JSON'), copy=action('复制预览');
   viewer.append(actions,raw);
   detail.append(summary,viewer);
   const item={row,node,detail,raw,expand,collapse,wire};
+  original.onclick=()=>{
+    item.original=!item.original;
+    original.textContent=item.original?'格式化':'查看原始 JSON';
+    showJSON(item);
+  };
   expand.onclick=()=>showJSON(item,'all');
   collapse.onclick=()=>showJSON(item,'none');
   copy.onclick=async()=>{
@@ -303,6 +347,10 @@ function append(row,first) {
   detail.ontoggle=()=>{ if(detail.open) showJSON(item); else raw.textContent=''; };
   rows.set(row.sequence,item);
   el('feed').append(node);
+  if(category(row)==='network'){
+    if(wire) visibleWire.observe(wire);
+    else detail.open=true;
+  }
 }
 // Samples are immutable. Retain the match, not a second copy of the payload.
 function matchesSearch(item,term) {
@@ -351,6 +399,7 @@ function badge(){
 window.addEventListener('scroll',badge,{passive:true});
 el('latest').onclick=()=>{
   for(const [id,item] of rows) if(item.expired) {
+    if(item.wire) visibleWire.unobserve(item.wire);
     item.node.remove();
     rows.delete(id);
   }
@@ -363,9 +412,10 @@ function update(data) {
   const top=anchor?.getBoundingClientRect().top;
   const reset=data.first==null || captureOrigin!==data.origin || (data.origin==null && data.first>cursor);
   captureOrigin=data.origin;
-  if(reset) { rows.clear(); el('feed').replaceChildren(); cursor=unread=0; }
+  if(reset) { visibleWire.disconnect(); rows.clear(); el('feed').replaceChildren(); cursor=unread=0; }
   for(const [id,item] of rows) if(id<data.first) {
     if(item.node===anchor) { item.expired=true; continue; }
+    if(item.wire) visibleWire.unobserve(item.wire);
     item.node.remove(); rows.delete(id);
   }
   for(const row of data.samples) {

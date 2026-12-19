@@ -28,6 +28,15 @@ input{accent-color:var(--accent)}.payload{margin-top:.7rem}.payload>summary{colo
 .json .string{color:var(--str);font-weight:400}
 .json .number{color:var(--number)}
 .json .boolean{color:var(--literal);font-weight:600}
+.json .reply-md,.json .multiline{display:block;color:var(--ink);background:var(--bar);padding:.75rem 1rem;margin:.25rem 0 .5rem 1.4em;border-left:3px solid var(--line);border-radius:.35rem;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
+.json .reply-md{font:15px/1.65 system-ui}
+.reply-md h3,.reply-md ul,.reply-md ol,.reply-md blockquote{margin:.4em 0}
+.reply-md blockquote{border-left:3px solid var(--accent);padding-left:.8em;color:var(--muted)}
+.reply-md code,.reply-md pre{background:var(--surface);border:1px solid var(--line);padding:.05em .3em;border-radius:.3em}
+.reply-md pre{padding:.75em;margin-bottom:.2em}
+.reply-md a{color:var(--accent)}
+.reply-md table{border-collapse:collapse;display:block;overflow:auto}
+.reply-md td,.reply-md th{border:1px solid var(--line);padding:.2em .6em}
 .json .null{color:var(--muted);font-style:italic}
 .json details:hover>.children{border-left-color:var(--accent)}
 @media(max-width:600px){body{padding:0 .45rem 3rem;margin-top:1rem}section{padding:.55rem}.toolbar{position:static}.json,.json.four{font-size:13px;--indent:1.55ch;padding:.45rem .18rem}.actions{padding:.5rem;gap:.32rem}.actions button{padding:.36rem .55rem}.actions strong{display:none}}

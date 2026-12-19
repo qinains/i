@@ -18,7 +18,7 @@
 <label>搜索 <input id="filter" type="search" placeholder="模型、阶段或内容"></label>
 <label>JSON <select id="format"><option value="2">缩进 2 空格</option><option value="4">缩进 4 空格</option><option value="0">紧凑</option></select></label>
 <label><input id="body" type="checkbox" checked>仅显示正文</label>
-<label><input id="decode" type="checkbox" checked>展开 JSON 字符串</label>
+<label><input id="decode" type="checkbox" checked>格式化字符串</label>
 <label><input id="tree" type="checkbox" checked>树形 JSON</label>
 </div>
 <p id="totals"></p>
@@ -28,6 +28,7 @@
 </section>
 </main>
 <script nonce="@NONCE@">
+@MARKDOWN@
 @SCRIPT@
 </script>
 </html>
