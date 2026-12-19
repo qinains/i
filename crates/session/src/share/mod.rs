@@ -146,6 +146,9 @@ impl Host {
         self.jobs = Some(jobs);
     }
 
+    pub fn can_retry_begin(&self) -> bool {
+        self.active_turn().is_none() && !self.store.uncertain
+    }
     fn active_turn(&self) -> Option<u64> {
         self.active.as_ref().map(|turn| turn.id)
     }

@@ -38,9 +38,12 @@ fn update<T>(path: &Path, change: impl FnOnce(&mut Vec<Value>) -> Result<(T, boo
     if changed {
         let bytes = serde_json::to_vec(&inbox)?;
         ensure!(bytes.len() <= MAX_BYTES, "steering inbox too large");
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-        temp.write_all(&bytes)?;
-        state::commit_temp(temp, path)?;
+        state::storage::stage(|| {
+            let mut temp =
+                tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
+            temp.write_all(&bytes)?;
+            state::commit_temp(temp, path)
+        })?;
     }
     Ok(result)
 }

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 mod snapshot;
+pub mod storage;
 pub use snapshot::{replace_snapshot, replace_snapshot_checked, try_replace_cloned};
 use std::{
     fs::{self, File, OpenOptions},
@@ -73,9 +74,11 @@ impl Drop for Lock {
     }
 }
 pub fn atomic(path: &Path, value: &Value) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-    serde_json::to_writer_pretty(&mut temp, value)?;
-    commit_temp(temp, path)
+    storage::stage(|| {
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
+        serde_json::to_writer_pretty(&mut temp, value)?;
+        commit_temp(temp, path)
+    })
 }
 
 pub fn commit_temp(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {

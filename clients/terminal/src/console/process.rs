@@ -588,8 +588,18 @@ pub(super) struct Launcher<'a> {
     pub approval: &'a Arc<AtomicBool>,
 }
 impl Launcher<'_> {
+    // Take the lease before removing the draft from the queue or publishing
+    // a Share turn. A failed allocation must not leave a phantom active turn.
+    pub fn lease(&self) -> Result<tempfile::NamedTempFile> {
+        super::state::storage::stage(|| {
+            let owner = tempfile::NamedTempFile::new_in(self.runtime)?;
+            owner.as_file().try_lock()?;
+            Ok(owner)
+        })
+    }
     pub fn start(
         &self,
+        owner: tempfile::NamedTempFile,
         args: &[String],
         task: Task,
         eof: bool,
@@ -608,8 +618,6 @@ impl Launcher<'_> {
         let send_frame =
             task.text.len() > INLINE_TASK_BYTES && reflection_args(&task.text)?.is_none();
         // The kernel releases this per-turn lease even if Drop never runs.
-        let owner = tempfile::NamedTempFile::new_in(runtime)?;
-        owner.as_file().try_lock()?;
         command.env("I_CONSOLE_OWNER_LEASE", owner.path());
         command.env_remove("I_CONSOLE_NET");
         if let Some(samples) = &net {

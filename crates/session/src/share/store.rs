@@ -85,7 +85,7 @@ pub(super) struct Store {
     end: usize,
     count: usize,
     hash: [u8; 32],
-    uncertain: bool,
+    pub(super) uncertain: bool,
 }
 
 impl Store {
@@ -152,9 +152,9 @@ impl Store {
                     "share journal changed"
                 );
                 self.uncertain = true;
-                file.write_all(hex(&hash).as_bytes())?;
-                file.write_all(&payload)?;
-                file.write_all(b"\n")?;
+                append_bytes(&mut file, hex(&hash).as_bytes())?;
+                append_bytes(&mut file, &payload)?;
+                append_bytes(&mut file, b"\n")?;
                 file.sync_all()?;
                 self.uncertain = false;
                 self.hash = hash;
@@ -166,13 +166,15 @@ impl Store {
         let payload = serde_json::to_vec(new)?;
         ensure!(payload.len() <= limit, "share journal full");
         let hash = digest(&[0; 32], &payload);
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(self.path.parent().context("missing parent")?)?;
-        tmp.write_all(HEADER)?;
-        tmp.write_all(hex(&hash).as_bytes())?;
-        tmp.write_all(&payload)?;
-        tmp.write_all(b"\n")?;
-        commit_temp(tmp, &self.path)?;
+        crate::state::storage::stage(|| {
+            let mut tmp =
+                tempfile::NamedTempFile::new_in(self.path.parent().context("missing parent")?)?;
+            tmp.write_all(HEADER)?;
+            tmp.write_all(hex(&hash).as_bytes())?;
+            tmp.write_all(&payload)?;
+            tmp.write_all(b"\n")?;
+            commit_temp(tmp, &self.path)
+        })?;
         self.uncertain = true;
         crate::session_log::sync_parent(&self.path)?;
         self.uncertain = false;
@@ -181,6 +183,20 @@ impl Store {
         self.count = 1;
         Ok(())
     }
+}
+
+// Only retry an unaccepted suffix, never a record or a failed sync.
+fn append_bytes(file: &mut impl Write, mut bytes: &[u8]) -> Result<()> {
+    crate::state::storage::stage(|| {
+        while !bytes.is_empty() {
+            match file.write(bytes) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(0) => anyhow::bail!("share journal write stalled"),
+                other => bytes = &bytes[other?..],
+            }
+        }
+        Ok(())
+    })
 }
 
 fn hex(hash: &[u8; 32]) -> String {
@@ -197,6 +213,35 @@ mod tests {
     use super::*;
     use crate::share::{Delivery, Host, Input, Intent};
     use std::fs;
+
+    #[test]
+    fn out_of_space_after_partial_append_does_not_duplicate_prefix() {
+        use crate::state::storage;
+        struct Partial(Vec<u8>, bool);
+        impl Write for Partial {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.0.is_empty() && !self.1 {
+                    self.1 = true;
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                let n = buf.len().min(3);
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::File::create(dir.path().join(storage::FILE))
+            .unwrap()
+            .set_len(storage::EMERGENCY)
+            .unwrap();
+        let mut file = Partial(Vec::new(), false);
+        storage::with_reserve(dir.path(), || append_bytes(&mut file, b"abcdefg")).unwrap();
+        assert_eq!(file.0, b"abcdefg");
+        assert!(file.1);
+    }
 
     fn prompt() -> Input {
         Input {

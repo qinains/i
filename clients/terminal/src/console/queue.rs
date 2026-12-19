@@ -17,6 +17,9 @@ impl Queue {
     pub fn ready(&self) -> bool {
         !self.ready.is_empty()
     }
+    pub fn front(&self) -> Option<&Task> {
+        self.ready.front()
+    }
     #[cfg(unix)]
     pub fn only_goal(&self, next: &Task) -> bool {
         self.held.is_empty()

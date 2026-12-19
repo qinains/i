@@ -1,19 +1,10 @@
 use anyhow::{Context, Result, bail};
 use std::{path::Path, time::Duration};
 
-const RESERVE: u64 = 16 * 1024 * 1024;
+pub(super) use i_session::state::storage::full;
+use i_session::state::storage::{self, EMERGENCY, MIN_FREE as RESERVE};
 const MAX_DELAY: u64 = 30;
 const WARN: u64 = 1024 * 1024 * 1024;
-const EMERGENCY: u64 = 32 * 1024 * 1024;
-
-pub(super) fn full(error: &anyhow::Error) -> bool {
-    error.chain().any(|e| {
-        e.downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
-            || e.downcast_ref::<serde_json::Error>()
-                .is_some_and(|e| e.io_error_kind() == Some(std::io::ErrorKind::StorageFull))
-    })
-}
 
 pub(super) fn local() -> bool {
     std::env::var_os("I_CONSOLE_SHARED_TASK").is_none()
@@ -23,15 +14,9 @@ pub(super) fn local() -> bool {
 // One disposable file per desktop, not per session. A sparse file would not
 // actually give us space back when the next snapshot runs out of room.
 fn reserve_file(cache: &Path, release: bool) -> Result<bool> {
-    let path = cache.join("i-emergency-v1.reserve");
+    let path = cache.join(storage::FILE);
     if release {
-        if path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == EMERGENCY)
-        {
-            std::fs::remove_file(path)?;
-            return Ok(true);
-        }
+        return Ok(storage::release(cache));
     } else if !path.try_exists()? && i_services::available_space(volume(cache)?)? > WARN + EMERGENCY
     {
         use std::io::Read;

@@ -124,12 +124,23 @@ pub(super) fn begin(
         approval::bind_submission(mode, &id.to_string(), granted)?;
     }
 
-    if let Some(host) = shared
-        && let Some(key) =
-            host.session()
-                .begin(&task.text, !task.memory.is_empty(), task.submission)?
-    {
-        task_args.extend(["--completion-key".into(), key.to_string()]);
+    if let Some(host) = shared {
+        match host
+            .session()
+            .begin(&task.text, !task.memory.is_empty(), task.submission)
+        {
+            Ok(Some(key)) => task_args.extend(["--completion-key".into(), key.to_string()]),
+            Ok(None) => {}
+            Err(error) => {
+                // Only an uncommitted turn can stay queued for the storage gate.
+                if i_session::state::storage::full(&error) && !host.state()?.can_retry_begin() {
+                    anyhow::bail!(
+                        "Share journal commit uncertain; reopen the session before continuing: {error:#}"
+                    );
+                }
+                return Err(error);
+            }
+        }
     }
 
     Ok(())

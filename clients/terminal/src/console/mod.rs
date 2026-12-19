@@ -26,6 +26,7 @@ use std::{
 
 use i_services::without;
 mod launch;
+mod storage;
 use launch::{manifest, validate_args};
 
 mod footer;
@@ -241,6 +242,13 @@ fn show_connection_message(
 }
 
 pub fn run(args: &[String]) -> Result<i32> {
+    let Ok(paths) = AppPaths::desktop() else {
+        return run_inner(args);
+    };
+    state::storage::with_reserve(&paths.cache_dir, || run_inner(args))
+}
+
+fn run_inner(args: &[String]) -> Result<i32> {
     #[cfg(unix)]
     {
         let mut restart = None;
@@ -325,6 +333,7 @@ fn console_run(
         .or_else(|| option(&backend, "--dir"))
         .unwrap_or_else(|| ".".into());
     let workspace = dunce::canonicalize(&root)?;
+    storage::startup(&paths);
     let (_, store) = paths.workspace(&workspace, None)?;
     let sessions = state::inside(&store, Path::new("sessions"))?;
     let reopen_session =
@@ -341,8 +350,10 @@ fn console_run(
             current_session.to_string_lossy().into_owned(),
         ]);
     }
-    fs::create_dir_all(&paths.runtime_dir)?;
-    let directory = tempfile::tempdir_in(&paths.runtime_dir)?;
+    let directory = state::storage::stage(|| {
+        fs::create_dir_all(&paths.runtime_dir)?;
+        Ok(tempfile::tempdir_in(&paths.runtime_dir)?)
+    })?;
     let inbox = directory.path().join("inbox.json");
     let mode = directory.path().join("approval-mode.json");
     let initial_mode = policy.mode(&store, &sessions, &current_session);
@@ -353,7 +364,7 @@ fn console_run(
     if external {
         launch::replace_plugins(&validator, &path, initial, false)?;
     } else {
-        fs::write(&path, serde_json::to_vec(&initial)?)?;
+        state::storage::stage(|| Ok(fs::write(&path, serde_json::to_vec(&initial)?)?))?;
     }
     backend = without(&backend, "--plugins");
     backend.extend(["--plugins".into(), path.to_string_lossy().into_owned()]);
@@ -447,6 +458,7 @@ fn console_run(
         runtime: directory.path(),
         approval: &approval,
     };
+    let mut disk = storage::Gate::default();
 
     if !ui.is_interactive() {
         ui.note("Type a task; /help lists commands.")?;
@@ -827,7 +839,27 @@ fn console_run(
                 ui.note(&format!("> {text}  [/continue ×{remaining}]"))?;
                 queue.push(text.into());
             }
-            if let Some(mut task) = queue.next() {
+            if let Some(_pending_task) = queue.front()
+                && let Some((owner, task_args)) = disk.acquire(&paths, &store, &mut ui, || {
+                    let owner = launcher.lease()?;
+                    let args = backend.clone();
+                    #[cfg(unix)]
+                    let args = {
+                        let mut args = args;
+                        shared_events::begin(
+                            _pending_task,
+                            &mut args,
+                            &shared,
+                            &bridge,
+                            &mode,
+                            allow_all,
+                        )?;
+                        args
+                    };
+                    Ok((owner, args))
+                })?
+                && let Some(mut task) = queue.next()
+            {
                 ui.disarm_escape();
                 #[cfg(unix)]
                 let local = task.submission.is_none() && bridge.access().is_none();
@@ -844,13 +876,6 @@ fn console_run(
                 if task.submission.is_some() || bridge.access().is_some() {
                     task.terminal = false;
                 }
-                let task_args = backend.clone();
-                #[cfg(unix)]
-                let task_args = {
-                    let mut args = task_args;
-                    shared_events::begin(&task, &mut args, &shared, &bridge, &mode, allow_all)?;
-                    args
-                };
                 ui.begin_tool_turn()?;
                 meters.borrow_mut().clear();
                 update_footer(&mut ui, &task_args, &current_session, footer::Event::Start)?;
@@ -878,19 +903,26 @@ fn console_run(
                     && task.verification.is_none()
                     && current_session.parent() == Some(&sessions)
                 {
-                    match login::arm(
-                        &paths,
-                        &workspace,
-                        &current_session,
-                        &task.text,
-                        goal_running,
-                    ) {
+                    match state::storage::stage(|| {
+                        login::arm(
+                            &paths,
+                            &workspace,
+                            &current_session,
+                            &task.text,
+                            goal_running,
+                        )
+                    }) {
                         Ok(ticket) => login_ticket = Some(ticket),
+                        Err(error) if state::storage::full(&error) => ui.note(&format!(
+                            "[{} · Login recovery unavailable for this turn]",
+                            crate::labels::ACTIVITY.storage
+                        ))?,
                         Err(_) => ui.note("[Login recovery unavailable for this turn]")?,
                     }
                 }
                 lifecycle.launch(|| {
                     launcher.start(
+                        owner,
                         &task_args,
                         task,
                         closed,
@@ -1557,6 +1589,7 @@ fn console_run(
                     let closed = lifecycle.eof;
                     lifecycle.launch(|| {
                         launcher.start(
+                            launcher.lease()?,
                             &backend,
                             line.into(),
                             closed,

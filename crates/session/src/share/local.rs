@@ -326,16 +326,19 @@ impl LocalHost {
         };
         // Publish a complete descriptor atomically, but don't wait for a disk
         // barrier: the socket and its nonce are valid only for this process.
-        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(
-            &mut temp,
-            &Descriptor {
-                version: VERSION,
-                socket,
-                nonce,
-            },
-        )?;
-        temp.persist(&local.descriptor).map_err(|err| err.error)?;
+        crate::state::storage::stage(|| {
+            let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer(
+                &mut temp,
+                &Descriptor {
+                    version: VERSION,
+                    socket: socket.clone(),
+                    nonce,
+                },
+            )?;
+            temp.persist(&local.descriptor).map_err(|err| err.error)?;
+            Ok(())
+        })?;
         Ok(local)
     }
 
