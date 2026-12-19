@@ -51,7 +51,7 @@ async function checkStringJSON(page){
     arguments:'{"action":"search","query":"build"}',
     text:'{"matches":[{"preview":"<b>literal</b>"}],"next_start":null}',
     error:'ERROR: invalid input\nExample: {"start":0}.',
-    items:'[]', broken:'{oops}', id:'123'
+    items:'[]', broken:'{oops}', id:'123', enabled:true, count:5, missing:null
   });
   await page.route('**/raw/999',route=>route.fulfill({body:wire}));
   await page.evaluate(text=>{
@@ -66,6 +66,13 @@ async function checkStringJSON(page){
   assert.match(await preview.innerText(),/"start": 0/);
   assert.match(await preview.innerText(),/"id": "123"/);
   assert.equal(await preview.locator('b').count(),0);
+  for(const tree of [true,false]){
+    await page.locator('#tree').setChecked(tree);
+    const colors=await preview.evaluate(node=>['key','string','number','boolean','null']
+      .map(kind=>getComputedStyle(node.querySelector('.'+kind)).color));
+    assert.equal(new Set(colors).size,5);
+  }
+  await page.check('#tree');
   await card.locator(':scope > details > summary').first().click();
   const raw=card.locator(':scope > details > .json');
   await card.getByText('格式化',{exact:true}).click();

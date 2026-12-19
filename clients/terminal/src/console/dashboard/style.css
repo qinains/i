@@ -22,6 +22,13 @@ input{accent-color:var(--accent)}.payload{margin-top:.7rem}.payload>summary{colo
 .json details[open]>summary .count{display:none}
 .json summary:hover,.json .leaf:hover,.json .end:hover,.json summary:focus-visible{background:var(--hover)}
 .json .end{color:var(--branch)}.count{font-weight:400;color:var(--muted);font-size:.88em}
-.string{color:var(--str)}.number{color:var(--num);font-weight:600}.boolean,.null{color:var(--literal)}
+.json{color:var(--muted);font-variant-numeric:tabular-nums;--number:#a44905}
+@media(prefers-color-scheme:dark){.json{--number:#ffbd80}}
+.json .key{color:var(--accent);font-weight:600}
+.json .string{color:var(--str);font-weight:400}
+.json .number{color:var(--number)}
+.json .boolean{color:var(--literal);font-weight:600}
+.json .null{color:var(--muted);font-style:italic}
+.json details:hover>.children{border-left-color:var(--accent)}
 @media(max-width:600px){body{padding:0 .45rem 3rem;margin-top:1rem}section{padding:.55rem}.toolbar{position:static}.json,.json.four{font-size:13px;--indent:1.55ch;padding:.45rem .18rem}.actions{padding:.5rem;gap:.32rem}.actions button{padding:.36rem .55rem}.actions strong{display:none}}
 #effects{white-space:pre-line}
