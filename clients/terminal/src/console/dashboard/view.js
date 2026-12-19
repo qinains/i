@@ -12,20 +12,40 @@ function source(row){
   return el('body').checked ? (row.body ?? row) : row;
 }
 function showJSON({row,raw,expand,collapse},mode='auto') {
-  const value=source(row);
+  const tree=renderJSON(raw,source(row),mode);
+  expand.hidden=collapse.hidden=!tree;
+}
+function stringJSON(value){
+  if(typeof value!=='string') return;
+  const marker='\nExample:';
+  const split=value.lastIndexOf(marker);
+  const lead=split<0?'':value.slice(0,split+marker.length);
+  const text=lead?value.slice(lead.length).trim().replace(/\.$/,''):value.trim();
+  if(!text.startsWith('{') && !text.startsWith('[')) return;
+  const parsed=parseArgs(text);
+  if(typeof parsed!=='string') return {parsed,lead};
+}
+function renderJSON(raw,value,mode='auto') {
   const indent=Number(el('format').value);
   const tree=el('tree').checked && indent!==0;
-  expand.hidden=collapse.hidden=!tree;
+  const decode=el('decode').checked;
   raw.className='json'+(!tree?' plain':indent===4?' four':'');
-  const decoded=(key,v)=>key==='arguments' && el('decode').checked ? parseArgs(v) : v;
   if(!tree){
-    raw.textContent=JSON.stringify(value,decoded,indent);
-    return;
+    raw.textContent=JSON.stringify(value,null,indent);
+    return false;
   }
   let budget=350;
-  function branch(key,v,prefix,comma,depth){
+  function branch(v,prefix,comma,depth){
     budget--;
-    v=decoded(key,v);
+    const embedded=decode && stringJSON(v);
+    if(embedded){
+      const badge=document.createElement('span');
+      badge.className='str-tag';
+      badge.textContent='str';
+      badge.title='原始类型为字符串，复制时保留原文';
+      prefix=[prefix,badge,embedded.lead?embedded.lead+'\n':''];
+      v=embedded.parsed;
+    }else prefix=[prefix];
     const array=Array.isArray(v);
     const keys=v!==null && typeof v==='object'?Object.keys(v):[];
     if(!keys.length){
@@ -33,7 +53,7 @@ function showJSON({row,raw,expand,collapse},mode='auto') {
       line.className='leaf';
       token.className=v===null?'null':typeof v;
       token.textContent=JSON.stringify(v);
-      line.append(prefix,token,comma);
+      line.append(...prefix,token,comma);
       return line;
     }
     const node=document.createElement('details'), title=document.createElement('summary');
@@ -41,14 +61,14 @@ function showJSON({row,raw,expand,collapse},mode='auto') {
     count.className='count';
     const close=(array?']':'}')+comma;
     count.textContent=' … '+close+'  '+keys.length+(array?' 项':' 个字段');
-    title.append(prefix+(array?'[':'{'),count);
+    title.append(...prefix,array?'[':'{',count);
     children.className='children';
     end.className='end';
     end.textContent=close;
     node.append(title,children,end);
     const populate=()=>{
       if(children.childElementCount) return;
-      keys.forEach((k,i)=>children.append(branch(k,v[k],array?'':JSON.stringify(k)+': ',i===keys.length-1?'':',',depth+1)));
+      keys.forEach((k,i)=>children.append(branch(v[k],array?'':JSON.stringify(k)+': ',i===keys.length-1?'':',',depth+1)));
     };
     node.ontoggle=()=>{if(node.open) populate();};
     if(mode==='all'||(mode==='auto' && (depth===0 || depth<8 && keys.length<=budget))){
@@ -57,7 +77,8 @@ function showJSON({row,raw,expand,collapse},mode='auto') {
     }
     return node;
   }
-  raw.replaceChildren(branch('',value,'','',0));
+  raw.replaceChildren(branch(value,'','',0));
+  return true;
 }
 const requestRow=row=>/\.(before_plugin|request)$/.test(row.stage);
 function category(row){
@@ -72,12 +93,14 @@ function rawPanel(add,row){
   const summary=document.createElement('summary');
   const label=row.stage==='wire.request'?'发送前原文':row.stage==='wire.response'?'响应原文 · HTTP '+row.body.status:row.stage.startsWith('tool.')?'工具参数和结果':'插件转换前 · 非最终请求';
   summary.textContent=label+' · '+row.raw_bytes+' B';
-  const pretty=document.createElement('button'),copy=document.createElement('button'),block=document.createElement('pre');
+  const pretty=document.createElement('button'),copy=document.createElement('button'),block=document.createElement('div');
+  block.className='json plain';
   detail.append(summary,pretty,copy,block);
   let controller;
   detail.ontoggle=async()=>{
     controller?.abort();
-    pretty.onclick=copy.onclick=null;
+    pretty.onclick=copy.onclick=detail.redraw=null;
+    block.className='json plain';
     block.textContent='';
     if(!detail.open) return;
     controller=new AbortController();
@@ -95,7 +118,17 @@ function rawPanel(add,row){
       let formatted=false;
       pretty.onclick=()=>{
         formatted=!formatted;
-        try { block.textContent=formatted?JSON.stringify(JSON.parse(text),null,Number(el('format').value)||2):text; }
+        try {
+          if(formatted){
+            const value=JSON.parse(text);
+            detail.redraw=()=>renderJSON(block,value);
+            detail.redraw();
+          }else{
+            detail.redraw=null;
+            block.className='json plain';
+            block.textContent=text;
+          }
+        }
         catch { pretty.hidden=true; return; }
         pretty.textContent=formatted?'查看原文':'格式化';
       };
@@ -105,6 +138,7 @@ function rawPanel(add,row){
       };
     } catch { if(!signal.aborted) block.textContent='原文已过期或连接已断开。'; }
   };
+  return detail;
 }
 function append(row,first) {
   const node=document.createElement('article');
@@ -117,7 +151,7 @@ function append(row,first) {
   const when=row.time_ms?new Date(row.time_ms).toLocaleTimeString()+' · ':'';
   const tag=row.turn?row.turn.slice(-6)+' / '+row.request+' · ':'';
   add('h3',when+tag+row.stage+' · #'+row.sequence);
-  if(row.raw_bytes) rawPanel(add,row);
+  const wire=row.raw_bytes?rawPanel(add,row):null;
   if(row.raw_omitted) add('p','原文超过 16 MiB，未保留 · '+row.raw_omitted+' B');
   const body=row.body ?? row;
   if(row.omitted) add('p',row.omitted);
@@ -236,7 +270,7 @@ function append(row,first) {
   const expand=action('全部展开'), collapse=action('全部折叠'), copy=action('复制预览');
   viewer.append(actions,raw);
   detail.append(summary,viewer);
-  const item={row,node,detail,raw,expand,collapse};
+  const item={row,node,detail,raw,expand,collapse,wire};
   expand.onclick=()=>showJSON(item,'all');
   collapse.onclick=()=>showJSON(item,'none');
   copy.onclick=async()=>{
@@ -283,7 +317,10 @@ function filter() {
 }
 for(const id of ['filter','view','failed']) el(id).oninput=filter;
 for(const id of ['format','body','decode','tree']) el(id).oninput=()=>{
-  for(const item of rows.values()) if(item.detail.open) showJSON(item);
+  for(const item of rows.values()){
+    if(item.detail.open) showJSON(item);
+    item.wire?.redraw?.();
+  }
 };
 const bottom=()=>document.documentElement.scrollHeight-innerHeight-scrollY<=24;
 function badge(){

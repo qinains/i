@@ -10,6 +10,7 @@ input{accent-color:var(--accent)}.payload{margin-top:.7rem}.payload>summary{colo
 .actions strong{font-size:.87rem;margin-right:auto}.actions button{font:500 .84rem system-ui;border-radius:2rem;color:var(--muted);padding:.32rem .75rem}
 .actions button:hover,.actions button:focus-visible{color:var(--accent);border-color:currentColor}
 .json{padding:.85rem;overflow:auto;tab-size:2;font:14px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;--indent:3ch}
+.json .str-tag{display:inline-block;margin-right:.6em;padding:0 .45em;border-radius:.35em;color:var(--accent);background:var(--hover);font:600 .82em/1.5 ui-monospace,monospace;vertical-align:middle}
 .json.plain{white-space:pre-wrap;overflow-wrap:anywhere}
 .children{margin-left:.64em;padding-left:calc(var(--indent) - .64em);border-left:1px dashed var(--line)}
 .json.four{--indent:5ch}

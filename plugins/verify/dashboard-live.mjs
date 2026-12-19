@@ -30,6 +30,7 @@ try {
   assert.match(await page.locator('#effects').innerText(),/first-model/);
   assert.equal(await page.locator('#usage').textContent(),'turn 1');
   const original=await feed.first().elementHandle();
+  await checkStringJSON(page);
   console.log('loaded');
   await feed.nth(1).waitFor();
   assert.ok(await original.evaluate(node=>node.isConnected));
@@ -43,4 +44,36 @@ try {
   assert.deepEqual(errors,[]);
 } finally {
   await browser.close();
+}
+
+async function checkStringJSON(page){
+  const wire=JSON.stringify({
+    arguments:'{"action":"search","query":"build"}',
+    text:'{"matches":[{"preview":"<b>literal</b>"}],"next_start":null}',
+    error:'ERROR: invalid input\nExample: {"start":0}.',
+    items:'[]', broken:'{oops}', id:'123'
+  });
+  await page.route('**/raw/999',route=>route.fulfill({body:wire}));
+  await page.evaluate(text=>{
+    append({sequence:999,stage:'wire.response',raw_bytes:text.length,body:JSON.parse(text)},1);
+  },wire);
+  const card=page.locator('#feed article').last();
+  await card.locator('.payload > summary').click();
+  const preview=card.locator('.payload .json');
+  await preview.locator('.str-tag').first().waitFor();
+  assert.deepEqual(await preview.locator('.str-tag').allTextContents(),Array(4).fill('str'));
+  assert.match(await preview.innerText(),/ERROR: invalid input/);
+  assert.match(await preview.innerText(),/"start": 0/);
+  assert.match(await preview.innerText(),/"id": "123"/);
+  assert.equal(await preview.locator('b').count(),0);
+  await card.locator(':scope > details > summary').first().click();
+  const raw=card.locator(':scope > details > .json');
+  await card.getByText('格式化',{exact:true}).click();
+  assert.equal(await raw.locator('.str-tag').count(),4);
+  await page.uncheck('#decode');
+  assert.equal(await card.locator('.str-tag').count(),0);
+  await page.check('#decode');
+  await card.getByText('查看原文',{exact:true}).click();
+  assert.equal(await raw.textContent(),wire);
+  await page.evaluate(()=>{rows.get(999).node.remove();rows.delete(999);});
 }
