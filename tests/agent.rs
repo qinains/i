@@ -106,7 +106,8 @@ fn server_route(
     let handle = thread::spawn(move || {
         let mut requests = vec![];
         for (status, reply) in replies {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            // The console and plugin subprocesses can cold-start between requests.
+            let deadline = Instant::now() + Duration::from_secs(45);
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -6411,9 +6412,16 @@ fn console_accepts_steering_during_tools_and_queues_followups() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(45);
     while !dir.path().join("started").exists() {
-        assert!(Instant::now() < deadline, "console never started tool");
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "console never started tool: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         if child.try_wait().unwrap().is_some() {
             let output = child.wait_with_output().unwrap();
             panic!(
@@ -6429,6 +6437,7 @@ fn console_accepts_steering_during_tools_and_queues_followups() {
         .unwrap()
         .write_all(b"/steer change direction\n/steer second correction\n/queue next task\n")
         .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             let _ = child.kill();

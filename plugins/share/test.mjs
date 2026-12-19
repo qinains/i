@@ -768,6 +768,8 @@ test(
         const {render}=renderer({tr:key=>key});
         const target=document.createElement("section");
         const shell=id=>render(target,{tool:{type:"tool",name:"shell",step:id,id,arguments:{command:"ls"}}});
+        // Firefox only toggles a summary's parent when attached to the document.
+        document.body.append(target);
         shell(1);
         const first=target.firstChild,opened=first.open;
         render(target,{tool:{type:"tool_result",id:1,text:"ok"}});
@@ -776,7 +778,9 @@ test(
         const group=target.firstChild;
         group.firstChild.click();
         render(target,{tool:{type:"tool_result",id:2,text:"ERROR: missing"}});
-        return [opened,first.open,group.open,!!group.querySelector(".reply"),target.childElementCount];
+        const states=[opened,first.open,group.open,!!group.querySelector(".reply"),target.childElementCount];
+        target.remove();
+        return states;
       });
       assert.deepEqual(states,[true,false,false,true,1]);
     });

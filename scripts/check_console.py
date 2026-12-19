@@ -590,7 +590,7 @@ for line in sys.stdin:
     (root/'used').write_text('12')
     original=(config/'config.json').read_bytes()
     for fixed,model in [(True,'fixture-two'),(False,'fixture-one')]:
-        console=Console(root,backend,quota_fixture=True,auto_screen=fixed,terminal={'TERM_PROGRAM':'zed'})
+        console=Console(root,backend,quota_fixture=True,auto_screen=fixed,terminal={'TERM_PROGRAM':'zed','I_LANG':'en'})
         try:
             def click_field(label):
                 row,col=next((i,line.index(label)+1) for i,cells in enumerate(console.screen.lines,1)
@@ -805,7 +805,7 @@ else: print('任务完成',flush=True)
             console.send('tool-stream\r')
             # At 32 columns the summary can truncate the tool name after the count.
             def latest_count():
-                return max(map(int,re.findall(rb'(\d+) tool calls?\b',console.data)),default=0)
+                return max(map(int,re.findall(r'(\d+) 次工具调用'.encode(),console.data)),default=0)
             console.wait(lambda:latest_count()>0)
             assert (b'\x1b[?1049h' in console.data)==fixed
             initial=latest_count()
@@ -873,14 +873,17 @@ else: print('任务完成',flush=True)
                 assert len(matches)==1,(fixed,label,lines)
                 gap=lines[matches[0]+1:console.screen.y]
                 assert console.screen.y>matches[0] and not any(not a and not b for a,b in zip(gap,gap[1:])),(fixed,label,lines)
-            console.wait(lambda:b'12 saved tool calls' in console.data)
+            console.wait(lambda:'12 次历史工具调用'.encode() in console.data)
             check_gap('saved reply')
+            # Inline history already prints the inspection shortcut. Opening
+            # the overlay must not add another copy to the transcript.
+            shortcuts=sum('/tools saved 1' in line for line in rows())
             console.send('/tools saved 1\r')
             console.wait(lambda:any('▸ #12 shell' in line for line in rows()))
             console.send(b'\x1b')
             console.wait(lambda:not any('▸ #12 shell' in line for line in rows()))
             check_gap('saved reply')
-            assert not any('/tools saved 1' in line for line in rows())
+            assert sum('/tools saved 1' in line for line in rows())<=shortcuts, rows()
             console.send('focus-check\r')
             console.wait(lambda:b'FOCUS_READY' in console.data)
             check_gap('FOCUS_READY')
@@ -1058,12 +1061,12 @@ else: print('任务完成',flush=True)
         assert ''.join(console.screen.lines[console.screen.y-1]).startswith('> 开头')
         console.send(b'\x1b[H');assert console.screen.line().startswith('> 开头');assert console.screen.x==2
         console.send(b'\x15')
-        assert any(''.join(row).rstrip() == '[Turn finished]' for row in console.screen.lines[:console.screen.y])
+        assert any(''.join(row).startswith('[本轮完成]') for row in console.screen.lines[:console.screen.y]), console.screen.lines
         console.send('很长中文'*3)
         console.screen.resize(20);fcntl.ioctl(console.slave,termios.TIOCSWINSZ,struct.pack('HHHH',10,20,0,0))
         console.pump(.3);assert console.screen.x<20
         console.send(b'\x15');assert console.screen.line()=='>'
-        assert any(''.join(row).rstrip() == '[Turn finished]' for row in console.screen.lines[:console.screen.y])
+        assert any(''.join(row).startswith('[本轮完成]') for row in console.screen.lines[:console.screen.y]), console.screen.lines
         console.send('/approval auto\r');console.send('模式\r')
         console.wait(lambda:(root/'mode-1.json').exists())
         assert json.loads((root/'mode-1.json').read_text())['decision']=='allow'
@@ -1084,7 +1087,7 @@ else: print('任务完成',flush=True)
     console=Console(root,backend)
     try:
         console.send('/bg run printf "bg-%s" ok; sleep 60\r')
-        console.wait(lambda:b'background terminal running' in console.data)
+        console.wait(lambda:'后台终端: 1 · /bg'.encode() in console.data)
         console.send('/bg tail 1\r')
         console.wait(lambda:b'bg-ok' in console.data)
         console.send('/bg pty test -t 0 && read -r line && echo answer:$line\r')
@@ -1104,7 +1107,7 @@ else: print('任务完成',flush=True)
         console.wait(lambda:b'#1 stopped' in console.data)
         console.send('/exit\r');console.finish(130, 'goal pause')
     finally: console.close()
-    console=Console(root,backend,session='other')
+    console=Console(root,backend,session='other',terminal={'I_LANG':'en'})
     try:
         before=console.records()
         console.send('/resume\r')
@@ -1184,7 +1187,7 @@ else: print('任务完成',flush=True)
             console.send(b'\x03')
             console.finish(130,'Universal Clipboard')
         finally: console.close()
-    console=Console(root,backend,session='theme',auto_screen=True,terminal={'TERM_PROGRAM':'zed'})
+    console=Console(root,backend,session='theme',auto_screen=True,terminal={'TERM_PROGRAM':'zed','I_LANG':'en'})
     try:
         probe=b'\x1b]11;?\x07'
         assert probe in console.data
@@ -1216,14 +1219,14 @@ else: print('任务完成',flush=True)
         assert console.screen.line()=='> restored',console.screen.line()
         console.send(b'\x15/exit\r');console.finish(0,'idle theme and drag recovery')
     finally: console.close()
-    console=Console(root,backend,session='retry',quota_fixture=True,terminal={'I_FIXED_COMPOSER':'1'})
+    console=Console(root,backend,session='retry',quota_fixture=True,terminal={'I_FIXED_COMPOSER':'1','I_LANG':'en'})
     try:
         def visible_retry():
-            return [''.join(row) for row in console.screen.lines if 'retry #' in ''.join(row)]
+            return [''.join(row) for row in console.screen.lines if 'Retrying #' in ''.join(row)]
         console.send('retry-check\r')
-        for stage,label in [('connection_setup','Connection setup'),('connect_interrupted','TLS/proxy interrupted')]:
+        for stage,label in [('connection_setup','Connecting'),('connect_interrupted','TLS/proxy interrupted')]:
             console.wait(lambda:any(label in row for row in visible_retry()))
-            assert len(visible_retry())==1 and 'Esc twice cancels' in visible_retry()[0],visible_retry()
+            assert len(visible_retry())==1 and 'Esc ×2' in visible_retry()[0],visible_retry()
             (root/stage).touch()
         console.wait(lambda:console.finished(1) and b'RETRY_DONE' in console.data)
         assert not visible_retry(),visible_retry()
@@ -1266,7 +1269,7 @@ else: print('任务完成',flush=True)
         console.close()
         for marker in ('focus-stream','focus-sent','finish-focus'):
             (root/marker).unlink(missing_ok=True)
-    console=Console(root,backend,session='live-selection',terminal={'I_FIXED_COMPOSER':'1'})
+    console=Console(root,backend,session='live-selection',terminal={'I_FIXED_COMPOSER':'1','I_LANG':'en'})
     try:
         def visible_rows():
             return [''.join(row) for row in console.screen.lines]
@@ -1295,7 +1298,7 @@ else: print('任务完成',flush=True)
     console=Console(root,backend,session='focus')
     try:
         console.send('focus-check\r')
-        console.wait(lambda:b'FOCUS_READY' in console.data and b'1 tool call' in console.data)
+        console.wait(lambda:b'FOCUS_READY' in console.data and '1 次工具调用'.encode() in console.data)
         console.send(b'\x1b[O')
         console.pump(.4)
         console.data.clear()
@@ -1307,12 +1310,12 @@ else: print('任务完成',flush=True)
         console.pump(.4)
         assert not console.data, f'unfocused tool output: {bytes(console.data[:300])!r}'
         console.send(b'\x1b[I')
-        console.wait(lambda:'本轮 '.encode() in console.data and b'\x1b[?1002h' in console.data and b'60 tool calls' in console.data)
+        console.wait(lambda:'本轮'.encode() in console.data and b'\x1b[?1002h' in console.data and '60 次工具调用'.encode() in console.data)
         (root/'finish-focus').touch()
         console.wait(lambda:b'FOCUS_DONE' in console.data and console.finished(1))
         console.send('/exit\r');console.finish(0,'focus')
     finally: console.close()
-    console=Console(root,backend,session='mouse')
+    console=Console(root,backend,session='mouse',terminal={'I_LANG':'en'})
     try:
         console.send('mouse-check\r')
         console.wait(lambda:console.finished(1) and b'1 tool call' in console.data)
@@ -1350,7 +1353,7 @@ else: print('任务完成',flush=True)
         assert json.loads((root/'reply.json').read_text())=={'text':'A'}
         console.send('/exit\r');console.finish(0,'manual')
     finally: console.close()
-    console=Console(root,backend,session='double-escape')
+    console=Console(root,backend,session='double-escape',terminal={'I_LANG':'en'})
     try:
         console.send(b'\x1b')
         console.wait(lambda:b'Esc again to exit' in console.data)

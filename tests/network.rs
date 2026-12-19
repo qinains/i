@@ -166,6 +166,7 @@ fn run_observed(
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let observing_retry = retry.is_some();
     let mut child = command.spawn().unwrap();
     let mut out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -196,7 +197,7 @@ fn run_observed(
         }
         b
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(if observing_retry { 40 } else { 20 });
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -510,6 +511,10 @@ fn empty_proxy_overrides_environment() {
     proxy.set_nonblocking(true).unwrap();
     assert!(proxy.accept().is_err());
 }
+// Some runners drop the SYN instead of returning RST. The observer must
+// outlive the client's 15s connection timeout plus process startup.
+const RETRY_OBSERVATION: Duration = Duration::from_secs(25);
+
 // Reserve the port without listening. Dropping a listener lets another
 // concurrent fixture steal the refused endpoint, especially on Windows.
 fn refused_endpoint() -> (socket2::Socket, std::net::SocketAddr) {
@@ -530,7 +535,7 @@ fn cancelling_live_backoff_clears_the_countdown_without_retrying() {
     let (retry, observed) = std::sync::mpsc::channel();
     let cancel = root.path().join("cancel");
     let watcher = thread::spawn(move || {
-        observed.recv_timeout(Duration::from_secs(10)).unwrap();
+        observed.recv_timeout(RETRY_OBSERVATION).unwrap();
         fs::write(cancel, b"").unwrap();
     });
     let output = run_observed(
@@ -562,7 +567,7 @@ fn check_reconnect(live: bool) {
     let (retry, observed) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         observed
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(RETRY_OBSERVATION)
             .expect("client must observe connection refusal before the server starts");
         socket.listen(1).unwrap();
         let listener = TcpListener::from(socket);
