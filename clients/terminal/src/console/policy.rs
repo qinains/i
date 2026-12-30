@@ -163,20 +163,29 @@ fn denied_or_unsaved_approval_changes_leave_runtime_in_ask() -> Result<()> {
         }
     }
     assert_eq!(console_sessions::approval_mode(&store, &session)?, None);
+    assert_eq!(policy.mode(&store, &sessions, &session), "auto");
     assert_eq!(approval::mode(&mode)?, "ask");
 
     let blocked = store.join("session-approval");
     std::fs::write(&blocked, b"keep")?;
     assert!(!menu().handle(&mut ui, auto, false)?);
-    assert_eq!(std::fs::read(&blocked)?, b"keep");
     assert_eq!(approval::mode(&mode)?, "ask");
     assert_eq!(policy.mode(&store, &sessions, &session), "ask");
+    assert!(console_sessions::approval_mode(&store, &session).is_err());
+    assert_eq!(std::fs::read(&blocked)?, b"keep");
     assert_eq!(
         LaunchPolicy::from_args(&["--allow-all".into()]).mode(&store, &sessions, &session),
         "auto"
     );
 
-    std::fs::remove_file(blocked)?;
+    std::fs::remove_file(&blocked)?;
+    std::fs::create_dir(&blocked)?;
+    let setting = blocked.join("a.json");
+    std::fs::write(&setting, b"{")?;
+    assert_eq!(policy.mode(&store, &sessions, &session), "ask");
+    assert_eq!(std::fs::read(&setting)?, b"{");
+    assert_eq!(approval::mode(&mode)?, "ask");
+
     assert!(menu().handle(&mut ui, auto, true)?);
     assert_eq!(approval::mode(&mode)?, "auto");
     assert_eq!(

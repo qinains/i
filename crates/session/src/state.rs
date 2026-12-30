@@ -42,10 +42,16 @@ pub fn inside(root: &Path, relative: &Path) -> Result<PathBuf> {
             Err(error) => return Err(error.into()),
         }
     }
-    ensure!(
-        dunce::canonicalize(ancestor)?.starts_with(&root),
-        "path escapes workspace"
-    );
+    let resolved = dunce::canonicalize(ancestor)?;
+    ensure!(resolved.starts_with(&root), "path escapes workspace");
+    // Windows can report NotFound for a child of a regular file. Only a
+    // directory can contain a missing suffix; an existing leaf may be a file.
+    if ancestor != path {
+        ensure!(
+            fs::metadata(resolved)?.is_dir(),
+            "expected a state directory"
+        );
+    }
     Ok(path)
 }
 // The host supplies the workspace-specific state root, independent of project files.
@@ -162,9 +168,12 @@ mod state_tests {
         fs::write(root.join("file"), b"old")?;
         assert!(read_bounded(root, 1024).is_err());
         assert!(inside(root, root).is_err());
-        #[cfg(unix)]
         assert!(inside(root, Path::new("file/missing")).is_err());
-        assert_eq!(fs::read(root.join("file"))?, b"old");
+        assert!(inside(root, Path::new("file/sub/missing")).is_err());
+        assert_eq!(fs::read(inside(root, Path::new("file"))?)?, b"old");
+        let pending = inside(root, Path::new("new/sub/missing"))?;
+        assert_eq!(pending, dunce::canonicalize(root)?.join("new/sub/missing"));
+        assert!(!root.join("new").try_exists()?);
         Ok(())
     }
 
