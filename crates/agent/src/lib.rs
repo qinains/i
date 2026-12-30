@@ -117,7 +117,9 @@ pub async fn run<H: AgentHost>(
 ) -> Result<()> {
     ensure!(max_steps > 0, "max_steps must be positive");
     host.emit(Phase::TurnStarted.event())?;
-    let result = run_steps(host, messages, max_steps).await;
+    // Keep the host's large step future out of every enclosing CLI future.
+    // Allocate once per turn, not per step, and keep polling on the same task.
+    let result = Box::pin(run_steps(host, messages, max_steps)).await;
     // Never turn committed work into a replayable failure because the observer closed.
     let _ = host.emit(
         if result.is_ok() {

@@ -108,6 +108,17 @@ fn resume_keeps_folded_images_cold_and_checks_reopened_content() -> Result<()> {
 }
 
 #[test]
+fn native_command_future_stays_small_on_windows_sized_stacks() -> Result<()> {
+    // Debug builds can keep several copies in nested poll frames on a 1 MiB stack.
+    let args = Args::try_parse_from(["i", "test"])?;
+    let root = TempDir::new()?;
+    let command = commands::execute(args, i18n::I18n::load("en", root.path()));
+    let bytes = std::mem::size_of_val(&command);
+    assert!(bytes <= 32 * 1024, "native command future: {bytes} bytes");
+    Ok(())
+}
+
+#[test]
 fn auto_approval_flag_names_replace_yes() {
     for flag in ["--yolo", "--dangerously-skip-permissions"] {
         assert!(Args::try_parse_from(["i", flag, "test"]).unwrap().yes);
