@@ -133,6 +133,13 @@ pub(super) fn baseline(root: &Path, base: &str) -> Result<()> {
     repository(root, Some(base))
 }
 
+fn registered_worktree(list: &[u8], path: &str, separator: char) -> bool {
+    // Git uses '/' even on Windows. Backslashes are literal on Unix.
+    let lookup = format!("worktree {}", path.replace(separator, "/"));
+    list.split(|b| *b == 0)
+        .any(|line| line == lookup.as_bytes())
+}
+
 pub(super) struct Tree<'a> {
     root: &'a Path,
     base: &'a str,
@@ -182,11 +189,8 @@ impl<'a> Tree<'a> {
             "worktree must be detached"
         );
         let added = git(self.root, &["worktree", "list", "--porcelain", "-z"])?;
-        let lookup = format!("worktree {}", path_string(&self.dir)?);
         ensure!(
-            added
-                .split(|b| *b == 0)
-                .any(|line| line == lookup.as_bytes()),
+            registered_worktree(&added, path_string(&self.dir)?, std::path::MAIN_SEPARATOR),
             "unregistered worktree"
         );
         #[cfg(unix)]
@@ -335,5 +339,16 @@ impl<'a> Tree<'a> {
             &["worktree", "remove", "--", path_string(&self.dir)?],
         )?;
         Ok(())
+    }
+}
+
+#[test]
+fn worktree_registration_only_translates_native_separators() {
+    let list = b"worktree C:/home\0HEAD abc\0\0worktree C:/a b/job\0detached\0\0";
+    assert!(registered_worktree(list, r"C:\a b\job", '\\'));
+    assert!(registered_worktree(list, "C:/a b/job", '/'));
+    assert!(!registered_worktree(list, r"C:\a b\job", '/'));
+    for other in [r"C:\a b\jo", r"C:\a b\job2", r"C:\a b\.\job", r"D:\a b\job"] {
+        assert!(!registered_worktree(list, other, '\\'));
     }
 }

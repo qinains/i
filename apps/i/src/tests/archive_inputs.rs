@@ -6,9 +6,9 @@ const LIMIT: usize = 8 * 1024 * 1024;
 
 fn fixture(ws: &Workspace) -> Result<Plugins> {
     let worker = r#"import json, sys
-for line in sys.stdin:
+for line in sys.stdin.buffer:
     event = json.loads(line)
-    with open('dispatches', 'a') as log:
+    with open('dispatches', 'a', encoding='utf-8', newline='\n') as log:
         print(event['event'], file=log)
     print(json.dumps({'id': event['id'], 'data': event['data']}), flush=True)
 "#;

@@ -1,4 +1,33 @@
 #[cfg(unix)]
+fn pointer_row(drawn: &str, label: &str) -> Option<usize> {
+    // A PTY read can stop between a redraw's label and its caret restore.
+    // Never use a cursor position from a previous occurrence of that label.
+    let (_, tail) = drawn.rsplit_once(label)?;
+    let (before_column, _) = tail.rsplit_once("\x1b[3G")?;
+    let up = before_column
+        .rsplit_once("\x1b[")
+        .and_then(|(_, movement)| movement.strip_suffix('A'))
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    Some(29 + up - before_column.matches("\r\n").count())
+}
+
+#[cfg(unix)]
+#[test]
+fn pointer_waits_for_the_latest_rows_caret_across_pty_reads() {
+    let first = "▸ Changes\r\n\x1b[3G";
+    let redraw = "▸ Changes\r\nnotes\r\n\x1b[2A\x1b[3G";
+    assert_eq!(pointer_row(first, "▸ Changes"), Some(28));
+    let mut frame = format!("{first}{redraw}");
+    for end in first.len() + "▸ Changes".len()..frame.len() {
+        assert_eq!(pointer_row(&frame[..end], "▸ Changes"), None);
+    }
+    frame.push_str("\x1b]7501;state=idle\x1b\\");
+    assert_eq!(pointer_row(&frame, "▸ Changes"), Some(29));
+    assert_eq!(pointer_row(&frame, "Edited notes.txt"), None);
+}
+
+#[cfg(unix)]
 pub fn run(binary: &str) {
     use std::{
         fs::{self, File},
@@ -117,17 +146,7 @@ pub fn run(binary: &str) {
             suffix: char,
             ready: impl Fn(&str) -> bool,
         ) -> String {
-            let tail = drawn.rsplit_once(label).expect("clickable row rendered").1;
-            let before_column = tail
-                .rsplit_once("\x1b[3G")
-                .expect("caret restored after draw")
-                .0;
-            let up = before_column
-                .rsplit_once("\x1b[")
-                .and_then(|(_, movement)| movement.strip_suffix('A'))
-                .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or(0);
-            let row = 29 + up - before_column.matches("\r\n").count();
+            let row = pointer_row(drawn, label).expect("complete pointer frame");
             let mut input = String::new();
             if button == "0" {
                 input.push_str(&format!("\x1b[<0;{column};{row}M"));
@@ -751,6 +770,7 @@ printf 'Saved choice.\n'
         text.rfind("#1 edit")
             .zip(text.rfind("[Turn finished]"))
             .is_some_and(|(tools, finished)| tools < finished)
+            && pointer_row(text, "▸ Changes").is_some()
     });
     assert!(
         expanded.contains("- ORIGINAL") && expanded.contains("+ REPLACED"),
@@ -764,13 +784,13 @@ printf 'Saved choice.\n'
     });
     assert!(!summary.contains("Arguments:"), "{summary}");
     let restored = console.expect(b"\x1b", |text| {
-        text.contains("▾ Step 3 · #1 edit") && text.contains("Arguments:")
+        pointer_row(text, "▾ Step 3 · #1 edit").is_some() && text.contains("Arguments:")
     });
     let item = console.click(&restored, "▾ Step 3 · #1 edit", 5, |text| {
-        text.contains("▸ #1 edit")
+        text.contains("▸ #1 edit") && pointer_row(text, "▾ 1 tool call").is_some()
     });
     let compact = console.click(&item, "▾ 1 tool call", 3, |text| {
-        text.contains("▸ 1 tool call")
+        pointer_row(text, "▸ 1 tool call").is_some()
     });
     assert!(
         !compact.contains("ORIGINAL") && !compact.contains("Edited notes.txt"),
@@ -780,12 +800,12 @@ printf 'Saved choice.\n'
         !compact.contains("\x1b[?1002l") && !compact.contains("Esc for mouse"),
         "{compact}"
     );
-    let open = console.click(&compact, "1 tool call", 7, |text| {
-        text.contains("    ▸ #1 edit")
+    let open = console.click(&compact, "▸ 1 tool call", 7, |text| {
+        pointer_row(text, "    ▸ #1 edit").is_some()
     });
     let first_page = console.click(&open, "    ▸ #1 edit", 9, |text| {
         text.contains("Step 3 · #1 edit")
-            && text.contains("Changes: notes.txt")
+            && pointer_row(text, "Changes: notes.txt").is_some()
             && text.contains("- ORIGINAL")
             && text.contains("+ REPLACED")
     });
@@ -794,7 +814,7 @@ printf 'Saved choice.\n'
         color
     );
     let next_page = console.pointer(&first_page, "Changes: notes.txt", 15, "65", 'M', |text| {
-        text.contains("Edited notes.txt") && text.contains("2/2")
+        pointer_row(text, "Edited notes.txt").is_some() && text.contains("2/2")
     });
     console.pointer(&next_page, "Edited notes.txt", 15, "64", 'M', |text| {
         text.contains("Changes: notes.txt") && text.contains("1/2")

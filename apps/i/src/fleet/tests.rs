@@ -558,12 +558,15 @@ fn supervised_worker_bounds_partial_frames_and_stops_on_lost_lease() -> Result<(
         ("read x; printf '['; read y", "timeout"),
         ("read x; exit 0", "disconnected"),
         ("read x; read y", "revoked"),
-        ("read x; sleep 0.1; echo '[1]'", "success"),
+        ("read x && read -r beat <&2 && echo '[1]'", "success"),
     ] {
+        // Use fd 2 as a separate gate: a fast child must not race the first pulse.
+        let (gate, mut signal) = std::io::pipe()?;
         let child = Command::new("/bin/sh")
             .env_clear()
             .arg("-c")
             .arg(script)
+            .stderr(gate)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -574,6 +577,9 @@ fn supervised_worker_bounds_partial_frames_and_stops_on_lost_lease() -> Result<(
             &mut || {
                 beats += 1;
                 ensure!(expected != "revoked", "revoked");
+                if expected == "success" && beats == 1 {
+                    signal.write_all(b"pulse\n")?;
+                }
                 Ok(())
             },
             Duration::from_millis(20),

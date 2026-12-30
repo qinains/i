@@ -4,7 +4,7 @@
     "scripts/verify_fleet.mjs": "8acdb34d0017b8ecd46de59f8f73c786a43f6b25d7756028e6c6034c9ac8f5a9",
     "scripts/check_fleet_threads.mjs": "770f469b6ccbb9e4e7a68cb69e4f70d34e383a7bb7dc87ed9e46ec9358b020eb",
     "scripts/check_fleet_patches.mjs": "1a35b04366bc0705f7f04e31f09dc8d162c2b6027a9d7b7e006c3014bb923e70",
-    "scripts/check_console.py": "377de87c2ca3b60bd8a55b3e0e1928b4aafaa13f0c6e7dd59fb008992f84a123",
+    "scripts/check_console.py": "8042922268748700fcbd2eb6c1f4997bb8203ffaad50e4371c86eab1660ed2c1",
     "scripts/check_fleet_autonomy.mjs": "822c0a0f6c4cc1055f78f5e2fd8533554b3d56e4397cd7766ff12cc773ca3f1e",
     "scripts/check_fleet_coding.mjs": "e335bd7f2058745a1bcafd608343f77fd56a896d9c5d641cc7491d78072c6c6f"
   },
