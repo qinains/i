@@ -731,7 +731,8 @@ impl Writer {
         log.persist_noclobber(&new_log)?;
         sync_parent(&self.path)?;
         self.poisoned = true;
-        temp.persist(&self.path)?;
+        // A live index can still hold the old snapshot open on Windows.
+        crate::state::persist_atomic(temp, &self.path).context("replace session snapshot")?;
         sync_parent(&self.path)?;
         let old_log = self.loaded.log.take();
         self.loaded = Loaded {
@@ -1207,6 +1208,52 @@ mod tests {
         assert_eq!(idx.read(64)?, history[64]);
         assert_eq!(idx.user_positions().len(), 64);
         assert_eq!(read(&path)?["messages"].as_array().unwrap(), &history);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_snapshot_migrates_while_a_reader_still_holds_the_old_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let first = json!({"role":"user","content":"original"});
+        let legacy = json!({"version":1,"workspace":dir.path(),"messages":[first]});
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        // The console's cached index keeps a reader open during the first checkpoint.
+        let reader = index::Index::build(&path, dir.path())?;
+        let mut writer = Writer::open_for_turn(&path, dir.path())?;
+        let history = [first, json!({"role":"assistant","content":"saved once"})];
+        writer.commit(&history, &Value::Null)?;
+        assert!(!writer.requires_reopen());
+        assert_eq!(reader.len(), 1);
+        assert_eq!(reader.read(0)?, history[0]);
+        let reopened = Writer::open(&path, dir.path())?;
+        assert_eq!(reopened.state()["messages"], json!(history));
+        assert!(reopened.loaded.log.unwrap().is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_snapshot_replacement_keeps_the_destination_and_requires_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = Writer::open(&path, dir.path())?;
+        let history = [json!({"role":"user","content":"retry once"})];
+        fs::create_dir(&path)?;
+        let protected = path.join("draft");
+        fs::write(&protected, b"unchanged")?;
+        let error = writer.commit(&history, &Value::Null).unwrap_err();
+        assert!(writer.requires_reopen());
+        assert_eq!(writer.state()["messages"], json!([]));
+        assert_eq!(fs::read(&protected)?, b"unchanged");
+        fs::remove_file(protected)?;
+        fs::remove_dir(&path)?;
+        assert!(writer.commit(&history, &Value::Null).is_err());
+        assert!(!path.exists());
+        let mut reopened = Writer::open(&path, dir.path())?;
+        reopened.commit(&history, &Value::Null)?;
+        assert_eq!(read(&path)?["messages"], json!(history));
+        assert_eq!(error.to_string(), "replace session snapshot");
+        assert!(error.downcast_ref::<io::Error>().is_some());
         Ok(())
     }
 

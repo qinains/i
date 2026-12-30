@@ -987,7 +987,9 @@ async function restoreArchive(record,{sessions,tasks,pickVolumes,isCurrent},comm
     try{
         const files=cleanup?null:await pickVolumes();
         if(!cleanup&&!files.length)return 'Archive import cancelled.';
+        // Keep the picker in the click gesture; only pin the import after local writes.
         guard();
+        if(sessions.flush){await sessions.flush(id);guard();}
         const revision=record.revision;
         return await sessions.store.withGoalImport(id,revision,async archive=>{
             if(cleanup)return 'Unpublished managed archive staging cleared.';
@@ -1025,6 +1027,23 @@ export async function goalCommand(record,arg,{tasks,sessions,fileScope,download,
     if(command?.startsWith('verify-backup')){
         if(command!=='verify-backup'||blocked||tasks.runningId)throw new Error('Use /goal verify-backup while idle.');
         return verifyVolumes(await pickVolumes());
+    }
+    // A queued composer autosave advances this tab's session revision. Drain it before
+    // pinning a document read, never by retrying a failed read or a model dispatch.
+    const paused=command?.startsWith('--paused');
+    const body=paused?command.slice(8).trim():arg;
+    const creating=paused&&size(body)>8192&&!/^(?:budget|auto|verify)(?:\s|$)/u.test(body);
+    if((saved?.webDocument||creating)&&sessions?.flush){
+        const {id,workspaceId,draft}=record;
+        const guard=saved?.webDocument&&!saved.webDocument.archive&&command?.startsWith('send-doc ')
+            ?tasks.documentGuard(record):null;
+        writingDocument.add(record);
+        try{
+            await sessions.flush(id);
+            if(record.id!==id||record.workspaceId!==workspaceId||record.goal!==saved||record.draft!==draft||isCurrent&&!isCurrent())
+                throw new Error('Document or draft changed while saving. Review before retrying.');
+            guard?.(saved);
+        }finally{writingDocument.delete(record);}
     }
     if(saved?.webDocument){
         const {count,version,taskCount=0}=saved.webDocument;
@@ -1093,8 +1112,6 @@ export async function goalCommand(record,arg,{tasks,sessions,fileScope,download,
         tasks.cancel(record.id,{pause:true});
         return 'Goal paused. Review the checkpoint before /goal resume.';
     }
-    const paused=command?.startsWith('--paused');
-    const body=paused?command.slice(8).trim():arg;
     if(paused&&(!/^--paused\s/u.test(command)||!body||body.startsWith('--')))
         throw new Error('Usage: /goal --paused TEXT');
     const running=tasks.runningId&&promote&&arg===''?tasks.goalCandidate(record):null;
@@ -1149,7 +1166,7 @@ export async function goalCommand(record,arg,{tasks,sessions,fileScope,download,
                 const history=running?[{role:'user',content:running.text}]:record.history;
                 next=create(arg||currentObjective(history,sessions.Agent),null,0);
                 if(running)next.halt='No model boundary yet. Use /goal resume to continue.';
-            }else if(paused&&size(body)>8192&&!/^(?:budget|auto|verify)(?:\s|$)/u.test(body)){
+            }else if(creating){
                 return saveDocument(record,sessions,body);
             }else next=parseGoal(body);
         }

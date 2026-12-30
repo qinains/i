@@ -430,7 +430,7 @@ test('continuous goal passes twelve turns and stops at the last checklist item',
             return send(call('update_goal',{status:turn===14?'complete':'active',review:turn===14?["All 14 files inspected"]:[],evidence:`inspected file ${turn}`,tasks},`update${turn}`));
         }
         send(finish(`Read file ${turn}.`));
-    });
+    },120_000); // 56 requests with durable checkpoints, not a single 15 s turn.
     for(let i=1;i<=14;i++)await writeFile(join(root,`file${i}.txt`),`fixture ${i}`);
     const child=start('continuous',4);
     let output='';

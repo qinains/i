@@ -4,6 +4,8 @@ import {SessionRevisionConflict} from '../state/store.js';
 import {legacyWorkspace} from '../state/migration.js';
 import {validateSession} from '../state/records.js';
 import {SessionController} from '../sessions.js';
+import {TaskController} from '../task-controller.js';
+import {goalCommand} from '../goal.js';
 
 test('remote commits advance inactive revisions without reading history or media',async()=>{
     const head={id:'a',workspaceId:'default',connectionId:'',connectionIdentity:'',revision:1,status:'idle'};
@@ -287,6 +289,120 @@ test('a session fork after handoff pins the revision and does not reuse approval
     result.taskCard.label='new';
     assert.equal(source.taskCard.label,'draft');
     await context.fiber.dispose();
+});
+
+function queuedDocument(t){
+    const context=new Context(),writes=[],reads=[],sent=[];
+    const gate=Promise.withResolvers(),started=Promise.withResolvers();
+    const record={id:'one',workspaceId:'default',revision:7,history:[],status:'idle',mode:'ask',draft:'/goal history',
+        goal:{objective:'Local document',done:false,webDocument:{count:1,version:1,taskCount:1}}};
+    const config={base_url:'http://127.0.0.1:4173/mock/v1',protocol:'openai',model:'fixture',transport:'direct'};
+    let head=record.revision;
+    const sessions=new SessionController(null,{
+        async commitSession(row,revision,{goalRows}){
+            writes.push([revision,row.draft,goalRows?.[0]?.review?.kind]);
+            if(writes.length===1){started.resolve();await gate.promise;}
+            if(revision!==head)throw new SessionRevisionConflict();
+            return ++head;
+        },
+        async goalRows(id,start,end,revision){
+            reads.push(revision);
+            if(revision!==head)throw new SessionRevisionConflict();
+            return [{index:0,version:1,task:{id:1,priority:1},text:'- [ ] P1 inspect once\n'}];
+        },
+    },{},context);
+    sessions.records.set(record.id,record);
+    const tasks=new TaskController({sessions:()=>sessions,online:()=>true,connection:()=>({id:'local',config})});
+    tasks.send=async(_,prompt)=>{sent.push(prompt);return true;};
+    t.after(async()=>{gate.resolve();await context.fiber.dispose();});
+    return {record,sessions,config,reads,writes,sent,started,gate,
+        run:(arg,options)=>goalCommand(record,arg,{sessions,tasks,...options})};
+}
+
+test('document commands drain a pending draft before pinning the local revision',async t=>{
+    const {record,sessions,reads,writes,sent,gate,run}=queuedDocument(t);
+    sessions.later(record);
+    const pending=run('history');
+    assert.equal(sessions.timers.has(record.id),false);
+    assert.deepEqual(reads,[]);
+    await assert.rejects(run('clear'),/Wait for the goal document save/);
+    gate.resolve();
+    assert.match(await pending,/v1 #1: - \[ \] P1 inspect once/);
+    assert.deepEqual(reads,[8]);
+    assert.deepEqual(writes,[[7,'/goal history',undefined]]);
+    assert.deepEqual(sent,[]);
+});
+
+test('document dispatch waits for an in-flight save and checkpoints exactly one attempt',async t=>{
+    const {record,sessions,started,reads,writes,sent,gate,run}=queuedDocument(t);
+    record.draft='/goal send-doc v1 #1 --current';
+    const saving=sessions.save(record);await started.promise;
+    const pending=run('send-doc v1 #1 --current');
+    gate.resolve();await saving;await pending;
+    assert.deepEqual(reads,[8]);
+    assert.deepEqual(writes.map(([rev,,kind])=>[rev,kind]),[[7,undefined],[8,'attempt'],[9,'returned']]);
+    assert.equal(sent.length,1);assert.match(sent[0],/inspect once/);
+});
+
+for(const change of ['conflict','model','draft','tab'])test(`document dispatch stops on ${change} during draft save`,async t=>{
+    const {record,sessions,config,started,reads,writes,sent,gate,run}=queuedDocument(t);
+    const goal=record.goal;
+    record.draft='/goal send-doc v1 #1 --current';
+    const saving=sessions.save(record);await started.promise;
+    let current=true;
+    const pending=run('send-doc v1 #1 --current',{isCurrent:()=>current});
+    if(change==='model')config.model='other';
+    if(change==='draft')record.draft='unsent edit';
+    if(change==='tab')current=false;
+    if(change==='conflict'){
+        gate.reject(new SessionRevisionConflict());
+        await assert.rejects(saving,SessionRevisionConflict);
+        await assert.rejects(pending,SessionRevisionConflict);
+        await assert.rejects(run('history'),SessionRevisionConflict);
+        assert.equal(record.revision,7);
+    }else{
+        gate.resolve();await saving;
+        await assert.rejects(pending,/changed/i);
+    }
+    assert.equal(record.goal,goal);assert.equal(writes.length,1);
+    assert.deepEqual(reads,[]);assert.deepEqual(sent,[]);
+    if(change==='draft')assert.equal(record.draft,'unsent edit');
+});
+
+test('a large paused goal waits for its own composer write before indexing',async t=>{
+    const {record,sessions,gate,started,writes,sent,run}=queuedDocument(t);
+    const command='--paused - [ ] P1 new\n'+'x'.repeat(8192);
+    record.goal=null;record.draft='/goal '+command;
+    const saving=sessions.save(record);await started.promise;
+    const pending=run(command);
+    gate.resolve();await saving;
+    assert.match(await pending,/saved and paused/);
+    assert.equal(record.goal.webDocument.taskCount,1);
+    assert.deepEqual(writes.map(([revision])=>revision),[7,8]);
+    assert.deepEqual(sent,[]);
+});
+
+test('a batch cannot adopt a new model while waiting for the composer save',async t=>{
+    const {record,sessions,config,reads,writes,sent,gate,run}=queuedDocument(t);
+    const command=`send-doc --run v1 --current --accept-files\n#1 ${'a'.repeat(64)} result.txt`;
+    record.draft='/goal '+command;sessions.later(record);
+    const pending=run(command,{fileScope:()=>assert.fail('unexpected file check')});
+    config.model='different';gate.resolve();
+    await assert.rejects(pending,/sending conditions changed/);
+    assert.equal(writes.length,1);assert.deepEqual(reads,[]);assert.deepEqual(sent,[]);
+});
+
+test('restore opens the picker synchronously and rejects a tab switch during the save',async t=>{
+    const {record,sessions,gate,started,run,writes,sent}=queuedDocument(t);
+    record.goal=null;record.draft='/goal restore-doc --readonly';
+    sessions.later(record);
+    let picked=false,current=true;
+    sessions.store.withGoalImport=()=>assert.fail('unexpected staging');
+    const pending=run('restore-doc --readonly',{isCurrent:()=>current,pickVolumes(){picked=true;return [{}];}});
+    assert.ok(picked);await started.promise;
+    current=false;gate.resolve();
+    await assert.rejects(pending,/idle persistent session/);
+    assert.equal(record.goal,null);assert.equal(writes.length,1);assert.deepEqual(sent,[]);
 });
 
 test('a revision conflict blocks queued and later saves without overwriting newer state',async()=>{

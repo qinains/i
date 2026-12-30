@@ -97,13 +97,14 @@ pub fn commit_temp(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()>
     Ok(())
 }
 
+/// Publish an already flushed and synced file without replaying the write.
 #[cfg(not(windows))]
-fn persist_atomic(temp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+pub(crate) fn persist_atomic(temp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
     temp.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 
 #[cfg(windows)]
-fn persist_atomic(temp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+pub(crate) fn persist_atomic(temp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut delay = Duration::from_millis(10);
