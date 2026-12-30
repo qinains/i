@@ -149,6 +149,19 @@ fn orphan_cleanup_rechecks_after_confirmation_and_preserves_recovery_files() {
     let snapshot = fs::read(&session).unwrap();
     let blobs = sessions.join("named.json.blobs");
     let image = |url: &str| blobs.join(format!("{:x}.img", Sha256::digest(url)));
+    // A Windows listing can mix separators. Check the entire candidate, not a
+    // byte substring of the rendered path (including for the negative case).
+    let assert_candidate = |listing: &str, url: &str| {
+        let rows: Vec<_> = listing
+            .lines()
+            .filter_map(|line| line.strip_prefix("Orphan image: "))
+            .map(|row| {
+                let (size, path) = row.split_once(" bytes  ").unwrap();
+                (size.parse::<usize>().unwrap(), Path::new(path))
+            })
+            .collect();
+        assert_eq!(rows, [(url.len(), image(url).as_path())], "{listing}");
+    };
     let old = image(orphan);
     fs::write(&old, orphan).unwrap();
     let mut batch = Batch::new();
@@ -185,6 +198,7 @@ fn orphan_cleanup_rechecks_after_confirmation_and_preserves_recovery_files() {
     let preview = cleanup().output().unwrap();
     let listing = String::from_utf8(preview.stdout).unwrap();
     assert!(preview.status.success());
+    assert_candidate(&listing, orphan);
     assert!(listing.contains(&format!("Reclaimable: {} bytes", orphan.len())));
     assert!(listing.contains("above 0 MiB advisory limit"));
     assert!(old.exists());
@@ -238,13 +252,18 @@ fn orphan_cleanup_rechecks_after_confirmation_and_preserves_recovery_files() {
     });
     assert!(applied.status.success());
     let output = String::from_utf8(applied.stdout).unwrap();
-    assert_eq!(output.matches("Removed unreferenced image").count(), 1);
-    assert!(!output.contains(image(late).to_str().unwrap()));
+    assert_candidate(&output, orphan);
+    let removed: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("Removed unreferenced image: "))
+        .map(Path::new)
+        .collect();
+    assert_eq!(removed, [old.as_path()], "{output}");
     assert!(!old.exists());
     assert_eq!(fs::read_to_string(image(late)).unwrap(), late);
     let next = cleanup().output().unwrap();
     assert!(next.status.success());
-    assert!(String::from_utf8_lossy(&next.stdout).contains(image(late).to_str().unwrap()));
+    assert_candidate(&String::from_utf8(next.stdout).unwrap(), late);
     assert_eq!(fs::read_to_string(image(late)).unwrap(), late);
     assert_eq!(fs::read(image(live)).unwrap(), live.as_bytes());
     assert_eq!(fs::read(&session).unwrap(), snapshot);

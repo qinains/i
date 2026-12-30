@@ -6983,7 +6983,23 @@ fn failed_turn_holds_late_corrections_across_restart_without_steering_the_queue(
 
 fn console_steering_fixture(stop_after_batch: bool) {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("slow.py"), support::python("import json,os,sys,time\nfrom pathlib import Path\ne=json.load(sys.stdin)\nwith Path(e['workspace'],'started').open('a') as log: log.write('run\\n')\ndata=Path(os.environ['I_DATA_DIR'])\nfor _ in range(500):\n inbox=next(data.glob('workspaces/*/steering/*.json'),None)\n if inbox and len(json.loads(inbox.read_text())['items']) >= 2: break\n time.sleep(0.01)\nprint(json.dumps({'output':'tool complete'}))\n")).unwrap();
+    fs::write(
+        dir.path().join("slow.py"),
+        support::python(
+            r#"import json,sys,time
+from pathlib import Path
+e=json.load(sys.stdin)
+with Path(e['workspace'],'started').open('a') as log: log.write('run\n')
+ready=Path(e['workspace'],'inputs-ready')
+deadline=time.monotonic()+15
+while not ready.exists():
+    if time.monotonic() >= deadline: raise TimeoutError('inputs never queued')
+    time.sleep(0.01)
+print(json.dumps({'output':'tool complete'}))
+"#,
+        ),
+    )
+    .unwrap();
     let manifest = dir.path().join("plugins.json");
     fs::write(&manifest, json!({"tools":[{"name":"slow","description":"slow fixture","parameters":{"type":"object"},"exec":["python3","slow.py"]}],"hooks":[]}).to_string()).unwrap();
     let mut batch = tool_reply("slow", json!({}));
@@ -7054,17 +7070,34 @@ fn console_steering_fixture(stop_after_batch: bool) {
         .unwrap()
         .write_all(b"/steer change direction\n/steer second correction\n/queue next task\n")
         .unwrap();
+    // Do not let the Python tool open the console's inbox during an atomic
+    // replace on Windows. Release it only after the third input is durable.
+    let store = support::store(dir.path());
+    let inbox = i_session::steering::session_path(&store, &store.join("sessions/interactive.json"))
+        .unwrap();
+    let lock = fs::File::open(inbox.with_extension("lock")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut released = false;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("console timed out");
+            panic!("console timed out (inputs queued: {released})");
+        }
+        if !released && lock.try_lock_shared().is_ok() {
+            let state: Value = serde_json::from_slice(&fs::read(&inbox).unwrap()).unwrap();
+            lock.unlock().unwrap();
+            if state["followups"][0]["text"] == "next task" {
+                assert_eq!(state["items"][0]["text"], "change direction");
+                assert_eq!(state["items"][1]["text"], "second correction");
+                fs::write(dir.path().join("inputs-ready"), b"").unwrap();
+                released = true;
+            }
         }
         thread::sleep(Duration::from_millis(10));
     }
     let output = child.wait_with_output().unwrap();
     assert!(
-        output.status.success(),
+        released && output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -7082,10 +7115,6 @@ fn console_steering_fixture(stop_after_batch: bool) {
         assert!(!next.iter().any(
             |row| row["content"] == "change direction" || row["content"] == "second correction"
         ));
-        let store = support::store(dir.path());
-        let inbox =
-            i_session::steering::session_path(&store, &store.join("sessions/interactive.json"))
-                .unwrap();
         let held =
             || serde_json::from_slice::<Value>(&fs::read(&inbox).unwrap()).unwrap()["held"].clone();
         let originals = held();
