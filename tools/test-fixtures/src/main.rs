@@ -248,8 +248,11 @@ fn main() {
                         )
                         .unwrap();
                         if let Some((phase, hint)) = kind.split_once('/') {
-                            println!("{}", json!({"id":request["id"],"error":"fixture failure",
-                                "diagnostic_phase":phase, "recovery_hint":hint}));
+                            println!(
+                                "{}",
+                                json!({"id":request["id"],"error":"fixture failure",
+                                    "diagnostic_phase":phase, "recovery_hint":hint})
+                            );
                             continue;
                         }
                         let mut reply = json!({"id":request["id"],"error":"fixture connect failure","error_kind":kind});

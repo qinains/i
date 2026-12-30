@@ -5,25 +5,42 @@ import {createPluginBroker} from '../plugins/broker.js';
 import {MemoryDirectory} from '../memory-fs.js';
 
 test('plugin effects begin after approval and remain readable after a confirmed write',async()=>{
-    const root=new MemoryDirectory(),secure=globalThis.isSecureContext,storage=navigator.storage;
-    globalThis.isSecureContext=true;
-    navigator.storage={getDirectory:async()=>root};
+    const root=new MemoryDirectory(),secure=Object.getOwnPropertyDescriptor(globalThis,'isSecureContext');
+    const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+    const browser={storage:{getDirectory:async()=>root}};
     try{
+        Object.defineProperty(globalThis,'navigator',{configurable:true,value:browser});
+        globalThis.isSecureContext=true;
         const descriptor={pluginId:'fixture',publicName:'test',permissions:{workspace:'read-write'}};
         const steps=[];
         const context={workspaceId:'default',effects:{},approve:async()=>false,pauseBudget(){},beforeEffect(){steps.push('ready');}};
         const broker=createPluginBroker({snapshot:{workspaceId:'default',tools:[descriptor]},descriptor,context});
         const args={path:'notes.txt',text:'confirmed'};
-        assert.equal((await broker({id:1,op:'fs.write',args})).ok,false);
+        assert.match((await broker({id:1,op:'fs.write',args})).error,/write denied/);
+        assert.deepEqual(steps,[]);
         assert.deepEqual(context.effects,{});
         context.approve=async()=>{steps.push('approved');return true;};
-        assert.equal((await broker({id:2,op:'fs.write',args})).ok,true);
+        // Approval alone cannot authorize an unlocked write to persistent storage.
+        assert.match((await broker({id:2,op:'fs.write',args})).error,/Web Locks/);
+        const workspace=await root.getDirectoryHandle('workspace');
+        await assert.rejects(workspace.getFileHandle(args.path),{name:'NotFoundError'});
+        assert.deepEqual(context.effects,{});
         assert.deepEqual(steps,['approved','ready']);
+        steps.length=0;
+        browser.locks={async request(name,{mode},run){
+            assert.equal(name,'harness:files:default');
+            steps.push(mode);
+            return run();
+        }};
+        assert.equal((await broker({id:3,op:'fs.write',args})).ok,true);
+        assert.deepEqual(steps,['approved','ready','exclusive']);
         assert.deepEqual(context.effects,{started:true});
-        assert.equal((await broker({id:3,op:'fs.read',args:{path:args.path}})).result.text,args.text);
-        assert.equal((await broker({id:4,op:'fs.list',args:{path:'.'}})).result.entries[0].path,args.path);
+        assert.equal((await broker({id:4,op:'fs.read',args:{path:args.path}})).result.text,args.text);
+        assert.equal((await broker({id:5,op:'fs.list',args:{path:'.'}})).result.entries[0].path,args.path);
+        assert.deepEqual(steps.slice(3),['shared','shared']);
     }finally{
-        globalThis.isSecureContext=secure;navigator.storage=storage;
+        if(secure)Object.defineProperty(globalThis,'isSecureContext',secure);else delete globalThis.isSecureContext;
+        if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;
     }
 });
 
