@@ -27,6 +27,22 @@ fn setup(root: &Path, deny: bool) -> std::path::PathBuf {
     }
     config.join("config.json")
 }
+
+fn fixture_account(root: &Path, config: &Value) -> std::path::PathBuf {
+    let directory = Path::new(config["provider"]["exec"][2].as_str().unwrap());
+    assert!(directory.is_absolute());
+    // Canonicalize both sides: Windows may add a verbatim prefix to an ordinary path.
+    let directory = directory.canonicalize().unwrap();
+    let data = root.join(".app/data").canonicalize().unwrap();
+    assert_eq!(
+        directory.strip_prefix(data).unwrap().parent(),
+        Some(Path::new("connections/accounts/chatgpt"))
+    );
+    let account = directory.join("accounts.json");
+    assert!(account.symlink_metadata().unwrap().is_file());
+    account
+}
+
 fn console(root: &Path, input: &[u8]) -> Output {
     session_console(root, input, None)
 }
@@ -1434,7 +1450,7 @@ fn managed_meter_reuses_a_saved_prefix_only_for_the_same_connection_identity() {
     config["max_tokens"] = json!(4096);
     config["plugins"] = json!(profile_manifest(root.path(), "lean"));
     fs::write(&config_path, config.to_string()).unwrap();
-    let account = Path::new(config["provider"]["exec"][2].as_str().unwrap()).join("accounts.json");
+    let account = fixture_account(root.path(), &config);
     let session = root.path().join("session.json");
     let mut previous_key = None;
     for (turn, identity, source) in [
@@ -1774,8 +1790,7 @@ fn model_menu_round_trips_provider_defined_efforts_without_changing_the_connecti
     let before = fs::read(&file).unwrap();
     let config: Value = serde_json::from_slice(&before).unwrap();
     // The catalog cache is scoped to the active identity, even for a mock connection.
-    let account = Path::new(config["provider"]["exec"][2].as_str().unwrap()).join("accounts.json");
-    assert!(account.starts_with(data.canonicalize().unwrap()));
+    let account = fixture_account(root.path(), &config);
     let identity = json!({"host":"mock.invalid","active":"fixture","accounts":[{
         "id":"fixture","issuer":"mock.invalid","subject":"fixture","client_id":"fixture",
         "credentials":{"scopes":[]}
