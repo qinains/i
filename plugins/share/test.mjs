@@ -60,7 +60,7 @@ test("binary frames isolate challenge, bound expansion and reject unknown compre
   assert.equal(parsed.peer,challenge);
   assert.throws(()=>parseFrame(new ArrayBuffer(68)));
 });
-import { incoming, outgoing, savedDelta, savedSuffix } from "./replay.mjs";
+import { incoming, outgoing, savedDelta, savedSuffix, waitForEvents } from "./replay.mjs";
 import { maskEvent } from "./privacy.mjs";
 import { auditLog, audited } from "./audit.mjs";
 import { bindingAvailable, stunDiscovery } from "./stun.mjs";
@@ -334,6 +334,42 @@ test("saved suffix rebuilds a missing anchor from the full snapshot", () => {
   });
 });
 
+test("event wait survives a disconnected bridge's full long poll without replaying input", async () => {
+  const cursor = { generation: "fixture", sequence: 5 };
+  const page = { cursor: { ...cursor, sequence: 6 }, events: [] };
+  const busy = { type: "rejected", reason: "too many concurrent waits" };
+  let elapsed = 0, calls = 0;
+  const sleep = ms => { elapsed += ms; };
+  const ask = request => {
+    assert.deepEqual(request, { method: "wait", cursor });
+    assert.ok(++calls <= 13, "unbounded wait retries");
+    return elapsed < 15000 ? busy : { type: "events", page };
+  };
+  assert.equal(await waitForEvents(ask, cursor, sleep), page);
+  assert.equal(elapsed, 15100);
+  assert.equal(calls, 12);
+
+  elapsed = calls = 0;
+  await assert.rejects(waitForEvents(() => {
+    assert.ok(++calls <= 13);
+    return busy;
+  }, cursor, sleep), /Host refused event wait/);
+  assert.equal(elapsed, 17100);
+  assert.equal(calls, 13);
+});
+
+test("event wait does not retry denials, malformed replies or transport errors", async () => {
+  const noSleep = () => assert.fail("unexpected retry");
+  for (const reply of [
+    { type: "rejected", reason: "not authorized" },
+    { type: "events", reason: "too many concurrent waits" },
+  ]) {
+    await assert.rejects(waitForEvents(() => reply, null, noSleep), /Host refused event wait/);
+  }
+  const offline = () => { throw Error("IPC disconnected"); };
+  await assert.rejects(waitForEvents(offline, null, noSleep), /IPC disconnected/);
+});
+
 test("join recovers a gap across pages without mixing interrupted reads or replaying input", t => {
   const cwd = mkdtempSync(tmpdir() + "/i-share-history-");
   t.after(() => rmSync(cwd, {recursive:true,force:true}));
@@ -410,12 +446,14 @@ test(
       try {
         stop?.();
       } finally {
-        rmSync(cwd, { recursive: true, force: true });
+        // The host can still be flushing its final snapshot after stop.
+        rmSync(cwd, { recursive: true, force: true, maxRetries: 4 });
       }
     });
     const requests = [];
     let resumeAfterRevoke;
     const revokedByUser = new Promise(done => { resumeAfterRevoke = done; });
+    const senderVisible = Promise.withResolvers();
     const model = createServer(async (req, res) => {
       let body = "";
       for await (const data of req) body += data;
@@ -424,6 +462,8 @@ test(
       res.writeHead(200, { "content-type": "application/json" });
       if (count === 7) return;
       if (count === 14) await revokedByUser;
+      // A completed turn replaces the live sender notice with saved history.
+      if (count === 18) await senderVisible.promise;
       if ([8,9,11,13,14].includes(count)) {
         const args = {path:"scope-"+count+".txt",content:"test"};
         const tool = {id:"write-"+count,type:"function",function:{name:"write",arguments:JSON.stringify(args)}};
@@ -1626,9 +1666,16 @@ test(
               await tab.fill("#nickname","Ada");
               await tab.press("#nickname","Enter");
               await tab.waitForFunction(()=>document.querySelector("#profile").textContent==="Ada");
-              await tab.fill("#message","named message");
-              await tab.press("#message","Enter");
-              await tab.locator(".sender").filter({hasText:"Ada"}).first().waitFor();
+              assert.equal(count,17);
+              try {
+                await tab.fill("#message","named message");
+                await tab.press("#message","Enter");
+                await tab.locator(".sender").filter({hasText:/^Ada$/}).first().waitFor();
+              } finally {
+                senderVisible.resolve();
+              }
+              await tab.getByText(/answer-18/).waitFor();
+              assert.equal(count,18);
               previous = bridge.line;
             } else {
               assert.equal(await tab.locator("#name-dialog").isVisible(),false);

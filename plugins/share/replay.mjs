@@ -31,6 +31,18 @@ export function savedSuffix(id) {
   };
 }
 
+// A disconnected bridge can hold a slot until the host's 15 s long poll
+// expires. Back off for at most 17.1 s, retrying only this read at its cursor.
+export async function waitForEvents(ask, cursor, sleep) {
+  for (let attempt = 0; ; attempt++) {
+    const { type, page, reason } = await ask({ method: "wait", cursor });
+    if (type === "events" && page) return page;
+    if (type !== "rejected" || reason !== "too many concurrent waits" || attempt >= 12)
+      throw Error("Host refused event wait");
+    await sleep(Math.min(100 * 2 ** attempt, 2000));
+  }
+}
+
 // Only host events are replayable. Guest commands are never resubmitted.
 export function outgoing() {
   const starts = new Map(), history = [], utf = new TextEncoder();

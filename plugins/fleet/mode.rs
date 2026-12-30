@@ -72,10 +72,16 @@ impl Preference {
 
     fn read(session: &Path) -> Result<(PathBuf, Option<Self>)> {
         ensure!(session.file_name().is_some(), "missing session name");
-        ensure!(
-            !session.is_symlink() && !session.parent().is_some_and(Path::is_symlink),
-            "session path cannot be a symlink"
-        );
+        ensure!(!session.is_symlink(), "session path cannot be a symlink");
+        // On Windows a lookup below a regular file can return NotFound, just
+        // like a new session. Check the directory itself before defaulting.
+        if let Some(parent) = session.parent().filter(|p| !p.as_os_str().is_empty()) {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) => ensure!(meta.is_dir(), "expected a regular session directory"),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         // Keep the full name, including any custom extension. Not a session JSON file.
         let path = session.with_added_extension("agent-mode");
         match fs::symlink_metadata(&path) {
@@ -129,6 +135,17 @@ mod tests {
     }
 
     #[test]
+    fn preference_reads_a_session_name_without_a_directory() -> Result<()> {
+        let record = tempfile::Builder::new()
+            .suffix(".agent-mode")
+            .tempfile_in(".")?;
+        let session = Path::new(record.path().file_stem().unwrap());
+        fs::write(record.path(), br#"{"agent_mode":"solo"}"#)?;
+        assert_eq!(Preference::load(Some(session))?, Preference::Solo);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_or_unrelated_sidecars_are_never_overwritten() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let session = dir.path().join("test");
@@ -150,7 +167,14 @@ mod tests {
             rejects(&session);
             assert_eq!(fs::read_to_string(&sidecar)?, data);
         }
-        rejects(&sidecar.join("child"));
+        let child = sidecar.join("child");
+        rejects(&child);
+        #[cfg(unix)]
+        rejects(&child.join("nested")); // parent lookup itself returns ENOTDIR
+        rejects(&dir.path().join("invalid\0name"));
+        rejects(&dir.path().join("invalid\0directory").join("session"));
+        Preference::session_deleted(&child)?;
+        assert_eq!(fs::read_to_string(&sidecar)?, "x".repeat(65));
         fs::remove_file(&sidecar)?;
         fs::create_dir(&sidecar)?;
         rejects(&session);

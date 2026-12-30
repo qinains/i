@@ -6,7 +6,8 @@ import { basename, dirname, join as pathJoin } from "node:path";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline/promises";
 import { connect, iceServers } from "./wire.mjs";
-import { savedDelta, savedSuffix } from "./replay.mjs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { savedDelta, savedSuffix, waitForEvents } from "./replay.mjs";
 import { maskEvent, maskText } from "./privacy.mjs";
 import { contextLabel, goalLabel, inspection, words, displayName } from "./labels.mjs";
 import { auditLog, audited } from "./audit.mjs";
@@ -597,14 +598,8 @@ async function serve() {
     if (!batch) flushTimer = setTimeout(flush, 50);
     batch += msg.output;
   }
-  async function poll(attempt = 0) {
-    const { page, type, reason } = await ask({ method: "wait", cursor });
-    // Disconnected bridges can hold a wait slot until their long poll ends.
-    if (type === "rejected" && reason === "too many concurrent waits" && attempt < 6) {
-      await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
-      return poll(attempt + 1);
-    }
-    if (!page) throw Error("Host refused event wait");
+  async function poll() {
+    const page = await waitForEvents(ask, cursor, sleep);
     if (page.latest) {
       flush();
       ({ cursor, question } = await ask({ method: "status" }));
