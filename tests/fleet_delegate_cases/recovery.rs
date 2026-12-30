@@ -4,10 +4,46 @@ use std::process::Child;
 
 mod dispatch_state;
 
+fn poll_request(listener: &TcpListener) -> Option<TcpStream> {
+    // Never let accept outlive the caller's deadline, including after a restart.
+    listener.set_nonblocking(true).unwrap();
+    match listener.accept() {
+        Ok((socket, _)) => Some(socket),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(err) => panic!("poll model listener: {err}"),
+    }
+}
+
+#[test]
+fn idle_blocking_listener_does_not_stall_request_checks() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let mut socket = poll_request(&listener);
+        tx.send(socket.is_none()).unwrap();
+        // A completed connect does not guarantee immediate accept readiness.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while socket.is_none() {
+            assert!(Instant::now() < deadline, "first request after idle");
+            thread::sleep(Duration::from_millis(1));
+            socket = poll_request(&listener);
+        }
+        (listener, socket.unwrap())
+    });
+    let idle = rx.recv_timeout(Duration::from_secs(5));
+    // A real request after the idle poll also releases a regressed blocking accept.
+    let client = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    let (listener, socket) = waiter.join().unwrap();
+    assert_eq!(idle, Ok(true));
+    assert_eq!(socket.peer_addr().unwrap(), client.local_addr().unwrap());
+    assert!(poll_request(&listener).is_none());
+}
+
 pub(super) fn next(listener: &TcpListener, child: &mut Child) -> (TcpStream, Value) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Ok((socket, _)) = listener.accept() {
+        if let Some(socket) = poll_request(listener) {
             let body = request(&socket);
             return (socket, body);
         }
@@ -27,19 +63,39 @@ pub(super) fn next(listener: &TcpListener, child: &mut Child) -> (TcpStream, Val
     }
 }
 
-pub(super) fn stopped_locally(listener: &TcpListener, mut child: Child) -> String {
+pub(super) fn local_exit(listener: &TcpListener, mut child: Child) -> Output {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while child.try_wait().unwrap().is_none() {
-        if listener.accept().is_ok() || Instant::now() >= deadline {
+    loop {
+        let exited = child.try_wait().unwrap().is_some();
+        let extra = poll_request(listener).is_some();
+        if extra || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("expected local failure without replay");
+            panic!("expected local exit without replay; extra request: {extra}");
+        }
+        if exited {
+            return child.wait_with_output().unwrap();
         }
         thread::sleep(Duration::from_millis(10));
     }
-    let out = child.wait_with_output().unwrap();
+}
+
+#[test]
+#[should_panic(expected = "expected local exit without replay; extra request: true")]
+fn local_exit_rejects_a_queued_request_even_after_process_exit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _extra = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut cmd, dir.path());
+    let mut child = cmd.arg("--version").stdout(Stdio::null()).spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    local_exit(&listener, child);
+}
+
+pub(super) fn stopped_locally(listener: &TcpListener, child: Child) -> String {
+    let out = local_exit(listener, child);
     assert!(!out.status.success());
-    assert!(listener.accept().is_err());
     String::from_utf8(out.stderr).unwrap()
 }
 

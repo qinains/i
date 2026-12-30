@@ -1324,7 +1324,8 @@ impl ApplicationHost<Api, Workspace> for NativeHost<'_> {
                 console_frame(&format!(":reads:[0,{total}]"));
                 let read = |i: usize| async move {
                     let call = calls.get(i)?;
-                    let execution = scope.invoke(call, 0, &mut Vec::new(), None).await;
+                    // Keep four invoke futures off the CLI's small Windows stack.
+                    let execution = Box::pin(scope.invoke(call, 0, &mut Vec::new(), None)).await;
                     // This is transient progress only. Receipts stay in model order.
                     if execution.as_ref().is_ok_and(|run| run.result.is_ok()) {
                         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

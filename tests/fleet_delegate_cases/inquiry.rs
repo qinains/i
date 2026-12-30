@@ -124,7 +124,8 @@ fn fixture_git(root: &Path, args: &[&str]) {
 fn patch_reference_needs_explicit_consent_and_never_resends_the_diff_to_parent() {
     use sha2::{Digest, Sha256};
     let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().canonicalize().unwrap();
+    // Match the CLI's workspace identity (no verbatim prefix on normal Windows paths).
+    let home = dunce::canonicalize(temp.path()).unwrap();
     let root = home.join("repo");
     let config = home.join(".app/config");
     fs::create_dir(&root).unwrap();
@@ -190,7 +191,7 @@ fn patch_reference_needs_explicit_consent_and_never_resends_the_diff_to_parent()
     };
     let finish = |socket, child: Child| {
         respond(socket, final_reply());
-        let out = child.wait_with_output().unwrap();
+        let out = super::recovery::local_exit(&listener, child);
         assert!(
             out.status.success(),
             "{}",
@@ -703,7 +704,8 @@ fn accepted_evidence_can_be_reused_after_restart_without_a_new_model_read() {
             settings["analysis"]["task_ms"] = json!(1100);
         }
         let mut resumed = Fixture::task(root, settings, case == "session", REVIEW);
-        resumed.listener = f.listener.try_clone().unwrap();
+        // Keep the accepted provider address and the original nonblocking socket.
+        resumed.listener = f.listener;
         if case != "fresh" {
             args["reuse"] = json!(name);
         }

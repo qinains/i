@@ -119,6 +119,16 @@ fn native_command_future_stays_small_on_windows_sized_stacks() -> Result<()> {
 }
 
 #[test]
+fn parallel_reads_fit_windows_sized_stacks() {
+    // Measure the actual dispatch future without constructing or polling a live host.
+    fn size<A, B, C, F: std::future::Future>(_: impl FnOnce(A, B, C) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let bytes = size(NativeHost::dispatch_reads);
+    assert!(bytes <= 32 * 1024, "parallel reads future: {bytes} bytes");
+}
+
+#[test]
 fn auto_approval_flag_names_replace_yes() {
     for flag in ["--yolo", "--dangerously-skip-permissions"] {
         assert!(Args::try_parse_from(["i", flag, "test"]).unwrap().yes);

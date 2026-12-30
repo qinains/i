@@ -206,13 +206,12 @@ impl<'a> Fixture<'a> {
 
     pub(super) fn finish(&self, child: Child, socket: TcpStream) {
         respond(socket, final_reply());
-        let out = child.wait_with_output().unwrap();
+        let out = super::recovery::local_exit(&self.listener, child);
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(self.listener.accept().is_err());
     }
 
     fn status(&self, name: &str, state: &str) -> Value {

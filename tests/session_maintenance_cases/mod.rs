@@ -134,7 +134,7 @@ fn cleanup_inspects_registered_history_even_when_local_sessions_are_absent() {
 fn orphan_cleanup_rechecks_after_confirmation_and_preserves_recovery_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
-    let sessions = root.join(".i/sessions");
+    let sessions = root.join(".i").join("sessions");
     fs::create_dir_all(&sessions).unwrap();
     let session = sessions.join("named.json");
     let live = "data:image/png;base64,bGl2ZQ==";
@@ -147,8 +147,8 @@ fn orphan_cleanup_rechecks_after_confirmation_and_preserves_recovery_files() {
         )
         .unwrap();
     let snapshot = fs::read(&session).unwrap();
-    let image =
-        |url: &str| sessions.join(format!("named.json.blobs/{:x}.img", Sha256::digest(url)));
+    let blobs = sessions.join("named.json.blobs");
+    let image = |url: &str| blobs.join(format!("{:x}.img", Sha256::digest(url)));
     let old = image(orphan);
     fs::write(&old, orphan).unwrap();
     let mut batch = Batch::new();
