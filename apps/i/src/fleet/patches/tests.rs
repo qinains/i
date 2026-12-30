@@ -88,7 +88,8 @@ impl Fixture {
         }
     }
     fn path(&self, id: i64) -> PathBuf {
-        self.store.join(format!("patches/demo-{id}-1"))
+        // Match Job::run byte for byte: worktree markers retain native separators.
+        self.store.join("patches").join(format!("demo-{id}-1"))
     }
     fn run(&self, id: i64, action: &str) -> Result<Value> {
         self.job(id).run(action, || Ok(()))
@@ -905,6 +906,21 @@ fn reopened_ledger_cleans_a_registered_interrupted_tree_only() -> Result<()> {
     let mut job = f.job(1);
     job.graph = &reopened;
     fs::remove_file(f.config.join(POLICY))?;
+
+    // Even an equivalent spelling must not authorize deletion of either tree.
+    let marker = path.join("verify.json");
+    let identity = read(&marker)?;
+    let mut alias = identity.clone();
+    alias["path"] = json!(path.join("./verify"));
+    state::atomic(&marker, &alias)?;
+    assert_eq!(
+        job.run("clean", || Ok(())).unwrap_err().to_string(),
+        "unowned worktree"
+    );
+    assert_eq!(fs::read(path.join("verify/note"))?, b"original\n");
+    assert_eq!(fs::read(path.join("edit/note"))?, b"approved\n");
+
+    state::atomic(&marker, &identity)?;
     job.run("clean", || Ok(()))?;
     job.run("clean", || Ok(()))?;
     assert!(!path.join("verify").exists());
