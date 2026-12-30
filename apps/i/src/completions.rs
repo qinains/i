@@ -136,7 +136,7 @@ fn command() -> Command {
             Command::new("host")
                 .about("Manage a session host")
                 .arg(Arg::new("name"))
-                .arg(Arg::new("action").value_parser(["status", "wait", "stop"])),
+                .arg(Arg::new("action").value_parser(["run", "status", "wait", "stop"])),
             Command::new("share")
                 .about("Share a session")
                 .arg(Arg::new("name"))

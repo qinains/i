@@ -122,3 +122,122 @@ impl ApprovalMenu<'_> {
         Ok(selected.is_some())
     }
 }
+
+#[test]
+fn denied_or_unsaved_approval_changes_leave_runtime_in_ask() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = dunce::canonicalize(dir.path())?;
+    let sessions = store.join("sessions");
+    let session = sessions.join("a.json");
+    let mode = store.join("mode.json");
+    approval::set_mode(&mode, "ask")?;
+    let mut ui = crate::console_ui::tests::decoder();
+    let policy = LaunchPolicy::from_args(&[]);
+    #[cfg(unix)]
+    let host = None;
+    let menu = || ApprovalMenu {
+        store: &store,
+        current_session: &session,
+        sessions: &sessions,
+        mode: &mode,
+        #[cfg(unix)]
+        shared: &host,
+        #[cfg(unix)]
+        requires_ask: false,
+    };
+    let auto = &["/approval", "auto"];
+    assert!(!menu().handle(&mut ui, &["/approval", "status"], false)?);
+    assert!(!menu().handle(&mut ui, &["/approval", "invalid"], false)?);
+    #[cfg(unix)]
+    {
+        use crate::share::Access;
+        let unrestricted = LaunchPolicy::from_args(&["--allow-all".into()]);
+        assert!(!policy.needs_gate(Some(Access::View)));
+        for access in [Access::Submit, Access::Control] {
+            assert!(!unrestricted.needs_gate(Some(access)));
+            let shared = ApprovalMenu {
+                requires_ask: policy.needs_gate(Some(access)),
+                ..menu()
+            };
+            assert!(!shared.handle(&mut ui, auto, false)?);
+        }
+    }
+    assert_eq!(console_sessions::approval_mode(&store, &session)?, None);
+    assert_eq!(approval::mode(&mode)?, "ask");
+
+    let blocked = store.join("session-approval");
+    std::fs::write(&blocked, b"keep")?;
+    assert!(!menu().handle(&mut ui, auto, false)?);
+    assert_eq!(std::fs::read(&blocked)?, b"keep");
+    assert_eq!(approval::mode(&mode)?, "ask");
+    assert_eq!(policy.mode(&store, &sessions, &session), "ask");
+    assert_eq!(
+        LaunchPolicy::from_args(&["--allow-all".into()]).mode(&store, &sessions, &session),
+        "auto"
+    );
+
+    std::fs::remove_file(blocked)?;
+    assert!(menu().handle(&mut ui, auto, true)?);
+    assert_eq!(approval::mode(&mode)?, "auto");
+    assert_eq!(
+        console_sessions::approval_mode(&store, &session)?.as_deref(),
+        Some("auto")
+    );
+    let external = store.join("external.json");
+    let outside = ApprovalMenu {
+        current_session: &external,
+        ..menu()
+    };
+    assert!(outside.handle(&mut ui, &["/approval", "ask"], false)?);
+    assert_eq!(approval::mode(&mode)?, "ask");
+    assert_eq!(policy.mode(&store, &sessions, &external), "auto");
+    assert_eq!(policy.mode(&store, &sessions, &session), "auto");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_to_ask_revokes_control_for_already_queued_submissions() -> Result<()> {
+    use crate::share::{Access, Input, Intent, Request, Response, local::LocalHost};
+
+    let dir = tempfile::tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    let mode = root.join("mode.json");
+    approval::set_mode(&mode, "auto")?;
+    let host = LocalHost::bind(&root.join("share"))?;
+    host.state()?.foreground_share(Some(Access::Control));
+    let submit = || -> Result<_> {
+        let id = uuid::Uuid::new_v4();
+        let input = Input {
+            id,
+            text: "queued task".into(),
+            png: None,
+            model: None,
+            intent: Intent::FollowUp,
+        };
+        let response = host
+            .session()
+            .dispatch(Access::Control, Request::Submit { input })?;
+        assert!(matches!(response, Response::Receipt { .. }));
+        Ok(id)
+    };
+    let first = submit()?;
+    let pending = submit()?;
+    assert!(host.state()?.take_control_task(first));
+    let shared = Some(host);
+    let sessions = root.join("sessions");
+    let session = sessions.join("a.json");
+    let menu = ApprovalMenu {
+        store: &root,
+        current_session: &session,
+        sessions: &sessions,
+        mode: &mode,
+        shared: &shared,
+        requires_ask: true,
+    };
+    let mut ui = crate::console_ui::tests::decoder();
+    assert!(menu.handle(&mut ui, &["/approval", "ask"], true)?);
+    assert_eq!(approval::mode(&mode)?, "ask");
+    assert!(!shared.as_ref().unwrap().state()?.take_control_task(pending));
+    Ok(())
+}

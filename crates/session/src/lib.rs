@@ -9,3 +9,4 @@ pub mod session_meter;
 pub mod share;
 pub mod state;
 pub mod steering;
+pub mod verification;

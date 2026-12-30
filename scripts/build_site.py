@@ -111,7 +111,7 @@ def route(path):
         return "/docs/overview-zh/"
     if path.name == "README.md" and path.parent == ROOT:
         return "/docs/overview/"
-    if path.parent == ROOT / "docs" and path.name not in EXCLUDED:
+    if path.parent == ROOT / "docs" and path.suffix == ".md" and path.name not in EXCLUDED:
         return "/docs/" + ("" if path.stem == "index" else path.stem + "/")
     return None
 
@@ -290,7 +290,9 @@ def main():
     home_template = (ROOT / "site/home.html").read_text()
     plugins_template = (ROOT / "site/plugins.html").read_text()
     releases = json.loads((ROOT / "site/releases.json").read_text())
-    staging = Path(tempfile.mkdtemp(prefix="site-", dir=ROOT / "dist")); output = ROOT / "dist/site"
+    output = ROOT / "dist/site"
+    output.parent.mkdir(exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix="site-", dir=output.parent))
     extension_urls = copy_downloads(staging / "downloads")
     urls = ["/app/"]
     rendered_docs = {}

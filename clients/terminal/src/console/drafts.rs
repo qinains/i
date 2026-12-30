@@ -1,9 +1,14 @@
 use super::*;
 pub(super) struct Task {
     pub(super) followup_id: Option<u64>,
+    pub(super) continue_steering: bool,
+    pub(super) held_input: Option<(PathBuf, String)>,
+    pub(super) review_ids: Vec<String>,
+    pub(super) goal_tools: bool,
     pub(super) goal_budget: Option<uuid::Uuid>,
     pub(super) verification: Option<tempfile::NamedTempFile>,
     pub(super) terminal: bool,
+    pub(super) live_input: bool,
     pub(super) model: Option<String>,
     #[cfg(unix)]
     pub(super) submission: Option<uuid::Uuid>,
@@ -11,6 +16,8 @@ pub(super) struct Task {
     pub(super) local_ticket: bool,
     pub(super) text: String,
     pub(super) images: Vec<(tempfile::NamedTempFile, String)>,
+    // Never runnable: the original pixels from a rejected local submission.
+    pub(super) unstaged_images: Vec<Vec<u8>>,
     pub(super) image_markers: Vec<Marker>,
     pub(super) memory: Vec<String>,
 }
@@ -65,11 +72,17 @@ impl From<String> for Task {
     fn from(text: String) -> Self {
         Self {
             followup_id: None,
+            continue_steering: false,
+            held_input: None,
+            review_ids: Vec::new(),
+            goal_tools: false,
             goal_budget: None,
             verification: None,
             terminal: false,
+            live_input: false,
             text,
             images: Vec::new(),
+            unstaged_images: Vec::new(),
             image_markers: Vec::new(),
             memory: Vec::new(),
             #[cfg(unix)]
@@ -88,7 +101,7 @@ impl From<&str> for Task {
 pub(super) fn restore_drafts(ui: &mut Ui, held: &mut VecDeque<Task>) -> Result<()> {
     let before = held.len();
     while let Some(task) = held.front() {
-        let images = task
+        let mut images = task
             .images
             .iter()
             .map(|(file, _)| {
@@ -99,9 +112,14 @@ pub(super) fn restore_drafts(ui: &mut Ui, held: &mut VecDeque<Task>) -> Result<(
                 Ok(image)
             })
             .collect::<io::Result<Vec<_>>>()?;
+        images.extend_from_slice(&task.unstaged_images);
         if !ui.restore_draft(&task.text, images, &task.image_markers)? {
             break;
         }
+        if let Some((path, id)) = &task.held_input {
+            steering::reviewing(path, std::slice::from_ref(id))?;
+        }
+        ui.bind_review(&task.review_ids);
         held.pop_front();
     }
     if held.len() < before {
@@ -119,9 +137,9 @@ pub(super) fn restore_drafts(ui: &mut Ui, held: &mut VecDeque<Task>) -> Result<(
     Ok(())
 }
 pub(super) fn image_task(
-    text: String,
-    images: Vec<Vec<u8>>,
-    markers: Vec<Marker>,
+    text: &str,
+    images: &[Vec<u8>],
+    markers: &[Marker],
     args: &[String],
 ) -> Result<Task> {
     ensure!(
@@ -153,7 +171,7 @@ pub(super) fn image_task(
             .prefix("paste-")
             .suffix(".png")
             .tempfile_in(&directory)?;
-        file.write_all(&image)?;
+        file.write_all(image)?;
         file.as_file().sync_all()?;
         let relative = file
             .path()
@@ -164,18 +182,8 @@ pub(super) fn image_task(
         files.push((file, relative));
     }
     Ok(Task {
-        followup_id: None,
-        goal_budget: None,
-        verification: None,
-        terminal: false,
-        text,
         images: files,
-        image_markers: markers,
-        memory: Vec::new(),
-        #[cfg(unix)]
-        submission: None,
-        #[cfg(unix)]
-        local_ticket: false,
-        model: None,
+        image_markers: markers.to_vec(),
+        ..Task::from(text)
     })
 }

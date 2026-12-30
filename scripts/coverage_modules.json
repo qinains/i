@@ -1,0 +1,42 @@
+{
+  "permissions": [
+    "crates/policy/src/**", "plugins/fleet/policy.rs", "plugins/providers/adapter/model_settings/scoped*.rs",
+    "plugins/providers/adapter/model_settings/scoped/**", "apps/i/src/share_sandbox.rs",
+    "clients/terminal/src/console/policy.rs", "crates/session/src/share/**"
+  ],
+  "approval": [
+    "plugins/services/approval*.rs", "crates/protocol/src/approval.rs", "apps/i/src/execution.rs",
+    "apps/i/src/native_host.rs", "clients/terminal/src/console/mod.rs", "clients/terminal/src/console/process.rs",
+    "clients/terminal/src/console/flow_tests.rs", "tests/approval_cases/**"
+  ],
+  "budgets": [
+    "crates/context/src/**", "plugins/context/src/budget.rs", "plugins/services/goal_budget.rs",
+    "plugins/fleet/ledger.rs", "plugins/fleet/ledger/**", "apps/i/src/share_budget.rs", "clients/web/src/runtime/budget.rs"
+  ],
+  "billing": [
+    "crates/session/src/session_meter.rs", "crates/agent/src/usage.rs", "crates/agent/src/usage/**",
+    "plugins/observers/task_meter.rs", "plugins/services/goal/usage.rs", "plugins/providers/adapter/connections/rates.rs",
+    "plugins/fleet/ledger.rs", "apps/i/src/share_budget.rs"
+  ],
+  "storage": [
+    "crates/session/src/session_log/**", "crates/session/src/session_lock.rs", "crates/session/src/state.rs",
+    "crates/session/src/state/**", "crates/session/src/session_images.rs", "crates/session/src/output_archive.rs",
+    "crates/session/src/share/store.rs", "apps/i/src/session_store.rs", "clients/web/src/session.rs",
+    "clients/terminal/src/console_sessions.rs", "clients/terminal/src/console/storage.rs", "plugins/services/goal/documents.rs"
+  ],
+  "backup": [
+    "apps/i/src/session_maintenance.rs", "apps/i/src/interoperable_context.rs", "crates/agent/src/session_export.rs",
+    "plugins/services/goal/archive.rs", "plugins/tools/src/archive.rs", "clients/terminal/src/console/commands/session.rs"
+  ],
+  "recovery": [
+    "crates/agent/src/recovery.rs", "crates/agent/src/reply_checkpoint_tests.rs", "crates/session/src/steering.rs",
+    "crates/session/src/steering/**", "crates/session/src/session_log/**", "apps/i/src/storage_wait.rs",
+    "apps/i/src/inference/connection.rs", "apps/i/src/worker.rs", "apps/i/src/net.rs",
+    "clients/terminal/src/console/queue.rs", "clients/terminal/src/console/questions.rs",
+    "clients/web/src/runtime/checkpoint.rs", "tests/browser_recovery.rs", "tests/fleet_delegate_cases/recovery*.rs"
+  ],
+  "goals": [
+    "plugins/services/goal.rs", "plugins/services/goal/**", "crates/protocol/src/goal*.rs",
+    "crates/protocol/src/goal_tools/**", "clients/terminal/src/console/goal.rs"
+  ]
+}

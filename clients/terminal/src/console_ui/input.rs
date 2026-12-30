@@ -84,17 +84,30 @@ impl Ui {
                     if matches!(key, Key::ToggleToolMouse | Key::Mouse { .. }) {
                         self.disarm_escape();
                     }
+                    if self.notes.open
+                        && matches!(key, Key::Upgrade | Key::Mouse { .. } | Key::ToggleToolMouse)
+                    {
+                        continue;
+                    }
                     match key {
                         Key::Upgrade if keys.is_empty() && decoded.is_empty() && bytes == [7] => {
                             return Ok(Some(Input::Upgrade));
                         }
                         Key::Upgrade => {}
-                        Key::Improve
-                            if self.picker.is_none()
-                                && !self.editor.approval_pending
-                                && bytes == [16] =>
-                        {
-                            return Ok(Some(Input::Improve));
+                        Key::Improve if self.picker.is_none() && !self.editor.approval_pending => {
+                            if self.notes.open {
+                                keys.push(key);
+                                continue;
+                            }
+                            if self.editor.text.is_empty()
+                                && self.images.is_empty()
+                                && self.media.is_none()
+                                && keys.is_empty()
+                            {
+                                keys.push(key);
+                            } else if bytes == [16] {
+                                return Ok(Some(Input::Improve));
+                            }
                         }
                         Key::Improve => {}
                         Key::ToggleToolMouse if self.mode.is_some() => {
@@ -260,22 +273,35 @@ impl Ui {
                                         continue;
                                     }
                                     let action = if let Some(picker) = &self.picker {
-                                        self.menu_hits
-                                            .as_ref()
-                                            .filter(|(rows, _)| rows.contains(&y))
-                                            .and_then(|(rows, first)| {
-                                                picker.options.get(first + (y - rows.start))
-                                            })
-                                            .filter(|(label, _)| {
-                                                pointer.column
-                                                    <= 2 + label
-                                                        .graphemes(true)
-                                                        .map(|c| glyph(c).1)
-                                                        .sum::<usize>()
-                                            })
-                                            .map(|(_, value)| {
-                                                Input::Picked(picker.kind, value.clone())
-                                            })
+                                        if picker.page_bar.is_some() {
+                                            self.menu_hits
+                                                .as_ref()
+                                                .filter(|(rows, _)| rows.contains(&y))
+                                                .and_then(|_| picker.page_click(pointer.column))
+                                        } else {
+                                            self.menu_hits
+                                                .as_ref()
+                                                .filter(|(rows, _)| rows.contains(&y))
+                                                .and_then(|(rows, first)| {
+                                                    picker.options.get(first + (y - rows.start))
+                                                })
+                                                .filter(|(label, _)| {
+                                                    pointer.column
+                                                        <= 2 + label
+                                                            .graphemes(true)
+                                                            .map(|c| glyph(c).1)
+                                                            .sum::<usize>()
+                                                })
+                                                .map(|(_, value)| {
+                                                    Input::Picked(picker.kind, value.clone())
+                                                })
+                                        }
+                                    } else if self.goal_hit.as_ref().is_some_and(
+                                        |(row, columns)| {
+                                            *row == y && columns.contains(&pointer.column)
+                                        },
+                                    ) {
+                                        Some(Input::GoalTasks)
                                     } else {
                                         self.footer_hits.at(y, pointer.column).map(Input::Footer)
                                     };
@@ -422,6 +448,17 @@ impl Ui {
                 self.clear()?;
                 let mut keys = keys.into_iter();
                 while let Some(key) = keys.next() {
+                    if key == Key::Questions {
+                        if !self.notes.open
+                            && self.picker.is_none()
+                            && !self.editor.approval_pending
+                        {
+                            self.pending.push_back(Input::Line("/questions".into()));
+                            self.deferred_keys.extend(keys);
+                            break;
+                        }
+                        continue;
+                    }
                     if let Key::Focus(focused) = key {
                         // Mouse-up may be delivered to a different window.
                         self.dismiss_selection();
@@ -433,6 +470,18 @@ impl Ui {
                             self.theme_probed = false;
                             self.acknowledge_completion()?;
                         }
+                        continue;
+                    }
+                    if self.notes.open {
+                        self.note_key(key);
+                        if !self.notes.open {
+                            break;
+                        }
+                        continue;
+                    }
+                    if key == Key::Improve {
+                        self.dismiss_selection();
+                        self.note_from_draft();
                         continue;
                     }
                     if self.dismiss_selection() && key == Key::Escape {
@@ -489,6 +538,24 @@ impl Ui {
                     if let Some(picker) = &mut self.picker {
                         let writing = picker.saved_editor.is_some();
                         match key {
+                            Key::Left
+                            | Key::Right
+                            | Key::Previous
+                            | Key::Next
+                            | Key::PageUp
+                            | Key::PageDown
+                                if picker.page_bar.is_some() =>
+                            {
+                                if let Some(action) = picker.page_action(matches!(
+                                    key,
+                                    Key::Right | Key::Next | Key::PageDown
+                                )) {
+                                    self.pending.push_back(action);
+                                    self.deferred_keys.extend(keys);
+                                    break;
+                                }
+                                continue;
+                            }
                             Key::Tab if picker.kind == PickerKind::Config => continue,
                             Key::Left | Key::Right if picker.kind == PickerKind::Config => {
                                 let action = if key == Key::Left {
@@ -517,8 +584,7 @@ impl Ui {
                             Key::Clipboard if writing => continue,
                             Key::Enter if writing => {
                                 if let Some(literal) = self.editor.literal_reply() {
-                                    self.pending
-                                        .push_back(Input::Picked(PickerKind::Question, literal));
+                                    self.pending.push_back(Input::Picked(picker.kind, literal));
                                     self.deferred_keys.extend(keys);
                                     break;
                                 }
@@ -606,6 +672,18 @@ impl Ui {
                         self.editor.usage.record(&self.editor.text);
                     }
                     match key {
+                        Key::Cancel if !self.editor.text.is_empty() || !self.images.is_empty() => {
+                            self.editor.replace_draft("");
+                            if !self
+                                .picker
+                                .as_ref()
+                                .is_some_and(|p| p.saved_editor.is_some())
+                            {
+                                self.images.clear();
+                                self.media = None;
+                            }
+                            self.disarm_escape();
+                        }
                         Key::Cancel => {
                             self.pending.clear();
                             self.pending.push_back(Input::Cancel);
@@ -660,9 +738,20 @@ impl Ui {
                                 .iter()
                                 .map(|(token, _)| token.as_str())
                                 .collect::<Vec<_>>();
+                            let mut ids = std::mem::take(&mut self.editor.review_ids);
                             let (caption, positions) = self.editor.submit_with_images(&tokens);
-                            if !transient {
-                                self.echo_submission(&visible, folded.then_some(caption.as_str()))?;
+                            if self.local_question
+                                || !positions.is_empty()
+                                || caption.trim_start().starts_with(['/', '!'])
+                            {
+                                ids.clear();
+                            }
+                            if !transient && !self.local_question {
+                                self.echo_submission(
+                                    &visible,
+                                    folded.then_some(caption.as_str()),
+                                    &ids,
+                                )?;
                             }
                             let mut staged = self
                                 .images
@@ -673,7 +762,9 @@ impl Ui {
                                 .into_iter()
                                 .map(|(index, marker)| (staged[index].take().unwrap(), marker))
                                 .unzip();
-                            self.pending.push_back(if images.is_empty() {
+                            self.pending.push_back(if !ids.is_empty() {
+                                Input::Reviewed(caption, ids)
+                            } else if images.is_empty() {
                                 Input::Line(caption)
                             } else {
                                 Input::Attachments {
@@ -699,11 +790,9 @@ impl Ui {
                             if self.picker.is_none()
                                 && !self.editor.approval_pending
                                 && !self.editor.text.trim_start().starts_with(['/', '!'])
-                                && let Some(result) = crate::clipboard::pasted_image(&text)
+                                && let Some(read) = crate::clipboard::pasted_image(&text)
                             {
-                                if let Err(error) = result
-                                    .and_then(|bytes| self.stage_image(bytes).map_err(Into::into))
-                                {
+                                if let Err(error) = self.paste_image(read) {
                                     self.note(&format!(
                                         "[image paste failed: {error}; copy again or use Ctrl-V]"
                                     ))?;
@@ -729,4 +818,326 @@ impl Ui {
         }
         Ok(self.pending.pop_front())
     }
+}
+
+#[test]
+fn ctrl_p_draft_keeps_improvement_available_during_work() {
+    for status in [ProgramStatus::Working, ProgramStatus::Idle] {
+        let mut ui = super::tests::decoder();
+        ui.program_status = status;
+        let (tx, rx) = mpsc::channel();
+        ui.input = rx;
+        ui.editor.replace_draft("draft");
+        let press = |ui: &mut Ui| {
+            tx.send(RawInput::Bytes(vec![16])).unwrap();
+            ui.next(Duration::ZERO).unwrap()
+        };
+        assert!(matches!(press(&mut ui), Some(Input::Improve)));
+        assert!(!ui.notes.open);
+        assert_eq!(ui.draft_text(), "draft");
+        ui.editor.approval_pending = true;
+        assert!(press(&mut ui).is_none());
+        ui.editor.approval_pending = false;
+        let root = tempfile::tempdir().unwrap();
+        ui.set_notes_roots(root.path(), root.path());
+        ui.editor.replace_draft("");
+        assert!(press(&mut ui).is_none());
+        assert!(ui.notes.open);
+    }
+}
+
+#[test]
+fn timeout_expires_one_click_and_defers_only_a_standalone_escape() -> io::Result<()> {
+    let mut ui = super::tests::decoder();
+    ui.tools.tracking = true;
+    ui.tools.awaiting = Some(ToolPointer {
+        action: PointerAction::Click,
+        column: 1,
+        row: 1,
+        requested: Instant::now() - MOUSE_REPORT_TIMEOUT - Duration::from_millis(1),
+        size: ui.size,
+        caret_offset: 0,
+        hits: vec![(Some(ToolHit::Group), 8)],
+        draw_generation: 0,
+    });
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    assert!(ui.tools.awaiting.is_none() && ui.tools.tracking);
+    let mut partial = super::tests::decoder();
+    assert!(partial.keys.feed(b"\x1b[").is_empty());
+    assert!(ui.keys.feed(b"\x1b").is_empty());
+    // The decoder timestamps the last byte internally. Expire both prefixes together.
+    thread::sleep(Duration::from_millis(105));
+    assert!(partial.next(Duration::ZERO)?.is_none());
+    assert!(!partial.keys.escape_pending() && partial.deferred_keys.is_empty());
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    assert_eq!(ui.deferred_keys, [Key::Escape]);
+    assert!(matches!(ui.next(Duration::ZERO)?, Some(Input::Escape)));
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn pending_then_deferred_keys_precede_wake_and_eof_is_delivered_once() -> io::Result<()> {
+    let mut ui = super::tests::decoder();
+    ui.pending.push_back(Input::GoalTasks);
+    ui.deferred_keys = ui.keys.feed(b"\x1b[13;2u\x04");
+    ui.wake.signal();
+    assert!(matches!(ui.next(Duration::ZERO)?, Some(Input::GoalTasks)));
+    assert!(matches!(ui.next(Duration::ZERO)?, Some(Input::Line(s)) if s == "/questions"));
+    assert!(matches!(ui.next(Duration::ZERO)?, Some(Input::Eof)));
+    assert!(ui.closed && ui.wake.queued.load(Ordering::Acquire));
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    assert!(!ui.wake.queued.load(Ordering::Acquire));
+
+    let mut disconnected = super::tests::decoder();
+    disconnected.input = mpsc::channel().1;
+    assert!(matches!(
+        disconnected.next(Duration::ZERO)?,
+        Some(Input::Eof)
+    ));
+    assert!(disconnected.next(Duration::ZERO)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn upgrade_requires_a_standalone_key_outside_the_notebook() -> io::Result<()> {
+    let mut ui = super::tests::decoder();
+    let (tx, rx) = mpsc::channel();
+    ui.input = rx;
+    for bytes in [b"a\x07b".as_slice(), &[7], &[7]] {
+        tx.send(RawInput::Bytes(bytes.to_vec())).unwrap();
+    }
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    assert_eq!(ui.draft_text(), "ab");
+    ui.notes.open = true;
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    ui.notes.open = false;
+    assert!(matches!(ui.next(Duration::ZERO)?, Some(Input::Upgrade)));
+    assert_eq!(ui.draft_text(), "ab");
+    Ok(())
+}
+
+#[test]
+fn picker_navigation_and_cancel_do_not_steer_or_overwrite_the_main_draft() -> io::Result<()> {
+    let mut ui = super::tests::decoder();
+    ui.editor.replace_draft("task");
+    let picker = |kind| ChoicePicker {
+        kind,
+        page_bar: None,
+        heading: None,
+        protect_draft: true,
+        selected: 0,
+        options: vec![
+            ("First".into(), "1".into()),
+            ("Other".into(), String::new()),
+        ],
+        saved_editor: None,
+    };
+    ui.picker = Some(picker(PickerKind::AsyncQuestion(uuid::Uuid::nil())));
+    ui.deferred_keys = vec![
+        Key::Questions,
+        Key::PageDown,
+        Key::Enter,
+        Key::Text("reply".into()),
+    ];
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    assert_eq!(ui.draft_text(), "reply");
+    ui.deferred_keys = vec![Key::Previous, Key::Escape];
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    assert_eq!(ui.picker.as_ref().unwrap().selected, 1);
+    assert_eq!(ui.draft_text(), "task");
+    ui.close_picker()?;
+    ui.picker = Some(picker(PickerKind::Config));
+    ui.deferred_keys = vec![Key::Tab, Key::Left, Key::Right];
+    for expected in ["scope:prev", "scope"] {
+        assert!(
+            matches!(ui.next(Duration::ZERO)?, Some(Input::Picked(PickerKind::Config, s)) if s == expected)
+        );
+    }
+    ui.close_picker()?;
+    ui.picker = Some(picker(PickerKind::Approval));
+    ui.deferred_keys = vec![Key::Escape];
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    assert!(ui.picker.is_none());
+    assert_eq!(ui.draft_text(), "task");
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+fn click(ui: &mut Ui, row: usize, column: usize) -> io::Result<Option<Input>> {
+    let row = ui.dock.as_ref().unwrap().frame_top.unwrap() + row;
+    ui.deferred_keys.push(Key::Mouse {
+        action: PointerAction::Click,
+        row,
+        column,
+    });
+    assert!(ui.next(Duration::ZERO)?.is_none());
+    Ok(ui.pending.pop_front())
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_ui_goal_paging_respects_target_boundaries_and_pending_approvals() -> anyhow::Result<()>
+{
+    use unicode_width::UnicodeWidthStr;
+    isolated_screen(|ui| {
+        ui.editor.replace_draft("keep");
+        ui.open_goal_page(
+            vec![("<".into(), "prev".into()), (">".into(), "next".into())],
+            1,
+            3,
+        )?;
+        let row = ui.menu_hits.as_ref().unwrap().0.start;
+        let divider = 8 + crate::labels::DIFF[0].as_str().width();
+        for (column, expected) in [
+            (4, None),
+            (5, Some("prev")),
+            (divider - 1, None),
+            (divider, None),
+            (divider + 2, Some("next")),
+            (100, None),
+        ] {
+            let hit = match click(ui, row, column)? {
+                Some(Input::Picked(PickerKind::Goal, value)) => Some(value),
+                None => None,
+                _ => panic!("unexpected page action"),
+            };
+            assert_eq!(hit.as_deref(), expected);
+        }
+        ui.editor.approval_pending = true;
+        assert!(click(ui, row, 5)?.is_none());
+        ui.deferred_keys = vec![Key::Questions, Key::Improve];
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        ui.editor.approval_pending = false;
+        ui.deferred_keys = vec![Key::PageUp, Key::Right, Key::Previous, Key::PageDown];
+        for expected in ["prev", "next", "prev", "next"] {
+            assert!(
+                matches!(ui.next(Duration::ZERO)?, Some(Input::Picked(PickerKind::Goal, v)) if v == expected)
+            );
+        }
+        ui.open_goal_page(vec![(">".into(), "next".into())], 0, 2)?;
+        ui.deferred_keys.push(Key::Left);
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        assert_eq!(ui.draft_text(), "keep");
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_ui_manual_reply_and_preview_cannot_replace_a_reviewed_image_draft() -> anyhow::Result<()>
+{
+    isolated_screen(|ui| {
+        ui.editor.replace_draft("caption");
+        ui.stage_image(b"\x89PNG\r\n\x1a\n".to_vec())?;
+        ui.bind_review(&["original".into()]);
+        let draft = ui.draft_text();
+        let id = uuid::Uuid::nil();
+        ui.open_async_question(id, "Which?", "Skip".into())?;
+        ui.deferred_keys = vec![Key::Enter, Key::Paste("one\ntwo".into()), Key::Enter];
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        assert_eq!(ui.draft_text(), "one\ntwo");
+        ui.deferred_keys = vec![
+            Key::Cancel,
+            Key::Clipboard,
+            Key::Text(" /approve ".into()),
+            Key::Enter,
+        ];
+        assert!(
+            matches!(ui.next(Duration::ZERO)?, Some(Input::Picked(PickerKind::AsyncQuestion(q), v)) if q == id && v == "/answer /approve")
+        );
+        ui.close_picker()?;
+        ui.preview_draft("proposed")?;
+        ui.deferred_keys = vec![Key::Text("ignored".into()), Key::Tab];
+        assert!(
+            matches!(ui.next(Duration::ZERO)?, Some(Input::Picked(PickerKind::Preview, v)) if v == "retry")
+        );
+        ui.close_picker()?;
+        assert_eq!(ui.draft_text(), draft);
+        assert_eq!(ui.images.len(), 1);
+        assert_eq!(ui.editor.review_ids, ["original"]);
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_ui_scrollback_and_wide_cell_clicks_preserve_the_multiline_cursor() -> anyhow::Result<()>
+{
+    isolated_screen(|ui| {
+        for i in 0..80 {
+            ui.history.as_mut().unwrap().push(format!("line {i}"));
+        }
+        ui.editor.replace_draft("A\n界b");
+        ui.draw()?;
+        let row = ui.tools.editor_start + 1;
+        let column = continuation(ui.size.0).len() + 3;
+        assert!(click(ui, row, column)?.is_none());
+        assert_eq!(ui.editor.cursor, "A\n界".len());
+        for key in [Key::HistoryBottom, Key::Escape, Key::PageDown] {
+            ui.deferred_keys.push(Key::PageUp);
+            assert!(ui.next(Duration::ZERO)?.is_none());
+            assert!(ui.back_to_bottom_row.is_some());
+            ui.deferred_keys.push(key);
+            assert!(ui.next(Duration::ZERO)?.is_none());
+            assert!(!ui.history.as_ref().unwrap().is_scrolled());
+        }
+        ui.deferred_keys.push(Key::PageUp);
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        let (y, range) = ui.back_to_bottom_row.clone().unwrap();
+        assert!(click(ui, y, *range.start() - 1)?.is_none());
+        assert!(ui.history.as_ref().unwrap().is_scrolled());
+        assert!(click(ui, y, *range.start())?.is_none());
+        assert!(ui.back_to_bottom_row.is_none());
+        ui.deferred_keys.push(Key::Text("!".into()));
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        assert_eq!(ui.draft_text(), "A\n界!b");
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_ui_inline_diff_clicks_and_wheel_stay_with_the_visible_panel() -> anyhow::Result<()> {
+    isolated_screen(|ui| {
+        ui.history = None;
+        ui.editor.replace_draft("keep");
+        for n in 1..=35 {
+            ui.turn_changes.record(
+                n,
+                &serde_json::json!({
+                    "path":format!("{n:02}.rs"),"rows":[{"kind":"add","new":1,"text":"change"}]
+                }),
+            );
+        }
+        ui.finish_tool_changes()?;
+        let (row, columns) = ui.inline_changes_hit.clone().unwrap();
+        assert!(click(ui, row, columns.end() + 1)?.is_none());
+        assert!(ui.saved_tools.is_none());
+        assert!(click(ui, row, *columns.start())?.is_none());
+        assert!(ui.drawn.text.contains("01.rs"));
+        for (delta, expected) in [(-1, 0), (0, 0), (1, 1), (-1, 0)] {
+            ui.deferred_keys.push(Key::Mouse {
+                action: PointerAction::Scroll(delta),
+                row: ui.dock.as_ref().unwrap().frame_top.unwrap(),
+                column: 1,
+            });
+            assert!(ui.next(Duration::ZERO)?.is_none());
+            assert_eq!(ui.saved_tools.as_ref().unwrap().1.list_page, expected);
+            assert_eq!(ui.drawn.text.contains("01.rs"), expected == 0);
+        }
+        let (row, columns) = ui.inline_changes_hit.clone().unwrap();
+        assert!(click(ui, row, *columns.end())?.is_none());
+        assert!(ui.saved_tools.is_none());
+        ui.deferred_keys.push(Key::ToggleToolMouse);
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        assert!(!ui.tools.tracking);
+        assert!(click(ui, row, *columns.end())?.is_none());
+        assert!(ui.saved_tools.is_none());
+        ui.deferred_keys.push(Key::Escape);
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        assert!(ui.tools.tracking);
+        assert_eq!(ui.draft_text(), "keep");
+        Ok(())
+    })
 }

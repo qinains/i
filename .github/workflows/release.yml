@@ -179,24 +179,24 @@ jobs:
 
           ### Installation
 
-          **macOS (Homebrew):**
-          ```bash
-          brew tap qinains/i
-          brew install i
-          ```
+          Download the archive for your system and its matching `.sha256` file
+          from this release. The `i-connections-*` helpers are optional.
 
-          **Cargo:**
-          ```bash
-          cargo install i
-          ```
+          - macOS ARM64: `i-*-aarch64-apple-darwin-min-size.tar.gz`
+          - macOS x86_64: `i-*-x86_64-apple-darwin-min-size.tar.gz`
+          - Linux x86_64: `i-*-x86_64-unknown-linux-gnu-min-size.tar.gz`
+          - Linux ARM64: `i-*-aarch64-unknown-linux-gnu-min-size.tar.gz`
+          - Windows x86_64: `i-*-x86_64-pc-windows-msvc-min-size.zip`
+          - Windows ARM64: `i-*-aarch64-pc-windows-msvc-min-size.zip`
 
-          **Manual Download:**
-          - macOS ARM64: `i-*-aarch64-apple-darwin.tar.gz`
-          - macOS x86_64: `i-*-x86_64-apple-darwin.tar.gz`
-          - Linux x86_64: `i-*-x86_64-unknown-linux-gnu.tar.gz`
-          - Linux ARM64: `i-*-aarch64-unknown-linux-gnu.tar.gz`
-          - Windows x86_64: `i-*-x86_64-pc-windows-msvc.zip`
-          - Windows ARM64: `i-*-aarch64-pc-windows-msvc.zip`
+          1. Before extracting, compare the archive's SHA-256 with the `.sha256`
+             file. Use `shasum -a 256` (macOS), `sha256sum` (Linux), or
+             `Get-FileHash -Algorithm SHA256` (PowerShell) followed by the file path.
+          2. Extract into an empty directory. In the extracted package, check the
+             executable's SHA-256 against its entry in `SHA256SUMS`, not the archive hash.
+             Stop if either check fails. Checksums detect corruption, not publisher identity.
+          3. For a new install, run `./bin/i install` (macOS/Linux) or
+             `.\bin\i.exe install` (PowerShell), then run `i setup`.
         files: release/*
         fail_on_unmatched_files: true
         generate_release_notes: true

@@ -1,5 +1,6 @@
 pub mod advice;
 mod identical_reads;
+mod progress;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -84,6 +85,33 @@ pub fn pages(pages: Vec<Value>, args: &Value, limit: usize) -> Result<Value> {
     Ok(json!({"output":output}))
 }
 
+// A preview is not a complete range. Expose only validated, indexed version
+// handles, never a path or untrusted text from beyond the preview boundary.
+fn read_versions(text: &str) -> Option<String> {
+    if text.len() > 65536 || !text.contains("\"version\"") {
+        return None;
+    }
+    let page: Value = serde_json::from_str(text).ok()?;
+    let rows = page["results"].as_array()?;
+    if rows.len() > 16 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(id) = row["version"].as_str() {
+            let (a, b) = id.split_once('-')?;
+            if a.len() != 16
+                || b.len() != 16
+                || !a.bytes().chain(b.bytes()).all(|v| v.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            ids.push(format!("{}={id}", i + 1));
+        }
+    }
+    (!ids.is_empty()).then(|| format!(" read versions (page before delta): {};", ids.join(",")))
+}
+
 pub struct Run {
     pub(crate) last_invalid: Option<u64>,
     pub blockers: super::blockers::Ledger,
@@ -104,6 +132,7 @@ pub struct Run {
     pressure_note: Option<String>,
     pressure: super::usage::Pressure,
     advisor: Option<Box<dyn advice::Advisor>>,
+    progress: progress::Progress,
     advice: Option<&'static str>,
 }
 
@@ -183,6 +212,7 @@ impl Run {
             pressure_note: None,
             pressure: Default::default(),
             advisor: Some(Box::new(advice::RepeatedRead::default())),
+            progress: Default::default(),
             advice: None,
         }
     }
@@ -197,6 +227,7 @@ impl Run {
     // Keep structured tool responses parseable and original archives unchanged.
     pub fn begin_batch(&mut self, usage: &super::usage::TaskUsage) {
         self.advice = None;
+        self.progress.pending = 0;
         self.pressure_note = usage.batch_feedback(
             &self.context,
             self.elapsed(),
@@ -207,11 +238,16 @@ impl Run {
 
     // Advisory only. A matching signature never skips execution or approval.
     pub fn observe_read(&mut self, name: &str, args: &str, result: &Value) {
+        self.progress.observe(name, args, result);
         if let Some(observer) = &mut self.advisor
             && let Some(note) = observer.observe(name, args, result)
         {
             self.advice = Some(note);
         }
+    }
+
+    pub fn progress(&self) -> Value {
+        self.progress.snapshot()
     }
 
     pub fn set_advisor(&mut self, advisor: Option<Box<dyn advice::Advisor>>) {
@@ -262,6 +298,20 @@ impl Run {
             if let Some(hint) = self.advice {
                 note.push_str(hint);
             }
+            let pending = self.progress.pending;
+            if pending > 0
+                && self.advisor.is_some()
+                && view
+                    .iter()
+                    .rev()
+                    .take_while(|r| matches!(r["role"].as_str(), Some("assistant" | "tool")))
+                    .filter(|r| r["role"] == "tool")
+                    .take(pending)
+                    .count()
+                    == pending
+            {
+                note.push_str(" Repeated evidence cycle: reuse visible results. Choose a different check or summarize; if polling is necessary, wait for a change.");
+            }
             if !note.is_empty() {
                 view.to_mut()
                     .push(i_context_budget::request_audit::InputOrigin::meter(&note));
@@ -303,7 +353,7 @@ impl Run {
     ) -> Result<bool> {
         self.observe_read(name, args, result);
         let text = result["output"].as_str().context("missing tool output")?;
-        if is_query(name) || name == super::question::TOOL {
+        if is_query(name) || matches!(name, super::question::TOOL | super::question::ASYNC_TOOL) {
             if text.len() > limit {
                 result["output"] = if name == OUTPUT_PAGE_TOOL {
                     json!("ERROR: too little context space to return an output page")
@@ -313,7 +363,12 @@ impl Run {
             }
             return Ok(false);
         }
-        if text.len() <= limit && !Self::needs_paging(text) {
+        if text.len() <= limit
+            && (!Self::needs_paging(text)
+                || (name == "get_goal"
+                    && text.len() <= i_protocol::goal_tools::COMPACT_PAGE_BYTES
+                    && serde_json::from_str::<Value>(args).is_ok_and(|v| v["compact"] == true)))
+        {
             return Ok(false);
         }
         let archive = store(self, text);
@@ -397,12 +452,23 @@ impl Run {
         }
         .min(retained)
         .min(self.output_preview_bytes);
-        let header = |offset| {
+        let versions = if name == "read" && retained == original {
+            read_versions(&text).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let header = |offset, versions: &str| {
             format!(
-                "{error}[Tool output {id}: retained {retained}/{original} bytes {scope}; read_tool_output offset {offset} to continue.]"
+                "{error}[Tool output {id}: retained {retained}/{original} bytes {scope};{versions} read_tool_output offset {offset} to continue.]"
             )
         };
-        let size = header(preview).len() + 1;
+        let size = header(preview, "").len() + 1;
+        let versions = if size + versions.len() + preview <= limit {
+            versions.as_str()
+        } else {
+            ""
+        };
+        let size = size + versions.len();
         let available = limit.saturating_sub(size).min(preview);
         // Keep the status and final diagnostic together, but don't present
         // the end of a partial archive as the end of a command's output.
@@ -444,7 +510,11 @@ impl Run {
         };
         let boundary = text.floor_char_boundary(available - suffix.len());
         let preview = if boundary > 0 {
-            format!("{}\n{}{suffix}", header(boundary), &text[..boundary])
+            format!(
+                "{}\n{}{suffix}",
+                header(boundary, versions),
+                &text[..boundary]
+            )
         } else {
             // Keep the address usable even at a zero preview budget. The host
             // still checks the full context before sending the next request.
@@ -1040,6 +1110,173 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_only_projection_keeps_current_attachments_and_never_changes_storage() -> Result<()> {
+        let rows = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"start"}),
+            json!({"role":"user","content":[{"type":"text","text":"keep"},
+                {"type":"image_url","image_url":{"url":"older"}},{"type":"input_image"},{"type":"image"}]}),
+            json!({"role":"assistant","content":"reply"}),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"current"}}]}),
+            json!({"role":"user","_i_tool_images":true,"content":[{"type":"image_url","image_url":{"url":"tool"}}]}),
+        ];
+        let mut run = Run::new();
+        let view = run.request_view_for(&rows, false);
+        assert_eq!(view[2]["content"][0], rows[2]["content"][0]);
+        for part in &view[2]["content"].as_array().unwrap()[1..] {
+            assert_eq!(part["type"], "text");
+            assert!(part["text"].as_str().unwrap().contains("text-only"));
+        }
+        assert_eq!(view[3..], rows[3..]);
+        assert_eq!(Run::current_image_count(&view), 2);
+        assert_eq!(run.request_view_for(&rows, true).as_ref(), rows);
+        assert_eq!(run.project_for_storage(&rows).as_ref(), rows);
+        assert_eq!(run.request_view_for(&rows[..2], false).as_ref(), &rows[..2]);
+        assert_eq!(
+            run.meter(&rows[..2], &Default::default())["active_images"],
+            0
+        );
+        assert!(run.reduce_rejected(&rows, 100, true, false, false));
+        assert!(!run.reduce_rejected(&rows, 100, true, false, false));
+        let sizes = run.context_history(&rows, &json!({"action":"sizes","start":1}))?;
+        assert!(sizes.get("fold_candidates").is_none());
+        assert_eq!(Run::current_image_count(&run.project(&rows)), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn image_folds_rebind_only_on_verified_blob_round_trip() -> Result<()> {
+        let url = "data:image/png;base64,iVBORw0KGgo=";
+        let rows = vec![
+            json!({"role":"user","content":[{"type":"text","text":"keep"},
+                {"type":"image_url","image_url":{"url":url}},
+                {"type":"image_url","image_url":{"url":"other"}}]}),
+            json!({"role":"user","content":"current"}),
+        ];
+        let mut blobs = rows.clone();
+        blobs[0]["content"][1]["image_url"]["url"] =
+            json!({"_i_image_blob":i_protocol::image_blob_id(url)});
+        let mut original = Run::new();
+        assert_eq!(original.trim_old_images(&rows, 1), 1);
+        let snapshot = original.fold_snapshot();
+        let mut recovered = Run::new();
+        assert!(
+            recovered
+                .restore_session_folds(&blobs, snapshot.clone(), |_| anyhow::bail!("missing blob"))
+                .is_err()
+        );
+        assert_eq!(recovered.project(&blobs).as_ref(), blobs);
+        recovered.restore_session_folds(&blobs, snapshot, |_| {
+            Ok(std::borrow::Cow::Owned(rows.clone()))
+        })?;
+        let rebound = recovered.fold_snapshot();
+        assert_eq!(
+            recovered.meter(&blobs, &Default::default())["inactive_images"],
+            1
+        );
+        recovered.restore_folds(&rows, rebound.clone());
+        assert_eq!(recovered.fold_snapshot(), original.fold_snapshot());
+        let mut changed = rows.clone();
+        changed[0]["content"][1]["image_url"]["url"] = json!("data:image/png;base64,changed");
+        recovered.restore_folds(&changed, rebound.clone());
+        assert_eq!(recovered.project(&changed).as_ref(), changed);
+        recovered.restore_folds(&rows[1..], rebound);
+        assert_eq!(recovered.fold_snapshot(), json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn split_summary_keeps_tasks_separate_and_never_repeats_a_failed_cut() -> Result<()> {
+        let mut rows = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"old task"}),
+            json!({"role":"assistant","content":"old reply"}),
+            json!({"role":"user","content":"current task"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"evidence one"}),
+            json!({"role":"assistant","content":"next check","tool_calls":[{"id":"b","function":{"name":"read"}}]}),
+        ];
+        let mut run = Run::new();
+        assert_eq!(run.summary_cuts(&rows, 4096, 1), [6]);
+        let requests = run.summary_requests(&rows, 6, 4096);
+        assert_eq!(requests.len(), 2);
+        let previous = json!(requests[0]).to_string();
+        let current = json!(requests[1]).to_string();
+        assert!(previous.contains("old task"));
+        assert!(!previous.contains("current task"));
+        assert!(current.contains("current task"));
+        assert!(current.contains("evidence one"));
+        assert!(!current.contains("old reply"));
+        assert!(!run.local_handoff(&rows, 6).contains("evidence one"));
+        rows.push(json!({"role":"tool","tool_call_id":"b","content":"evidence two"}));
+        assert!(run.summary_cuts(&rows, 4096, 1).is_empty());
+        assert!(run.commit_summary(&rows, 5, "bad split".into()).is_err());
+        assert_eq!(run.project(&rows).as_ref(), rows);
+        run.commit_summary(&rows, 6, "carried decision".into())?;
+        rows.push(json!({"role":"assistant","content":"last check"}));
+        assert_eq!(run.summary_cuts(&rows, 4096, 1), [8]);
+        let next = run.summary_requests(&rows, 8, 4096);
+        assert_eq!(next.len(), 1);
+        let source = json!(next).to_string();
+        assert!(source.contains("carried decision"));
+        assert!(source.contains("evidence two"));
+        assert!(!source.contains("evidence one"));
+        Ok(())
+    }
+
+    #[test]
+    fn query_pages_do_not_rearchive_or_lose_range_cursors_under_budget() -> Result<()> {
+        let mut run = Run::new();
+        for name in [
+            "runtime_status",
+            "ask_user",
+            "ask_user_async",
+            OUTPUT_PAGE_TOOL,
+        ] {
+            let mut result = json!({"output":"x".repeat(256)});
+            assert!(!run.finish_output(name, "{}", &mut result, 64, |_, _| unreachable!())?);
+            let output = result["output"].as_str().unwrap();
+            assert_eq!(output.starts_with("ERROR:"), name == OUTPUT_PAGE_TOOL);
+            assert!(output.len() < 256);
+            assert!(!run.finish_output(name, "{}", &mut result, 512, |_, _| unreachable!())?);
+        }
+        assert!(run.entries.is_empty());
+        let args = json!({"ranges":[{"id":"first","offset":6},{"id":"second","tail":true}]});
+        let original = "字\"\n".repeat(100);
+        let input = vec![
+            json!({"index":3,"text":original,"next_offset":null}),
+            json!({"offset":10,"text":original,"next_offset":null}),
+        ];
+        assert!(pages(input.clone(), &args, 10).is_err());
+        let reduced = pages(input.clone(), &args, 200)?;
+        let encoded = reduced["output"].as_str().unwrap();
+        assert!(encoded.len() <= 200);
+        let rows: Vec<Value> = serde_json::from_str(encoded)?;
+        let head = rows[0]["text"].as_str().unwrap();
+        assert!(original.starts_with(head));
+        assert_eq!(rows[0]["index"], 3);
+        assert_eq!(rows[0]["next_offset"], 6 + head.len());
+        let tail = rows[1]["text"].as_str().unwrap();
+        assert!(original.ends_with(tail));
+        assert_eq!(rows[1]["offset"], 10 + original.len() - tail.len());
+        assert!(rows[1]["next_offset"].is_null());
+        let full = pages(input.clone(), &args, 8192)?;
+        assert_eq!(
+            serde_json::from_str::<Vec<Value>>(full["output"].as_str().unwrap())?,
+            input
+        );
+        for invalid in [
+            json!({"ranges":[]}),
+            json!({"ranges":[{"id":"id","tail":true,"offset":0}]}),
+            json!({"ranges":[{"id":"id","tail":1}]}),
+            json!({"ranges":[{"id":"id"}],"offset":3}),
+        ] {
+            assert!(ranges(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn segmented_input_only_projects_an_exact_match_for_the_request() {
         let mut run = Run::new();
         let text = "甲".repeat(9000);
@@ -1366,6 +1603,32 @@ mod tests {
     }
 
     #[test]
+    fn history_page_needs_room_for_one_encoded_character_and_a_byte_cursor() -> Result<()> {
+        let rows = vec![json!({"role":"user","content":"12345678\"中\\tail"})];
+        let mut run = Run::new();
+        for (start, first, next) in [(8, "\"", 9), (9, "中", 12), (12, "\\", 13)] {
+            let args = json!({"action":"read", "index":0, "offset":start});
+            let page = run.context_history(&rows, &args)?;
+            let expected = json!({"index":0,"text":first,"next_offset":next});
+            let size = expected.to_string().len();
+            for limit in [0, size - 1] {
+                let error = Run::page_within_budget(page.clone(), start, limit).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "too little context space to return an output page"
+                );
+                assert_eq!(run.context_history(&rows, &args)?, page);
+            }
+            let encoded = Run::page_within_budget(page.clone(), start, size)?;
+            assert_eq!(encoded.len(), size);
+            assert_eq!(serde_json::from_str::<Value>(&encoded)?, expected);
+            let full = page.to_string();
+            assert_eq!(Run::page_within_budget(page, start, full.len())?, full);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn compact_archive_reference_survives_zero_preview_and_page_fits_encoded_budget() {
         let mut run = Run::new();
         let text = "你\"\n".repeat(50);
@@ -1388,6 +1651,41 @@ mod tests {
         assert!(!excerpt.is_empty());
         assert_eq!(excerpt, &text[5..5 + excerpt.len()]);
         assert_eq!(page["next_offset"], 5 + excerpt.len());
+    }
+
+    #[test]
+    fn archived_read_handles_preserve_offsets_and_limits() {
+        let version = "0123456789abcdef-0123456789abcdef";
+        let text =
+            json!({"results":[{"content":"x".repeat(5000)},{"version":version}]}).to_string();
+        for (limit, retained, show) in [
+            (4096, text.len(), true),
+            (512, text.len(), false),
+            (4096, 4900, false),
+        ] {
+            let mut run = Run::new();
+            let mut result = json!({"output":text});
+            run.externalize_bounded(&mut result, Some(("test".into(), retained)), "read", limit);
+            let preview = result["output"].as_str().unwrap();
+            assert!(preview.len() <= limit);
+            let (header, part) = preview.split_once('\n').unwrap();
+            assert_eq!(header.contains(&format!("2={version}")), show);
+            assert!(header.contains(&format!("offset {} ", part.len())));
+            assert_eq!(part, &text[..part.len()]);
+            assert_eq!(run.entries[0].1, &text[..retained]);
+        }
+        for id in [
+            "bad",
+            "short-0123456789abcdef",
+            "0123456789abcdef-short",
+            "0123456789abcdef-0123456789abcde]",
+        ] {
+            assert!(read_versions(&json!({"results":[{"version":id}]}).to_string()).is_none());
+        }
+        assert!(
+            read_versions(&json!({"results":vec![json!({"version":version});17]}).to_string())
+                .is_none()
+        );
     }
 
     #[test]
@@ -1452,6 +1750,33 @@ mod tests {
         let range = run.page(&json!({"id":id,"offset":1024,"limit":4})).unwrap();
         assert_eq!(range, json!({"text":"你;","next_offset":1028}));
         assert!(Run::new().page(&json!({"id":id})).is_err());
+    }
+
+    #[test]
+    fn compact_goal_pages_respect_context_and_other_tools() {
+        let compact = r#"{"compact":true,"review_after":0}"#;
+        for (name, args, size, limit, inline) in [
+            ("get_goal", compact, 8192, 8192, true),
+            ("get_goal", r#"{ "compact": true }"#, 5800, 8192, true),
+            ("get_goal", compact, 8192, 8191, false),
+            ("get_goal", compact, 8193, 9000, false),
+            ("read", compact, 5800, 8192, false),
+            ("get_goal", "{}", 5800, 8192, false),
+            ("get_goal", "invalid", 5800, 8192, false),
+            ("get_goal", r#"{"compact":"true"}"#, 5800, 8192, false),
+        ] {
+            let mut run = Run::new();
+            let input = "x".repeat(size);
+            let mut result = json!({"output":input});
+            run.finish_output(name, args, &mut result, limit, |_, _| None)
+                .unwrap();
+            assert_eq!(
+                run.entries.is_empty(),
+                inline,
+                "{name} {args} {size} {limit}"
+            );
+            assert_eq!(result["output"] == input, inline);
+        }
     }
 
     #[test]

@@ -104,6 +104,7 @@ impl BrowserHost {
                 if local {
                     break;
                 }
+                self.require_current(Boundary::BeforeRetry)?;
                 let mut config = self.config.clone();
                 if let Some(model) = &summary_model {
                     config.model.clone_from(model);

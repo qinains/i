@@ -1,5 +1,29 @@
 use super::*;
 
+/// Byte positions follow the newline-separated dialogue text. Never search
+/// across part boundaries or include non-text metadata in the excerpt.
+fn history_hit<'a>(content: &'a serde_json::Value, query: &str) -> Option<(usize, &'a str)> {
+    if let Some(text) = content.as_str() {
+        let byte = text.find(query)?;
+        return Some((byte, &text[byte..]));
+    }
+    let mut offset = 0;
+    for part in content.as_array()? {
+        if matches!(
+            part["type"].as_str(),
+            Some("text" | "input_text" | "output_text")
+        ) && let Some(text) = part["text"].as_str()
+            && !text.is_empty()
+        {
+            if let Some(byte) = text.find(query) {
+                return Some((offset + byte, &text[byte..]));
+            }
+            offset += text.len() + 1;
+        }
+    }
+    None
+}
+
 pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
     if let Some(path) = args
         .check_plugins
@@ -88,6 +112,74 @@ pub(super) async fn execute(mut args: Args, i18n: i18n::I18n) -> Result<()> {
         .await;
     }
     if let Some(action) = &args.sessions {
+        ensure!(
+            args.history_start.is_none() || matches!(action.as_str(), "page" | "search"),
+            "--history-start requires --sessions page or search"
+        );
+        let query = args.history_query.as_deref();
+        ensure!(
+            query.is_some() == (action == "search")
+                && query.is_none_or(|q| !q.trim().is_empty() && q.len() <= 1024),
+            "--sessions search requires --history-query TEXT (1..1024 bytes)"
+        );
+        if matches!(
+            action.as_str(),
+            "page" | "search" | "verify-history" | "reindex-history"
+        ) {
+            let start = args.history_start.unwrap_or(0);
+            let mut cursor = start;
+            let mut hits = 0;
+            ensure!(args.session_bundle.is_none(), "unexpected session bundle");
+            let path = args.session.as_deref().context("session required")?;
+            let lock = session_lock::SessionLock::acquire(path)?;
+            if action == "reindex-history" {
+                let blocks =
+                    i_session::session_log::rebuild_positions(lock.path(), &workspace.root)?;
+                eprintln!("[history: indexed {blocks} distinct sealed blocks]");
+                return Ok(());
+            }
+            let page = action == "page";
+            let mut out = std::io::stdout().lock();
+            let total = i_session::session_log::visit_history_until(
+                lock.path(),
+                &workspace.root,
+                args.history_start.unwrap_or(0),
+                if page {
+                    50
+                } else if query.is_some() {
+                    4096
+                } else {
+                    usize::MAX
+                },
+                |index, row| {
+                    if let Some(q) = query {
+                        cursor = index + 1;
+                        if let Some((byte, matched)) = history_hit(&row["content"], q) {
+                            let role = row["role"]
+                                .as_str()
+                                .filter(|r| r.len() <= 32)
+                                .unwrap_or("unknown");
+                            let excerpt: String = matched.chars().take(128).collect();
+                            serde_json::to_writer(&mut out, &(index, role, byte, excerpt))?;
+                            std::io::Write::write_all(&mut out, b"\n")?;
+                            hits += 1;
+                        }
+                    } else if page {
+                        serde_json::to_writer(&mut out, &(index, row))?;
+                        std::io::Write::write_all(&mut out, b"\n")?;
+                    }
+                    Ok(hits < 50)
+                },
+            )?;
+            if page {
+                cursor = start.saturating_add(50);
+            }
+            if (page || query.is_some()) && cursor < total {
+                eprintln!("[more history: --history-start {cursor}]");
+            }
+            eprintln!("[history: {total} messages]");
+            return Ok(());
+        }
         return manage_sessions(
             action,
             args.session.as_deref(),

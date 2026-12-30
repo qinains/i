@@ -15,6 +15,9 @@ impl BrowserHost {
         crate::platform::wasm::from_js(&value)
     }
     pub(super) async fn approve(&mut self, description: &str, mandatory: bool) -> Result<bool> {
+        if self.input.borrow().interrupted() {
+            return Ok(false);
+        }
         self.emit(agent::lifecycle::Phase::ApprovalRequested.event())?;
         let result = self
             .terminal

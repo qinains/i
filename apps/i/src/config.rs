@@ -20,6 +20,34 @@ impl Default for ShareLimits {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum UncertainRetryMode {
+    Unlimited,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub(super) enum UncertainRetries {
+    Count(u8),
+    Mode(UncertainRetryMode),
+}
+
+impl Default for UncertainRetries {
+    fn default() -> Self {
+        Self::Count(0)
+    }
+}
+
+impl UncertainRetries {
+    pub(super) fn allows(self, retries: u64) -> bool {
+        match self {
+            Self::Count(max) => retries < u64::from(max),
+            Self::Mode(UncertainRetryMode::Unlimited) => true,
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ApiConfig {
@@ -48,6 +76,10 @@ pub(super) struct ApiConfig {
     pub(super) budget: Value,
     pub(super) io_limit_bytes: Option<usize>,
     pub(super) network_retries: Option<u8>,
+    #[serde(default)]
+    pub(super) uncertain_retries: UncertainRetries,
+    #[serde(default)]
+    pub(super) retry_interrupted_tools: bool,
     pub(super) managed_attempt_limit: Option<u8>,
     pub(super) proxy: Option<String>,
     #[serde(default)]
@@ -75,6 +107,23 @@ pub(super) struct Args {
         help = "Print the version and installed binary build fingerprint"
     )]
     pub(super) build_version: bool,
+    #[arg(long, exclusive=true, num_args=2..=5, value_names=["ACTION","NAME"], help="Durable workspace threads: init NAME PLAN | run/status/cancel NAME | start/stop/resume/takeover NAME (detached static count/sum) | reconcile NAME [apply|receipts] (read-only by default) | results NAME [AFTER] | history NAME ID [AFTER] | pull/stream NAME WORKER | pool WORKER (stdin JSONL) | heartbeat/submit/expand NAME (stdin JSON) | control NAME ID EPOCH pause/resume/cancel/steer (steer: stdin JSON) | review NAME ID EPOCH accept/retry | fork NAME ID EPOCH | patch NAME stage/check/brief/approve/clean ID EPOCH")]
+    pub(super) fleet: Vec<String>,
+    #[arg(
+        long,
+        exclusive = true,
+        value_name = "AGENTS",
+        help = "Run an offline synthetic fleet with 1..1000000 logical agents (no model requests)"
+    )]
+    pub(super) fleet_simulate: Option<i64>,
+    #[arg(long, exclusive=true, num_args=3, value_names=["AGENTS","EXAM_REQUESTS","PATTERN"], help="Route offline synthetic workers by verified panel results (60+ mock requests, pattern 0 or 1; no network)")]
+    pub(super) fleet_simulate_evaluated: Vec<i64>,
+    #[arg(long, exclusive=true, num_args=4, value_names=["AGENTS","BUDGET","LEAF_UNITS","PARENT_UNITS"], help="Offline synthetic fleet with a shared fixed-unit budget (no model requests)")]
+    pub(super) fleet_simulate_priced: Vec<i64>,
+    #[arg(long, exclusive=true, num_args=6, value_names=["AGENTS","BUDGET","LEAF_UNITS","PARENT_UNITS","WORKERS","LEASES"], help="Offline synthetic fleet with worker (1..4) and lease (1..128) ceilings; no model requests")]
+    pub(super) fleet_simulate_limited: Vec<i64>,
+    #[arg(long,exclusive=true,num_args=4,value_names=["GOAL_JSON","GOAL_SHA256","DOCUMENT","DOCUMENT_SHA256"],help="Queue a local goal amendment with exact checkpoint and document digests; no model requests")]
+    pub(super) goal_append_document: Vec<String>,
     #[arg(long, exclusive = true, hide = true)]
     pub(super) check_plugins: Option<PathBuf>,
     #[arg(long, exclusive = true, hide = true)]
@@ -116,14 +165,38 @@ pub(super) struct Args {
     pub(super) effort: Option<String>,
     #[arg(short, long, help = "Model (or config.model / API_MODEL)")]
     pub(super) model: Option<String>,
+    #[arg(
+        long,
+        value_name = "JSON",
+        help = "Narrow fleet preferences for this task (requires user fleet.json)"
+    )]
+    pub(super) fleet_task: Option<String>,
+    #[arg(
+        long,
+        value_name = "auto|solo|parallel|fleet",
+        help = "Override this session's agent mode for one task; never grants delegation"
+    )]
+    pub(super) agent_mode: Option<i_services::fleet::mode::Preference>,
     #[arg(long, help = "API base URL (or config.base_url / API_BASE_URL)")]
     pub(super) base_url: Option<String>,
     #[arg(long, help = "Session JSON file", conflicts_with = "session_name")]
     pub(super) session: Option<PathBuf>,
     #[arg(long, help = "Named session in WORKSPACE/.i/sessions")]
     pub(super) session_name: Option<String>,
-    #[arg(long, value_parser = ["list", "show", "delete", "backup", "restore"], conflicts_with_all = ["task","clean_disk","provider_action","analyze"])]
+    #[arg(long, value_parser = ["list", "show", "delete", "backup", "restore", "page", "search", "verify-history", "reindex-history"], conflicts_with_all = ["task","clean_disk","provider_action","analyze"])]
     pub(super) sessions: Option<String>,
+    #[arg(
+        long,
+        requires = "sessions",
+        help = "Zero-based start for --sessions page or search"
+    )]
+    pub(super) history_start: Option<usize>,
+    #[arg(
+        long,
+        requires = "sessions",
+        help = "Literal text for --sessions search (strings and text parts only); up to 4096 records per page"
+    )]
+    pub(super) history_query: Option<String>,
     #[arg(
         long,
         requires = "sessions",

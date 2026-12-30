@@ -1,5 +1,9 @@
 import importlib.util
+import json
 from pathlib import Path
+import runpy
+import shutil
+import sys
 import unittest
 import tempfile
 from unittest.mock import patch
@@ -10,6 +14,80 @@ spec.loader.exec_module(release)
 
 
 class ExportPolicyTests(unittest.TestCase):
+    def test_cli_exports_only_public_files_and_inventory_without_git(self):
+        public = [
+            ".gitleaks.toml", "AGENTS.md", "CHANGELOG.md", "docs/index.md",
+            "scripts/export_release.py", "scripts/check_fleet_quality.mjs",
+            "plugins/services/src/lib.rs", "clients/web/app/package-lock.json",
+            "clients/web/app/manifest.webmanifest", "plugins/web/markdown.js",
+        ]
+        private = [
+            "services/private-api/src/main.rs", "services/private-worker/src/lib.rs",
+            "docs/product/records/internal.md", "scripts/check_product_delivery.mjs",
+            "scripts/check_delivery_cost.mjs", "scripts/delivery_cost.mjs",
+            "scripts/delivery_cost.test.mjs", "default_1.profraw", "apps/i/default_2.profraw",
+            "default.profdata", "plugins/services/coverage/report.profdata",
+            "clients/web/app/LICENSE.txt", "clients/web/app/THIRD_PARTY_LICENSES.txt",
+            "clients/web/app/markdown.js", "clients/web/app/chat-ui.js",
+            "clients/web/app/chat-ui.css", "clients/web/app/cors-downloads.js",
+            "clients/web/app/manifest.zh-CN.webmanifest",
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in public + private:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture")
+            script = root / "scripts/export_release.py"
+            shutil.copy2(release.__file__, script)
+            with patch.object(sys, "argv", [str(script)]):
+                runpy.run_path(str(script), run_name="__main__")
+            snapshot = root / "dist/release-source"
+            files = {p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if p.is_file()}
+            inventory = json.loads((root / "dist/release-inventory.json").read_text())
+            self.assertEqual(files, set(public))
+            self.assertEqual({item["path"] for item in inventory}, files)
+            for name in private:
+                self.assertFalse(release.included(Path(name)), name)
+
+    def test_private_directories_are_pruned_before_descent(self):
+        self.assertFalse(release.included(Path(".")))
+        self.assertFalse(release.included(Path("docs/.DS_Store")))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "docs/product").mkdir(parents=True)
+            (root / "docs/product/internal.md").write_text("fixture")
+
+            def public_children(path):
+                self.assertEqual(path, root / "docs")
+                return [path / "product"]
+
+            with patch.object(release, "ROOT", root), patch.object(Path, "iterdir", public_children):
+                self.assertEqual(release.source_files(root / "docs"), [])
+
+    def test_nested_symlink_rejection_does_not_publish_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "docs").mkdir()
+            (root / "docs/alias").symlink_to(root / "services", target_is_directory=True)
+            with patch.object(release, "ROOT", root), self.assertRaises(SystemExit):
+                release.main([])
+            self.assertFalse((root / "dist/release-source").exists())
+            self.assertFalse((root / "dist/release-inventory.json").exists())
+
+    def test_symlink_inserted_after_listing_is_not_copied(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "LICENSE"
+            source.symlink_to(root / "private")
+            with (
+                patch.object(release, "ROOT", root),
+                patch.object(release, "source_files", return_value=[source]),
+                self.assertRaises(SystemExit),
+            ):
+                release.main([])
+            self.assertFalse((root / "dist/release-source").exists())
+
     def test_fresh_named_snapshot_keeps_an_existing_audited_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -26,6 +104,8 @@ class ExportPolicyTests(unittest.TestCase):
                     release.main(["--destination", "dist/final-source"])
                 with self.assertRaises(SystemExit):
                     release.main(["--destination", "outside"])
+                with self.assertRaises(SystemExit):
+                    release.main(["--destination", "dist"])
 
     def test_declared_bench_targets_are_included_in_source_releases(self):
         self.assertIn("benches", release.DIRECTORIES)

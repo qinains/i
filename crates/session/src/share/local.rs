@@ -192,6 +192,36 @@ pub struct LocalHost {
 }
 
 #[test]
+fn local_discovery_rechecks_privacy_and_shutdown_preserves_a_replaced_endpoint() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("share");
+    let endpoint = directory.join("endpoint.json");
+    let host = LocalHost::bind(&directory)?;
+    let original = fs::read(&endpoint)?;
+    for (path, open, private) in [(&directory, 0o750, 0o700), (&endpoint, 0o640, 0o600)] {
+        fs::set_permissions(path, fs::Permissions::from_mode(open))?;
+        assert!(LocalClient::discover(&directory).is_err());
+        if path == &directory {
+            assert!(LocalHost::bind(&directory).is_err());
+        }
+        assert_eq!(fs::read(&endpoint)?, original);
+        fs::set_permissions(path, fs::Permissions::from_mode(private))?;
+        assert!(matches!(
+            LocalClient::discover(&directory)?.request(Request::Status)?,
+            Response::Status { .. }
+        ));
+    }
+    let mut successor = read_descriptor(&endpoint)?;
+    successor.nonce = uuid::Uuid::new_v4();
+    let replacement = serde_json::to_vec(&successor)?;
+    fs::write(&endpoint, &replacement)?;
+    drop(host);
+    assert_eq!(fs::read(&endpoint)?, replacement);
+    Ok(())
+}
+
+#[test]
 fn restart_replaces_stale_descriptor_without_reusing_authority() -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = root.path().join("share");

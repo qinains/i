@@ -146,6 +146,18 @@ fn check_path(path: &std::path::Path) -> Result<()> {
 }
 
 impl Auth {
+    fn inference_client() -> reqwest::ClientBuilder {
+        // TLS ALPN selects h2 or HTTP/1.1 before the POST. Never replay on fallback.
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(15))
+    }
+
     pub fn new() -> Result<Self> {
         let root = dirs_next::config_dir()
             .ok_or_else(|| anyhow!("No application configuration directory"))?
@@ -165,15 +177,13 @@ impl Auth {
                 .map_err(|_| anyhow!("Cannot protect ChatGPT credential storage"))?;
         }
         let http = reqwest::Client::builder()
+            .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|_| anyhow!(FAILURE))?;
-        let inference_http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15))
+        let inference_http = Self::inference_client()
             .build()
             .map_err(|_| anyhow!(FAILURE))?;
         let this = Self {

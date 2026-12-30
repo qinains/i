@@ -1,6 +1,6 @@
 # Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
 function __fish_i_global_optspecs
-    string join \n build-version config= provider-action= analyze= analysis-role= api-key= api-key-env= protocol= plugins= max-tokens= m/model= base-url= session= session-name= sessions= session-bundle= clean-disk orphan-images apply-cleanup cleanup-age-hours= cleanup-keep-mib= task-card= task-card-file= fork-session= fork-at= fork-worktree= session-export export-to= export-evidence= session-context= file-rewind= rewind-id= verify= handoff-dir= handoff-file= handoff-card handoff-allow-private-card handoff-check= no-project-instructions task-report= report-blockers memory= memory-id= memory-title= memory-file= use-memory= private-turn yolo allow-unsandboxed-shell allow-all max-steps= timeout= C/dir= effort= image= h/help V/version
+    string join \n build-version fleet= fleet-simulate= fleet-simulate-evaluated= fleet-simulate-priced= fleet-simulate-limited= goal-append-document= config= provider-action= analyze= analysis-role= api-key= api-key-env= protocol= plugins= max-tokens= m/model= fleet-task= agent-mode= base-url= session= session-name= sessions= history-start= history-query= session-bundle= clean-disk orphan-images apply-cleanup cleanup-age-hours= cleanup-keep-mib= task-card= task-card-file= fork-session= fork-at= fork-worktree= session-export export-to= export-evidence= session-context= file-rewind= rewind-id= verify= handoff-dir= handoff-file= handoff-card handoff-allow-private-card handoff-check= no-project-instructions task-report= report-blockers memory= memory-id= memory-title= memory-file= use-memory= private-turn yolo allow-unsandboxed-shell allow-all max-steps= timeout= C/dir= effort= image= h/help V/version
 end
 
 function __fish_i_needs_command
@@ -24,6 +24,12 @@ function __fish_i_using_subcommand
     contains -- $cmd[1] $argv
 end
 
+complete -c i -n "__fish_i_needs_command" -l fleet -d 'Durable workspace threads: init NAME PLAN | run/status/cancel NAME | start/stop/resume/takeover NAME (detached static count/sum) | reconcile NAME [apply|receipts] (read-only by default) | results NAME [AFTER] | history NAME ID [AFTER] | pull/stream NAME WORKER | pool WORKER (stdin JSONL) | heartbeat/submit/expand NAME (stdin JSON) | control NAME ID EPOCH pause/resume/cancel/steer (steer: stdin JSON) | review NAME ID EPOCH accept/retry | fork NAME ID EPOCH | patch NAME stage/check/brief/approve/clean ID EPOCH' -r
+complete -c i -n "__fish_i_needs_command" -l fleet-simulate -d 'Run an offline synthetic fleet with 1..1000000 logical agents (no model requests)' -r
+complete -c i -n "__fish_i_needs_command" -l fleet-simulate-evaluated -d 'Route offline synthetic workers by verified panel results (60+ mock requests, pattern 0 or 1; no network)' -r
+complete -c i -n "__fish_i_needs_command" -l fleet-simulate-priced -d 'Offline synthetic fleet with a shared fixed-unit budget (no model requests)' -r
+complete -c i -n "__fish_i_needs_command" -l fleet-simulate-limited -d 'Offline synthetic fleet with worker (1..4) and lease (1..128) ceilings; no model requests' -r
+complete -c i -n "__fish_i_needs_command" -l goal-append-document -d 'Queue a local goal amendment with exact checkpoint and document digests; no model requests' -r
 complete -c i -n "__fish_i_needs_command" -l config -d 'API config JSON, relative to launch directory' -r -F
 complete -c i -n "__fish_i_needs_command" -l provider-action -d 'Provider management JSON; no model generation; DELETE always asks' -r
 complete -c i -n "__fish_i_needs_command" -l analyze -d 'Run a named analysis plugin without changing the saved session' -r
@@ -36,6 +42,8 @@ complete -c i -n "__fish_i_needs_command" -l protocol -d 'Provider adapter selec
 complete -c i -n "__fish_i_needs_command" -l plugins -d 'Trusted plugin manifest, relative to launch directory' -r -F
 complete -c i -n "__fish_i_needs_command" -l max-tokens -d 'Maximum generated tokens per model call' -r
 complete -c i -n "__fish_i_needs_command" -s m -l model -d 'Model (or config.model / API_MODEL)' -r
+complete -c i -n "__fish_i_needs_command" -l fleet-task -d 'Narrow fleet preferences for this task (requires user fleet.json)' -r
+complete -c i -n "__fish_i_needs_command" -l agent-mode -d 'Override this session\'s agent mode for one task; never grants delegation' -r
 complete -c i -n "__fish_i_needs_command" -l base-url -d 'API base URL (or config.base_url / API_BASE_URL)' -r
 complete -c i -n "__fish_i_needs_command" -l session -d 'Session JSON file' -r -F
 complete -c i -n "__fish_i_needs_command" -l session-name -d 'Named session in WORKSPACE/.i/sessions' -r
@@ -43,7 +51,13 @@ complete -c i -n "__fish_i_needs_command" -l sessions -r -f -a "list\t''
 show\t''
 delete\t''
 backup\t''
-restore\t''"
+restore\t''
+page\t''
+search\t''
+verify-history\t''
+reindex-history\t''"
+complete -c i -n "__fish_i_needs_command" -l history-start -d 'Zero-based start for --sessions page or search' -r
+complete -c i -n "__fish_i_needs_command" -l history-query -d 'Literal text for --sessions search (strings and text parts only); up to 4096 records per page' -r
 complete -c i -n "__fish_i_needs_command" -l session-bundle -d 'Directory for session backup or restore' -r -F
 complete -c i -n "__fish_i_needs_command" -l cleanup-age-hours -d 'Minimum age of stale journals in hours (at least 24)' -r
 complete -c i -n "__fish_i_needs_command" -l cleanup-keep-mib -d 'Keep up to this many MiB of eligible stale journals, oldest removed first' -r
@@ -118,6 +132,12 @@ complete -c i -n "__fish_i_needs_command" -f -a "handoff" -d 'Manage handoffs'
 complete -c i -n "__fish_i_needs_command" -f -a "host" -d 'Manage a session host'
 complete -c i -n "__fish_i_needs_command" -f -a "share" -d 'Share a session'
 complete -c i -n "__fish_i_needs_command" -f -a "join" -d 'Join a shared session'
+complete -c i -n "__fish_i_using_subcommand start" -l fleet -d 'Durable workspace threads: init NAME PLAN | run/status/cancel NAME | start/stop/resume/takeover NAME (detached static count/sum) | reconcile NAME [apply|receipts] (read-only by default) | results NAME [AFTER] | history NAME ID [AFTER] | pull/stream NAME WORKER | pool WORKER (stdin JSONL) | heartbeat/submit/expand NAME (stdin JSON) | control NAME ID EPOCH pause/resume/cancel/steer (steer: stdin JSON) | review NAME ID EPOCH accept/retry | fork NAME ID EPOCH | patch NAME stage/check/brief/approve/clean ID EPOCH' -r
+complete -c i -n "__fish_i_using_subcommand start" -l fleet-simulate -d 'Run an offline synthetic fleet with 1..1000000 logical agents (no model requests)' -r
+complete -c i -n "__fish_i_using_subcommand start" -l fleet-simulate-evaluated -d 'Route offline synthetic workers by verified panel results (60+ mock requests, pattern 0 or 1; no network)' -r
+complete -c i -n "__fish_i_using_subcommand start" -l fleet-simulate-priced -d 'Offline synthetic fleet with a shared fixed-unit budget (no model requests)' -r
+complete -c i -n "__fish_i_using_subcommand start" -l fleet-simulate-limited -d 'Offline synthetic fleet with worker (1..4) and lease (1..128) ceilings; no model requests' -r
+complete -c i -n "__fish_i_using_subcommand start" -l goal-append-document -d 'Queue a local goal amendment with exact checkpoint and document digests; no model requests' -r
 complete -c i -n "__fish_i_using_subcommand start" -l config -d 'API config JSON, relative to launch directory' -r -F
 complete -c i -n "__fish_i_using_subcommand start" -l provider-action -d 'Provider management JSON; no model generation; DELETE always asks' -r
 complete -c i -n "__fish_i_using_subcommand start" -l analyze -d 'Run a named analysis plugin without changing the saved session' -r
@@ -130,6 +150,8 @@ complete -c i -n "__fish_i_using_subcommand start" -l protocol -d 'Provider adap
 complete -c i -n "__fish_i_using_subcommand start" -l plugins -d 'Trusted plugin manifest, relative to launch directory' -r -F
 complete -c i -n "__fish_i_using_subcommand start" -l max-tokens -d 'Maximum generated tokens per model call' -r
 complete -c i -n "__fish_i_using_subcommand start" -s m -l model -d 'Model (or config.model / API_MODEL)' -r
+complete -c i -n "__fish_i_using_subcommand start" -l fleet-task -d 'Narrow fleet preferences for this task (requires user fleet.json)' -r
+complete -c i -n "__fish_i_using_subcommand start" -l agent-mode -d 'Override this session\'s agent mode for one task; never grants delegation' -r
 complete -c i -n "__fish_i_using_subcommand start" -l base-url -d 'API base URL (or config.base_url / API_BASE_URL)' -r
 complete -c i -n "__fish_i_using_subcommand start" -l session -d 'Session JSON file' -r -F
 complete -c i -n "__fish_i_using_subcommand start" -l session-name -d 'Named session in WORKSPACE/.i/sessions' -r
@@ -137,7 +159,13 @@ complete -c i -n "__fish_i_using_subcommand start" -l sessions -r -f -a "list\t'
 show\t''
 delete\t''
 backup\t''
-restore\t''"
+restore\t''
+page\t''
+search\t''
+verify-history\t''
+reindex-history\t''"
+complete -c i -n "__fish_i_using_subcommand start" -l history-start -d 'Zero-based start for --sessions page or search' -r
+complete -c i -n "__fish_i_using_subcommand start" -l history-query -d 'Literal text for --sessions search (strings and text parts only); up to 4096 records per page' -r
 complete -c i -n "__fish_i_using_subcommand start" -l session-bundle -d 'Directory for session backup or restore' -r -F
 complete -c i -n "__fish_i_using_subcommand start" -l cleanup-age-hours -d 'Minimum age of stale journals in hours (at least 24)' -r
 complete -c i -n "__fish_i_using_subcommand start" -l cleanup-keep-mib -d 'Keep up to this many MiB of eligible stale journals, oldest removed first' -r

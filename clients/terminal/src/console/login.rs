@@ -218,6 +218,14 @@ impl Recovery {
             "session changed"
         );
         let index = Index::shared(session, Some(workspace))?;
+        let recovery = console_sessions::interrupted_questions(&index)?;
+        ensure!(
+            !recovery.partial
+                && recovery.questions.iter().all(|q| {
+                    i_protocol::question::kind(q) == i_protocol::question::Kind::Optional
+                }),
+            "review questions before continuing"
+        );
         let last = index.len().checked_sub(1).context("no saved task")?;
         let user = *index.user_positions().last().context("no user request")? as usize;
         ensure!(
@@ -240,4 +248,223 @@ impl Recovery {
         let instruction = "Continue the interrupted task from its saved state. Check actual progress first. Do not repeat completed actions; ask about uncertain effects.";
         Ok((Task::from(instruction.to_owned()), false))
     }
+}
+
+#[test]
+fn login_recovery_is_one_shot_and_only_continues_the_saved_request() -> Result<()> {
+    super::flow_tests::isolated(
+        None,
+        || {
+            let paths = AppPaths::desktop()?;
+            let workspace = env::current_dir()?;
+            let (_, store) = paths.workspace(&workspace, None)?;
+            fs::create_dir_all(store.join("sessions"))?;
+            let session = named_session(&store, "interrupted")?;
+            let mut writer = session_log::Writer::open(&session, &workspace)?;
+            writer.commit(&[], &Value::Null)?;
+            let text = "inspect fixture progress";
+            let ticket = arm(&paths, &workspace, &session, text, false)?;
+            let id = ticket
+                .path()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(!fs::read_to_string(ticket.path())?.contains(text));
+            assert!(claim(&id).is_err());
+            assert!(ticket.path().exists());
+            // A crashed host leaves the file but releases its lock.
+            let (handle, file) = ticket.keep()?;
+            drop(handle);
+            let lock = i_session::session_lock::SessionLock::acquire(&session)?;
+            assert!(claim(&id).is_err());
+            assert!(file.exists());
+            drop(lock);
+            let recovery = claim(&id)?;
+            assert_eq!(
+                recovery.args,
+                [
+                    "--ask",
+                    &format!("--dir={}", workspace.display()),
+                    "--session-name=interrupted"
+                ]
+            );
+            assert!(!file.exists() && claim(&id).is_err());
+            let resume = || recovery.continuation(&store, &session, &workspace);
+            assert!(resume().is_err());
+            let user = json!({"role":"user","content":text});
+            writer.commit(std::slice::from_ref(&user), &Value::Null)?;
+            let (task, goal) = resume()?;
+            assert!(!goal && !task.goal_tools && task.goal_budget.is_none());
+            assert!(task.text.contains("Check actual progress first") && !task.text.contains(text));
+            for changed in [
+                vec![json!({"role":"user","content":"different request"})],
+                vec![json!({"role":"user","content":text,"_steering_id":"held"})],
+                vec![user.clone(), user.clone()],
+                vec![user, json!({"role":"assistant","content":"done"})],
+            ] {
+                writer.commit(&changed, &Value::Null)?;
+                let before = session_log::inspect(&session)?;
+                assert!(resume().is_err());
+                assert_eq!(session_log::inspect(&session)?, before);
+            }
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn login_goal_recovery_preserves_the_budget_and_rejects_a_revised_goal() -> Result<()> {
+    super::flow_tests::isolated(
+        None,
+        || {
+            let paths = AppPaths::desktop()?;
+            let workspace = env::current_dir()?;
+            let (_, store) = paths.workspace(&workspace, None)?;
+            fs::create_dir_all(store.join("sessions"))?;
+            let session = named_session(&store, "planned")?;
+            let mut writer = session_log::Writer::open(&session, &workspace)?;
+            writer.commit(&[], &Value::Null)?;
+            let command = |arg| {
+                goal::command(
+                    &store,
+                    &session,
+                    &workspace,
+                    goal::Request::Command(arg),
+                    false,
+                )
+            };
+            let task = command("budget 2 - - inspect fixtures")?.1.unwrap();
+            let ticket = arm(&paths, &workspace, &session, &task.text, true)?;
+            let (handle, file) = ticket.keep()?;
+            drop(handle);
+            writer.commit(&[json!({"role":"user","content":task.text})], &Value::Null)?;
+            let recovery = claim(file.file_name().unwrap().to_str().unwrap())?;
+            let resume = || recovery.continuation(&store, &session, &workspace);
+            let (next, goal) = resume()?;
+            assert!(goal && next.goal_tools && next.goal_budget.is_some());
+            assert_eq!(next.goal_budget, task.goal_budget);
+            assert_eq!(next.text, task.text);
+            command("append validate locally")?;
+            assert!(resume().is_err());
+            let saved = goal::saved(&store, &session)?.unwrap();
+            assert!(!saved.done && saved.objective.contains("validate locally"));
+            assert_eq!(saved.budget.unwrap().summary(), "requests 0/2");
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn claimed_login_rechecks_ownership_questions_and_pending_effects() -> Result<()> {
+    super::flow_tests::isolated(
+        None,
+        || {
+            let paths = AppPaths::desktop()?;
+            let workspace = env::current_dir()?;
+            let (_, store) = paths.workspace(&workspace, None)?;
+            fs::create_dir_all(store.join("sessions"))?;
+            let session = named_session(&store, "review")?;
+            let mut writer = session_log::Writer::open(&session, &workspace)?;
+            writer.commit(&[], &Value::Null)?;
+            let text = "check fixture";
+            let (handle, ticket) = arm(&paths, &workspace, &session, text, false)?.keep()?;
+            drop(handle);
+            let recovery = claim(ticket.file_name().unwrap().to_str().unwrap())?;
+            let resume = || recovery.continuation(&store, &session, &workspace);
+            let rejected = |reason: &str| -> Result<()> {
+                let before = session_log::inspect(&session)?;
+                assert_eq!(resume().err().unwrap().to_string(), reason);
+                assert_eq!(session_log::inspect(&session)?, before);
+                assert!(!ticket.exists());
+                Ok(())
+            };
+            let user = json!({"role":"user","content":text});
+            writer.commit(std::slice::from_ref(&user), &Value::Null)?;
+            let lock = i_session::session_lock::SessionLock::acquire(&session)?;
+            rejected("session changed")?;
+            drop(lock);
+            assert!(recovery.continuation(&store, &session, &store).is_err());
+            assert!(recovery.continuation(&store, &store, &workspace).is_err());
+
+            let review = "review questions before continuing";
+            for kind in ["decision", "blocking", "optional"] {
+                let spec = json!({"question":"Proceed?","kind":kind});
+                let ack = json!({"accepted":true,"status":"pending",
+                    "question_id":i_session::dialogue::question_id()});
+                writer.commit(
+                    &[
+                        user.clone(),
+                        json!({"role":"assistant","tool_calls":[{"id":"q","type":"function",
+                        "function":{"name":"ask_user_async","arguments":spec.to_string()}}]}),
+                        json!({"role":"tool","tool_call_id":"q","content":ack.to_string()}),
+                    ],
+                    &Value::Null,
+                )?;
+                if kind == "optional" {
+                    let before = session_log::inspect(&session)?;
+                    assert!(!resume()?.1);
+                    assert_eq!(session_log::inspect(&session)?, before);
+                } else {
+                    rejected(review)?;
+                }
+            }
+            let oversized = "x".repeat(Index::DIALOGUE_PAGE_BYTES);
+            let parts = json!([{"type":"text","text":text}]);
+            for (row, reason) in [
+                (json!({"role":"user","content":oversized}), review),
+                (
+                    json!({"role":"assistant","content":"orphan"}),
+                    "no user request",
+                ),
+                (json!({"role":"user","content":parts}), "not a text request"),
+            ] {
+                writer.commit(&[row], &Value::Null)?;
+                rejected(reason)?;
+            }
+            writer.commit(&[user], &Value::Null)?;
+            writer.begin(&json!({"calls":[{"id":"read","status":"pending"}]}))?;
+            writer.tool("read", "executing", None)?;
+            rejected("review unfinished or changed checkpoint")
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn login_launcher_contains_only_the_quoted_binary_and_ticket_reference() -> Result<()> {
+    super::flow_tests::isolated(
+        None,
+        || {
+            let paths = AppPaths::desktop()?;
+            let dir = directory(&paths)?;
+            let id = "turn-0123456789abcdefghijklmn";
+            let ticket = dir.join(id);
+            fs::write(&ticket, b"fixture")?;
+            fs::set_permissions(&ticket, fs::Permissions::from_mode(0o640))?;
+            assert_eq!(
+                locked(&dir, id).err().unwrap().to_string(),
+                "invalid recovery file"
+            );
+            let invalid = locked(&dir, "../ticket").err().unwrap();
+            assert_eq!(invalid.to_string(), "invalid recovery id");
+            let file = launcher(&dir, Path::new("fixture's bin/i"), id)?;
+            let path = file.path().to_owned();
+            assert_eq!(path.metadata()?.mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::read_to_string(&path)?,
+                format!(
+                    "#!/bin/sh\n/bin/rm -f \"$0\"\nexec 'fixture'\\''s bin/i' --runtime console --login-ticket={id}\n"
+                )
+            );
+            drop(file);
+            assert!(!path.exists());
+            assert_eq!(fs::read(&ticket)?, b"fixture");
+            Ok(())
+        },
+        |_| {},
+    )
 }

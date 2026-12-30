@@ -1,7 +1,8 @@
 import {originals,replaceWorking} from './state/history-evidence.js';
+import {requiresPrivacy} from './state/records.js';
 import {contextVersions,popProjection} from './state/history-checkpoint.js';
-import {meterDetails} from './meter.js';
-import {goalCommand} from './goal.js';
+import {deliverySummary,meterDetails,referenceCost} from './meter.js';
+import {amendmentIntent,amendmentPin,goalCommand,taskDraft} from './goal.js';
 import {downloadBlob,publishArchive} from './download.js';
 import {DEFAULT_CONFIGURATION,saveConfiguration,clearConfiguration,deleteProfile,getProfileNames,modelMaximum,modelSuggestions,harnessControls,parseHarnessControls,bindContextBudget} from './config.js';
 import {loadConnections,saveConnection} from './connections.js';
@@ -20,7 +21,9 @@ import {mountPreview} from './preview.js';
 import {renderFileTree,viewState,persistentView} from './file-browser.js';
 import {mountCommands,searchUserInputs} from './commands.js';
 import {updateTitle,compactTitleFromHistory} from './titles.js';
-import {TaskController} from './task-controller.js';
+import {TaskController,liveCommand} from './task-controller.js';
+import {questionToolEvent} from './question-history.js';
+import {eventSummary,harnessEvent} from './event-inbox.js';
 import {createBrowserApplication} from './application.js';
 import {node,renderMessage,renderModelBalanceError,toolLabel,projectWork} from './render.js';
 import {toolState} from './chat-ui.js';
@@ -31,7 +34,7 @@ import {openPluginStore} from './plugins/store.js';
 import {inspectPluginPackage} from './plugins/runner.js';
 import {mountPluginSettings} from './plugins/ui.js';
 import {optionButtons} from './chat-ui.js';
-import {mountComposer,stageText} from './composer.js';
+import {composeDraft,mountComposer,stageText} from './composer.js';
 import {mountHandoffs} from './handoff-ui.js';
 import {mountPrivateMemory} from './private-memory.js';
 import {editMessage,removeMessage} from './pending.js';
@@ -50,8 +53,9 @@ let preview,composerUi,handoffs,privateMemory;
 let pluginUi,pluginBusy=false;
 let recoveryBusy=false,recoveryScan=0;
 let application;
-let shownQuestion;
+let shownQuestion,shownApproval;
 const questionDrafts=new WeakMap();
+const asyncCards=new WeakMap();
 const fileRefresh=new FileRefresh();
 async function ensurePluginManager(){
     if(!application)throw appError('Application is not ready.');
@@ -62,7 +66,8 @@ const tasks=new TaskController({
     plugins:()=>application.plugins(),online:()=>navigator.onLine,
     connection:()=>({id:selectedConnection,config:agentConfiguration()}),
     validateConnection:()=>validateConfig(agentConfiguration()),
-    changed:()=>{renderTabs();updateControls();},append,report,refresh,redact:text=>redact(text),
+    changed:()=>{renderTabs();updateControls();if(active())renderStep(active());},append,report,refresh,redact:text=>redact(text),
+    skipped:()=>uiLanguage.startsWith('zh')?'已跳过':uiText('Skipped'),
     transcriptChanged:record=>{if(record.id===activeId)renderTerminal(true);},
     focus:record=>{if(record.id===activeId)$('input').focus();},
     draftCleared:record=>{if(record.id===activeId){$('input').value='';composerUi.refresh();commandMenu?.hide();}},
@@ -124,9 +129,9 @@ function persistUi(){
     uiQueue=uiQueue.catch(()=>{}).then(()=>store.commitUi(snapshot));
     uiQueue.catch(report);return uiQueue;
 }
-function append(record,text,type='system'){
+function append(record,text,type='system',dialogue,meta){
     if(!record)return;
-    record.transcript.push({type,text:redact(text)});controller.later(record);if(record.id===activeId)renderTerminal(true);
+    record.transcript.push({type,text:redact(text),...(dialogue?{dialogue,...meta}:{})});controller.later(record);if(record.id===activeId)renderTerminal(true);
 }
 async function reviewChanges(record,id,apply=false){
     const check=()=>{
@@ -256,7 +261,7 @@ function renderTabs(){
         const item=controller.records.get(id);if(!item || item.workspaceId!==record.workspaceId)continue;
         const group=node('div','','session-tab');group.setAttribute('role','presentation');group.dataset.active=String(id===activeId);
         const tab=node('button','','tab-main');
-        if(tasks.pendingQuestion?.id===id){
+        if(tasks.pendingQuestion?.id===id||tasks.asyncQuestions(item).length){
             const alert=node('span','!','question-alert');alert.title='Waiting for your answer';tab.append(alert);
         }
         tab.append(node('span',`${item.status==='approval'?'● ':tasks.runningId===id&&tasks.pendingQuestion?.id!==id?'◌ ':''}${item.name}`,'tab-label'));
@@ -289,10 +294,10 @@ function renderStep(record){
     $('step-counter').textContent=Number.isSafeInteger(record.step)?
         uiText('Step {count}',{count:new Intl.NumberFormat(document.documentElement.lang).format(record.step)}):'';
     const meter=record.resourceMeter;
-    const labels=[];
+    const summary=deliverySummary(record),labels=summary?[summary]:[];
     if(Number.isSafeInteger(meter?.data?.requests)&&meter.data.requests>0){
         labels.push(`Req ${meter.data.requests}${Number.isSafeInteger(meter.data.request_limit)?'/'+meter.data.request_limit:''}`);
-        if(Number.isFinite(meter.data.estimated_usd))labels.push(`Est. $${meter.data.estimated_usd.toFixed(4)}`);
+        if(!summary)labels.push(referenceCost(meter.data));
         if(meter.data.priced_responses<meter.data.requests)labels.push(`Priced ${meter.data.priced_responses}/${meter.data.requests}`);
         if(Number.isFinite(meter.data.price_limit_usd))labels.push(`Soft cap $${meter.data.price_limit_usd.toFixed(4)}`);
     }
@@ -310,7 +315,8 @@ function updateComposerAction(){
     const running=!!tasks.runningId&&tasks.runningId===activeId;
     const queueDraft=running&&!$('input').disabled&&!!$('input').value.trim();
     $('btn-send').hidden=running&&!queueDraft;
-    setText('btn-send',running||active()?.pendingMessages?.length?'Queue message':'Send');
+    const queued=(running||active()?.pendingMessages?.length)&&!liveCommand($('input').value)&&!/^\s*\/(goal|jobs|events|questions)(?:\s|$)/u.test($('input').value);
+    setText('btn-send',queued?'Queue message':'Send');
     $('btn-cancel').hidden=!running||queueDraft;$('btn-cancel').disabled=!running;
 }
 function updateUnsentControl(){
@@ -336,10 +342,22 @@ function updateControls(){
     $('model-name').textContent=applied.model||uiText('No model');
     $('running-notice').hidden=!tasks.runningId||tasks.runningId===activeId;
     if(tasks.runningId)$('running-notice').querySelector('span').textContent=uiText('{name} is running.',{name:controller.records.get(tasks.runningId)?.name??''});
-    const owned=!!tasks.pendingApproval && tasks.pendingApproval.id===activeId;
+    const approval=tasks.pendingApproval,owned=!!approval&&approval.id===activeId;
     $('approval-panel').hidden=!owned;
-    if(owned){$('approval-owner').textContent=`${workspaces.get(record.workspaceId)?.name} · ${record.name}`;$('approval-description').textContent=redact(tasks.pendingApproval.description);}
+    if(approval!==shownApproval){
+        shownApproval=approval;
+        // A delayed click on an old button must still refer to the old request.
+        for(const id of ['approve','deny']){
+            const old=$(id),button=old.cloneNode(true);
+            if(approval)button.addEventListener('click',()=>{
+                if(activeId===approval.id)tasks.settleApproval(id==='approve',approval);
+            });
+            old.replaceWith(button);
+        }
+    }
+    if(owned){$('approval-owner').textContent=`${workspaces.get(record.workspaceId)?.name} · ${record.name}`;$('approval-description').textContent=redact(approval.description);}
     const pendingQuestion=tasks.pendingQuestion;
+    renderAsyncQuestions(record);
     const question=pendingQuestion&&pendingQuestion.id===activeId?pendingQuestion.spec:null;
     $('question-panel').hidden=!question;
     if(question!==shownQuestion){
@@ -366,6 +384,43 @@ function updateControls(){
     composerUi?.refresh();
     renderPending();
 }
+function renderAsyncQuestions(record){
+    const pending=tasks.asyncQuestions(record),list=$('async-cards');
+    const zh=uiLanguage.startsWith('zh');
+    $('async-panel').hidden=!pending.length;
+    $('async-title').textContent=tasks.waitingForAnswers(record)?
+        (zh?'等待你回答或跳过':uiText('Waiting for your answer')):(zh?'待答问题':uiText('Pending questions'))+' ('+pending.length+')';
+    const cards=pending.map(spec=>{
+        if(asyncCards.has(spec))return asyncCards.get(spec);
+        const kind=spec.kind==='optional'?(zh?'可选 · 不阻塞完成':'Optional · can finish without a reply'):
+            spec.kind==='blocking'?(zh?'阻塞 · 继续前等待':'Blocking · waits before continuing'):
+            (zh?'决策 · 仅继续独立读取':'Decision · independent reads only');
+        const form=node('form'),label=node('strong',redact(spec.question));
+        label.id='question-'+spec.id;
+        const field=node('input'),send=node('button',uiText('Send')),skip=node('button',zh?'跳过':uiText('Skip'));
+        field.placeholder=uiText('Reply or add details');
+        field.autocomplete='off';field.required=true;field.setAttribute('aria-labelledby',label.id);
+        field.oninput=()=>field.setCustomValidity('');
+        send.type='submit';skip.type='button';
+        const reply=(choice,discard=false)=>{
+            if(record!==active())return;
+            const text=field.value.trim();
+            const response=discard?{skip:true}:{...(choice!==undefined?{choice}:{}),...(text?{text}:{})};
+            if(!tasks.answerAsync(record,spec,response)){
+                field.setCustomValidity(uiText('Use plain text up to 2048 bytes.'));
+                field.reportValidity();
+            }
+        };
+        skip.onclick=()=>reply(undefined,true);
+        form.onsubmit=event=>{event.preventDefault();reply();};
+        form.append(node('small',kind),label,...optionButtons(spec.options.map(option=>redact(option)),choice=>reply(choice)),field,send,skip);
+        asyncCards.set(spec,form);
+        return form;
+    });
+    // Keep existing controls mounted: tool activity must not steal focus or reset a draft.
+    for(const card of Array.from(list.children))if(!cards.includes(card))card.remove();
+    for(const card of cards)if(card.parentNode!==list)list.append(card);
+}
 function replyToQuestion(choice){
     const pending=tasks.pendingQuestion;
     if(!pending||pending.id!==activeId||pending.spec!==shownQuestion)return;
@@ -375,10 +430,8 @@ function replyToQuestion(choice){
         field.reportValidity();return;
     }
     if(choice===undefined&&!text)return;
-    const option=pending.spec.options?.[choice];
     questionDrafts.delete(pending.spec);
     tasks.settleQuestion(activeId,{...(choice!==undefined?{choice}:{}),...(text?{text}:{})});
-    append(active(),redact('↪ Re: '+pending.spec.question+'\n'+[option,text].filter(Boolean).join(' · ')));
 }
 function renderPending(){
     const record=active(),entries=record?.pendingMessages??[];
@@ -404,12 +457,15 @@ function renderPending(){
                 if(goalPromotion(entry.editDraft)!==undefined)
                     throw appError('Commands cannot be queued. Send a message instead.');
                 editMessage(record,entry.id,entry.editDraft);
+                harnessEvent(record,entry.id,'user_follow_up_edited');
             }),button('Discard edits',()=>{delete entry.editDraft;}));
         }else{
             row.append(node('p',redact(entry.visible).slice(0,500)));
             actions.append(button('Edit',()=>{record.queuePaused=true;entry.editDraft=entry.visible;}));
         }
-        actions.append(button('Cancel message',()=>removeMessage(record,entry.id)));
+        actions.append(button('Cancel message',()=>{
+            if(removeMessage(record,entry.id))harnessEvent(record,entry.id,'user_follow_up_dropped');
+        }));
         if(sending)actions.append(node('span',uiText('Sending…')));
         row.append(actions);return row;
     });
@@ -483,6 +539,7 @@ function publish(id,archive){
 function onEvent(id,event){
     const record=controller.records.get(id);if(!record)return;
     tasks.activity(id,event.type==='tool'?{...event,arguments:redact(event.arguments)}:event);
+    if(event.type==='live_input'||event.type==='await_answers'||event.type==='harness_tool')return;
     if(event.type==='lifecycle'){
         if(id===activeId)$('step-counter').dataset.lifecycle=event.phase;
         return;
@@ -551,8 +608,12 @@ function onEvent(id,event){
         append(record,event.passed?'Completion checks passed.':'Completion check failed.','tool');return;
     }
     if(event.type==='cancelled'){tasks.adapterCancelled(id);return;}
+    if(questionToolEvent(event)){
+        if(event.type==='tool_result'&&/^(?:ERROR|SKIPPED|INTERRUPTED):/u.test(event.text??''))
+            append(record,event.text,'tool');
+        return;
+    }
     if(event.type==='tool'&&event.id!=null){
-        if(event.name==='ask_user')return;
         const args=redact(event.arguments),label=toolLabel(redact(event.name),redact(event.subject??''),args);
         let group=record.transcript.at(-1);
         if(!group?.calls||Object.isFrozen(group)||group.calls.length>=64||record.step===1&&group.step!==1){
@@ -561,7 +622,7 @@ function onEvent(id,event){
         group.calls.push({id:event.id,label,step:record.step,arguments:args,pending:true,started:Date.now()});
         group.text=label;controller.later(record);if(id===activeId)renderTerminal(true);return;
     }
-    if(event.type==='tool_result'&&event.id!=null&&event.name!=='ask_user'){
+    if(event.type==='tool_result'&&event.id!=null){
         const group=record.transcript.findLast(line=>line.calls?.some(call=>call.pending&&call.id===event.id));
         const call=group?.calls.findLast(call=>call.pending&&call.id===event.id);
         if(call){
@@ -592,12 +653,55 @@ function goalPromotion(text){
 }
 async function submit(text){
     const record=active();if(!record||!text.trim())return;
+    if(liveCommand(text)){
+        await tasks.submit(record,text,privateMemory?.attachment(record));
+        return;
+    }
+    const candidate=/^[!/]/u.test(text.trimStart())?'':record.composerBlocks?.length?composeDraft(record,text).text:text;
+    if(amendmentIntent(candidate)){
+        const zh=uiLanguage.startsWith('zh');
+        if(!record.goal||record.goal.done)throw new Error(zh?'没有可追加的目标，原文未发送。':'No open goal to extend. Nothing sent.');
+        if(record.composerBlocks?.some(block=>block.kind!=='text')||privateMemory?.attachment(record))
+            throw new Error(zh?'请先移除附件，原文未发送。':'Remove attachments first. Nothing sent.');
+        const command=record.goal.webDocument?'/goal append-doc':'/goal append';
+        const original=candidate.trim(),body=record.goal.webDocument?taskDraft(original,record.goal.webDocument.count):original;
+        const notice=body===original?'':body.includes('\n- [ ] after:#')?
+            (zh?'将按顺序建立任务依赖，前一项验收后才解锁下一项，不自动执行。':'Prepare sequential tasks. Each waits for the previous acceptance. No automatic runs. '):
+            (zh?'将连续编号项整理为独立任务，不自动执行。':'Numbered items become independent tasks, not automatic runs. ');
+        if(confirm(notice+(zh?`将原文整理为 ${command} 草稿？请检查并再次提交才会追加。取消保留原文，不发送。`:
+            `Prepare an editable ${command} draft? Review and submit again to apply. Cancel keeps the original unsent.`))){
+            const input=$('input'),{goal,revision}=record;
+            const pin=goal.webDocument?` --at ${await amendmentPin(record)}`:'';
+            if(active()!==record||record.goal!==goal||record.revision!==revision||input.value!==text||
+                (record.composerBlocks?.length?composeDraft(record,text).text:text)!==candidate)
+                throw appError(zh?'草稿或目标已变化，请重新检查。':'Draft or goal changed. Review again.');
+            record.composerBlocks=[];
+            input.value=command+pin+' '+body;input.dispatchEvent(new Event('input',{bubbles:true}));
+            commandMenu?.hide();input.focus();
+        }
+        return;
+    }
     const promotion=goalPromotion(text);
     if(promotion!==undefined||/^\/goal(?:\s|$)/u.test(text.trim())){
         if(record.composerBlocks?.length||promotion!==undefined&&privateMemory?.attachment(record))
             throw appError('Remove attachments before using /goal.');
         const message=await goalCommand(record,promotion??text.trim().slice(5).trim(),{
-            promote:promotion!==undefined,untilDone:promotion!==undefined&&controller.Agent.goal_until_done(text),
+            promote:promotion!==undefined,
+            isCurrent:()=>activeId===record.id&&controller.records.get(record.id)===record&&!updateLocked,
+            confirmFork:message=>$('input').value===text&&confirm(message),
+            openFork:async id=>{if($('input').value===text){$('input').value='';await selectSession(id);}},
+            pickVolumes:()=>new Promise(resolve=>{
+                const input=document.createElement('input');
+                input.type='file';input.multiple=true;input.accept='.json';
+                input.onchange=()=>resolve(input.files);
+                input.oncancel=()=>resolve([]);
+                input.click();
+            }),
+            download:(blob,name)=>{
+                if(activeId!==record.id)throw appError('Session changed during download.');
+                downloadBlob(blob,name);
+            },
+            fileScope:async(id,fn)=>opfsWithTransaction(await opfsOpenWorkspace(id),'shared',lease=>fn(path=>opfsFileVersion(lease,path))),
             tasks,sessions:controller,blocked:updateLocked||testController||localPluginController||pluginBusy,
         });
         if(message){
@@ -608,16 +712,19 @@ async function submit(text){
         }
         return;
     }
-    if(/^\/(jobs|export)(?:\s|$)/u.test(text.trim())){
+    if(/^\/(jobs|events|questions|export)(?:\s|$)/u.test(text.trim())){
         const [name,action,...ids]=text.trim().split(/\s+/u);
         if(record.composerBlocks?.length)throw appError('Remove attachments before using this command.');
-        if(name==='/jobs'){
-            if(action)throw appError('Usage: /jobs');
-            append(record,tasks.jobs(record),'system');
+        if(name==='/jobs'||name==='/questions'){
+            if(action)throw appError('Usage: '+name);
+            append(record,name==='/jobs'?tasks.jobs(record):tasks.questions(record),'system');
+        }else if(name==='/events'){
+            if(ids.length)throw appError('Usage: /events [tool|network|approval|question|goal]');
+            append(record,eventSummary(record,action),'system');
         }else{
             if(tasks.runningId===record.id)throw appError('Finish this task before exporting.');
             if(action&&!['preview','save'].includes(action)||ids.length>4)throw appError('Usage: /export preview [OUTPUT_ID ...]');
-            const selected=[],privateContext=record.history.some(message=>message._i_private_context_used===true);
+            const selected=[],privateContext=record.history.some(requiresPrivacy);
             for(const id of (privateContext?[]:ids)){
                 const page=await store.outputAction(record.id,{action:'page',id,offset:0,limit:8192});
                 if(!page)throw appError('Evidence not found.');
@@ -784,7 +891,12 @@ async function reflectConversation(record,text){
 }
 async function changeMode(mode){
     if(!['ask','auto'].includes(mode)||updateLocked||testController)throw appError('Cannot change execution mode now.');
-    const record=active();if(!record)return;record.mode=mode;await controller.save(record);updateControls();append(record,uiText('Mode: {mode}',{mode}));
+    const record=active();if(!record)return;
+    tasks.setMode(record,mode);
+    try{await controller.save(record);}
+    catch(error){tasks.setMode(record,'ask');throw error;}
+    finally{updateControls();}
+    append(record,uiText('Mode: {mode}',{mode}));
 }
 async function upload(files){
     const record=active();if(!record)return;
@@ -1020,6 +1132,8 @@ function showHistory(){
     $('history-modal').showModal();
 }
 function bind(){
+    window.addEventListener('offline',()=>tasks.network(false));
+    window.addEventListener('online',()=>tasks.network(true));
     theme.subscribe(mode=>{$('theme-select').value=mode;});
     $('theme-select').addEventListener('change',()=>{const saved=theme.setMode($('theme-select').value);setText('config-status',saved?'Theme saved locally; connection changes still require Save.':'Theme applied for this page; browser storage is unavailable.');});
     composerUi=mountComposer({input:$('input'),list:$('composer-attachments'),getRecord:active,isDisabled:()=>tasks.composerBlocked(activeId)||!!testController||!!localPluginController||pluginBusy||updateLocked||!ready,onError:report,onChange:(record,value)=>{record.draft=value;controller.later(record);commandMenu?.hide();updateComposerAction();}});
@@ -1062,7 +1176,6 @@ function bind(){
     $('queue-pause').addEventListener('click',safe(()=>tasks.pause(active())));
     $('queue-resume').addEventListener('click',safe(()=>tasks.resume(active())));
     $('jump-running').addEventListener('click',safe(()=>selectSession(tasks.runningId)));
-    $('approve').addEventListener('click',()=>tasks.settleApproval(true,activeId));$('deny').addEventListener('click',()=>tasks.settleApproval(false));
     $('question-custom').addEventListener('input',event=>{
         event.target.setCustomValidity('');
         if(shownQuestion)questionDrafts.set(shownQuestion,event.target.value);
@@ -1084,6 +1197,7 @@ function bind(){
     });
     $('question-answer').addEventListener('submit',event=>{event.preventDefault();replyToQuestion();});
     $('question-stop').addEventListener('click',()=>tasks.cancel(activeId,{pause:true}));
+    $('async-stop').addEventListener('click',()=>tasks.cancel(activeId,{pause:true}));
     $('session-export-save').addEventListener('click',()=>downloadBlob(new Blob([$('session-export-text').textContent],{type:'text/markdown;charset=utf-8'}),'session.md'));
     $('session-export').addEventListener('close',()=>{$('session-export-text').textContent='';});
     $('btn-download').addEventListener('click',safe(()=>{const record=active();return tasks.run(record,async(agent,signal)=>{const zip=await agent.export_zip('{}',signal);signal.throwIfAborted();publish(record.id,zip).link.click();},{readOnly:true});}));

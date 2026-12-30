@@ -69,12 +69,17 @@ pub fn checked_history(value: Value) -> Result<Vec<Value>> {
     let Value::Array(messages) = value else {
         anyhow::bail!("history must be an array")
     };
+    validate_history(&messages)?;
+    Ok(messages)
+}
+
+pub fn validate_history(messages: &[Value]) -> Result<()> {
     ensure!(
         messages.first().is_some_and(|m| m["role"] == "system"),
         "missing system message"
     );
     let mut pending = Vec::new();
-    for message in &messages {
+    for message in messages {
         if message["role"] == "tool" {
             let id = field(message, "tool_call_id")?;
             let index = pending
@@ -97,7 +102,7 @@ pub fn checked_history(value: Value) -> Result<Vec<Value>> {
         }
     }
     ensure!(pending.is_empty(), "incomplete tool batch");
-    Ok(messages)
+    Ok(())
 }
 
 pub fn validate_summary(summary: &str) -> Result<()> {

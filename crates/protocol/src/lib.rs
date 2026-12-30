@@ -1,14 +1,84 @@
 //! Shared wire data and client input helpers without a workspace dependency.
+pub mod approval;
 pub mod goal_input;
 pub mod goal_progress;
+pub mod goal_tools;
+pub mod harness;
+pub mod question;
 pub mod tool_outcome;
 pub mod working;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+/// Legacy messages can omit the marker. Only an explicit false is equivalent
+/// to absence; a damaged marker must not release private dialogue or evidence.
+pub fn requires_privacy(message: &Value) -> bool {
+    !matches!(
+        message.get("_i_private_context_used"),
+        None | Some(Value::Bool(false))
+    )
+}
+
 /// Maximum local interactive draft, after folded text is expanded.
 pub const CONSOLE_TASK_BYTES: usize = 1024 * 1024;
 pub const CONSOLE_TASK_MARKER: &str = "@console-stdin";
+
+/// Numeric per-turn counters; independent of raw network inspection.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSummary {
+    pub attempts: u64,
+    pub failed: u64,
+    pub safe_retries: u64,
+    pub uncertain_retries: u64,
+    pub tool_interruptions: u64,
+    pub tool_retries: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Native language preferences, from regional overrides to the default catalog.
+pub fn locale_codes(input: &str) -> Vec<String> {
+    let tag = input
+        .trim()
+        .split(['.', '@'])
+        .next()
+        .unwrap_or_default()
+        .replace('_', "-")
+        .to_ascii_lowercase();
+    let mut parts = tag.split('-');
+    let base = parts.next().unwrap_or_default();
+    if matches!(base, "" | "c" | "posix")
+        || !tag
+            .split('-')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return vec!["en".into()];
+    }
+    if base == "zh" {
+        return if parts.any(|p| matches!(p, "tw" | "hk" | "mo" | "hant")) {
+            vec!["zh-TW".into(), "zh-CN".into(), "en".into()]
+        } else {
+            vec!["zh-CN".into(), "en".into()]
+        };
+    }
+    let mut codes = vec![tag.clone(), base.to_owned(), "en".into()];
+    codes.dedup();
+    codes
+}
+
+#[test]
+fn locale_fallback_resolves_region_and_script_without_duplicate_lookups() {
+    assert_eq!(locale_codes("zh_CN.UTF-8"), ["zh-CN", "en"]);
+    for tag in ["zh-HK", "zh_TW", "zh-Hant-HK", "zh_MO"] {
+        assert_eq!(locale_codes(tag), ["zh-TW", "zh-CN", "en"]);
+    }
+    assert_eq!(locale_codes("fr_CA.UTF-8"), ["fr-ca", "fr", "en"]);
+    assert_eq!(locale_codes("en_US"), ["en-us", "en"]);
+    assert_eq!(locale_codes("ja"), ["ja", "en"]);
+    for invalid in ["en", "C.UTF-8", "POSIX", " ", "/tmp", "x--y", "fr/ca"] {
+        assert_eq!(locale_codes(invalid), ["en"]);
+    }
+}
 
 /// Check whole messages only. Whitespace within a streamed reply is meaningful.
 pub fn visible_dialogue(text: &str, images: usize) -> bool {
@@ -146,4 +216,45 @@ pub fn image_mime(bytes: &[u8]) -> Result<&'static str> {
         ] => Ok("image/webp"),
         _ => bail!("unsupported image format"),
     }
+}
+
+#[test]
+fn clip_and_estimate_agree_at_every_utf8_boundary() {
+    let text = "a\r\n甲🦀";
+    for limit in 0..=text.len() + 1 {
+        assert_eq!(clip(text, limit).len(), clipped_len(text, limit));
+    }
+    assert_eq!(clip(text, 4), "a...\n[truncated]");
+    assert_eq!(clip(text, text.len()), text);
+}
+
+#[test]
+fn retained_output_pagination_uses_original_byte_positions() -> Result<()> {
+    let body = "前\n甲\n".repeat(7);
+    let page = output_matches("log", &body, "甲", 100)?;
+    assert_eq!(page["matches"].as_array().unwrap().len(), 6);
+    assert_eq!(page["matches"][1]["preview"], "前\n甲\n前");
+    assert_eq!(page["next_offset"], 152);
+    let last = output_matches("log", &body[52..], "甲", 152)?;
+    assert_eq!(last["matches"][0]["offset"], 152);
+    assert!(last["next_offset"].is_null());
+    assert!(output_matches("log", &body, "", 0).is_err());
+    assert!(output_matches("log", &body, &"甲".repeat(86), 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn image_signatures_reject_truncated_or_unknown_data() -> Result<()> {
+    for (signature, mime) in [
+        (&b"\x89PNG\r\n\x1a\n"[..], "image/png"),
+        (b"\xff\xd8\xff", "image/jpeg"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+        (b"RIFF1234WEBP", "image/webp"),
+    ] {
+        assert_eq!(image_mime(signature)?, mime);
+        assert!(image_mime(&signature[..signature.len() - 1]).is_err());
+    }
+    assert!(image_mime(b"unknown").is_err());
+    Ok(())
 }

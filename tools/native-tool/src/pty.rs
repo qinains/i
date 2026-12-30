@@ -462,7 +462,10 @@ fn records(root: &Path) -> Vec<String> {
         .collect()
 }
 fn completed(pty: &Pty) -> usize {
-    pty.text().matches("[Turn finished]").count()
+    // A redraw can repeat a footer; count the transition, not paint events.
+    pty.text()
+        .matches("\x1b]7501;state=done:app=i\x1b\\")
+        .count()
 }
 fn console_start(binary: &Path, root: &Path, backend: &Path) -> Result<Pty> {
     console_start_with_footer(binary, root, backend, false)
@@ -476,6 +479,7 @@ fn console_start_with_footer(
 ) -> Result<Pty> {
     let mut cmd = command(binary, root);
     cmd.env("I_NATIVE_CONSOLE_FIXTURE", root)
+        .env("I_FIXED_COMPOSER", "0")
         .env_remove("TERM_PROGRAM")
         .env_remove("WSL_DISTRO_NAME")
         .args(["--runtime", "console", "--no-logo", "--ask"])
@@ -562,7 +566,7 @@ pub fn console(binary: &Path) -> Result<()> {
     ensure!(
         records(&root) == ["乙好"]
             && p.child.try_wait()?.is_none()
-            && p.screen.line().ends_with("Content #1 11 chars]"),
+            && p.screen.line().ends_with("代码"),
         "Bracketed paste executed early"
     );
     p.send("\r")?;
@@ -587,17 +591,17 @@ pub fn console(binary: &Path) -> Result<()> {
     p.until(|p| completed(p) == 4)?;
     p.send("审批\r")?;
     p.until(|p| p.text().contains("[y/N]"))?;
-    p.until(|p| p.text().contains("[Waiting for approval"))?;
+    p.until(|p| p.text().contains("Approval 00:"))?;
     p.until(|p| {
         p.text()
             .contains("\x1b]7501;state=blocked:kind=permission:app=i\x1b\\")
     })?;
-    p.send("/mode auto\r")?;
+    p.send("/approval auto\r")?;
     ensure!(
         !root.join("approval.txt").exists(),
         "Mode bypassed approval"
     );
-    p.send("/mode ask\r")?;
+    p.send("/approval ask\r")?;
     ensure!(
         !root.join("approval.txt").exists(),
         "Mode bypassed approval"
@@ -631,7 +635,7 @@ pub fn console(binary: &Path) -> Result<()> {
     );
     p.send(b"\x15")?;
     ensure!(
-        (0..p.screen.y).any(|row| p.screen.line_at(row) == "[Turn finished]"),
+        (0..p.screen.y).any(|row| p.screen.line_at(row).starts_with("[Turn finished]")),
         "Missing previous task output"
     );
     p.send("很长中文".repeat(3))?;
@@ -650,15 +654,15 @@ pub fn console(binary: &Path) -> Result<()> {
     p.send(b"\x15")?;
     ensure!(
         p.screen.line() == ">"
-            && (0..p.screen.y).any(|row| p.screen.line_at(row) == "[Turn finished]"),
+            && (0..p.screen.y).any(|row| p.screen.line_at(row).starts_with("[Turn finished]")),
         "Resize damaged prior output"
     );
-    p.send("/mode auto\r")?;
+    p.send("/approval auto\r")?;
     p.send("模式\r")?;
     for (n, mode, decision) in [
         (1, None, "allow"),
-        (2, Some("/mode ask\r"), "ask"),
-        (3, Some("/mode auto\r"), "allow"),
+        (2, Some("/approval ask\r"), "ask"),
+        (3, Some("/approval auto\r"), "allow"),
     ] {
         if let Some(mode) = mode {
             p.send(mode)?;
@@ -669,8 +673,10 @@ pub fn console(binary: &Path) -> Result<()> {
         ensure!(value["decision"] == decision, "Live approval mode failed");
     }
     p.until(|p| completed(p) == 6)?;
-    p.send("/mode\r")?;
-    p.send("/mode status\r")?;
+    p.send("/approval\r")?;
+    p.send(b"\x1b")?;
+    p.send("/approval status\r")?;
+    p.send(b"\x1b")?;
     ensure!(
         records(&root).last().is_some_and(|s| s == "模式"),
         "Mode commands became model tasks"
@@ -682,26 +688,32 @@ pub fn console(binary: &Path) -> Result<()> {
         "Bracketed paste not disabled"
     );
     drop(p);
+    // The compact Tool slot replaces the dedicated Shell status line.
+    fs::write(
+        root.join("config/statusline.json"),
+        br#"{"top":["session","turn"]}"#,
+    )?;
     {
         let mut p = console_start(binary, &root, &backend_path)?;
-        p.send(b"\x1b[O")?;
         p.send("长命令\r")?;
-        p.until(|p| p.text().contains("[Shell running | 9s]") && p.text().contains("Turn 0s"))?;
+        p.until(|p| {
+            p.text().contains("[Shell · Running | 00:09]") && p.text().contains("Turn 00:00")
+        })?;
         ensure!(
             p.text().contains("\x1b]9;4;3\x07"),
             "Missing terminal busy indicator"
         );
         p.until(|p| {
             let text = p.text();
-            text.contains("\x1b]0;\u{280b} i\x07") && text.contains("\x1b]0;\u{2819} i\x07")
+            text.contains("\x1b]0;\u{280b} i · pty\x07")
+                && text.contains("\x1b]0;\u{2819} i · pty\x07")
         })?;
         let keepalive_start = p.data.len();
         p.send("未提交")?;
         p.until(|p| {
             p.screen.y >= 2
-                && p.screen.line_at(p.screen.y - 1) == "[Shell running | 9s]"
-                && p.screen.line_at(p.screen.y - 2).contains("Turn 0s")
-                && p.screen.line_at(p.screen.y - 2).contains("Tool 1s")
+                && p.screen.line_at(p.screen.y - 2) == "[Shell · Running | 00:09]"
+                && p.screen.line_at(p.screen.y - 1).contains("Turn 00:01")
         })?;
         ensure!(
             p.screen.line() == "> 未提交",
@@ -713,8 +725,14 @@ pub fn console(binary: &Path) -> Result<()> {
                 .any(|w| w == b"\x1b]9;4;3\x07"),
             "Missing terminal busy keepalive"
         );
+        p.send(b"\x1b[O")?;
         p.until(|p| completed(p) == 1)?;
-        p.until(|p| p.screen.y > 0 && p.screen.line_at(p.screen.y - 1).contains("Turn 1s"))?;
+        p.until(|p| {
+            p.screen.y >= 2
+                && p.screen.line_at(p.screen.y - 2).contains("Turn 00:01")
+                && p.screen.line_at(p.screen.y - 1) == "Ctrl+P Improve prompt"
+                && p.screen.line() == "> 未提交"
+        })?;
         ensure!(
             p.text().rfind("\x1b]9;4;0;\x07") > p.text().rfind("\x1b]9;4;3\x07"),
             "Busy indicator survived completion"
@@ -724,7 +742,7 @@ pub fn console(binary: &Path) -> Result<()> {
             "Missing completion badge"
         );
         ensure!(
-            p.text().rfind("\x1b]0;i\x07") > p.text().rfind("\x1b]0;\u{2819} i\x07"),
+            p.text().rfind("\x1b]0;✅ i · pty\x07") > p.text().rfind("\x1b]0;\u{2819} i · pty\x07"),
             "Busy title survived completion"
         );
         p.send(b"\x1b[I")?;
@@ -733,20 +751,24 @@ pub fn console(binary: &Path) -> Result<()> {
                 > p.text().rfind("\x1b]7501;state=done:app=i\x1b\\")
         })?;
         ensure!(
-            p.screen.y == 0 || !p.screen.line_at(p.screen.y - 1).contains("running"),
+            (0..p.screen.y)
+                .rev()
+                .take(3)
+                .all(|y| !p.screen.line_at(y).contains("Running")),
             "Shell status survived completion"
         );
         p.send(b"\x15")?;
-        p.send("/plugins list\r")?;
+        p.send("提问\r")?;
         p.until(|p| {
             p.text()
                 .contains("\x1b]7501;state=blocked:kind=question:app=i\x1b\\")
         })?;
-        p.until(|p| p.text().contains("\x1b]0;! i\x07"))?;
-        p.until(|p| p.text().contains("\x1b]0;. i\x07"))?;
         p.until(|p| {
-            p.text().contains("[! Action Required]") && p.text().contains("[. Action Required]")
+            p.text().contains("\x1b]0;❓ i · pty\x07")
+                && p.text().contains("Waiting for your answer")
+                && p.text().contains("Type a reply")
         })?;
+        p.pump(Duration::from_millis(400))?;
         ensure!(
             p.text()
                 .matches("\x1b]7501;state=blocked:kind=question:app=i\x1b\\")
@@ -754,11 +776,17 @@ pub fn console(binary: &Path) -> Result<()> {
                 == 1,
             "Title animation changed the underlying question status"
         );
-        p.send("/cancel\r")?;
+        let before = completed(&p);
+        p.send(b"\r")?;
+        p.until(|p| completed(p) == before + 1)?;
+        ensure!(
+            fs::read_to_string(root.join("reply"))?.trim() == r#"{"choice":0}"#,
+            "unexpected answer"
+        );
+        p.send(b"\x1b[O\x1b[I")?;
         p.until(|p| {
             p.text().rfind("\x1b]7501;state=idle:app=i\x1b\\")
-                > p.text()
-                    .rfind("\x1b]7501;state=blocked:kind=question:app=i\x1b\\")
+                > p.text().rfind("\x1b]7501;state=done:app=i\x1b\\")
         })?;
         p.send("/exit\r")?;
         p.finish(0)?;
@@ -773,8 +801,19 @@ pub fn console(binary: &Path) -> Result<()> {
     }
     {
         let mut p = console_start(binary, &root, &backend_path)?;
+        p.send("后台构建\r")?;
+        p.until(|p| p.text().contains("⏳ 00:05 · Running: build"))?;
+        p.until(|p| completed(p) == 1)?;
+        ensure!(
+            (0..p.screen.y)
+                .rev()
+                .take(3)
+                .all(|y| !p.screen.line_at(y).contains("⏳")),
+            "Stale tool timer"
+        );
         p.send("不限时\r")?;
-        p.until(|p| p.text().contains("[Shell running | no limit]"))?;
+        p.until(|p| p.text().contains("[Shell · Running | No limit]"))?;
+        p.until(|p| p.text().contains("Shell · No output"))?;
         p.send(b"\x03")?;
         p.finish(130)?;
         ensure!(
@@ -789,13 +828,20 @@ pub fn console(binary: &Path) -> Result<()> {
     {
         let mut p = console_start(binary, &root, &backend_path)?;
         p.send("不限时Esc\r")?;
-        p.until(|p| p.text().contains("[Shell running | no limit]"))?;
+        p.until(|p| p.text().contains("[Shell · Running | No limit]"))?;
+        p.until(|p| p.text().contains("⏳ 00:05 · Shell"))?;
+        p.until(|p| p.text().contains("⏳ 00:06 · Shell"))?;
         p.send("/queue 后续内容\r")?;
-        p.until(|p| p.text().contains("[follow-up queued]"))?;
+        p.until(|p| p.text().contains("后续内容"))?;
         p.send("转向内容\r")?;
-        p.until(|p| p.text().contains("[steering queued;"))?;
+        p.until(|p| p.text().contains("转向内容"))?;
         p.send("保留草稿")?;
         let count = records(&root).len();
+        p.send(b"\x1b")?;
+        ensure!(
+            !root.join("shell-cancelled-esc").exists(),
+            "First Esc cancelled work"
+        );
         p.send(b"\x1b")?;
         p.until(|p| p.text().contains("2 queued item(s) restored to draft"))?;
         ensure!(
@@ -879,7 +925,12 @@ pub fn backend(args: &[String]) -> Result<()> {
             let cancel = PathBuf::from(std::env::var_os("I_CONSOLE_CANCEL_FILE").unwrap());
             eprint!("\x1e{token}:shell:0\x1e");
             std::io::stderr().flush()?;
-            let deadline = Instant::now() + Duration::from_secs(5);
+            if !task.ends_with("Esc") {
+                thread::sleep(Duration::from_millis(400));
+                eprint!("\x1e{token}:shell-quiet\x1e");
+                std::io::stderr().flush()?;
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
             while !cancel.exists() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -891,6 +942,22 @@ pub fn backend(args: &[String]) -> Result<()> {
                 };
                 fs::write(root.join(marker), "")?;
             }
+        }
+        "提问" => {
+            let token = std::env::var("I_APPROVAL_TOKEN")?;
+            let spec = serde_json::json!({"question":"Choose","options":["a","b"]});
+            eprint!("\x1e{token}:question:{spec}\x1e");
+            std::io::stderr().flush()?;
+            let mut reply = String::new();
+            std::io::stdin().read_line(&mut reply)?;
+            fs::write(root.join("reply"), reply)?;
+        }
+        "后台构建" => {
+            let token = std::env::var("I_APPROVAL_TOKEN")?;
+            eprint!("\x1e{token}:tool-name:build\x1e");
+            std::io::stderr().flush()?;
+            thread::sleep(Duration::from_millis(6300));
+            eprint!("\x1e{token}:tool-done:6300\x1e");
         }
         "长命令" => {
             let token = std::env::var("I_APPROVAL_TOKEN")?;

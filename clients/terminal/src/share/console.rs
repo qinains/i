@@ -599,4 +599,145 @@ mod tests {
             assert_eq!(result.is_ok(), found);
         }
     }
+
+    #[test]
+    fn restart_after_lost_ack_reconciles_the_receipt_without_requeueing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("share");
+        let mut owner = Some(LocalHost::bind(&path)?);
+        let old = LocalClient::discover(&path)?;
+        let mut input = Input {
+            id: uuid::Uuid::new_v4(),
+            text: "once".into(),
+            intent: Intent::FollowUp,
+            png: None,
+            model: None,
+        };
+        let Response::Receipt { receipt } = submit_once(input.clone(), |request| match request {
+            Request::Submit { .. } => {
+                assert!(matches!(old.request(request)?, Response::Receipt { .. }));
+                drop(owner.take());
+                owner = Some(LocalHost::bind(&path)?);
+                bail!("ack lost at restart")
+            }
+            Request::Lookup { id } if id == input.id => {
+                LocalClient::discover(&path)?.request(request)
+            }
+            _ => panic!("unexpected retry"),
+        })?
+        else {
+            bail!("missing receipt")
+        };
+        assert_eq!(receipt.delivery, Delivery::Interrupted);
+        assert!(old.request(Request::Status).is_err());
+        let Destination::Guest(client, _) =
+            discover_or_bind(Some(&path), || panic!("duplicate owner"))?
+        else {
+            panic!("expected reattachment")
+        };
+        let owner = owner.unwrap();
+        let cursor = owner.state()?.cursor();
+        assert!(matches!(submit_once(input.clone(), |r| client.request(r))?,
+            Response::Receipt { receipt: replay } if replay == receipt));
+        input.text = "different".into();
+        assert!(matches!(
+            submit_once(input, |r| client.request(r))?,
+            Response::Rejected { .. }
+        ));
+        assert_eq!(owner.state()?.cursor(), cursor);
+        assert!(owner.session().claim_followup()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn attach_restores_local_editor_after_bad_event_or_disconnect() -> Result<()> {
+        use crate::share::{Access, HostEvent};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("share");
+        let owner = LocalHost::bind(&path)?;
+        let client = LocalClient::discover(&path)?;
+        let status = client.request(Request::Status)?;
+        owner.state()?.foreground_share(Some(Access::Control));
+        owner.session().begin("work", false, None)?;
+        owner.state()?.emit(HostEvent::User {
+            user: "correction".into(),
+        })?;
+        owner.state()?.emit(HostEvent::output(b"partial"))?;
+        owner.state()?.emit(HostEvent::OutputEnd)?;
+        owner.session().finish(0, &dir.path().join("inbox.json"))?;
+        owner.session().begin("next", false, None)?;
+        owner
+            .state()?
+            .ask(&serde_json::json!({"question":"Choose","options":["A","B"]}))?;
+        owner.state()?.emit(HostEvent::Question {
+            question: Some(serde_json::json!({"id":null})),
+        })?;
+        let mut ui = crate::console_ui::tests::decoder();
+        ui.apply_draft("unsent")?;
+        let workspace = dir.path();
+        let path = workspace.join("session.json");
+        let stop = AtomicBool::new(false);
+        let mut run = |status| {
+            let result = attach(client.clone(), status, &mut ui, &path, workspace, &stop);
+            assert_eq!(ui.draft_text(), "unsent");
+            result.unwrap_err()
+        };
+        assert!(run(status).is::<serde_json::Error>());
+        assert!(owner.state()?.take_reply().is_none());
+        let waiting = client.request(Request::Status)?;
+        drop(owner);
+        assert!(run(waiting).is::<std::io::Error>());
+        Ok(())
+    }
+
+    #[test]
+    fn goal_actions_require_a_fresh_ticket_when_the_turn_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("share");
+        let owner = LocalHost::bind(&path)?;
+        owner.state()?.goal_reader(|| {
+            Ok(Some(GoalStatus {
+                done: false,
+                checked: true,
+                turn: 2,
+                max_turns: 4,
+                budget: Some("fixture budget".into()),
+                progress: 1,
+                blocked: true,
+                running: false,
+                ticket: None,
+                revision: "private".into(),
+            }))
+        });
+        let client = LocalClient::discover(&path)?;
+        let read = || -> Result<_> {
+            let Response::GoalStatus { goal: Some(goal) } = client.request(Request::GoalStatus)?
+            else {
+                bail!("missing goal")
+            };
+            assert!(goal.revision.is_empty());
+            Ok((goal.ticket.unwrap(), goal_label(goal)))
+        };
+        let (old, blocked) = read()?;
+        assert!(blocked.contains("blocked"));
+        assert!(blocked.contains("turn 2/4"));
+        assert!(blocked.contains("host confirmation required"));
+        owner.session().begin("continue", false, None)?;
+        owner.state()?.set_goal_running(true);
+        let (fresh, running) = read()?;
+        assert!(running.contains("/goal pause"));
+        let pause = |ticket| {
+            client.request(Request::GoalAction {
+                ticket,
+                action: GoalAction::Pause,
+            })
+        };
+        assert!(matches!(pause(old)?, Response::Rejected { .. }));
+        assert!(!owner.state()?.take_interrupt());
+        assert!(matches!(pause(fresh)?, Response::Accepted));
+        assert!(owner.state()?.take_interrupt());
+        assert!(matches!(pause(fresh)?, Response::Rejected { .. }));
+        assert!(!owner.state()?.take_interrupt());
+        Ok(())
+    }
 }

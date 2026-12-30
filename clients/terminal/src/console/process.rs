@@ -1,8 +1,43 @@
 use super::*;
 use crate::labels::{ACTIVITY, PHASES};
+use i_protocol::approval::{self as scoped_approval, Decision, Reply};
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct RetryWindow {
+    reconnecting: Option<Instant>,
+    uncertain: bool,
+}
+
+impl RetryWindow {
+    fn status(self, stage: &str, phase: Phase, attempt: Option<u32>, remaining: u64) -> String {
+        let attempt = attempt.map_or_else(String::new, |n| format!(" #{n}"));
+        let elapsed = self.reconnecting.map_or_else(String::new, |since| {
+            format!(" · ⏳ {}", elapsed_label(since.elapsed().as_secs()))
+        });
+        let warning = if self.uncertain && stage != ACTIVITY.uncertain {
+            format!("{} · ", ACTIVITY.uncertain)
+        } else {
+            String::new()
+        };
+        let label = if phase == Phase::RateLimited {
+            Phase::Retrying
+        } else {
+            phase
+        };
+        format!(
+            "[{warning}{stage} · {}{attempt} {remaining}{}{elapsed} | Esc ×2]",
+            PHASES[label as usize],
+            crate::labels::UI.timing.second
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum RunProgress {
+    Reads {
+        done: u8,
+        total: u8,
+    },
     Shell {
         started: Instant,
         timeout: u64,
@@ -11,36 +46,48 @@ pub(crate) enum RunProgress {
     Retry {
         started: Instant,
         delay: u64,
+        phase: Phase,
         stage: &'static str,
         attempt: Option<u32>,
+        window: RetryWindow,
     },
 }
 
 #[derive(Default)]
 pub(crate) struct RunSignals {
     pub(super) completed_tools: std::sync::atomic::AtomicUsize,
-    pub(super) included: Mutex<Vec<String>>,
+    pub(super) input_events: Mutex<Vec<(String, bool)>>,
     pub(crate) progress: Mutex<Option<RunProgress>>,
     pub(crate) slots: Mutex<Vec<statusline::Slot>>,
     pub(crate) context: Mutex<Option<statusline::ContextMeter>>,
     pub(crate) resources: Mutex<Option<statusline::Resources>>,
+    pub(super) network: Mutex<Option<i_protocol::NetworkSummary>>,
     pub(crate) tool: Mutex<Option<ToolClock>>,
     pub(super) tool_name: Mutex<Option<String>>,
     pub(super) gate: Mutex<Option<String>>,
+    pub(super) local_approval: Mutex<Option<u64>>,
     pub(super) model_started: Mutex<Option<Instant>>,
+    pub(super) verifying: AtomicBool,
     pub(super) compacting: AtomicBool,
     pub(super) writing: AtomicBool,
     pub(super) written: std::sync::atomic::AtomicUsize,
     pub(super) phase_clock: Mutex<Option<(Phase, Instant)>>,
     pub(super) question: Mutex<super::dialogue::Pending>,
+    pub(super) questions: Mutex<super::questions::Questions>,
+    pub(super) waiting_answers: AtomicBool,
     pub(super) terminal: Mutex<Option<Value>>,
+    pub(super) goal_draft: Mutex<Option<String>>,
+    pub(super) goal_revised: AtomicBool,
+    pub(super) step_limit: AtomicBool,
     pub(super) tool_views: Mutex<VecDeque<Value>>,
     pub(super) net: Option<super::dashboard::Samples>,
     pub(super) draft_context_limit: AtomicBool,
+    pub(super) submission_unknown: AtomicBool,
+    pub(super) invalid_response: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
     Thinking,
     Writing,
     Running,
@@ -50,6 +97,9 @@ pub(super) enum Phase {
     Waiting,
     Reading,
     Editing,
+    Verifying,
+    Reconnecting,
+    RateLimited,
 }
 
 fn tool_phase(name: &str) -> Phase {
@@ -82,6 +132,7 @@ pub(crate) fn relay(
         .is_some_and(|net| net.lock().unwrap().debug);
     let mut frame: Option<Vec<u8>> = None;
     let mut discard_frame = false;
+    let mut retries = RetryWindow::default();
     let mut bytes = [0; 8192];
     loop {
         let n = input.read(&mut bytes)?;
@@ -103,11 +154,26 @@ pub(crate) fn relay(
                             token.and_then(|key| frame.strip_prefix(key.as_bytes()))
                         {
                             if event.is_empty() {
+                                if let Some(signals) = signals {
+                                    signals.local_approval.lock().unwrap().take();
+                                }
                                 approval.store(true, Ordering::Release);
                             } else if let Some(signals) = signals {
-                                if let Some(raw) = event.strip_prefix(b":gate:") {
+                                if let Some(id) = event
+                                    .strip_prefix(scoped_approval::FRAME.as_bytes())
+                                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                                    .and_then(|value| value.parse::<u64>().ok())
+                                    .filter(|id| *id != 0)
+                                {
+                                    *signals.local_approval.lock().unwrap() = Some(id);
+                                    approval.store(true, Ordering::Release);
+                                } else if let Some(raw) = event.strip_prefix(b":gate:") {
                                     *signals.gate.lock().unwrap() =
                                         serde_json::from_slice(raw).ok();
+                                } else if matches!(event, b":verifying" | b":verifying-done") {
+                                    signals
+                                        .verifying
+                                        .store(event == b":verifying", Ordering::Release);
                                 } else if matches!(event, b":compacting" | b":compacting-done") {
                                     signals
                                         .compacting
@@ -123,12 +189,25 @@ pub(crate) fn relay(
                                 } else if event == b":writing" {
                                     signals.writing.store(true, Ordering::Release);
                                 } else if matches!(event, b":model" | b":model-done") {
+                                    retries = RetryWindow::default();
                                     signals.writing.store(false, Ordering::Release);
                                     signals.written.store(0, Ordering::Release);
                                     *signals.model_started.lock().unwrap() =
                                         (event == b":model").then(Instant::now);
-                                } else if matches!(event, b":shell-done" | b":retry-done") {
+                                } else if matches!(
+                                    event,
+                                    b":shell-done" | b":retry-done" | b":reads-done"
+                                ) {
                                     *signals.progress.lock().unwrap() = None;
+                                } else if let Some([done, total]) = event
+                                    .strip_prefix(b":reads:")
+                                    .and_then(|b| serde_json::from_slice::<[u8; 2]>(b).ok())
+                                    .filter(|[done, total]| {
+                                        (2..=4).contains(total) && done <= total
+                                    })
+                                {
+                                    *signals.progress.lock().unwrap() =
+                                        Some(RunProgress::Reads { done, total });
                                 } else if matches!(event, b":shell-quiet" | b":shell-active") {
                                     if let Some(RunProgress::Shell { quiet, .. }) =
                                         signals.progress.lock().unwrap().as_mut()
@@ -148,7 +227,7 @@ pub(crate) fn relay(
                                 } else if let Some(progress) = event
                                     .strip_prefix(b":retry:")
                                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                                    .and_then(retry_progress)
+                                    .and_then(|text| retry_progress(text, &mut retries))
                                 {
                                     *signals.progress.lock().unwrap() = Some(progress);
                                 } else if event == b":tool" || event.starts_with(b":tool-name:") {
@@ -163,6 +242,35 @@ pub(crate) fn relay(
                                 } else if let Some(payload) = event.strip_prefix(b":terminal:") {
                                     *signals.terminal.lock().unwrap() =
                                         Some(serde_json::from_slice(payload).unwrap_or_default());
+                                } else if let Some(text) = event
+                                    .strip_prefix(b":goal-draft:")
+                                    .and_then(|data| serde_json::from_slice::<String>(data).ok())
+                                {
+                                    if let Some(text) =
+                                        i_protocol::goal_input::proposal_objective(&text)
+                                    {
+                                        signals
+                                            .goal_draft
+                                            .lock()
+                                            .unwrap()
+                                            .get_or_insert_with(|| text.to_owned());
+                                    }
+                                } else if let Some(spec) = event
+                                    .strip_prefix(b":async-question:")
+                                    .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                                {
+                                    signals.questions.lock().unwrap().publish(spec);
+                                } else if let Some((id, choice)) = event
+                                    .strip_prefix(b":async-choice:")
+                                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                                    .and_then(|text| text.split_once(':'))
+                                    && let (Ok(id), Ok(choice)) = (id.parse(), choice.parse())
+                                {
+                                    signals.questions.lock().unwrap().included(id, choice);
+                                } else if matches!(event, b":await-answers" | b":answers-ready") {
+                                    signals
+                                        .waiting_answers
+                                        .store(event == b":await-answers", Ordering::Release);
                                 } else if event == b":question-done" {
                                     *signals.question.lock().unwrap() = Default::default();
                                 } else if let Some(question) = event
@@ -172,9 +280,25 @@ pub(crate) fn relay(
                                     signals.question.lock().unwrap().publish(question);
                                 } else if let Some(id) = event
                                     .strip_prefix(b":included:")
+                                    .or_else(|| event.strip_prefix(b":responded:"))
                                     .and_then(|s| std::str::from_utf8(s).ok())
+                                    .filter(|s| {
+                                        s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit())
+                                    })
                                 {
-                                    signals.included.lock().unwrap().push(id.into());
+                                    signals
+                                        .input_events
+                                        .lock()
+                                        .unwrap()
+                                        .push((id.into(), event.starts_with(b":responded:")));
+                                } else if event == b":goal-revised" {
+                                    signals.goal_revised.store(true, Ordering::Release);
+                                } else if event == b":step-limit" {
+                                    signals.step_limit.store(true, Ordering::Release);
+                                } else if event == b":invalid-response" {
+                                    signals.invalid_response.store(true, Ordering::Release);
+                                } else if event == b":submission-unknown" {
+                                    signals.submission_unknown.store(true, Ordering::Release);
                                 } else if event == b":draft-context-limit" {
                                     signals.draft_context_limit.store(true, Ordering::Release);
                                 } else if let Some(mut sample) = event
@@ -219,6 +343,9 @@ pub(crate) fn relay(
                                 } else if let Some(payload) = event.strip_prefix(b":context:") {
                                     *signals.context.lock().unwrap() =
                                         statusline::ContextMeter::parse(payload);
+                                } else if let Some(payload) = event.strip_prefix(b":network:") {
+                                    *signals.network.lock().unwrap() =
+                                        serde_json::from_slice(payload).ok();
                                 } else if let Some(payload) = event.strip_prefix(b":resources:") {
                                     *signals.resources.lock().unwrap() =
                                         statusline::Resources::parse(payload);
@@ -236,6 +363,8 @@ pub(crate) fn relay(
                     }
                     Some(suffix) if suffix.starts_with(b":gate:") => 100 * 1024,
                     Some(suffix) if suffix.starts_with(b":question:") => 4096,
+                    Some(suffix) if suffix.starts_with(b":async-question:") => 8192,
+                    Some(suffix) if suffix.starts_with(b":goal-draft:") => 18 * 1024,
                     Some(suffix) if suffix.starts_with(b":terminal:") => 16384,
                     Some(suffix) if suffix.starts_with(b":resources:") => 16 * 1024,
                     Some(suffix) if suffix.starts_with(b":net:") && debug => 34 * 1024 * 1024,
@@ -266,16 +395,56 @@ pub(super) struct Running {
     pub(super) draft: Option<Task>,
 }
 impl RunSignals {
+    pub(super) fn supersede_approval(
+        &self,
+        pending: &AtomicBool,
+        inbox: &Path,
+        input: &mut impl Write,
+    ) -> Result<bool> {
+        if !pending.load(Ordering::Acquire)
+            || self.local_approval.lock().unwrap().is_none()
+            || !steering::has_interrupting(inbox)?
+            || !pending.swap(false, Ordering::AcqRel)
+        {
+            return Ok(false);
+        }
+        self.reply_approval(input, Decision::Superseded)?;
+        Ok(true)
+    }
+
+    pub(super) fn reply_approval(&self, input: &mut impl Write, decision: Decision) -> Result<()> {
+        let id = self.local_approval.lock().unwrap().take();
+        if let Some(id) = id {
+            writeln!(input, "{}", serde_json::to_string(&Reply { id, decision })?)?;
+        } else {
+            ensure!(
+                decision != Decision::Superseded,
+                "no local approval to supersede"
+            );
+            input.write_all(if decision == Decision::Allow {
+                b"y\n"
+            } else {
+                b"n\n"
+            })?;
+        }
+        input.flush()?;
+        Ok(())
+    }
+
     fn phase(&self, approval: bool, tool_running: bool) -> Phase {
+        let progress = *self.progress.lock().unwrap();
         if approval {
             Phase::Approval
-        } else if self.question.lock().unwrap().waiting() {
+        } else if self.question.lock().unwrap().waiting()
+            || self.waiting_answers.load(Ordering::Acquire)
+        {
             Phase::Waiting
-        } else if matches!(
-            *self.progress.lock().unwrap(),
-            Some(RunProgress::Retry { .. })
-        ) {
-            Phase::Retrying
+        } else if let Some(RunProgress::Retry { phase, .. }) = progress {
+            phase
+        } else if matches!(progress, Some(RunProgress::Reads { .. })) {
+            Phase::Reading
+        } else if self.verifying.load(Ordering::Acquire) {
+            Phase::Verifying
         } else if self.compacting.load(Ordering::Acquire) {
             Phase::Compacting
         } else if tool_running {
@@ -292,6 +461,256 @@ impl RunSignals {
             Phase::Thinking
         }
     }
+}
+
+#[test]
+fn relay_separates_drafts_tool_views_and_approval_from_stale_or_malformed_frames() -> Result<()> {
+    let signals = RunSignals::default();
+    let approval = AtomicBool::new(false);
+    let mut input = String::from("before\x1eold:tool-approval:17\x1e");
+    for event in [
+        "gate:\"review\"",
+        "terminal:{\"action\":\"list\"}",
+        "goal-draft:\"/goal clear\"",
+        "goal-draft:\"inspect locally\"",
+        "goal-draft:\"replacement\"",
+        "context:{\"used\":20,\"capacity\":100}",
+        "step-limit",
+        "tool-view:{\"type\":\"tool_call\"}",
+        "async-choice:invalid:2",
+        "included:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "responded:short",
+        "shell-quiet",
+    ] {
+        input.push_str(&format!("\x1ek:{event}\x1e"));
+    }
+    let tool = "\x1ek:tool-view:{\"type\":\"tool_result\"}\x1e";
+    input.push_str(&tool.repeat(console_tools::LIMIT * 2));
+    input.push_str("after");
+    let mut visible = Vec::new();
+    relay(
+        input.as_bytes(),
+        &mut visible,
+        &approval,
+        Some("k"),
+        Some(&signals),
+    )?;
+    assert_eq!(visible, b"beforeafter");
+    assert!(!approval.load(Ordering::Acquire));
+    assert_eq!(signals.gate.lock().unwrap().as_deref(), Some("review"));
+    assert_eq!(
+        signals.goal_draft.lock().unwrap().as_deref(),
+        Some("inspect locally")
+    );
+    assert_eq!(
+        signals.terminal.lock().unwrap().take(),
+        Some(json!({"action":"list"}))
+    );
+    assert!(signals.context.lock().unwrap().is_some());
+    assert!(signals.step_limit.load(Ordering::Acquire));
+    assert!(signals.input_events.lock().unwrap().is_empty());
+    assert_eq!(
+        signals.completed_tools.load(Ordering::Relaxed),
+        console_tools::LIMIT * 2
+    );
+    assert_eq!(
+        signals.tool_views.lock().unwrap().len(),
+        console_tools::LIMIT * 2
+    );
+    let mut reply = Vec::new();
+    assert!(
+        signals
+            .reply_approval(&mut reply, Decision::Superseded)
+            .is_err()
+    );
+    assert!(reply.is_empty());
+    signals.reply_approval(&mut reply, Decision::Allow)?;
+    signals.reply_approval(&mut reply, Decision::Deny)?;
+    assert_eq!(reply, b"y\nn\n");
+    Ok(())
+}
+
+#[test]
+fn detached_relay_never_downgrades_scoped_approval_or_prints_network_samples() -> Result<()> {
+    let signals = RunSignals::default();
+    let pending = AtomicBool::new(false);
+    let mut visible = Vec::new();
+    relay(
+        b"a\x1ek:tool-approval:17\x1eb\x1ek:net:{\"detail\":\"private\"}\x1e".as_slice(),
+        &mut visible,
+        &pending,
+        Some("k"),
+        None,
+    )?;
+    assert_eq!(visible, b"ab");
+    assert!(!pending.load(Ordering::Acquire));
+    relay(
+        b"\x1ek:net:{\"detail\":\"private\"}\x1ec\x1ek:tool-approval:18\x1e".as_slice(),
+        &mut visible,
+        &pending,
+        Some("k"),
+        Some(&signals),
+    )?;
+    assert_eq!(visible, b"abc");
+    assert!(pending.load(Ordering::Acquire));
+    assert_eq!(*signals.local_approval.lock().unwrap(), Some(18));
+    let mut reply = Vec::new();
+    signals.reply_approval(&mut reply, Decision::Deny)?;
+    let denied: Reply = serde_json::from_slice(&reply)?;
+    assert_eq!(denied.id, 18);
+    assert_eq!(denied.decision, Decision::Deny);
+    assert!(signals.local_approval.lock().unwrap().is_none());
+    Ok(())
+}
+
+#[test]
+fn relay_bounds_network_frames_without_losing_the_next_control_event() -> Result<()> {
+    for debug in [false, true] {
+        let net = super::dashboard::Samples::default();
+        net.lock().unwrap().debug = debug;
+        let signals = RunSignals {
+            net: Some(net.clone()),
+            ..Default::default()
+        };
+        let extra = "x".repeat(50 * 1024);
+        let input = format!(
+            "a\x1ek:net:[]\x1e\x1ek:net:{{\"sequence\":0,\"raw_body\":\"{extra}\"}}\x1e\
+             b\x1ek:net:{{\"sequence\":0,\"stage\":\"request\"}}\x1e\x1ek:goal-revised\x1ec"
+        );
+        let mut visible = Vec::new();
+        relay(
+            input.as_bytes(),
+            &mut visible,
+            &AtomicBool::new(false),
+            Some("k"),
+            Some(&signals),
+        )?;
+        assert_eq!(visible, b"abc");
+        assert!(signals.goal_revised.load(Ordering::Acquire));
+        let samples = net.lock().unwrap();
+        assert_eq!(samples.rows.len(), 1 + usize::from(debug));
+        if debug {
+            assert_eq!(samples.rows[0]["raw_bytes"], extra.len());
+        }
+        let last = samples.rows.back().unwrap();
+        assert_eq!(last["stage"], "request");
+        assert!(last["sequence"].as_u64().unwrap() > 0);
+        assert!(samples.rows.iter().all(|r| r.get("raw_body").is_none()));
+    }
+    Ok(())
+}
+
+#[test]
+fn only_interrupting_input_can_retire_a_scoped_local_approval() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let inbox = dir.path().join("inbox.json");
+    let signals = RunSignals::default();
+    let pending = AtomicBool::new(false);
+    let gate = |event: &str| {
+        relay(
+            format!("\x1e{event}\x1e").as_bytes(),
+            &mut Vec::new(),
+            &pending,
+            Some("key"),
+            Some(&signals),
+        )
+    };
+    let mut pipe = Vec::new();
+    gate("wrong:tool-approval:1")?;
+    gate("key:tool-approval:0")?;
+    gate("key:tool-approval:bad")?;
+    assert!(!pending.load(Ordering::Acquire));
+    for (n, revision) in [(1, false), (2, true)] {
+        steering::start_turn(&inbox, false)?;
+        gate(&format!("key:tool-approval:{n}"))?;
+        steering::supplement(&inbox, "additional context")?;
+        assert!(!signals.supersede_approval(&pending, &inbox, &mut pipe)?);
+        assert!(pending.load(Ordering::Acquire) && pipe.is_empty());
+        if revision {
+            steering::mark_revision(&inbox)?;
+        } else {
+            steering::enqueue_local(&inbox, "skip old work")?;
+        }
+        assert!(signals.supersede_approval(&pending, &inbox, &mut pipe)?);
+        assert!(!signals.supersede_approval(&pending, &inbox, &mut pipe)?);
+        assert_eq!(
+            serde_json::from_slice::<Reply>(&pipe)?,
+            Reply {
+                id: n,
+                decision: Decision::Superseded
+            }
+        );
+        pipe.clear();
+        steering::settle(&inbox, &dir.path().join("session.json"), false)?;
+    }
+    for (n, decision) in [(3, Decision::Allow), (4, Decision::Deny)] {
+        gate(&format!("key:tool-approval:{n}"))?;
+        assert!(pending.swap(false, Ordering::AcqRel));
+        signals.reply_approval(&mut pipe, decision)?;
+        assert_eq!(
+            serde_json::from_slice::<Reply>(&pipe)?,
+            Reply { id: n, decision }
+        );
+        pipe.clear();
+    }
+    gate("key")?;
+    steering::enqueue_local(&inbox, "do not send a typed reply to legacy clients")?;
+    assert!(!signals.supersede_approval(&pending, &inbox, &mut pipe)?);
+    assert!(pending.swap(false, Ordering::AcqRel));
+    signals.reply_approval(&mut pipe, Decision::Deny)?;
+    assert_eq!(pipe, b"n\n");
+    pipe.clear();
+    assert!(
+        signals
+            .reply_approval(&mut pipe, Decision::Superseded)
+            .is_err()
+    );
+    assert!(pipe.is_empty());
+    gate("key")?;
+    assert!(pending.swap(false, Ordering::AcqRel));
+    signals.reply_approval(&mut pipe, Decision::Allow)?;
+    assert_eq!(pipe, b"y\n");
+    Ok(())
+}
+
+#[test]
+fn unreadable_steering_cannot_consume_or_allow_a_waiting_tool() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let inbox = dir.path().join("inbox.json");
+    steering::start_turn(&inbox, false)?;
+    steering::enqueue_local(&inbox, "change direction")?;
+    let saved = fs::read(&inbox)?;
+    fs::write(&inbox, b"{")?;
+    let signals = RunSignals::default();
+    let pending = AtomicBool::new(false);
+    let mut pipe = Vec::new();
+    relay(
+        b"\x1ekey:tool-approval:9\x1e".as_slice(),
+        &mut pipe,
+        &pending,
+        Some("key"),
+        Some(&signals),
+    )?;
+    assert!(
+        signals
+            .supersede_approval(&pending, &inbox, &mut pipe)
+            .is_err()
+    );
+    assert!(pending.load(Ordering::Acquire));
+    assert!(pipe.is_empty());
+    assert_eq!(fs::read(&inbox)?, b"{");
+    fs::write(&inbox, &saved)?;
+    assert!(signals.supersede_approval(&pending, &inbox, &mut pipe)?);
+    assert!(!signals.supersede_approval(&pending, &inbox, &mut pipe)?);
+    assert_eq!(
+        serde_json::from_slice::<Reply>(&pipe)?,
+        Reply {
+            id: 9,
+            decision: Decision::Superseded
+        }
+    );
+    assert_eq!(fs::read(inbox)?, saved);
+    Ok(())
 }
 
 #[test]
@@ -323,10 +742,132 @@ fn frames_drive_localized_footer_without_printing_control_bytes() {
         send(&format!("tool-name:{name}"));
         assert_eq!(format!("{:?}", signals.phase(false, true)), phase);
     }
+    assert_eq!(send("verifying"), Phase::Verifying);
+    assert_eq!(signals.phase(false, true), Phase::Verifying);
+    assert_eq!(send("retry:3:connection_setup:1"), Phase::Reconnecting);
+    assert_eq!(send("retry-done"), Phase::Verifying);
+    assert_eq!(send("retry:9:rate_limit:2"), Phase::RateLimited);
+    assert_eq!(signals.phase(true, true), Phase::Approval);
+    assert_eq!(send("retry-done"), Phase::Verifying);
+    assert_eq!(send("verifying-done"), Phase::Thinking);
+    assert_eq!(send("reads:[0,4]"), Phase::Reading);
+    assert_eq!(send("reads:[2,4]"), Phase::Reading);
+    assert_eq!(send("tool-done:100"), Phase::Reading);
+    assert_eq!(signals.phase(true, true), Phase::Approval);
+    for invalid in ["reads:[5,4]", "reads:[0,1]", "reads:[1,5]", "reads:[1]"] {
+        send(invalid);
+    }
+    assert!(matches!(
+        *signals.progress.lock().unwrap(),
+        Some(RunProgress::Reads { done: 2, total: 4 })
+    ));
+    assert_eq!(signals.completed_tools.load(Ordering::Relaxed), 0);
+    assert!(signals.tool_views.lock().unwrap().is_empty());
+    assert_eq!(send("reads-done"), Phase::Thinking);
     assert!(matches!(send("compacting"), Phase::Compacting));
     assert!(matches!(signals.phase(true, true), Phase::Approval));
     send("compacting-done");
     assert!(matches!(send("model"), Phase::Thinking));
+    relay(
+        b"\x1eother:goal-revised\x1e".as_slice(),
+        &mut Vec::new(),
+        &AtomicBool::new(false),
+        Some("key"),
+        Some(&signals),
+    )
+    .unwrap();
+    assert!(!signals.goal_revised.load(Ordering::Acquire));
+    send("goal-revised");
+    assert!(signals.goal_revised.load(Ordering::Acquire));
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    send(&format!("included:{id}"));
+    send(&format!("responded:{id}"));
+    assert_eq!(
+        *signals.input_events.lock().unwrap(),
+        [(id.clone(), false), (id, true)]
+    );
+}
+
+fn tool_status(status: String, elapsed: Duration, keep: bool) -> (String, Option<Duration>, bool) {
+    if elapsed.as_secs() < 5 {
+        return (status, None, keep);
+    }
+    // Put the ticking clock first so narrow terminals never clip the heartbeat.
+    let detail = status.trim_start_matches('[');
+    (
+        format!("[⏳ {} · {detail}", elapsed_label(elapsed.as_secs())),
+        None,
+        true,
+    )
+}
+
+#[test]
+fn long_tool_status_forces_a_visible_clock_only_after_five_seconds() {
+    let status = "[Running: build]".to_owned();
+    for keep in [false, true] {
+        assert_eq!(
+            tool_status(status.clone(), Duration::from_millis(4999), keep),
+            (status.clone(), None, keep)
+        );
+    }
+    assert_eq!(
+        tool_status(status, Duration::from_secs(5), false),
+        ("[⏳ 00:05 · Running: build]".into(), None, true)
+    );
+}
+
+fn shell_status(
+    elapsed: Duration,
+    timeout: u64,
+    quiet: bool,
+    log: &console_tools::ToolLog,
+) -> (String, Option<Duration>, bool) {
+    let limit = if timeout == 0 {
+        ACTIVITY.unlimited.clone()
+    } else {
+        elapsed_label(timeout)
+    };
+    let number = log
+        .pending_shell_number()
+        .map_or_else(String::new, |n| format!("#{n} "));
+    if elapsed.as_secs() < 5 && !quiet {
+        return (format!("[{number}shell · {limit}]"), None, false);
+    }
+    let elapsed = elapsed_label(elapsed.as_secs());
+    (
+        format!("[⏳ {elapsed}/{limit} · {number}shell · Esc ×2]"),
+        None,
+        true,
+    )
+}
+
+#[test]
+fn shell_clock_pairs_elapsed_with_limit() {
+    let mut log = console_tools::ToolLog::default();
+    let call = |id, name| serde_json::json!({"type":"tool","id":id,"name":name,"arguments":"{}"});
+    let done = |id| serde_json::json!({"type":"tool_result","id":id,"text":"ok"});
+    for id in 1..234 {
+        log.apply(call(id, "read"));
+        log.apply(done(id));
+    }
+    log.apply(call(234, "shell"));
+    log.apply(call(235, "read"));
+    let status =
+        |log: &console_tools::ToolLog| shell_status(Duration::from_secs(135), 540, true, log);
+    assert_eq!(
+        status(&log),
+        ("[⏳ 02:15/09:00 · #234 shell · Esc ×2]".into(), None, true)
+    );
+    log.apply(call(236, "shell"));
+    assert_eq!(status(&log).0, "[⏳ 02:15/09:00 · shell · Esc ×2]");
+    log.apply(done(236));
+    assert_eq!(
+        shell_status(Duration::from_secs(5), 0, false, &log).0,
+        format!("[⏳ 00:05/{} · #234 shell · Esc ×2]", ACTIVITY.unlimited)
+    );
+    log.apply(done(234));
+    assert_eq!(status(&log).0, "[⏳ 02:15/09:00 · shell · Esc ×2]");
+    assert!(!shell_status(Duration::from_millis(4999), 540, false, &log).2);
 }
 
 impl Running {
@@ -335,7 +876,7 @@ impl Running {
         approval: bool,
         timing: TurnTiming,
         wait: Option<Duration>,
-    ) -> String {
+    ) -> (Phase, String) {
         let s = &self.signals;
         let phase = s.phase(approval, timing.tool_running);
         let mut clock = s.phase_clock.lock().unwrap();
@@ -354,11 +895,12 @@ impl Running {
             elapsed_label(elapsed.as_secs())
         );
         let written = s.written.load(Ordering::Acquire);
-        if phase == Phase::Writing && written > 0 {
+        let label = if phase == Phase::Writing && written > 0 {
             format!("{label} · {written} {}", crate::labels::UI.chars)
         } else {
             label
-        }
+        };
+        (phase, label)
     }
     pub(super) fn show_tools(&self, ui: &mut Ui) -> Result<()> {
         let events = std::mem::take(&mut *self.signals.tool_views.lock().unwrap());
@@ -384,53 +926,59 @@ impl Running {
             tool_running,
         }
     }
-    pub(super) fn status(&self, approval_pending: bool) -> (String, Option<Duration>, bool) {
+    pub(super) fn status(
+        &self,
+        approval_pending: bool,
+        log: &console_tools::ToolLog,
+    ) -> (String, Option<Duration>, bool) {
         let mut keep_status = false;
         let status = if approval_pending {
             format!("[{}]", crate::labels::PICKER.approval)
-        } else if self.signals.question.lock().unwrap().waiting() {
+        } else if self.signals.question.lock().unwrap().waiting()
+            || self.signals.waiting_answers.load(Ordering::Acquire)
+        {
             format!("[{}]", crate::labels::PICKER.waiting)
         } else {
             let progress = *self.signals.progress.lock().unwrap();
             match progress {
-                Some(RunProgress::Shell { timeout, quiet, .. }) => {
-                    let limit = if timeout == 0 {
-                        ACTIVITY.unlimited.clone()
-                    } else {
-                        elapsed_label(timeout)
-                    };
-                    if quiet {
-                        keep_status = true;
-                        format!(
-                            "[Shell · {} | {limit} · Esc ×2]",
-                            crate::labels::UI.shell_quiet
-                        )
-                    } else {
-                        format!("[Shell · {} | {limit}]", PHASES[Phase::Running as usize])
-                    }
+                Some(RunProgress::Reads { done, total }) => {
+                    return (
+                        format!("[{} {done}/{total}]", PHASES[Phase::Reading as usize]),
+                        None,
+                        true,
+                    );
+                }
+                Some(RunProgress::Shell {
+                    timeout,
+                    quiet,
+                    started,
+                }) => {
+                    return shell_status(started.elapsed(), timeout, quiet, log);
                 }
                 Some(RunProgress::Retry {
                     started,
                     delay,
+                    phase,
                     stage,
                     attempt,
+                    window,
                 }) => {
                     keep_status = true;
-                    let attempt = attempt.map_or_else(String::new, |n| format!(" #{n}"));
-                    format!(
-                        "[{stage} · {}{attempt} {}{} | Esc ×2]",
-                        PHASES[Phase::Retrying as usize],
+                    window.status(
+                        stage,
+                        phase,
+                        attempt,
                         delay.saturating_sub(started.elapsed().as_secs()),
-                        crate::labels::UI.timing.second
                     )
                 }
+                None if self.signals.verifying.load(Ordering::Acquire) => {
+                    format!("[{}]", PHASES[Phase::Verifying as usize])
+                }
                 None => {
-                    let running = matches!(
-                        *self.signals.tool.lock().unwrap(),
-                        Some(ToolClock::Running(_))
-                    );
-                    if running {
-                        self.signals
+                    let clock = *self.signals.tool.lock().unwrap();
+                    if let Some(ToolClock::Running(started)) = clock {
+                        let label = self
+                            .signals
                             .tool_name
                             .lock()
                             .unwrap()
@@ -438,7 +986,8 @@ impl Running {
                             .map_or_else(
                                 || format!("[{}]", PHASES[Phase::Running as usize]),
                                 |name| format!("[{}: {name}]", tool_phase_label(name)),
-                            )
+                            );
+                        return tool_status(label, started.elapsed(), false);
                     } else {
                         let phase = self.signals.phase(false, false);
                         let wait = self
@@ -478,11 +1027,57 @@ impl Running {
 }
 
 #[test]
+fn retry_notice_spans_one_request_and_distinguishes_rate_limiting() {
+    let signals = RunSignals::default();
+    let report = |frames: &str| {
+        relay(
+            frames.as_bytes(),
+            &mut Vec::new(),
+            &AtomicBool::new(false),
+            Some("k"),
+            Some(&signals),
+        )
+        .unwrap();
+        let Some(RunProgress::Retry {
+            stage,
+            phase,
+            attempt,
+            delay,
+            window,
+            ..
+        }) = *signals.progress.lock().unwrap()
+        else {
+            panic!("no retry status")
+        };
+        window.status(stage, phase, attempt, delay)
+    };
+    let continued = report(
+        "\x1ek:retry:4:response_transport_uncertain:1\x1e\x1ek:retry-done\x1e\x1ek:retry:12:connect_timeout:2\x1e",
+    );
+    assert!(continued.contains(&ACTIVITY.uncertain) && continued.contains(&ACTIVITY.timeout));
+    assert!(continued.contains("#2 12") && continued.contains("⏳ "));
+    let fresh = report(
+        "\x1ek:retry:4:response_transport_uncertain:1\x1e\x1ek:model-done\x1e\x1ek:model\x1e\x1ek:retry:9:rate_limit:1\x1e",
+    );
+    assert!(!fresh.contains(&ACTIVITY.uncertain) && !fresh.contains("⏳"));
+    assert!(fresh.contains(&PHASES[Phase::RateLimited as usize]) && fresh.contains("#1 9"));
+    let mut retries = RetryWindow::default();
+    retry_progress("8:connect_interrupted:1", &mut retries);
+    let since = retries.reconnecting.unwrap();
+    retry_progress("20:connect_timeout:2", &mut retries);
+    assert_eq!(retries.reconnecting, Some(since));
+    assert!(!retries.uncertain);
+}
+
+#[test]
 fn retry_preserves_duplicate_charge_warning_in_current_language() {
+    let mut retries = RetryWindow::default();
+    let mut retry_progress = |text| retry_progress(text, &mut retries);
     let Some(RunProgress::Retry {
         stage,
         delay,
         attempt,
+        phase: Phase::Reconnecting,
         ..
     }) = retry_progress("8:response_transport_uncertain:4")
     else {
@@ -491,13 +1086,42 @@ fn retry_preserves_duplicate_charge_warning_in_current_language() {
     assert_eq!(stage, ACTIVITY.uncertain);
     assert_eq!((delay, attempt), (8, Some(4)));
     assert!(retry_progress("8:unrecognized:4").is_none());
+    assert!(matches!(
+        retry_progress("12:rate_limit_exceeded:2"),
+        Some(RunProgress::Retry {
+            phase: Phase::RateLimited,
+            delay: 12,
+            ..
+        })
+    ));
+    assert!(matches!(
+        retry_progress("2:subscription_sharing_user_unavailable:2"),
+        Some(RunProgress::Retry {
+            phase: Phase::Retrying,
+            attempt: Some(2),
+            ..
+        })
+    ));
 }
 
-fn retry_progress(text: &str) -> Option<RunProgress> {
+fn retry_progress(text: &str, retries: &mut RetryWindow) -> Option<RunProgress> {
     let mut parts = text.split(':');
     let delay = parts.next()?.parse().ok()?;
-    let stage = match parts.next() {
-        None => &ACTIVITY.network,
+    let reason = parts.next();
+    let phase = match reason {
+        Some(
+            "connection_setup"
+            | "connect_timeout"
+            | "connect_interrupted"
+            | "connect_unreachable"
+            | "response_transport_uncertain",
+        ) => Phase::Reconnecting,
+        Some("rate_limit" | "rate_limit_exceeded") => Phase::RateLimited,
+        _ => Phase::Retrying,
+    };
+    let stage = match reason {
+        Some("rate_limit" | "rate_limit_exceeded") => &PHASES[Phase::RateLimited as usize],
+        None | Some("subscription_sharing_user_unavailable") => &ACTIVITY.network,
         Some("connection_setup") => &ACTIVITY.connecting,
         Some("connect_timeout") => &ACTIVITY.timeout,
         Some("connect_interrupted") => &ACTIVITY.interrupted,
@@ -512,11 +1136,22 @@ fn retry_progress(text: &str) -> Option<RunProgress> {
     if parts.next().is_some() {
         return None;
     }
+    let started = Instant::now();
+    // :retry-done only ends one backoff. Keep the clock and any duplicate
+    // charge warning across attempts of this model request.
+    if phase == Phase::Reconnecting {
+        retries.reconnecting.get_or_insert(started);
+    } else {
+        retries.reconnecting = None;
+    }
+    retries.uncertain |= reason == Some("response_transport_uncertain");
     Some(RunProgress::Retry {
-        started: Instant::now(),
+        phase,
+        started,
         delay,
         stage,
         attempt,
+        window: *retries,
     })
 }
 impl Drop for Running {
@@ -562,6 +1197,14 @@ pub(super) fn task_command(binary: &str, args: &[String], task: &Task) -> Result
         );
         command.args(flags);
     } else {
+        // Snapshot before spawning: /agent edits affect the next task only.
+        let local = task.memory.is_empty();
+        #[cfg(unix)]
+        let local = local && !task.requires_share_gate();
+        if local && let Some(path) = option(args, "--session") {
+            let mode = i_services::fleet::mode::Preference::load(Some(Path::new(&path)))?;
+            command.arg(format!("--agent-mode={}", mode.as_str()));
+        }
         for id in &task.memory {
             command.arg("--use-memory").arg(id);
         }
@@ -582,9 +1225,23 @@ pub(super) fn task_command(binary: &str, args: &[String], task: &Task) -> Result
     }
     Ok(command)
 }
+pub(super) fn goal_draft_allowed(task: &Task) -> bool {
+    #[cfg(unix)]
+    if task.requires_share_gate() {
+        return false;
+    }
+    !task.goal_tools
+        && task.memory.is_empty()
+        && i_protocol::goal_input::proposal_candidate(&task.text)
+}
+
 pub(super) struct Launcher<'a> {
     pub binary: &'a str,
     pub runtime: &'a Path,
+    pub inbox: PathBuf,
+    pub session: PathBuf,
+    pub goal: Option<(String, i64)>,
+    pub share: Option<i_session::share::HarnessTurn>,
     pub approval: &'a Arc<AtomicBool>,
 }
 impl Launcher<'_> {
@@ -601,7 +1258,7 @@ impl Launcher<'_> {
         &self,
         owner: tempfile::NamedTempFile,
         args: &[String],
-        task: Task,
+        mut task: Task,
         eof: bool,
         ui: &Ui,
         net: Option<super::dashboard::Samples>,
@@ -609,6 +1266,10 @@ impl Launcher<'_> {
         let Self {
             binary,
             runtime,
+            ref inbox,
+            ref session,
+            ref goal,
+            ref share,
             approval,
         } = *self;
         let approval = approval.clone();
@@ -648,6 +1309,12 @@ impl Launcher<'_> {
             runtime.join("approval-mode.json"),
         );
         command.env_remove("I_CONSOLE_QUESTIONS");
+        command.env_remove(i_session::dialogue::ASYNC_CHANNEL);
+        command.env_remove(scoped_approval::CHANNEL);
+        if task.live_input {
+            command.env(i_session::dialogue::ASYNC_CHANNEL, "1");
+            command.env(scoped_approval::CHANNEL, "1");
+        }
         command.env_remove("I_CONSOLE_TOOL_DETAILS");
         command.env_remove("I_CONSOLE_LIVE_RETRY");
         if ui.is_interactive() {
@@ -666,11 +1333,46 @@ impl Launcher<'_> {
         if (ui.is_interactive() || env::var_os("I_SHARE_BACKGROUND").is_some()) && !eof {
             command.env("I_CONSOLE_QUESTIONS", "1");
         }
+        command.env_remove(i_protocol::goal_input::GOAL_ENV);
+        if task.goal_tools && task.memory.is_empty() {
+            command.env(i_protocol::goal_input::GOAL_ENV, "1");
+        }
+        command.env_remove(i_protocol::goal_input::PROPOSAL_ENV);
+        if ui.is_interactive() && !eof && goal_draft_allowed(&task) {
+            command.env(i_protocol::goal_input::PROPOSAL_ENV, "1");
+        }
+        let binding = if task.goal_tools { goal.clone() } else { None };
+        // Never rebuild an attachment or private task from just its caption.
+        let queued = task.followup_id.is_some() && task.held_input.is_some();
+        let draft = ((queued
+            || (task.live_input && task.followup_id.is_none() && !task.text.starts_with('/')))
+            && !task.continue_steering
+            && !task.goal_tools
+            && task.images.is_empty()
+            && task.memory.is_empty())
+        .then_some((session.as_path(), task.text.as_str()));
+        let (turn, admission, epoch) = steering::begin_worker(
+            inbox,
+            task.continue_steering,
+            binding,
+            draft,
+            share.as_ref(),
+            &task.review_ids,
+        )?;
+        if let Some(id) = admission {
+            task.held_input = Some((inbox.to_owned(), id));
+        }
+        command.env_remove(steering::TURN_ENV);
+        command.env_remove(steering::EPOCH_ENV);
+        if task.memory.is_empty() {
+            command.env(steering::TURN_ENV, turn);
+            command.env(steering::EPOCH_ENV, epoch.to_string());
+        }
         let mut child = command
             .env_remove("I_SHARE_BACKGROUND")
             .env("I_APPROVAL_TOKEN", &token)
             .env("I_CONSOLE_CANCEL_FILE", &cancel_file)
-            .env(steering::INBOX_ENV, runtime.join("inbox.json"))
+            .env(steering::INBOX_ENV, inbox)
             .stdin(if eof && !send_frame {
                 Stdio::null()
             } else {
@@ -734,5 +1436,343 @@ impl Launcher<'_> {
             cancel_file,
             draft: Some(task),
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod worker_tests {
+    use super::*;
+
+    fn start(root: &Path, ui: &Ui, script: &str, text: String, eof: bool) -> Result<Running> {
+        let launcher = Launcher {
+            binary: "/bin/sh",
+            runtime: root,
+            inbox: root.join("inbox.json"),
+            session: root.join("session.json"),
+            goal: None,
+            share: None,
+            approval: &Arc::new(AtomicBool::new(false)),
+        };
+        let args = ["-c".to_owned(), script.to_owned()];
+        launcher.start(launcher.lease()?, &args, text.into(), eof, ui, None)
+    }
+
+    #[test]
+    fn local_worker_features_do_not_carry_over_to_private_or_shared_tasks() -> Result<()> {
+        crate::console::flow_tests::isolated(
+            None,
+            || {
+                let root = env::current_dir()?;
+                let ui = Ui::new(statusline::ScreenMode::Fullscreen)?;
+                let samples = crate::console::dashboard::Samples::default();
+                samples.lock().unwrap().debug = true;
+                for mode in [
+                    "local",
+                    "private",
+                    "shared",
+                    "eof",
+                    "private-goal",
+                    "command",
+                ] {
+                    let mut task = Task::from("create a goal to check the result");
+                    task.terminal = mode != "shared";
+                    task.live_input = true;
+                    task.model = Some("fixture".into());
+                    let script = match mode {
+                        "local" => {
+                            task.verification = Some(tempfile::NamedTempFile::new_in(&root)?);
+                            let image = tempfile::NamedTempFile::new_in(&root)?;
+                            task.images.push((image, "sample.png".into()));
+                            task.image_markers.push(Marker {
+                                offset: 0,
+                                number: 1,
+                            });
+                            r#"
+                                test "$0" = --verify && test -f "$1" || exit 21
+                                test "$2:$3:$4:$5" = "--model:fixture:--image:sample.png" || exit 22
+                                test "$I_CONSOLE_NET" = debug && test "$I_CONSOLE_BACKGROUND_TERMINAL" = 1 || exit 23
+                                test "$I_CONSOLE_GOAL_PROPOSAL" = 1 && test -n "$I_CONSOLE_IMAGE_MARKERS" || exit 24
+                                test -n "$I_HARNESS_WORKER_EPOCH" && test -z "$I_CONSOLE_GATE"
+                            "#
+                        }
+                        "eof" => {
+                            task.live_input = false;
+                            r#"
+                                test -z "$I_CONSOLE_BACKGROUND_TERMINAL$I_CONSOLE_QUESTIONS$I_CONSOLE_GOAL_PROPOSAL" || exit 27
+                                test "$I_CONSOLE_TOOL_DETAILS" = 1 || exit 28
+                                if IFS= read -r line; then exit 29; fi
+                            "#
+                        }
+                        "command" => {
+                            task.text = "/status".into();
+                            r#"
+                                test "$I_CONSOLE_QUESTIONS" = 1 && test -z "$I_CONSOLE_GOAL_PROPOSAL$I_CONSOLE_GOAL_TOOLS"
+                            "#
+                        }
+                        "private" | "private-goal" => {
+                            task.goal_tools = mode == "private-goal";
+                            task.memory.push("fixture".into());
+                            r#"
+                                test "$I_CONSOLE_NET" = 1 && test -z "$I_CONSOLE_BACKGROUND_TERMINAL" || exit 25
+                                test -z "$I_CONSOLE_GOAL_TOOLS$I_CONSOLE_GOAL_PROPOSAL$I_CONSOLE_IMAGE_MARKERS$I_HARNESS_WORKER_EPOCH"
+                            "#
+                        }
+                        _ => {
+                            task.submission = Some(uuid::Uuid::new_v4());
+                            task.live_input = false;
+                            r#"
+                                test "$I_CONSOLE_NET" = 1 && test "$I_CONSOLE_GATE" = 1 || exit 26
+                                test -n "$I_CONSOLE_SHARED_TASK" && test -z "$I_CONSOLE_GOAL_PROPOSAL$I_CONSOLE_BACKGROUND_TERMINAL"
+                            "#
+                        }
+                    };
+                    let launcher = Launcher {
+                        binary: "/bin/sh",
+                        runtime: &root,
+                        inbox: root.join(format!("{mode}.json")),
+                        session: root.join("session.json"),
+                        goal: None,
+                        share: None,
+                        approval: &Arc::new(AtomicBool::new(false)),
+                    };
+                    let args = ["-c".into(), script.into()];
+                    let mut running = launcher.start(
+                        launcher.lease()?,
+                        &args,
+                        task,
+                        mode == "eof",
+                        &ui,
+                        Some(samples.clone()),
+                    )?;
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while running.poll()?.is_none() {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    assert_eq!(running.poll()?, Some(0), "{mode}");
+                    assert!(
+                        steering::recover_inputs(&launcher.inbox, &launcher.session)?.is_empty()
+                    );
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn failed_framed_submission_releases_lease_and_holds_one_unsent_draft() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let ui = crate::console_ui::tests::decoder();
+        let launcher = Launcher {
+            binary: "/bin/sh",
+            runtime: root,
+            inbox: root.join("inbox.json"),
+            session: root.join("session.json"),
+            goal: None,
+            share: None,
+            approval: &Arc::new(AtomicBool::new(false)),
+        };
+        let mut task = Task::from("x".repeat(i_protocol::CONSOLE_TASK_BYTES));
+        task.live_input = true;
+        let owner = launcher.lease()?;
+        let path = owner.path().to_owned();
+        let args = ["-c".into(), "exec 0<&-; exit 17".into()];
+        let err = launcher
+            .start(owner, &args, task, false, &ui, None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("writing console task"), "{err:#}");
+        assert!(!path.exists() && !launcher.session.exists());
+        let recover = || steering::recover_inputs(&launcher.inbox, &launcher.session);
+        let held = recover()?;
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            held[0]["text"].as_str().unwrap().len(),
+            i_protocol::CONSOLE_TASK_BYTES
+        );
+        assert_eq!(recover()?, held);
+        assert!(!steering::has_pending(&launcher.inbox)?);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_requests_are_rechecked_before_delivering_each_reply() -> Result<()> {
+        use crate::console::{commands::work::poll_terminals, lifecycle::Lifecycle};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut ui = crate::console_ui::tests::decoder();
+        let script = r#"
+            IFS= read -r denied && IFS= read -r listed && IFS= read -r invalid && IFS= read -r stopped || exit 21
+            test "$denied" = '"ERROR: terminal not enabled for this task"' || exit 22
+            test "$listed" = '"Terminals: "' || exit 23
+            test "$invalid" = '"ERROR: unknown model terminal"' || exit 24
+            test "$stopped" = "$denied" || exit 25
+        "#;
+        let mut run = Lifecycle::new();
+        run.launch(|| start(root, &ui, script, "task".into(), false))?;
+        let mut jobs = background::Terminals::default();
+        jobs.enable_model();
+        let signals = run.current().unwrap().signals.clone();
+        let request = |args| {
+            *signals.terminal.lock().unwrap() = Some(args);
+        };
+        let forbidden = json!({"action":"start","command":"echo unexpected > rejected"});
+        request(forbidden.clone());
+        poll_terminals(&mut ui, &mut jobs, &mut run, root)?;
+        run.current_mut().unwrap().draft.as_mut().unwrap().terminal = true;
+        request(json!({"action":"list"}));
+        poll_terminals(&mut ui, &mut jobs, &mut run, root)?;
+        request(json!({"action":"stop","job":1}));
+        poll_terminals(&mut ui, &mut jobs, &mut run, root)?;
+        run.exiting = true;
+        request(forbidden);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            poll_terminals(&mut ui, &mut jobs, &mut run, root)?;
+            if run.poll()?.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(run.status, 0);
+        assert!(signals.terminal.lock().unwrap().is_none());
+        assert_eq!(jobs.count(), 0);
+        assert!(!root.join("rejected").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_preserves_backoff_under_prompts_and_cancellation_releases_lease() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ui = crate::console_ui::tests::decoder();
+        let mut run = start(dir.path(), &ui, "read -r line", "task".into(), false)?;
+        let log = console_tools::ToolLog::default();
+        let approval = AtomicBool::new(false);
+        let send = |events: &str| -> io::Result<_> {
+            let frames = format!("\x1ek:{}\x1e", events.replace('|', "\x1e\x1ek:"));
+            let mut out = Vec::new();
+            relay(
+                frames.as_bytes(),
+                &mut out,
+                &approval,
+                Some("k"),
+                Some(&run.signals),
+            )?;
+            assert!(out.is_empty());
+            Ok(run.status(false, &log))
+        };
+        let (label, wait, keep) = send(
+            "model|retry:2:response_transport_uncertain:1|retry-done|retry:8:connect_unreachable:2",
+        )?;
+        assert!(keep && wait.is_none() && run.backing_off());
+        assert!(label.contains(&ACTIVITY.uncertain) && label.contains(&ACTIVITY.unreachable));
+        assert!(
+            send("await-answers")?
+                .0
+                .contains(&crate::labels::PICKER.waiting)
+        );
+        assert!(
+            run.status(true, &log)
+                .0
+                .contains(&crate::labels::PICKER.approval)
+        );
+        let resumed = send("answers-ready|retry:1:rate_limit:1:extra")?;
+        assert!(resumed.0.contains("#2") && resumed.0.contains(&ACTIVITY.uncertain));
+        assert!(send("retry-done|retry-done")?.1.is_some());
+        assert!(!run.backing_off());
+        assert!(send("model-done|reads:[1,3]")?.0.contains("1/3"));
+        let shell = send("reads-done|shell:90|shell-quiet")?;
+        assert!(shell.2 && shell.0.contains("/01:30") && run.timing().tool_running);
+        assert!(send("shell-done|tool-name:edit")?.0.contains("edit"));
+        assert!(
+            send("tool-done:17|verifying")?
+                .0
+                .contains(&PHASES[Phase::Verifying as usize])
+        );
+        assert_eq!(run.timing().tool, Some(Duration::from_millis(17)));
+        assert_eq!(run.signals.completed_tools.load(Ordering::Relaxed), 0);
+
+        let cancel = run.cancel_file.clone();
+        let goal = cancel.with_extension("goal");
+        let owner = run._owner.path().to_owned();
+        fs::write(&goal, "active")?;
+        assert!(owner.exists() && !cancel.exists());
+        drop(run.child.inner().stdin.take());
+        drop(run);
+        assert!(cancel.exists() && !goal.exists() && !owner.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_reader_cannot_hide_worker_exit_or_hold_the_lease_forever() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ui = crate::console_ui::tests::decoder();
+        let mut run = start(dir.path(), &ui, "exit 17", "task".into(), true)?;
+        let owner = run._owner.path().to_owned();
+        let cancel = run.cancel_file.clone();
+        let (release, reader) = std::sync::mpsc::channel();
+        run.readers.push(thread::spawn(move || {
+            let _ = reader.recv_timeout(Duration::from_secs(10));
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while run.exited.is_none() {
+            assert_eq!(run.poll()?, None);
+            assert!(Instant::now() < deadline, "worker did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(owner.exists());
+        // Advance only the drain clock, keeping the reader blocked.
+        run.exited.as_mut().unwrap().1 -= Duration::from_secs(3);
+        assert_eq!(run.poll()?, Some(17));
+        drop(run);
+        assert!(!owner.exists() && !cancel.exists());
+        release.send(())?;
+        Ok(())
+    }
+
+    #[test]
+    fn framed_draft_arrives_once_and_old_or_duplicate_answers_do_not_settle_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ui = crate::console_ui::tests::decoder();
+        let script = r#"
+            IFS= read -r line || exit 21
+            test "$0" = "--console-input-bytes=$((${#line}+1))" || exit 22
+            if IFS= read -r extra; then exit 23; fi
+            emit() { printf '\036%s:%s\036' "$I_APPROVAL_TOKEN" "$1" >&2; }
+            id=11111111111111111111111111111111
+            q='async-question:{"id":"11111111111111111111111111111111","question":"Choose","options":["one","two"]}'
+            emit "$q"
+            emit "$q"
+            printf '\036old:async-choice:%s:1\036' "$id" >&2
+            emit "async-choice:$id:2"
+            emit "async-choice:$id:1"
+            emit submission-unknown
+        "#;
+        let text = "x".repeat(INLINE_TASK_BYTES) + "\n";
+        let mut run = start(dir.path(), &ui, script, text, true)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let code = loop {
+            if let Some(code) = run.poll()? {
+                break code;
+            }
+            assert!(Instant::now() < deadline, "worker did not drain");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(code, 0);
+        assert!(run.signals.submission_unknown.load(Ordering::Acquire));
+        {
+            let mut questions = run.signals.questions.lock().unwrap();
+            assert_eq!(questions.count(), 0);
+            let notice = questions.notice().unwrap();
+            assert_eq!(notice.matches("Re: Choose").count(), 1);
+            assert!(notice.ends_with("two") && questions.notice().is_none());
+        }
+        let cancel = run.cancel_file.clone();
+        drop(run);
+        assert!(!cancel.exists());
+        Ok(())
     }
 }

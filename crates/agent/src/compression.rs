@@ -475,6 +475,35 @@ fn rolling_summary_only_reads_delta_and_keeps_complete_recent_pairs() {
 }
 
 #[test]
+fn goal_rolling_handoff_keeps_constraints_across_ten_compactions() {
+    let mut history = vec![
+        json!({"role":"system","content":"rules"}),
+        json!({"role":"user","content":"Original goal: verify fixtures; offline only"}),
+    ];
+    let mut previous = None;
+    for turn in 1..=10 {
+        history.push(json!({"role":"assistant","content":format!("verified fixture {turn}")}));
+        let cut = history.len();
+        history.push(json!({"role":"user","content":format!("continue {}",turn+1)}));
+        let input = request(&history, cut, previous.as_ref(), 4096);
+        let source = input[1]["content"].as_str().unwrap();
+        assert!(source.contains("Original goal: verify fixtures; offline only"));
+        assert!(source.contains(&format!("verified fixture {turn}")));
+        if turn > 1 {
+            assert!(source.contains(&format!("through {}", turn - 1)));
+        }
+        previous = Summary::new(
+            &history,
+            cut,
+            format!("Original goal: verify fixtures; offline only; through {turn}"),
+        );
+        assert!(previous.as_ref().unwrap().valid(&history));
+    }
+    history[1]["content"] = json!("changed");
+    assert!(!previous.unwrap().valid(&history));
+}
+
+#[test]
 fn bounded_digest_preserves_initial_goal_latest_correction_and_outcome() {
     let mut history = vec![
         json!({"role":"system","content":"private"}),

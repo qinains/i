@@ -265,11 +265,8 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
     }
     let effort = effort.unwrap_or("auto");
     ensure!(
-        [
-            "auto", "default", "none", "minimal", "low", "medium", "high", "xhigh", "max"
-        ]
-        .contains(&effort),
-        "Unknown effort; use auto, none, minimal, low, medium, high, xhigh or max (availability depends on model)"
+        super::model_caps::valid_effort(effort),
+        "Invalid effort ID; use 1–32 ASCII letters, digits, underscores or hyphens"
     );
     let protocol = config["protocol"].as_str().unwrap_or("openai").to_owned();
     use super::presets::compat::{Wire, policy};
@@ -295,6 +292,15 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
             let object = reasoning
                 .as_object_mut()
                 .context("reasoning must be an object")?;
+            // Replace the wire form as well as the picker's effort shortcut.
+            if let Some(experimental) = object
+                .get_mut("experimental")
+                .and_then(Value::as_object_mut)
+                && experimental.remove("persistent").is_some()
+                && experimental.is_empty()
+            {
+                object.remove("experimental");
+            }
             if auto {
                 object.remove("effort");
             } else {
@@ -340,14 +346,41 @@ pub fn edit(config: &mut Value, model: Option<&str>, effort: Option<&str>) -> Re
     }
     Ok(())
 }
+pub(super) fn effort_choices(facts: &Value, protocol: &str, fallback: &[&str]) -> Vec<String> {
+    let mut choices = Vec::new();
+    let advertised = facts["supported_reasoning_efforts"].as_array();
+    let levels = advertised
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(fallback.iter().copied().filter(|_| advertised.is_none()));
+    for effort in std::iter::once("auto")
+        .chain(levels)
+        .chain((facts["can_disable_thinking"] == true).then_some("none"))
+    {
+        if effort != "default"
+            && !choices.iter().any(|level| level == effort)
+            && super::model_caps::check(facts, Some(effort), false, true).is_ok()
+            && edit(&mut json!({"protocol":protocol}), None, Some(effort)).is_ok()
+        {
+            choices.push(effort.to_owned());
+        }
+    }
+    choices
+}
+
 pub fn selection(paths: &AppPaths, backend: &[String]) -> Result<(String, String, bool)> {
     let value = current(paths, backend)?;
     Ok(selected(&value, backend))
 }
 
 pub(super) fn selected(value: &Value, backend: &[String]) -> (String, String, bool) {
-    let effort = value["extra_body"]["reasoning"]["effort"]
+    let reasoning = &value["extra_body"]["reasoning"];
+    let effort = reasoning["effort"]
         .as_str()
+        .or_else(|| {
+            (reasoning["experimental"]["persistent"]["deadline"] == "24h").then_some("persistent")
+        })
         .or_else(|| value["extra_body"]["reasoning_effort"].as_str())
         .or_else(|| value["extra_body"]["output_config"]["effort"].as_str())
         .unwrap_or(if value["extra_body"]["thinking"]["type"] == "disabled" {
@@ -519,6 +552,60 @@ pub fn command(args: &[&str], paths: &AppPaths, backend: &mut Vec<String>) -> Re
 mod tests {
     use super::*;
     #[test]
+    fn responses_effort_switch_replaces_the_wire_deadline_without_losing_other_settings()
+    -> Result<()> {
+        let mut config = json!({"protocol":"responses","model":"gpt-6.3-astra","extra_body":{
+            "reasoning":{"summary":"auto","experimental":{"persistent":{"deadline":"24h"},"other":true}},
+            "text":{"verbosity":"low"}
+        }});
+        assert_eq!(selected(&config, &[]).1, "persistent");
+        for effort in ["auto", "high", "persistent", "default"] {
+            let mut edited = config.clone();
+            edit(&mut edited, None, Some(effort))?;
+            let mut expected = json!({"reasoning":{"summary":"auto","experimental":{"other":true}},"text":{"verbosity":"low"}});
+            if !matches!(effort, "auto" | "default") {
+                expected["reasoning"]["effort"] = json!(effort);
+            }
+            assert_eq!(edited["extra_body"], expected);
+        }
+        config["extra_body"] =
+            json!({"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}});
+        edit(&mut config, None, Some("auto"))?;
+        assert_eq!(config["extra_body"], json!({}));
+        assert_eq!(selected(&config, &[]).1, "auto");
+        Ok(())
+    }
+
+    #[test]
+    fn responses_session_auto_overrides_persistent_without_rewriting_the_user_config() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths {
+            config_dir: root.path().to_owned(),
+            data_dir: root.path().join("data"),
+            cache_dir: root.path().join("cache"),
+            runtime_dir: root.path().join("runtime"),
+        };
+        let config = paths.config_dir.join("config.json");
+        let original = json!({"protocol":"responses","model":"gpt-6.3-astra",
+            "extra_body":{"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}});
+        state::atomic(&config, &original)?;
+        let mut flags = vec![
+            "--session".into(),
+            root.path().join("test.json").display().to_string(),
+        ];
+        command(&["/model", "gpt-6.3-astra", "auto"], &paths, &mut flags)?;
+        assert_eq!(current(&paths, &flags)?["extra_body"], json!({}));
+        assert_eq!(selection(&paths, &flags)?.1, "auto");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(config)?)?,
+            original
+        );
+        assert_eq!(selection(&paths, &[])?.1, "persistent");
+        Ok(())
+    }
+
+    #[test]
     fn deepseek_explicit_effort_replaces_conflicting_thinking_mode() {
         let root = tempfile::tempdir().unwrap();
         let paths = AppPaths {
@@ -683,7 +770,7 @@ mod tests {
         let file = paths.config_dir.join("config.json");
         state::atomic(&file, &original).unwrap();
         let mut backend = vec!["--model".into(), "override".into(), "-C".into(), ".".into()];
-        assert!(change(&paths, &mut backend, Some("new"), Some("bogus")).is_err());
+        assert!(change(&paths, &mut backend, Some("new"), Some("bad effort")).is_err());
         assert_eq!(current(&paths, &backend).unwrap(), original);
         let output = change(&paths, &mut backend, Some("new"), Some("high")).unwrap();
         assert!(!output.contains("SYNTHETIC_ONLY"));
@@ -738,7 +825,7 @@ mod tests {
                 .get("format")
                 .is_some()
         );
-        assert!(edit(&mut config, None, Some("bogus")).is_err());
+        assert!(edit(&mut config, None, Some("bad effort")).is_err());
         assert!(edit(&mut config, Some("bad\nmodel"), None).is_err());
     }
 }

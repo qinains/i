@@ -12,6 +12,12 @@ pub(super) struct RetryableConnect {
     pub retry_after: Duration,
 }
 impl RetryableConnect {
+    pub fn provider_refusal(&self) -> bool {
+        matches!(
+            self.kind,
+            "subscription_sharing_user_unavailable" | "rate_limit_exceeded"
+        )
+    }
     fn new(kind: &'static str, message: &'static str) -> Self {
         Self {
             kind,
@@ -31,6 +37,229 @@ impl std::error::Error for RetryableConnect {}
 
 #[derive(Debug)]
 struct WorkerDiagnosticPhase(&'static str);
+
+// The caller must also match a retryable code. Older helpers omitted the
+// phase for connection, authorization and pre-header transport errors only.
+// A contradictory phase or a mixed result is never permission to replay.
+fn retry_frame(reply: &Value, phase: &str) -> bool {
+    let Some(fields) = reply.as_object() else {
+        return false;
+    };
+    if !reply["id"].is_u64() || !reply["error"].is_string() {
+        return false;
+    }
+    match fields.get("diagnostic_phase") {
+        Some(actual) if actual == phase => {}
+        None if matches!(phase, "connector" | "authorization" | "response_transport") => {}
+        _ => return false,
+    }
+    fields.keys().all(|key| match key.as_str() {
+        "id" | "error" | "error_kind" | "diagnostic_phase" => true,
+        "retry_after_seconds" => {
+            phase == "http_rejection" || reply["error_kind"] == "auth_refresh_not_applied"
+        }
+        _ => false,
+    })
+}
+
+// Only display fixed guidance for an unambiguous error. A hint is never a
+// retry capability, a provider-supplied command or a history repair signal.
+fn recovery_advice(reply: &Value, phase: &str) -> Option<String> {
+    let hint = reply.get("recovery_hint")?.as_str()?;
+    if reply.as_object()?.len() != 4
+        || !reply["id"].is_u64()
+        || !reply["error"].is_string()
+        || reply["diagnostic_phase"] != phase
+    {
+        return None;
+    }
+    let zh = prefers_chinese();
+    let reason = match (phase, hint) {
+        ("http_rejection", "astra_persistent") => return Some(if zh {
+            "当前连接可能不支持持续推理或托管时钟。可用 /model gpt-6.3-astra auto 退出持续推理，再用 /model status 确认。未自动切换或重发。"
+        } else {
+            "This connection may not support persistent reasoning or hosted clock. Use /model gpt-6.3-astra auto to exit persistent mode, then /model status to verify. No automatic switch or replay."
+        }.to_owned()),
+        ("response_body", "tool_stream_interrupted") => if zh {
+            "收到工具调用后响应流中断，未收到完成事件。"
+        } else {
+            "The stream stopped after a tool call without a completion event. "
+        },
+        ("response_body", "tool_stream_partial_frame") => if zh {
+            "收到工具调用后响应流中断，末尾有未收完整的事件，无法确认回复已完成。"
+        } else {
+            "The stream stopped after a tool call with an incomplete trailing event. Completion could not be verified. "
+        },
+        ("response_body", "tool_stream_after_completion") => if zh {
+            "已收到完成事件，但随后读取响应体失败，无法确认整批工具调用。"
+        } else {
+            "A completion event was received, but the HTTP body then failed. The tool batch could not be verified. "
+        },
+        _ => return None,
+    };
+    // The console handles :invalid-response and adds the billing warning
+    // and /recover. Standalone commands have no parent to do that.
+    let console =
+        env::var_os("I_APPROVAL_TOKEN").is_some() && env::var_os("I_CONSOLE_CANCEL_FILE").is_some();
+    let advice = match (zh, console) {
+        (true, true) => {
+            "本次待处理的工具未执行，原因尚不确定。可查看 /events network 和 /history。"
+        }
+        (true, false) => {
+            "本次待处理的工具未执行，原因尚不确定。请求可能已计费，请先核对厂商用量和已有修改，再查看 /events network、/history 和 /recover。"
+        }
+        (false, true) => {
+            "Pending tools were not executed. The cause is unknown. See /events network and /history."
+        }
+        (false, false) => {
+            "Pending tools were not executed. The cause is unknown. The request may have been billed. Check provider usage and existing changes, then /events network, /history and /recover."
+        }
+    };
+    Some(format!("{reason}{advice}"))
+}
+
+fn interrupted_response(reply: &Value) -> Option<anyhow::Error> {
+    // Only a typed, error-only interruption can enter the host's separately
+    // budgeted uncertain-retry path. Old hosts ignore the new body code.
+    let body = match reply["error_kind"].as_str()? {
+        "response_transport_uncertain" if retry_frame(reply, "response_transport") => false,
+        "response_body_interrupted" | "function_arguments_interrupted"
+            if retry_frame(reply, "response_body") =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    let arguments = reply["error_kind"] == "function_arguments_interrupted";
+    let mut failure = RetryableConnect::new(
+        if arguments {
+            "function_arguments_interrupted"
+        } else {
+            "response_transport_uncertain"
+        },
+        if arguments {
+            "tool arguments interrupted; partial call discarded, duplicate model charges possible"
+        } else if body {
+            "response body interrupted; request may have been billed, duplicate model charges possible"
+        } else {
+            "response transport interrupted; request may have been submitted, duplicate model charges possible"
+        },
+    );
+    failure.uncertain = true;
+    let mut error = anyhow::Error::new(failure);
+    if arguments {
+        error = error.context(format!(
+            "worker: {}",
+            clip(&reply["error"].to_string(), 1000)
+        ));
+    }
+    Some(if body {
+        error.context(WorkerDiagnosticPhase("response_body"))
+    } else {
+        error
+    })
+}
+
+#[test]
+fn mixed_recovery_hints_cannot_grant_retry_or_suggest_a_model_change() {
+    let mut frame = json!({"id":1,"error":"fixture","diagnostic_phase":"http_rejection",
+        "recovery_hint":"astra_persistent"});
+    for key in [
+        "result",
+        "history_rejection",
+        "error_kind",
+        "retry_after_seconds",
+    ] {
+        let mut mixed = frame.clone();
+        mixed[key] = json!("connect_timeout");
+        assert_eq!(recovery_advice(&mixed, "http_rejection"), None);
+        assert!(!retry_frame(&mixed, "http_rejection"));
+    }
+    frame["diagnostic_phase"] = json!("response_body");
+    assert_eq!(recovery_advice(&frame, "http_rejection"), None);
+    let mut mixed = frame.clone();
+    mixed["recovery_hint"] = json!("tool_stream_partial_frame");
+    mixed["error_kind"] = json!("function_arguments_interrupted");
+    assert_eq!(recovery_advice(&mixed, "response_body"), None);
+    assert!(interrupted_response(&mixed).is_none());
+    frame["diagnostic_phase"] = json!("http_rejection");
+    frame["error"] = Value::Null;
+    assert_eq!(recovery_advice(&frame, "http_rejection"), None);
+    frame["error"] = json!("fixture");
+    frame["id"] = Value::Null;
+    assert_eq!(recovery_advice(&frame, "http_rejection"), None);
+}
+
+#[test]
+fn body_interruption_preserves_phase_and_never_grants_a_safe_retry() {
+    let frame = json!({"id":1,"error":"fixture","diagnostic_phase":"response_body",
+        "error_kind":"response_body_interrupted"});
+    let failure = interrupted_response(&frame).unwrap();
+    let connect = failure.downcast_ref::<RetryableConnect>().unwrap();
+    assert!(connect.uncertain && !connect.refresh && !connect.provider_refusal());
+    assert_eq!(diagnostic_phase(&failure), Some("response_body"));
+    assert_eq!(
+        completion_failure_kind(&failure, true),
+        blockers::Kind::SubmissionUnknown
+    );
+    let legacy = interrupted_response(&json!({"id":1,"error":"fixture",
+        "error_kind":"response_transport_uncertain"}))
+    .unwrap();
+    assert_eq!(diagnostic_phase(&legacy), Some("response_transport"));
+    assert!(legacy.downcast_ref::<RetryableConnect>().unwrap().uncertain);
+    for (key, value) in [
+        ("diagnostic_phase", json!("response_stream_error")),
+        ("error_kind", Value::Null),
+        ("error", json!({})),
+        ("data", json!({})),
+        ("history_rejection", json!("transcript")),
+        ("retry_after_seconds", json!(1)),
+    ] {
+        let mut invalid = frame.clone();
+        invalid[key] = value;
+        assert!(interrupted_response(&invalid).is_none());
+    }
+}
+
+#[test]
+fn retry_frame_requires_a_numeric_id_and_an_unambiguous_failure() {
+    let legacy = json!({"id":1,"error_kind":"connect_unreachable","error":"fixture"});
+    assert!(retry_frame(&legacy, "connector"));
+    assert!(!retry_frame(&json!([&legacy]), "connector"));
+    for id in [Value::Null, json!(-1), json!("1")] {
+        let mut frame = legacy.clone();
+        frame["id"] = id;
+        assert!(!retry_frame(&frame, "connector"));
+    }
+    let mut rejected = json!({"id":1,"error_kind":"rate_limit_exceeded","error":"fixture",
+        "retry_after_seconds":5});
+    assert!(!retry_frame(&rejected, "http_rejection"));
+    rejected["diagnostic_phase"] = json!("http_rejection");
+    assert!(retry_frame(&rejected, "http_rejection"));
+    rejected["data"] = json!({"text":"partial"});
+    assert!(!retry_frame(&rejected, "http_rejection"));
+}
+
+#[test]
+fn ambiguous_transport_error_does_not_grant_an_uncertain_retry() {
+    let mut frame = json!({"id":2,"error":"fixture","error_kind":"response_transport_uncertain",
+        "diagnostic_phase":"response_transport"});
+    assert!(interrupted_response(&frame).is_some());
+    for (key, extra) in [
+        ("diagnostic_phase", json!("http_rejection")),
+        ("diagnostic_phase", Value::Null),
+        ("history_rejection", json!("transcript")),
+        ("retry_after_seconds", json!(0)),
+        ("data", json!({})),
+        ("error", json!(false)),
+    ] {
+        let mut invalid = frame.clone();
+        invalid[key] = extra;
+        assert!(interrupted_response(&invalid).is_none(), "{key}");
+    }
+    frame.as_object_mut().unwrap().remove("id");
+    assert!(interrupted_response(&frame).is_none());
+}
 
 #[test]
 fn failure_stages_are_consistent_without_granting_retry() {
@@ -156,8 +385,13 @@ pub(super) fn record_failure(
 }
 
 pub(super) fn diagnostic_phase(error: &anyhow::Error) -> Option<&'static str> {
+    if let Some(phase) = error.downcast_ref::<WorkerDiagnosticPhase>() {
+        return Some(phase.0);
+    }
     if let Some(failure) = error.downcast_ref::<RetryableConnect>() {
-        return Some(if failure.uncertain {
+        return Some(if failure.provider_refusal() {
+            "http_rejection"
+        } else if failure.uncertain {
             "response_transport"
         } else if failure.kind.starts_with("auth_") {
             "authorization"
@@ -165,7 +399,7 @@ pub(super) fn diagnostic_phase(error: &anyhow::Error) -> Option<&'static str> {
             "connector"
         });
     }
-    Some(error.downcast_ref::<WorkerDiagnosticPhase>()?.0)
+    None
 }
 
 #[derive(Debug)]
@@ -311,6 +545,87 @@ fn debug_body_is_negotiated_and_bound_to_one_request() {
 }
 
 #[test]
+fn malformed_inspection_frames_cannot_complete_a_request_or_authorize_replay() {
+    let req = json!({"id":9,"event":"provider_complete","debug_body":true,
+                     "debug_response":true,"stream_progress":true});
+    let body = json!({"id":9,"debug_body":"{}"});
+    let progress = json!({"id":9,"writing_chars":12});
+    let response = json!({"id":9,"debug_response":"fixture","status":200});
+    let reject = |req: &Value, frames: &[Value]| {
+        let mut wire = Vec::new();
+        for frame in frames {
+            writeln!(wire, "{frame}").unwrap();
+        }
+        // A subsequent valid-looking completion must never mask a protocol error.
+        let success = b"{\"id\":9,\"data\":42}\n";
+        wire.extend_from_slice(success);
+        let mut remaining = wire.as_slice();
+        let err = read_reply(&mut remaining, req, |_| panic!("invalid progress")).unwrap_err();
+        assert_eq!(remaining, success);
+        assert!(!err.is::<RetryableConnect>());
+        let mut record = json!({});
+        record_failure(&mut record, "stage", &err, true);
+        assert_eq!(
+            record,
+            json!({"stage":"submission_unknown","diagnostic_phase":"worker_protocol"})
+        );
+    };
+    for key in ["debug_body", "writing_chars"] {
+        let mut other = req.clone();
+        other["event"] = json!("inspect");
+        let frame = if key == "debug_body" {
+            &body
+        } else {
+            &progress
+        };
+        reject(&other, std::slice::from_ref(frame));
+        let mut bad = req.clone();
+        bad["id"] = json!("9");
+        let mut mismatched = frame.clone();
+        mismatched["id"] = bad["id"].clone();
+        reject(&bad, &[mismatched]);
+    }
+    reject(&req, &[json!({"id":9,"debug_body":false})]);
+    reject(&req, &[json!({"id":9,"debug_body":"{}","data":42})]);
+    for invalid in [
+        json!({"id":8,"debug_response":"fixture","status":200}),
+        json!({"id":9,"debug_response":"fixture","status":200,"data":42}),
+        json!({"id":9,"debug_response":null,"status":200}),
+        json!({"id":9,"debug_response":"fixture","status":99}),
+        json!({"id":9,"debug_response":"fixture","status":600}),
+    ] {
+        reject(&req, &[body.clone(), invalid]);
+    }
+    reject(&req, &[body, response.clone(), response]);
+}
+
+#[test]
+fn interrupted_worker_after_progress_keeps_only_confirmed_counts() {
+    let req = json!({"id":4,"event":"provider_complete","stream_progress":true});
+    for (suffix, phase) in [
+        ("", "worker_ipc"),
+        ("{\"id\":4,\"data\":42}", "worker_protocol"),
+        ("{\"id\":4,\"data\":\n", "worker_protocol"),
+        ("{\"id\":4,\"writing_chars\":13}\n", "worker_protocol"),
+    ] {
+        let input = format!("{{\"id\":4,\"writing_chars\":14}}\n{suffix}");
+        let mut counts = vec![];
+        let error = read_reply(input.as_bytes(), &req, |n| counts.push(n)).unwrap_err();
+        assert_eq!(counts, [14]);
+        assert_eq!(diagnostic_phase(&error), Some(phase));
+        assert_eq!(
+            io_failure_kind(&error),
+            suffix.is_empty().then_some("unexpected_eof")
+        );
+        assert_eq!(
+            completion_failure_kind(&error, true),
+            blockers::Kind::SubmissionUnknown
+        );
+        assert!(!error.is::<RetryableConnect>());
+    }
+}
+
+#[test]
 fn worker_progress_requires_negotiated_matching_monotonic_counts() {
     let req = json!({"id":4,"event":"provider_complete","stream_progress":true});
     let line = "{\"id\":4,\"writing_chars\":15}\n";
@@ -331,6 +646,159 @@ fn worker_progress_requires_negotiated_matching_monotonic_counts() {
     }
     assert!(read_reply(input.as_bytes(), &json!({"id":4}), |_| panic!()).is_err());
     assert!(read_reply(line.repeat(2).as_bytes(), &req, |_| {}).is_err());
+}
+
+#[cfg(all(test, unix))]
+async fn fixture_operation(dir: &Path, pool: &Arc<ConnectionWorker>, op: &str) -> Result<Value> {
+    let script = r#"import fcntl, json, os, sys, time
+lease = open('lease', 'a')
+fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+for line in sys.stdin:
+    request = json.loads(line)
+    op, serial = request['op'], request['id']
+    with open('effects', 'a') as log:
+        print(serial, op, file=log)
+    if op == 'exit':
+        # Keep stdout open until the worker has exited, not just closed its pipes.
+        parent = os.getpid()
+        if os.fork():
+            os._exit(23)
+        for _ in range(500):
+            if os.getppid() != parent:
+                break
+            time.sleep(0.005)
+        os._exit(0)
+    if op == 'eof':
+        os.close(1)
+        sys.stdin.read()
+        os._exit(0)
+    print(json.dumps({'id':serial + int(op == 'wrong-id'), 'data':{'serial':serial}}), flush=True)
+"#;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        Worker::complete(
+            json!(["python3", "-I", "-S", "-c", script]),
+            dir.into(),
+            24000,
+            None,
+            Some(pool.clone()),
+            json!({"event":"provider_complete","op":op}),
+        ),
+    )
+    .await?
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_reply_channel_stops_the_worker_before_another_dispatch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    with open('effects', 'a') as log:
+        print(req['id'], file=log)
+    print(json.dumps({'id':req['id'], 'data':'late reply'}), flush=True)
+"#;
+    let mut worker = Worker::start(
+        &json!(["python3", "-I", "-S", "-c", script]),
+        dir.path(),
+        24000,
+    )?;
+    // Close the real reply channel while keeping the sender and process alive.
+    // If the bridge waits for another request instead of stopping, stdin never closes.
+    worker.receive = mpsc::channel().1;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    worker.send.send((json!({"id":1}), deadline))?;
+    let status = loop {
+        if let Some(status) = worker.child.try_wait()? {
+            break status;
+        }
+        ensure!(Instant::now() < deadline, "worker did not receive EOF");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success());
+    assert!(worker.send.send((json!({"id":2}), deadline)).is_err());
+    assert_eq!(fs::read_to_string(dir.path().join("effects"))?, "1\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_exit_after_dispatch_preserves_diagnostics_without_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Arc::new(ConnectionWorker::default());
+    let call = |op: &'static str| fixture_operation(dir.path(), &pool, op);
+    let error = call("exit").await.unwrap_err();
+    assert!(!error.is::<RetryableConnect>());
+    let mut report = json!({});
+    record_failure(&mut report, "stage", &error, true);
+    assert_eq!(
+        report,
+        json!({
+            "stage":"submission_unknown", "diagnostic_phase":"worker_ipc",
+            "worker_io_kind":"unexpected_eof", "worker_exit":{"code":23,"signal":null}
+        })
+    );
+    assert!(pool.idle.lock().unwrap().is_none());
+    assert_eq!(call("next").await?["serial"], 1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("effects"))?,
+        "1 exit\n1 next\n"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_reply_or_eof_releases_the_live_worker_before_returning() -> Result<()> {
+    for (op, phase) in [("wrong-id", "worker_protocol"), ("eof", "worker_ipc")] {
+        let dir = tempfile::tempdir()?;
+        let pool = Arc::new(ConnectionWorker::default());
+        let call = |op: &'static str| fixture_operation(dir.path(), &pool, op);
+        assert_eq!(call("warm").await?["serial"], 1);
+        let lease = fs::File::open(dir.path().join("lease"))?;
+        assert!(matches!(
+            lease.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        let error = call(op).await.unwrap_err();
+        assert_eq!(diagnostic_phase(&error), Some(phase));
+        assert_eq!(
+            completion_failure_kind(&error, true),
+            blockers::Kind::SubmissionUnknown
+        );
+        assert!(!error.is::<RetryableConnect>() && exit_details(&error).is_none());
+        assert!(pool.idle.lock().unwrap().is_none());
+        lease.try_lock()?;
+        lease.unlock()?;
+        assert_eq!(call("next").await?["serial"], 1);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("effects"))?,
+            format!("1 warm\n2 {op}\n1 next\n")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dead_idle_worker_is_replaced_before_the_next_dispatch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Arc::new(ConnectionWorker::default());
+    let call = |op: &'static str| fixture_operation(dir.path(), &pool, op);
+    assert_eq!(call("warm").await?["serial"], 1);
+    {
+        let mut idle = pool.idle.lock().unwrap();
+        let child = &mut idle.as_mut().unwrap().1.child;
+        child.kill()?;
+        child.wait()?;
+    }
+    assert_eq!(call("next").await?["serial"], 1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("effects"))?,
+        "1 warm\n1 next\n"
+    );
+    Ok(())
 }
 
 impl Worker {
@@ -464,44 +932,57 @@ impl Worker {
                 .context(WorkerDiagnosticPhase("worker_protocol"));
         }
         if reply.get("error").is_some() {
+            if let Some(error) = interrupted_response(&reply) {
+                return Err(error);
+            }
             match reply["error_kind"].as_str() {
-                Some("connect_timeout") => {
+                Some("connect_timeout") if retry_frame(&reply, "connector") => {
                     return Err(
                         RetryableConnect::new("connect_timeout", "connection timeout").into(),
                     );
                 }
-                Some("connect_interrupted") => {
+                Some("connect_interrupted") if retry_frame(&reply, "connector") => {
                     return Err(RetryableConnect::new(
                         "connect_interrupted",
                         "connection interrupted during TLS/proxy setup",
                     )
                     .into());
                 }
-                Some("connect_unreachable") => {
+                Some("connect_unreachable") if retry_frame(&reply, "connector") => {
                     return Err(RetryableConnect::new(
                         "connect_unreachable",
                         "proxy or remote host unreachable",
                     )
                     .into());
                 }
-                Some("auth_signing_keys_unavailable") => {
+                Some("auth_signing_keys_unavailable") if retry_frame(&reply, "authorization") => {
                     return Err(RetryableConnect::new(
                         "auth_signing_keys_unavailable",
                         "signing keys temporarily unavailable (before token refresh)",
                     )
                     .into());
                 }
-                Some("response_transport_uncertain") => {
-                    return Err(RetryableConnect {
-                        kind: "response_transport_uncertain",
-                        message: "response transport interrupted; request may have been submitted, duplicate model charges possible",
-                        refresh: false,
-                        uncertain: true,
-                        retry_after: Duration::ZERO,
-                    }.into());
+                Some(code @ ("subscription_sharing_user_unavailable" | "rate_limit_exceeded"))
+                    if retry_frame(&reply, "http_rejection")
+                        && let Some(seconds @ 0..=300) = reply["retry_after_seconds"].as_u64() =>
+                {
+                    let mut failure = if code == "rate_limit_exceeded" {
+                        RetryableConnect::new(
+                            "rate_limit_exceeded",
+                            "HTTP 429: rate limit exceeded",
+                        )
+                    } else {
+                        RetryableConnect::new(
+                            "subscription_sharing_user_unavailable",
+                            "HTTP 503: subscription_sharing_user_unavailable; credentials preserved",
+                        )
+                    };
+                    failure.retry_after = Duration::from_secs(seconds);
+                    return Err(failure.into());
                 }
                 Some("auth_refresh_not_applied")
-                    if let Some(seconds @ 0..=300) = reply["retry_after_seconds"].as_u64() =>
+                    if retry_frame(&reply, "authorization")
+                        && let Some(seconds @ 0..=300) = reply["retry_after_seconds"].as_u64() =>
                 {
                     return Err(RetryableConnect {
                         kind: "auth_refresh_not_applied",
@@ -517,7 +998,7 @@ impl Worker {
         }
         if reply.get("error").is_some() {
             let error = anyhow::anyhow!("worker: {}", clip(&reply["error"].to_string(), 1000));
-            // Diagnostic phases are display data, never replay eligibility.
+            // A phase alone can describe the failure but cannot grant a retry.
             let phase = match reply["diagnostic_phase"].as_str() {
                 Some("connector") => "connector",
                 Some("authorization") => "authorization",
@@ -546,6 +1027,9 @@ impl Worker {
                     .context(ContextRejection));
             }
             let error = error.context(WorkerDiagnosticPhase(phase));
+            if let Some(advice) = recovery_advice(&reply, phase) {
+                return Err(error.context(advice));
+            }
             if matches!(
                 phase,
                 "http_rejection" | "response_stream_error" | "response_decode"

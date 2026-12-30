@@ -10,8 +10,8 @@
   upload to its transport limits and draws a local preview from that canvas.
 - Add a caption or Send with only images. Requests contain actual image blocks
   in OpenAI/Anthropic's respective formats. The model must support image input.
-- Short single-line text stays editable. Multiline text or at least 1000 Unicode
-  scalar values folds to `[Pasted Content #N ... chars]`. Full content is sent,
+- Up to 512 Unicode scalar values per paste stay editable, including newlines.
+  A longer paste folds to `[Pasted Content #N ... chars]`. Full content is sent,
   preserving indentation and line breaks (CRLF/CR normalize to LF), not the marker.
 - Remove pending items with `×`. Typed lookalike markers are not attachments;
   token-like text inside pasted content is not expanded recursively.
@@ -60,7 +60,8 @@ in-memory copy does not imply a successful storage write.
 
 - Use the terminal's normal text paste (Cmd-V on macOS; Ctrl-Shift-V in many
   Linux terminals). Bracketed paste does not submit embedded newlines.
-  Long/multiline pastes fold using the same marker convention as Web.
+  Pastes above 512 Unicode scalar values fold as on Web. Shorter pastes,
+  including multiline text, stay editable.
 - **Ctrl-V** in raw input mode explicitly captures an OS clipboard image as
   `[Image #N]`. Add a caption or press Enter with only images. Backspace/Delete
   at the marker boundary removes it. Ordinary terminal Cmd-V does not reliably

@@ -29,25 +29,54 @@ impl Snapshot {
     }
 
     fn command(&self, program: &str) -> Result<Command> {
-        ensure!(
-            !program.is_empty() && !program.starts_with('-'),
-            "invalid Share program"
-        );
-        let path = dunce::canonicalize(self.0.path())?;
-        let mut cmd = platform(&path)?;
-        cmd.current_dir(path)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LC_ALL", "C")
-            .arg(program);
-        Ok(cmd)
+        isolated(self.0.path(), program)
     }
+}
+
+pub(super) fn isolated(snapshot: &Path, program: &str) -> Result<Command> {
+    ensure!(
+        !program.is_empty() && !program.starts_with('-'),
+        "invalid Share program"
+    );
+    let path = dunce::canonicalize(snapshot)?;
+    let mut cmd = platform(&path)?;
+    cmd.current_dir(path)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .arg(program);
+    Ok(cmd)
+}
+
+#[test]
+fn local_commands_do_not_inherit_the_worker_binding() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (cmd, _) = command(temp.path(), "fixture")?;
+    for key in [
+        i_session::steering::INBOX_ENV,
+        i_session::steering::TURN_ENV,
+        i_session::steering::EPOCH_ENV,
+    ] {
+        assert!(
+            cmd.get_envs()
+                .any(|(name, value)| name == key && value.is_none()),
+            "{key}"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn command(root: &Path, program: &str) -> Result<(Command, Option<Snapshot>)> {
     if !shared() {
         let mut cmd = Command::new(program);
-        cmd.current_dir(root);
+        // Shell and pinned verifiers are not console workers.
+        cmd.current_dir(root)
+            .env_remove("I_APPROVAL_TOKEN")
+            .env_remove("I_CONSOLE_CANCEL_FILE")
+            .env_remove("I_CONSOLE_OWNER_LEASE")
+            .env_remove(i_session::steering::INBOX_ENV)
+            .env_remove(i_session::steering::TURN_ENV)
+            .env_remove(i_session::steering::EPOCH_ENV);
         return Ok((cmd, None));
     }
     let files: Vec<PathBuf> = env::var_os("I_SHARE_SANDBOX_FILES")

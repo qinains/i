@@ -1,0 +1,46 @@
+{
+  "session_history": [
+    "history_search_only_excerpts_dialogue_text_at_utf8_byte_offsets",
+    "history_cursor_tracks_scanned_rows_not_matches_or_page_size"
+  ],
+  "session_lock": [
+    "another_process_cannot_run_or_delete_a_locked_session"
+  ],
+  "handoff_cli": [
+    "adapter_administration_is_limited_to_its_owner_workspace",
+    "adapter_tokens_scope_dispatch_and_replies_and_do_not_implicitly_grant_inbound_tasks",
+    "handoff_round_trip_persists_both_receipts_and_deduplicates_between_processes"
+  ],
+  "agent": [
+    "api_failure_exits_nonzero",
+    "approval_cases::scoped_writes_reject_a_previous_grant_and_recheck_new_input_before_effect",
+    "failed_turn_holds_late_corrections_across_restart_without_steering_the_queue",
+    "framed_console_task_crosses_the_actual_launcher_and_is_not_in_argv",
+    "framed_console_task_refuses_short_or_invalid_frames_before_submission",
+    "framed_console_task_preserves_the_next_question_response",
+    "interactive_question_is_a_tool_result_not_an_approval",
+    "lean_does_not_repeat_a_provider_request_after_an_http_failure",
+    "logical_request_budget_stops_after_first_response_and_checkpoints_tools",
+    "interrupted_native_batch_exposes_an_archive_reference_only_after_pack_commit",
+    "maintenance_commands_restore_named_session_and_cleanup_requires_confirmation",
+    "named_sessions_create_resume_list_show_and_delete",
+    "native_kill_while_waiting_for_approval_never_marks_the_tool_executed",
+    "session_management_rejects_invalid_names_conflicts_and_missing_files",
+    "step_limit_preserves_complete_tool_batch",
+    "task_card_is_explicit_session_context_and_survives_portable_backup",
+    "tool_loop_and_session_resume",
+    "native_tool_failure_recovers_durable_outcome_without_replaying_the_write"
+  ],
+  "network": [
+    "cancelling_live_backoff_clears_the_countdown_without_retrying",
+    "connection_refused_then_restored_resumes_automatically",
+    "disconnect_after_tool_preserves_checkpoint_without_replaying_request_or_tool",
+    "http_errors_and_redirects_make_only_one_request_and_preserve_checkpoint",
+    "incomplete_stream_never_dispatches_a_tool_or_replays_the_post",
+    "malformed_complete_json_response_is_not_retried_or_executed",
+    "reconnect_stops_if_pending_input_cannot_be_checked",
+    "live_reconnect_has_one_countdown_and_no_transcript_log",
+    "revised_goal_hands_off_without_resending_the_old_prompt",
+    "revision_during_retry_observer_stops_the_old_post"
+  ]
+}

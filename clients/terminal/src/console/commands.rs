@@ -173,7 +173,7 @@ pub(super) fn help(ui: &mut Ui, approval: &AtomicBool) -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
     ui.inspect("Help", &format!(
-        "Ctrl-V  Paste image · Esc twice  Stop or exit · Ctrl-C  Exit\nWhile busy: type to steer, /queue TEXT for a separate turn.\nApproval prompts: y/n · /approval ask restores prompts.\n\n{help}"
+        "Ctrl-V  Paste image · Esc twice  Stop or exit · Ctrl-C  Clear draft, exit if empty\nWhile busy: type to steer, /queue TEXT for a separate turn.\nApproval prompts: y/n · /approval ask restores prompts.\n\n{help}"
     ))?;
 
     Ok(())

@@ -1,7 +1,33 @@
 use super::*;
 use i::platform::FileSystem as _;
+use i_protocol::approval::{self as scoped_approval, Decision, Reply};
+use i_protocol::harness::HarnessEvent;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod shell_preview;
+
+fn scoped_decision(id: u64, line: &str) -> Decision {
+    match serde_json::from_str::<Reply>(line) {
+        Ok(reply) if reply.id == id => reply.decision,
+        _ => Decision::Deny,
+    }
+}
+
+#[test]
+fn scoped_approval_rejects_replayed_legacy_or_malformed_replies() {
+    for decision in [Decision::Allow, Decision::Deny, Decision::Superseded] {
+        let line = serde_json::to_string(&Reply { id: 7, decision }).unwrap();
+        assert_eq!(scoped_decision(7, &line), decision);
+        assert_eq!(scoped_decision(8, &line), Decision::Deny);
+    }
+    for line in [
+        "",
+        "y",
+        "approve",
+        r#"{"id":7,"decision":"allow","extra":1}"#,
+    ] {
+        assert_eq!(scoped_decision(7, line), Decision::Deny);
+    }
+}
 
 // New call IDs and display-only descriptions are not evidence of a new effect.
 // Keep only identities, not another copy of file contents or shell arguments.
@@ -108,11 +134,65 @@ fn console_requires_ask(allow_all: bool) -> bool {
 pub(super) fn shell_program() -> &'static str {
     if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }
 }
-pub(super) struct ToolLifecycle<'a> {
+/// The immutable post-hook arguments stay borrowed until admission. No
+/// serialized grant, cloneable handle or second copy of file contents.
+#[must_use]
+pub(super) struct ActionPermit<'a> {
+    name: &'a str,
+    args: &'a Value,
+}
+
+impl ActionPermit<'_> {
+    pub(super) fn enter(
+        self,
+        name: &str,
+        args: &Value,
+        start: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.name == name && std::ptr::eq(self.args, args),
+            blockers::Kind::PolicyDenied
+        );
+        start()
+    }
+}
+
+#[test]
+fn permit_rejects_rebinding_before_effect_and_propagates_final_denial() -> Result<()> {
+    let args = json!({"path":"approved","text":"old"});
+    let issue = || ActionPermit {
+        name: "write",
+        args: &args,
+    };
+    let calls = std::cell::Cell::new(0);
+    let write = || {
+        calls.set(calls.get() + 1);
+        Ok(())
+    };
+    assert!(issue().enter("edit", &args, write).is_err());
+    assert!(
+        issue()
+            .enter("write", &json!({"path":"other","text":"old"}), write)
+            .is_err()
+    );
+    assert!(issue().enter("write", &args.clone(), write).is_err());
+    assert!(
+        issue()
+            .enter("write", &args, || bail!("cancelled"))
+            .is_err()
+    );
+    assert_eq!(calls.get(), 0);
+    issue().enter("write", &args, write)?;
+    assert_eq!(calls.get(), 1);
+    Ok(())
+}
+
+pub(super) struct ToolLifecycle<'a, F> {
     pub(super) api: Option<&'a Api>,
+    pub(super) parallel_read: bool,
     pub(super) load_output: &'a (dyn Fn(&str, usize) -> Result<String> + Sync),
     pub(super) waiting: &'a (dyn Fn() -> Result<()> + Sync),
-    pub(super) executing: &'a (dyn Fn() -> Result<()> + Sync),
+    pub(super) executing: F,
     pub(super) cancelled: &'a (dyn Fn() -> bool + Sync),
     pub(super) record: Option<&'a (dyn Fn(i::workspace::rewind::FileChange) -> Result<()> + Sync)>,
 }
@@ -169,7 +249,54 @@ impl Workspace {
         }
         Ok(())
     }
-    pub(super) fn authorize_tool(
+    fn approve_tool(&self, description: &str, ask: bool) -> Result<()> {
+        if !ask
+            || env::var(scoped_approval::CHANNEL).as_deref() != Ok("1")
+            || !interactive_question()
+            || !storage_wait::local()
+            || share_sandbox::shared()
+        {
+            return self.approve(description, ask);
+        }
+        // The authenticated worker pipe scopes this sequence to one turn. An
+        // approval for an earlier call can never release the next prompt.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let id =
+            u64::from(std::process::id()) << 32 | u64::from(NEXT.fetch_add(1, Ordering::Relaxed));
+        let tag = format!("approval-{id}");
+        let record = |kind| i_session::steering::record_current(kind, Some(&tag), None);
+        record(HarnessEvent::ApprovalRequested)?;
+        let _span = self.meter.span("approval_wait");
+        eprintln!("\n{description}");
+        console_phase(i::agent::lifecycle::Phase::ApprovalRequested);
+        console_frame(&format!("{}{id}", scoped_approval::FRAME));
+        match scoped_decision(id, &read_prompt("Allow? [y/N] ")?) {
+            Decision::Allow => record(HarnessEvent::ApprovalGranted),
+            Decision::Deny => {
+                record(HarnessEvent::ApprovalDenied).context(blockers::Kind::ApprovalDenied)?;
+                bail!(blockers::Kind::ApprovalDenied)
+            }
+            Decision::Superseded => {
+                record(HarnessEvent::ApprovalSuperseded)?;
+                bail!(i::agent::RefreshInput)
+            }
+        }
+    }
+    pub(super) fn authorize_tool<'a>(
+        &self,
+        name: &'a str,
+        args: &'a Value,
+        plugins: &Plugins,
+        plugin: Option<&Value>,
+        read_only: bool,
+        waiting: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<ActionPermit<'a>> {
+        self.check_tool(name, args, plugins, plugin, read_only, waiting)?;
+        Ok(ActionPermit { name, args })
+    }
+
+    // Supplemental policy checks (e.g. bound inputs) do not mint execution rights.
+    pub(super) fn check_tool(
         &self,
         name: &str,
         args: &Value,
@@ -253,7 +380,7 @@ impl Workspace {
         if ask {
             waiting()?;
         }
-        self.approve(&description, ask)
+        self.approve_tool(&description, ask)
     }
     #[cfg(test)]
     pub(super) async fn tool(
@@ -271,6 +398,7 @@ impl Workspace {
             slots,
             ToolLifecycle {
                 api: None,
+                parallel_read: false,
                 load_output: &|_, _| bail!("no retained outputs"),
                 waiting: &|| Ok(()),
                 executing: &|| Ok(()),
@@ -287,7 +415,7 @@ impl Workspace {
         args: &Value,
         plugins: &Plugins,
         plugin: Option<&Value>,
-        lifecycle: &ToolLifecycle<'_>,
+        lifecycle: &ToolLifecycle<'_, impl FnOnce() -> Result<()>>,
     ) -> Result<serde_json::Map<String, Value>> {
         let ToolLifecycle {
             load_output,
@@ -316,7 +444,7 @@ impl Workspace {
                     if let Some(path) = file.get("path") {
                         ensure!(!cancelled(), "cancelled");
                         let read = json!({"path":path,"files":[{"path":path}],"destination":name});
-                        self.authorize_tool("read", &read, plugins, None, true, waiting)?;
+                        self.check_tool("read", &read, plugins, None, true, waiting)?;
                     }
                     if let Some(id) = file.get("output_id") {
                         ids.push(id);
@@ -343,7 +471,7 @@ impl Workspace {
                     continue;
                 }
                 ensure!(!cancelled(), "cancelled");
-                self.authorize_tool(
+                self.check_tool(
                     lean::OUTPUT_PAGE_TOOL,
                     &json!({"id":id,"complete":true,"destination":name}),
                     plugins,
@@ -369,11 +497,10 @@ impl Workspace {
         args: &Value,
         plugins: &Plugins,
         slots: usize,
-        lifecycle: ToolLifecycle<'_>,
+        lifecycle: ToolLifecycle<'_, impl FnOnce() -> Result<()> + Send + Sync>,
     ) -> Result<Value> {
         let ToolLifecycle {
             waiting,
-            executing,
             cancelled,
             record,
             ..
@@ -416,7 +543,7 @@ impl Workspace {
         } else {
             None
         };
-        self.authorize_tool(
+        let permit = self.authorize_tool(
             name,
             args,
             plugins,
@@ -428,6 +555,7 @@ impl Workspace {
         console_frame(&format!(":tool-name:{name}"));
         let _timing = ConsoleToolTiming(Instant::now());
         let bound = self.bind_inputs(name, args, plugins, plugin, &lifecycle)?;
+        let executing = || permit.enter(name, args, lifecycle.executing);
         ensure!(!cancelled(), "cancelled");
         if let Some(plugin) = plugin {
             executing()?;
@@ -475,15 +603,23 @@ impl Workspace {
             // Only the host-generated ZIP destination can use the private output directory.
             let output = i::platform::native::NativeFs::new(self.root.clone())?;
             let target = output.archive_target(Path::new(&relative))?;
-            let overwrite =
-                target.exists() && (!plugins.allow_all || console_requires_ask(plugins.allow_all));
-            if overwrite {
+            let replace = target.try_exists()?;
+            let ask = replace && (!plugins.allow_all || console_requires_ask(plugins.allow_all));
+            if ask {
                 waiting()?;
             }
-            self.approve(&format!("OVERWRITE {}", target.display()), overwrite)?;
+            self.approve_tool(&format!("OVERWRITE {}", target.display()), ask)?;
             ensure!(!cancelled(), "cancelled");
             executing()?;
-            output.write_archive(Path::new(&relative), &archive.bytes)?;
+            ensure!(!cancelled(), "cancelled");
+            if replace {
+                output.write_archive(Path::new(&relative), &archive.bytes)?;
+            } else {
+                // A first save must not replace a file created after the approval check.
+                output
+                    .write_checked(Path::new(&relative), None, &archive.bytes)
+                    .await?;
+            }
             return Ok(
                 json!({"output":format!("Saved ZIP: {} ({} entries)", target.display(), archive.entries)}),
             );
@@ -522,6 +658,15 @@ impl Workspace {
                 }
             }
             executing()?;
+            if name == "read" && lifecycle.parallel_read {
+                // NativeFs uses blocking file I/O. Only move the already authorized
+                // read off this task; hooks, journal transitions and writes stay serial.
+                let args = args.clone();
+                return tokio::task::spawn_blocking(move || {
+                    tokio::runtime::Handle::current().block_on(shared.execute("read", &args))
+                })
+                .await?;
+            }
             return if let Some(record) = record {
                 shared
                     .execute_recorded(
@@ -595,12 +740,12 @@ impl Workspace {
                 }
             }
         }
-        let (output, timed_out) = result?;
+        let (output, receipt) = result?;
         let diff = match preview {
             Some(capture) => capture.finish().await,
             None => Value::Null,
         };
-        Ok(json!({"output":output,"_i_shell_timed_out":timed_out,"_i_diff":diff}))
+        Ok(json!({"output":output,"_i_shell_receipt":receipt,"_i_diff":diff}))
     }
     #[cfg(test)]
     pub(super) fn shell(
@@ -610,6 +755,7 @@ impl Workspace {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(String, bool)> {
         self.shell_with_stdin(command, limit, cancelled, Stdio::null(), false)
+            .map(|(output, receipt)| (output, receipt.timed_out))
     }
 
     fn shell_with_stdin(
@@ -619,7 +765,7 @@ impl Workspace {
         cancelled: &(dyn Fn() -> bool + Sync),
         stdin: Stdio,
         live: bool,
-    ) -> Result<(String, bool)> {
+    ) -> Result<(String, i_protocol::goal_progress::ShellReceipt)> {
         let (mut cmd, _snapshot) = share_sandbox::command(&self.root, shell_program())?;
         #[cfg(windows)]
         {
@@ -630,11 +776,7 @@ impl Workspace {
         }
         #[cfg(not(windows))]
         cmd.arg("-c").arg(command);
-        cmd.env_remove("I_APPROVAL_TOKEN")
-            .env_remove("I_CONSOLE_CANCEL_FILE")
-            .env_remove("I_CONSOLE_OWNER_LEASE")
-            .env_remove(i_session::steering::INBOX_ENV)
-            .stdin(stdin)
+        cmd.stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ensure!(!cancelled(), "cancelled");
@@ -697,7 +839,12 @@ impl Workspace {
                 collected(stdout, self.io_limit),
                 collected(stderr, self.io_limit)
             ),
-            timed_out,
+            i_protocol::goal_progress::ShellReceipt::new(
+                command,
+                status.code(),
+                timed_out,
+                cancelled,
+            ),
         ))
     }
 }
@@ -1074,6 +1221,61 @@ fn drain_live(
         Ok(kept)
     })
 }
+#[test]
+fn output_capture_bounds_preview_separately_and_never_joins_an_open_pipe() -> Result<()> {
+    let activity = Arc::new(AtomicBool::new(false));
+    let preview = Arc::new(Mutex::new(Vec::new()));
+    let mut bytes = vec![b'x'; 8192];
+    bytes.extend_from_slice(&[b'y'; 4096]);
+    let reader = drain_live(
+        io::Cursor::new(bytes),
+        5,
+        activity.clone(),
+        Some(preview.clone()),
+    );
+    // One byte beyond the limit signals truncation. The preview is the latest output.
+    assert_eq!(reader.join().unwrap()?, b"xxxxxx");
+    assert!(activity.load(Ordering::Relaxed));
+    assert_eq!(preview.lock().unwrap().as_slice(), &[b'y'; 4096]);
+
+    let (release, wait) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let pipe = thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+        let _ = done.send(());
+        Ok(b"late".to_vec())
+    });
+    assert_eq!(collected(pipe, 5), "[output unavailable: pipe still open]");
+    release.send(())?;
+    finished.recv_timeout(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn quiet_process_activity_then_cancellation_wins_over_timeout() -> Result<()> {
+    let child = Command::new("/bin/sleep").arg("10").group_spawn()?;
+    let activity = AtomicBool::new(false);
+    let polls = std::cell::Cell::new(0);
+    let cancel = || {
+        polls.set(polls.get() + 1);
+        if polls.get() == 2 {
+            activity.store(true, Ordering::Relaxed);
+        }
+        polls.get() >= 3
+    };
+    // Enter the quiet state without sleeping for 30 seconds; the next poll wakes it.
+    let start = Instant::now() - Duration::from_secs(31);
+    let (status, timeout, cancelled) =
+        wait_process(child, start, Duration::ZERO, &cancel, &activity)?;
+    assert!(!status.success());
+    assert!(!timeout);
+    assert!(cancelled);
+    assert_eq!(polls.get(), 3);
+    assert!(!activity.load(Ordering::Relaxed));
+    Ok(())
+}
+
 pub(super) fn collected(handle: thread::JoinHandle<io::Result<Vec<u8>>>, limit: usize) -> String {
     if !handle.is_finished() {
         return "[output unavailable: pipe still open]".into();

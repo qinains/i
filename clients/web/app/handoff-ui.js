@@ -1,5 +1,6 @@
 import {acceptHandoff,closeHandoffStore,handoffOutcomes,listHandoffs,replyToHandoff,sendHandoff} from './handoffs.js';
 import {uiText} from './i18n.js';
+import {requiresPrivacy} from './state/records.js';
 
 const labels={queued:'Queued',accepted:'Accepted',completed:'Completed',blocked:'Blocked',failed:'Failed',cancelled:'Cancelled'};
 const $=id=>document.getElementById(id);
@@ -17,7 +18,7 @@ export function mountHandoffs({owner,targets,workspaceName,redact,prepare}){
     const dialog=$('handoff-modal'),to=$('handoff-to'),message=$('handoff-message'),form=$('handoff-compose'),status=$('handoff-status');
     let channel,actor,generation=0,sending=false,attempt;
     const replies=new Map(),drafts=new Map();
-    const reviewed=()=>!owner()?.history?.some(message=>message._i_private_context_used===true)
+    const reviewed=()=>!owner()?.history?.some(requiresPrivacy)
         || confirm('This conversation used private memory. Only the text you entered will be shared. Have you reviewed it for private details?');
     const active=()=>dialog.open&&owner()?.id===actor;
     const announce=key=>{status.dataset.i18n=key;status.textContent=uiText(key);};

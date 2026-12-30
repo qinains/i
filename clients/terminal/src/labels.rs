@@ -2,6 +2,7 @@ use std::sync::LazyLock;
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Timing {
+    pub goal: String,
     pub turn: String,
     pub tool: String,
     pub model: String,
@@ -13,10 +14,11 @@ pub(crate) struct Timing {
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Labels {
-    pub shell_quiet: String,
+    pub image_paste: String,
     pub timing: Timing,
     pub user_input: String,
     pub context_strategy: String,
+    pub context_folds: String,
     pub scope_user: String,
     pub scope_project: String,
     pub apply_to: String,
@@ -40,23 +42,12 @@ pub(crate) struct Labels {
 }
 
 fn resolve<T: serde::de::DeserializeOwned>(lang: &str, data: &str) -> T {
-    let lang = lang
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .replace('_', "-")
-        .to_ascii_lowercase();
-    let mut parts = lang.split('-');
-    let key = match parts.next().unwrap_or("") {
-        "zh" if parts.any(|part| matches!(part, "tw" | "hk" | "mo" | "hant")) => "zh-TW",
-        "zh" => "zh-CN",
-        base => base,
-    };
     let mut labels: std::collections::HashMap<String, T> =
         serde_json::from_str(data).expect("terminal labels");
-    labels
-        .remove(key)
-        .unwrap_or_else(|| labels.remove("en").unwrap())
+    i_protocol::locale_codes(lang)
+        .iter()
+        .find_map(|key| labels.remove(key))
+        .expect("English terminal labels")
 }
 
 fn language() -> String {
@@ -94,6 +85,36 @@ pub(crate) struct PickerLabels {
 }
 pub(crate) static PICKER: LazyLock<PickerLabels> =
     LazyLock::new(|| resolve(&language(), include_str!("picker-labels.json")));
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GoalLabels {
+    pub running: String,
+    pub resumed: String,
+    pub paused: String,
+    pub reopened: String,
+    pub switched: String,
+    pub saved: String,
+    pub adopted: String,
+    pub adopt_failed: String,
+    pub inactive: String,
+    pub empty: String,
+    pub cleared: String,
+    pub extended: String,
+    pub updated: String,
+    pub complete: String,
+    pub passed: String,
+    pub unchecked: String,
+    pub review: String,
+    pub review_pause: String,
+    pub stopped: String,
+    pub paused_reason: String,
+    pub failed: String,
+    pub unanswered: String,
+    pub queued: String,
+    pub missing_update: String,
+}
+const GOAL_DATA: &str = include_str!("goal-labels.json");
+pub(crate) static GOAL: LazyLock<GoalLabels> = LazyLock::new(|| resolve(&language(), GOAL_DATA));
 pub(crate) static GROUP: LazyLock<[String; 6]> =
     LazyLock::new(|| resolve(&language(), include_str!("group-labels.json")));
 pub(crate) static INPUT_LIMIT: LazyLock<String> =
@@ -103,6 +124,7 @@ pub(crate) struct ActivityLabels {
     pub shell_command: String,
     pub queued: String,
     pub included: String,
+    pub responded: String,
     pub followup: String,
     pub loading: String,
     pub stop: String,
@@ -120,10 +142,11 @@ pub(crate) struct ActivityLabels {
     pub refresh: String,
     pub uncertain: String,
     pub storage: String,
+    pub invalid_plugin: String,
 }
 pub(crate) static ACTIVITY: LazyLock<ActivityLabels> =
     LazyLock::new(|| resolve(&language(), include_str!("activity-labels.json")));
-pub(crate) static PHASES: LazyLock<[String; 9]> =
+pub(crate) static PHASES: LazyLock<[String; 12]> =
     LazyLock::new(|| resolve(&language(), include_str!("phase-labels.json")));
 pub(crate) static OUTCOME: LazyLock<[String; 9]> =
     LazyLock::new(|| resolve(&language(), include_str!("outcome-labels.json")));
@@ -142,6 +165,49 @@ pub(crate) static PROMPT: LazyLock<std::collections::HashMap<String, String>> =
     });
 
 #[test]
+fn goal_locales_preserve_commands_and_placeholders() {
+    use std::collections::BTreeMap;
+
+    let languages: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../locales/languages.json")).unwrap();
+    let catalog: BTreeMap<String, BTreeMap<String, String>> =
+        serde_json::from_str(GOAL_DATA).unwrap();
+    assert_eq!(catalog.len(), languages.len());
+    let english = &catalog["en"];
+    assert_eq!(english["running"], "Goal running · /goal for actions");
+    assert_eq!(english["resumed"], english["running"]);
+    assert_eq!(english["stopped"], "[goal saved; {reason} · /goal resume]");
+    assert!(english["adopt_failed"].contains("{error}"));
+    for language in languages {
+        let code = language["code"].as_str().unwrap();
+        let labels: GoalLabels = resolve(code, GOAL_DATA);
+        let row = &catalog[code];
+        assert_eq!(labels.running, row["running"]);
+        assert!(row.keys().eq(english.keys()), "{code}");
+        for (key, text) in row {
+            assert!(!text.trim().is_empty(), "{code}.{key}");
+            for token in [
+                "{",
+                "}",
+                "{reason}",
+                "{error}",
+                "/goal",
+                "/goal resume",
+                "/goal TEXT",
+                "/recover",
+                "update_goal",
+            ] {
+                assert_eq!(
+                    text.matches(token).count(),
+                    english[key].matches(token).count(),
+                    "{code}.{key}: {token}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn terminal_locales() {
     let diff: std::collections::BTreeMap<String, [String; 11]> =
         serde_json::from_str(include_str!("diff-labels.json")).unwrap();
@@ -155,7 +221,8 @@ fn terminal_locales() {
         && a.exit.contains("Esc")
         && a.loading.contains("Esc")
         && !a.share.is_empty()
-        && !a.uncertain.is_empty()));
+        && !a.uncertain.is_empty()
+        && !a.invalid_plugin.trim().is_empty()));
     let pickers: std::collections::BTreeMap<String, PickerLabels> =
         serde_json::from_str(include_str!("picker-labels.json")).unwrap();
     assert!(pickers.keys().eq(work.keys()));

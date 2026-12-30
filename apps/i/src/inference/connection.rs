@@ -1,50 +1,26 @@
 //! Managed provider worker lifecycle, request identity and failure classification.
 use super::*;
 
-fn retry_confirmed(line: &str) -> bool {
-    serde_json::from_str::<Value>(line).is_ok_and(|v| v == json!({"choice":1}))
-}
-
-fn confirm_transport_retry() -> bool {
-    if !interactive_question()
-        || !storage_wait::local()
-        || env::var_os("I_CONSOLE_LIVE_RETRY").is_none()
-    {
-        return false;
-    }
-    let lang = i_services::paths::preferred_language().unwrap_or_else(i18n::detect_system_language);
-    let (question, options) = if lang.starts_with("zh") {
-        (
-            "连接中断，无法确认请求是否已提交。重发可能重复计费。只重试当前模型请求？",
-            ["停止，不再发送", "再试一次，不重跑工具"],
-        )
-    } else {
-        (
-            "Connection interrupted. The request may already have been billed. Retry only this model request?",
-            [
-                "Stop without sending again",
-                "Retry once without rerunning tools",
-            ],
-        )
-    };
-    let spec = json!({"question":question,"options":options,"local_retry":true});
-    console_frame(&format!(":question:{spec}"));
-    let reply = prompt("");
-    console_frame(":question-done");
-    reply.is_ok_and(|line| retry_confirmed(&line))
-}
-
 #[test]
-fn retry_requires_the_explicit_second_option() {
-    assert!(retry_confirmed(r#"{"choice":1}"#));
-    for line in [
-        "",
-        "yes",
-        r#"{"choice":0}"#,
-        r#"{"text":"continue"}"#,
-        r#"{"choice":1,"text":"no"}"#,
-    ] {
-        assert!(!retry_confirmed(line));
+fn safe_retries_follow_the_request_budget_beyond_five_attempts() {
+    for (n, secs) in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]
+        .into_iter()
+        .enumerate()
+    {
+        let budget = RetryBudget {
+            retries: n as u32,
+            ..Default::default()
+        };
+        assert_eq!(budget.decide(Some(false), None, true), RetryDecision::Retry);
+        assert_eq!(reconnect_delay(budget.retries), Duration::from_secs(secs));
+        assert_eq!(
+            budget.decide(Some(false), Some(5), true) == RetryDecision::Retry,
+            n < 5
+        );
+        assert_ne!(
+            budget.decide(Some(false), None, false),
+            RetryDecision::Retry
+        );
     }
 }
 
@@ -61,18 +37,25 @@ impl Api {
         compact: bool,
         bounded_summary: bool,
     ) -> Result<Value> {
+        self.connection_request(history, compact, bounded_summary, None)
+            .await
+    }
+
+    pub(crate) async fn connection_request(
+        &self,
+        history: &[Value],
+        compact: bool,
+        bounded_summary: bool,
+        child: Option<(
+            &fleet::route::Selection,
+            Option<&i_services::fleet::ledger::Ticket>,
+        )>,
+    ) -> Result<Value> {
         let entry = &self.plugins.provider;
         let dir = dunce::canonicalize(self.plugins.dir.join(entry["cwd"].as_str().unwrap_or("")))?;
-        let builtins = if compact {
-            json!([])
-        } else {
-            self.plugins.presented()
-        };
-        let additional = if compact {
-            &[][..]
-        } else {
-            self.plugins.disclosed(&self.plugins.definitions)
-        };
+        let (builtins, additional) = self
+            .plugins
+            .request_tools(compact, &self.plugins.definitions);
         let mut extra_body = json!(self.config.extra_body);
         if entry["managed_connection"] == "claude" {
             self.set_cache_ttl(&mut extra_body)?;
@@ -80,12 +63,15 @@ impl Api {
         if compact {
             i::analysis::disable_tools(&mut extra_body)?;
         }
-        let max_tokens = if bounded_summary {
+        let delegate = child.map(|(selection, _)| selection);
+        let max_tokens = if delegate.is_some() {
+            self.delegate_output_limit()
+        } else if bounded_summary {
             self.max_tokens.min(compression::OUTPUT_TOKENS)
         } else {
             self.max_tokens
         };
-        if bounded_summary {
+        if bounded_summary || delegate.is_some() {
             for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
                 if extra_body.get(key).is_some() {
                     extra_body[key] = json!(max_tokens);
@@ -93,7 +79,8 @@ impl Api {
             }
         }
         let managed = entry["managed_connection"].as_str().map(str::to_owned);
-        let reuse = (managed.as_deref() == Some("chatgpt")).then(|| self.connection_worker.clone());
+        let reuse = (managed.as_deref() == Some("chatgpt") && delegate.is_none())
+            .then(|| self.connection_worker.clone());
         let host_retries_signing_keys = reuse.is_some()
             && self.turn.cancel_file.is_some()
             && self.config.network_retries != Some(0);
@@ -102,8 +89,10 @@ impl Api {
         } else {
             None
         };
+        let model =
+            delegate.map_or_else(|| self.request_model(bounded_summary), |s| s.model.as_str());
         let mut request = json!({"event":"provider_complete","workspace":self.plugins.root,
-                "data":{"version":1,"protocol":self.protocol,"history":self.wire_history(history,self.request_model(bounded_summary)),"model":self.request_model(bounded_summary),
+                "data":{"version":1,"protocol":self.protocol,"history":self.request_history(history,model)?,"model":model,
                     "tools":builtins,"plugin_tools":additional,"compact":compact,
                     "max_tokens":max_tokens,"extra_body":extra_body,
                     "reuse_input_prefix": reuse.is_some() && !compact && !self.turn.private_turn && self.turn.private_context.is_none(),
@@ -132,12 +121,14 @@ impl Api {
             request["data"]["cache_mode"] =
                 json!(std::env::var("I_CHATGPT_CACHE").unwrap_or_else(|_| "both".into()));
         }
-        let mut ticket = self.turn.share_budget.reserve()?;
+        let mut ticket = match delegate {
+            Some(selection) => self.reserve_delegate(selection)?,
+            None => self.turn.share_budget.reserve()?,
+        };
+        let mut retries = RetryBudget::default();
         let send = async {
             use std::hash::BuildHasher;
             let jitter = std::collections::hash_map::RandomState::new();
-            let mut retries = RetryBudget::default();
-            let mut manual_retry = false;
             loop {
                 if managed.is_some() {
                     // Reserve before starting so cancellation also consumes an attempt.
@@ -165,6 +156,13 @@ impl Api {
                     .as_ref()
                     .err()
                     .and_then(|err| err.downcast_ref::<worker::RetryableConnect>());
+                if result.is_ok() || retryable_failure.is_some_and(|f| f.provider_refusal()) {
+                    self.observe_connection(compact, true);
+                } else if retryable_failure
+                    .is_some_and(|f| f.uncertain || net::connection_stage(f.kind))
+                {
+                    self.observe_connection(compact, false);
+                }
                 if let Err(error) = &result {
                     let phase = worker::diagnostic_phase(error);
                     let submission = submission_stage(completion_failure_kind(
@@ -184,22 +182,46 @@ impl Api {
                         managed.as_deref() == Some("chatgpt"),
                     );
                 }
-                let eligible = retryable_failure
-                    .filter(|_| !bounded_summary && managed.as_deref() == Some("chatgpt"));
-                let physical_slot = self.turn.network.lock().unwrap().can_start();
-                if eligible.is_some_and(|f| {
-                    !retries.allow_transport(f.uncertain, self.config.network_retries)
-                }) {
-                    if manual_retry
-                        || !physical_slot
-                        || compact
+                let eligible = retryable_failure.filter(|_| {
+                    delegate.is_none() && !bounded_summary && managed.as_deref() == Some("chatgpt")
+                });
+                let tool_stream =
+                    eligible.is_some_and(|f| f.kind == "function_arguments_interrupted");
+                let (physical_slot, can_replay) = {
+                    let net = self.turn.network.lock().unwrap();
+                    // A tool-stream replay uses the existing billable budget, never an extra slot.
+                    (
+                        net.can_start(),
+                        (!tool_stream || self.config.retry_interrupted_tools)
+                            && self.config.uncertain_retries.allows(net.uncertain_retries),
+                    )
+                };
+                // A transport retry limit is not consent to pay for a second POST.
+                // The separate opt-in is shared by all logical requests in this task.
+                if eligible.is_some_and(|f| f.uncertain)
+                    && (compact
                         || self.turn.private_turn
+                        || self.turn.private_context.is_some()
+                        || !can_replay
                         || !self.turn.task_usage.lock().unwrap().has_request_slots(1)
-                        || !confirm_transport_retry()
-                    {
-                        return result.context("response interrupted; stopped to avoid further duplicate charges. Check your connection, then continue from the last saved step");
-                    }
-                    manual_retry = true;
+                        || !interactive_question()
+                        || !storage_wait::local()
+                        || env::var("I_CONSOLE_LIVE_RETRY").as_deref() != Ok("1"))
+                {
+                    return result.context("request may have been submitted; stopped to avoid duplicate charges. Check provider usage and /recover before resuming. No tools were replayed");
+                }
+                // Refusals count against the shared physical retry budget. Never
+                // label a received HTTP response as a pre-submission failure.
+                if eligible.is_some_and(|f| f.provider_refusal())
+                    && (!physical_slot
+                        || self
+                            .config
+                            .network_retries
+                            .is_some_and(|max| retries.retries >= u32::from(max)))
+                {
+                    return result.context(
+                        "provider rejected request; retry disabled or attempt limit reached",
+                    );
                 }
                 match retries.decide(
                     eligible.map(|f| f.refresh),
@@ -207,7 +229,7 @@ impl Api {
                     physical_slot,
                 ) {
                     RetryDecision::Stop => {
-                        break retries.logical_result(result);
+                        break result;
                     }
                     RetryDecision::Exhausted(reason) => {
                         let reason = if retries.transport_replayed
@@ -217,27 +239,52 @@ impl Api {
                         } else {
                             reason
                         };
-                        return retries.logical_result(result).context(reason);
+                        return result.context(reason);
                     }
                     RetryDecision::Retry => {}
                 }
                 let Some(failure) = eligible else {
                     break result;
                 };
-                let delay =
+                let delay = if tool_stream {
+                    reconnect_delay(retries.retries.saturating_add(1)).min(Duration::from_secs(60))
+                } else if failure.uncertain {
+                    reconnect_delay(retries.retries)
+                } else {
                     reconnect_with_jitter(retries.retries, jitter.hash_one(retries.retries))
-                        .max(failure.retry_after);
+                }
+                .max(failure.retry_after);
                 retries.retries = retries.retries.saturating_add(1);
                 retries.refreshes += u8::from(failure.refresh);
                 let attempt = retries.retries;
-                net::backoff(
+                let stage = if failure.uncertain || retries.transport_replayed {
+                    blockers::Kind::SubmissionUnknown
+                } else if failure.provider_refusal() {
+                    blockers::Kind::ProviderHttpError
+                } else {
+                    blockers::Kind::BeforeSubmission
+                };
+                if net::backoff(
                     &self.turn.meter,
                     delay,
-                    failure.kind,
+                    if tool_stream {
+                        "response_transport_uncertain"
+                    } else {
+                        failure.kind
+                    },
                     attempt,
                     format!("ChatGPT {failure}; retry {attempt}"),
+                    || self.retry_input_pending(compact),
                 )
-                .await;
+                .await
+                .context(stage)?
+                .is_none()
+                {
+                    if stage == blockers::Kind::SubmissionUnknown {
+                        return result.context("new input during reconnect; check provider usage and /recover before resuming. No further request sent");
+                    }
+                    return Err(anyhow::Error::new(i::agent::RefreshInput).context(stage));
+                }
                 if failure.uncertain {
                     retries.transport_replayed = true;
                     let mut usage = self.turn.task_usage.lock().unwrap();
@@ -250,21 +297,35 @@ impl Api {
                     console_frame(&usage.resource_frame());
                     drop(usage);
                     ticket = self.turn.share_budget.reserve()?;
-                    self.turn.network.lock().unwrap().uncertain_retries += 1;
+                    let mut net = self.turn.network.lock().unwrap();
+                    net.uncertain_retries += 1;
+                    net.tool_stream_retries += u64::from(tool_stream);
                 } else {
                     self.turn.network.lock().unwrap().safe_retries += 1;
                 }
             }
         };
-        let mut reply = tokio::select! {
+        let outcome = tokio::select! {
             biased;
             _ = wait_for_console_cancel(self.turn.cancel_file.as_deref()) => bail!(blockers::Kind::Cancelled),
-            result = send => result.map_err(|error| {
-                let kind = completion_failure_kind(&error, managed.as_deref() == Some("chatgpt"));
-                error.context(kind).context("connection provider completion failed")
-            })?,
+            result = send => result,
         };
+        let mut reply = retries
+            .logical_result(outcome)
+            .map_err(|error| {
+                // A replay can already carry the logical submission status.
+                if error.is::<blockers::Kind>() {
+                    return error;
+                }
+                let kind = completion_failure_kind(&error, managed.as_deref() == Some("chatgpt"));
+                error.context(kind)
+            })
+            .context("connection provider completion failed")?;
         ensure!(reply["version"] == 1, "unsupported provider contract");
+        if let Some((selection, charge)) = child {
+            self.settle_delegate(&reply["response"]["usage"], ticket, selection, charge)?;
+            return Ok(reply["response"].take());
+        }
         net_sample("host.plugin.normalized_response", &reply["response"]);
         if let Some(shape) = i_context_budget::request_audit::Shape::from_worker(
             reply
@@ -367,7 +428,9 @@ pub(crate) fn completion_failure_kind(
         return blockers::Kind::ContextLimit;
     }
     if let Some(failure) = error.downcast_ref::<worker::RetryableConnect>() {
-        return if failure.uncertain {
+        return if failure.provider_refusal() {
+            blockers::Kind::ProviderHttpError
+        } else if failure.uncertain {
             blockers::Kind::SubmissionUnknown
         } else {
             blockers::Kind::BeforeSubmission

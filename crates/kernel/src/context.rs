@@ -234,6 +234,7 @@ impl Context {
         );
         let slot = self.slot(key.name);
         let binding = Arc::new(Binding {
+            calls: Default::default(),
             id: next_id(),
             slot: slot.clone(),
             value: RwLock::new(Some(value)),

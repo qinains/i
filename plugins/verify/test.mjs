@@ -79,8 +79,11 @@ test('shared browser presentation copies shell and fenced code without formattin
 async function dashboardPage(){
   const load=name=>readFile(new URL('../../clients/terminal/src/console/dashboard'+name,import.meta.url),'utf8');
   const styles=await load('/style.css');
-  const scripts=await Promise.all(['metrics','view','stream'].map(name=>load('/'+name+'.js')));
-  return (await load('.html')).replace('@STYLE@',()=>styles).replace('@SCRIPT@',()=>scripts.join('\n'));
+  const markdown=await readFile(new URL('../share/markdown.mjs',import.meta.url),'utf8');
+  const scripts=await Promise.all(['metrics','view','folds','stream'].map(name=>load('/'+name+'.js')));
+  return (await load('.html')).replaceAll('@NONCE@','fixture').replace('@STYLE@',()=>styles)
+    .replace('@MARKDOWN@',()=>markdown.replaceAll('export function ','function '))
+    .replace('@SCRIPT@',()=>scripts.join('\n'));
 }
 
 test('dashboard appends, decodes once, keeps scroll and clears on disable',async t=>{
@@ -107,13 +110,19 @@ test('dashboard appends, decodes once, keeps scroll and clears on disable',async
   assert.equal(await page.locator('.command').count(),10);
   assert.equal(await page.locator('.command').first().textContent(),'echo "hello"\npwd');
   const detail=page.locator('.payload').first();
-  await detail.locator(':scope > summary').click();
   const tree=detail.locator('.json');
-  await tree.locator('.string').first().waitFor({timeout:3000});
-  assert.deepEqual(JSON.parse(await tree.innerText()),JSON.parse(JSON.stringify(rows[0].body,(key,v)=>key==='arguments'?JSON.parse(v):v)));
+  await tree.locator('.multiline').first().waitFor({timeout:3000});
+  assert.ok(await detail.evaluate(node=>node.open));
+  // The tree annotates decoded strings. Both copies should expand exactly once.
+  assert.deepEqual(await tree.locator('.str-tag').allTextContents(),['str · JSON','str · Text','str · JSON','str · Text']);
+  assert.deepEqual(await tree.locator('.multiline').allTextContents(),Array(2).fill(JSON.parse(args).command));
+  await page.uncheck('#decode');
+  assert.deepEqual(JSON.parse(await tree.innerText()),rows[0].body);
+  await page.check('#decode');
   await detail.getByText('全部折叠').click();
   assert.equal(await tree.locator('details[open]').count(),0);
   await detail.getByText('全部展开').click();
+  assert.equal(await tree.locator('.multiline:visible').count(),2);
   await detail.getByText('复制预览').click();
   assert.deepEqual(JSON.parse(await page.evaluate(()=>window.copied)),rows[0].body);
   await page.emulateMedia({colorScheme:'dark'});
@@ -141,26 +150,34 @@ test('dashboard fetches exact wire JSON only on expansion and copies original by
   page.setDefaultTimeout(5000);
   await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:s=>window.copied=s}}));
   const body=JSON.stringify({input:'<script>test</script>'+'x'.repeat(70000),arguments:'{"value":1}'});
+  // Start off screen whether the initial render follows the bottom or not.
+  const spacer=sequence=>({sequence,stage:'response',body:{choices:[{message:{content:'line\n'.repeat(60)}}]}});
+  const rows=[spacer(1),{sequence:2,stage:'wire.request',raw_bytes:body.length},spacer(3)];
   let fetched=0;
   await page.route('**/*',route=>{
-    if(route.request().url().endsWith('/raw/1')){
+    if(route.request().url().endsWith('/raw/2')){
       assert.equal(route.request().headers()['x-i-dashboard'],'fixture');
       fetched++;
       return route.fulfill({contentType:'application/json',body});
     }
     if(route.request().url().endsWith('/data')){
-      return route.fulfill({json:{enabled:true,first:1,samples:[{sequence:1,stage:'wire.request',raw_bytes:body.length}]}});
+      const after=Number(route.request().headers()['x-i-after']);
+      return route.fulfill({json:{enabled:true,first:1,samples:rows.filter(row=>row.sequence>after)}});
     }
     return route.fulfill({contentType:'text/html',body:html});
   });
   await page.goto('http://127.0.0.1:8080/#fixture');
-  const summary=page.getByText(/发送前原文/);
-  await summary.waitFor();
+  const panel=page.locator('article > details').filter({has:page.getByText(/^请求正文 · /)});
+  await panel.waitFor();
+  assert.ok(await panel.evaluate(node=>!node.open && (node.getBoundingClientRect().top>=innerHeight || node.getBoundingClientRect().bottom<=0)));
   assert.equal(fetched,0);
-  await summary.click();
-  await page.getByText(/<script>test/).waitFor();
-  await page.getByText('格式化',{exact:true}).click();
-  await page.getByText('复制原文',{exact:true}).click();
+  await panel.scrollIntoViewIfNeeded();
+  await panel.locator('.string').filter({hasText:'<script>test</script>'}).waitFor();
+  assert.ok(await panel.evaluate(node=>node.open));
+  await panel.getByText('查看原文',{exact:true}).click();
+  assert.equal(await panel.locator('.json').textContent(),body);
+  await panel.getByText('格式化',{exact:true}).click();
+  await panel.getByText('复制原文',{exact:true}).click();
   assert.equal(await page.evaluate(()=>window.copied),body);
   assert.equal(fetched,1);
 });

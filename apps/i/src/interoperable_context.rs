@@ -143,7 +143,7 @@ pub(super) fn export(
             let lock = SessionLock::acquire(session)?;
             let state = i_session::session_log::read(lock.path())?;
             ensure!(i_session::session_log::belongs_to(&state, &workspace.root), "handoff session workspace mismatch");
-            ensure!(state["private_context_used"] != true || allow_private_card,
+            ensure!(!files::private_context_used(&state)? || allow_private_card,
                 "session used private memory; review the task card and pass --handoff-allow-private-card to include it");
             TaskCard::parse(&state["task_card"])?.context("the selected session has no task card")
         })

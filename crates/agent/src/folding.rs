@@ -376,6 +376,12 @@ impl Batch<'_> {
         self.results.iter().map(|result| &result["tool_call_id"])
     }
 
+    // A receipt can change while retaining its call ID. A saved success note
+    // must not replace a failure, interrupted result, or incomplete receipt.
+    fn matches_fold(&self, fold: &Fold) -> bool {
+        self.ids().eq(&fold.ids) && self.foldable_bytes(&fold.note).is_some()
+    }
+
     fn foldable_bytes(&self, note: &str) -> Option<usize> {
         let bytes = self.results.iter().try_fold(0, |sum, result| {
             let text = result["content"].as_str()?;
@@ -574,9 +580,7 @@ impl Folds {
             };
             if !fold.note.trim().is_empty()
                 && fold.note.len() <= 512
-                && batch(history, index).is_some_and(|batch| {
-                    batch.ids().eq(&fold.ids) && batch.foldable_bytes(&fold.note).is_some()
-                })
+                && batch(history, index).is_some_and(|batch| batch.matches_fold(&fold))
             {
                 folds.items.insert(index, fold);
             }
@@ -816,7 +820,7 @@ impl Folds {
             .by_ref()
             .take(limit)
             .map(|batch| {
-                let folded = self.items.get(&batch.index).is_some_and(|fold| batch.ids().eq(&fold.ids));
+                let folded = self.items.get(&batch.index).is_some_and(|fold| batch.matches_fold(fold));
                 let max_note = batch.foldable_bytes("x").map_or(0, |n| n.min(512));
                 json!({"batch":batch.index,"first_result_index":batch.index+1,"tools":batch.calls.iter().take(6).map(|call|&call["function"]["name"]).collect::<Vec<_>>(),"tool_count":batch.results.len(),"folded":folded,
                 "max_note_bytes":max_note,
@@ -1446,8 +1450,7 @@ impl Folds {
                     break;
                 }
                 let Some(b) = batch(history, end) else { break };
-                if !b.can_group || !b.ids().eq(&fold.ids) || b.foldable_bytes(&fold.note).is_none()
-                {
+                if !b.can_group || !b.matches_fold(fold) {
                     break;
                 }
                 if fold.note != AUTO_NOTE {
@@ -1501,7 +1504,7 @@ impl Folds {
             let Some(batch) = batch(history, index) else {
                 continue;
             };
-            if !batch.ids().eq(&fold.ids) {
+            if !batch.matches_fold(fold) {
                 continue;
             }
             for (offset, result) in batch.results.iter().enumerate() {
@@ -2357,6 +2360,65 @@ mod tests {
     }
 
     #[test]
+    fn stale_fold_never_replaces_a_failed_or_incomplete_parallel_batch() -> Result<()> {
+        let call = |id: &str| json!({"id":id,"type":"function","function":{"name":"read","arguments":"{}"}});
+        let history = vec![
+            json!({"role":"user","content":"review"}),
+            json!({"role":"assistant","content":"checking","tool_calls":[call("a"),call("b")]}),
+            json!({"role":"tool","tool_call_id":"b","content":"second".repeat(256)}),
+            json!({"role":"tool","tool_call_id":"a","content":"first".repeat(256)}),
+        ];
+        let mut folds = Folds::default();
+        let fold = json!({"action":"fold","batch":1,"note":"both reads succeeded"});
+        folds.call(&history, &fold)?;
+        let saved = folds.snapshot();
+        let projected = folds.project(&history);
+        assert!(
+            projected[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("both reads succeeded")
+        );
+        assert_eq!(projected[3]["tool_call_id"], "a");
+        let list = json!({"action":"list"});
+        assert_eq!(folds.call(&history, &list)?["batches"][0]["folded"], true);
+        for (row, key, value) in [
+            (1, "tool_calls", json!([])),
+            (1, "tool_calls", json!([call("a"), call("a")])),
+            (3, "role", json!("user")),
+            (3, "tool_call_id", json!("b")),
+            (3, "tool_call_id", json!("other")),
+            (2, "content", json!("ERROR: approval denied")),
+            (3, "content", json!("INTERRUPTED: outcome unknown")),
+            (3, "content", Value::Null),
+        ] {
+            let mut changed = history.clone();
+            changed[row][key] = value;
+            let restored = Folds::restore(&changed, saved.clone());
+            assert_eq!(restored.project(&changed).as_ref(), changed);
+            assert_eq!(
+                folds.project(&changed).as_ref(),
+                changed,
+                "row {row}: {key}"
+            );
+            let batches = folds.call(&changed, &list)?;
+            if key == "content" {
+                assert_eq!(batches["batches"][0]["folded"], false);
+                assert_eq!(batches["batches"][0]["max_note_bytes"], 0);
+            } else {
+                assert_eq!(batches["batches"], json!([]));
+            }
+            assert!(folds.call(&changed, &fold).is_err());
+            assert_eq!(folds.snapshot(), saved);
+        }
+        let mut reordered = history.clone();
+        reordered.swap(2, 3);
+        assert_eq!(folds.project(&reordered).as_ref(), reordered);
+        assert_eq!(folds.project(&history), projected);
+        Ok(())
+    }
+
+    #[test]
     fn historical_input_search_never_returns_images_and_paginates_matches() {
         let mut history = vec![json!({"role":"system","content":"秘密词"})];
         history.extend((0..7).map(|i| {
@@ -2420,5 +2482,330 @@ mod tests {
             .call(&history, &json!({"action":"unfold_reply","index":2}))
             .unwrap();
         assert_eq!(folds.project(&history).as_ref(), history);
+    }
+
+    #[test]
+    fn restored_text_folds_require_original_content_and_never_cover_the_current_turn() -> Result<()>
+    {
+        let input = format!("head{}needle{}tail", "甲".repeat(1500), "乙".repeat(1500));
+        let reply = "reply".repeat(500);
+        let history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":input}),
+            json!({"role":"assistant","content":reply}),
+            json!({"role":"user","content":input}),
+            json!({"role":"assistant","content":reply}),
+        ];
+        let sig = fingerprint(&input);
+        let answer = fingerprint(&reply);
+        let snapshot = json!({
+            "input_folds":{"bad":sig,"0":false,"1":sig,"3":sig},
+            "reply_folds":{"bad":answer,"1":false,"2":answer,"4":answer},
+            "unknown":{}, "5":false
+        });
+        let mut folds = Folds::restore(&history, snapshot.clone());
+        assert_eq!(
+            folds.snapshot(),
+            json!({"input_folds":{"1":sig},"reply_folds":{"2":answer}})
+        );
+        assert_eq!(folds.project(&history)[1], history[1]);
+        let before = folds.clone();
+        folds.input_projection_enabled = true;
+        let view = folds.project(&history);
+        let preview = view[1]["content"].as_str().unwrap();
+        assert!(preview.starts_with("head"));
+        assert!(preview.ends_with("tail"));
+        assert!(!preview.contains("needle"));
+        assert_eq!(view[3..], history[3..]);
+        assert_eq!(
+            folds.fold_delta(&before, &history, None),
+            Some(Some((input.len() - preview.len()) as i64))
+        );
+        let result = folds.call(&history, &json!({"action":"read","index":1,"offset":4504}))?;
+        assert!(result["text"].as_str().unwrap().starts_with("needle"));
+        assert_eq!(history[1]["content"], input);
+
+        let mut changed = history.clone();
+        changed[1]["content"] = json!("x".repeat(input.len()));
+        changed[2]["content"] = json!("y".repeat(reply.len()));
+        assert_eq!(folds.project(&changed).as_ref(), changed);
+        assert_eq!(
+            Folds::restore(&changed, snapshot.clone()).snapshot(),
+            json!({})
+        );
+        let mut empty = Folds::restore(&history[..1], snapshot);
+        assert_eq!(empty.trim_inputs(&history[..1], 1), 0);
+        assert_eq!(empty.trim_replies(&history[..1], 1), 0);
+        assert_eq!(empty.snapshot(), json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_rebinds_only_image_folds_valid_in_the_original_representation() -> Result<()> {
+        let original = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}),
+            json!({"role":"assistant","content":"evidence".repeat(200)}),
+            json!({"role":"user","content":"current"}),
+        ];
+        let mut stored = original.clone();
+        stored[1]["content"][0]["image_url"]["url"] = json!({"_i_image_blob":"blob"});
+        let mut f = Folds::default();
+        assert_eq!(f.trim_images(&original, 1), 1);
+        let attempt =
+            json!({"action":"fold_attempt","start":1,"end":3,"note":"verified","evidence":[2]});
+        f.call(&original, &attempt)?;
+        f.summary = Summary::new(&original, 3, "summary".into());
+        let snapshot = f.snapshot();
+        let mut restored = Folds::restore(&stored, snapshot.clone());
+        assert!(restored.missing_image_signatures(&snapshot));
+        assert_eq!(restored.snapshot(), json!({}));
+        restored.recover_signatures(&stored, &original, snapshot.clone());
+        assert!(!restored.missing_image_signatures(&snapshot));
+        assert_eq!(restored.visible_images(&stored), 0);
+        assert!(
+            restored.project(&stored)[1]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("summary")
+        );
+        let recovered = restored.snapshot();
+        assert_eq!(
+            Folds::restore(&stored, recovered.clone()).snapshot(),
+            recovered
+        );
+        restored.recover_signatures(&stored, &original, snapshot.clone());
+        assert_eq!(restored.snapshot(), recovered);
+
+        let mut bad = snapshot;
+        bad["prefix_summary"]["signature"] = json!("changed");
+        bad["attempt_folds"]["1"]["signature"] = json!("changed");
+        bad["image_folds"]["1:0"] = json!("changed");
+        let mut rejected = Folds::restore(&stored, bad.clone());
+        rejected.recover_signatures(&stored, &original, bad);
+        assert_eq!(rejected.project(&stored).as_ref(), stored);
+        assert_eq!(rejected.snapshot(), json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn paginated_images_inside_attempts_are_reopened_individually() -> Result<()> {
+        let images = (0..10)
+            .map(|i| json!({"type":"image_url","image_url":{"url":format!("old{i}")}}))
+            .collect::<Vec<_>>();
+        let history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":images}),
+            json!({"role":"assistant","content":"evidence".repeat(200)}),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"current"}}]}),
+        ];
+        let snapshot = json!({"image_folds":{"01:2":"bad","1:0":null,"2:0":"bad","3:0":fingerprint("current")}});
+        let mut f = Folds::restore(&history, snapshot.clone());
+        assert!(f.missing_image_signatures(&snapshot));
+        assert_eq!(f.snapshot(), json!({}));
+        f.call(
+            &history,
+            &json!({"action":"fold_attempt","start":1,"end":3,"note":"checked","evidence":[2]}),
+        )?;
+        assert_eq!(f.trim_images(&history, 10), 0);
+        let first = f.call(&history, &json!({"action":"list_images"}))?;
+        assert_eq!(first["next"], json!({"start":1,"part":8}));
+        let open = json!({"action":"unfold_image","id":"1:8","detail":"high"});
+        f.call(&history, &open)?;
+        assert!(f.call(&history, &open).is_err());
+        let last = f.call(
+            &history,
+            &json!({"action":"list_images","start":1,"part":8}),
+        )?;
+        assert_eq!(
+            last["images"][0],
+            json!({"id":"1:8","index":1,"part":8,"folded":false,"current":false,"detail":"high"})
+        );
+        assert_eq!(last["images"][1]["folded"], true);
+        assert_eq!(last["images"][2]["current"], true);
+        assert!(last["next"].is_null());
+        assert_eq!(f.visible_images(&history), 2);
+        assert_eq!(f.project_for_storage(&history)[1]["content"][2], images[8]);
+        assert_eq!(history[1]["content"], json!(images));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_attempt_edits_and_overlapping_snapshots_cannot_hide_more_history() -> Result<()> {
+        let mut history = vec![json!({"role":"system","content":"rules"})];
+        for i in 0..11 {
+            history.push(json!({"role":"user","content":format!("task {i}")}));
+            history.push(json!({"role":"assistant","content":"evidence".repeat(150)}));
+        }
+        let mut f = Folds::default();
+        let attempt =
+            json!({"action":"fold_attempt","start":1,"end":5,"note":"checked","evidence":[2,4]});
+        f.call(&history, &attempt)?;
+        let saved = f.snapshot();
+        for (field, value) in [
+            ("note", json!(" ")),
+            ("note", json!("x".repeat(513))),
+            ("evidence", json!([])),
+            ("evidence", json!([2, 2])),
+            ("end", json!(2)),
+            ("end", json!(4)),
+        ] {
+            let mut invalid = attempt.clone();
+            invalid[field] = value;
+            assert!(f.call(&history, &invalid).is_err());
+            assert_eq!(f.snapshot(), saved);
+        }
+        let mut inner = Folds::default();
+        inner.call(
+            &history,
+            &json!({"action":"fold_attempt","start":3,"end":5,"note":"inner","evidence":[4]}),
+        )?;
+        let mut overlap = saved.clone();
+        overlap["attempt_folds"]["3"] = inner.snapshot()["attempt_folds"]["3"].clone();
+        overlap["attempt_folds"]["bad"] = Value::Null;
+        assert_eq!(Folds::restore(&history, overlap).snapshot(), saved);
+        let list = f.call(&history, &json!({"action":"list_attempts"}))?;
+        assert_eq!(list["attempts"][1]["start"], 5);
+        assert_eq!(list["next_start"], 19);
+        let last = f.call(&history, &json!({"action":"list_attempts","start":19}))?;
+        assert_eq!(
+            last["attempts"],
+            json!([{"start":19,"end":21,"folded":false}])
+        );
+        for changed in [
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"steer"}),
+            json!({"role":"tool","content":"INTERRUPTED: uncertain"}),
+        ] {
+            let mut interrupted = history.clone();
+            interrupted[2] = changed;
+            assert_eq!(f.project(&interrupted).as_ref(), interrupted);
+            assert!(f.call(&interrupted, &attempt).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_parallel_results_keep_only_valid_archive_ids_in_original_result_order() -> Result<()>
+    {
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"task"}),
+            json!({"role":"assistant","content":"retain prose","tool_calls":[]}),
+        ];
+        let ids = ["a", "b", "c", "d"];
+        for id in ids {
+            history[2]["tool_calls"].as_array_mut().unwrap().push(
+                json!({"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}),
+            );
+        }
+        let addresses = [
+            "pack-3".to_owned(),
+            "pack_2".into(),
+            String::new(),
+            "x".repeat(97),
+        ];
+        for (id, address) in ids.into_iter().rev().zip(addresses) {
+            let text = format!(
+                "[Tool output {address}: retained 1024/1024 bytes for session archive; preview.]\n{}",
+                "x".repeat(1024)
+            );
+            history.push(json!({"role":"tool","tool_call_id":id,"content":text}));
+        }
+        let mut f = Folds::default();
+        let fold = |note: &str| json!({"action":"fold","batch":2,"note":note});
+        f.call(&history, &fold("retained fact"))?;
+        let saved = f.snapshot();
+        for invalid in ["", &"x".repeat(513)] {
+            assert!(f.call(&history, &fold(invalid)).is_err());
+            let mut snapshot = saved.clone();
+            snapshot["2"]["note"] = json!(invalid);
+            assert_eq!(
+                Folds::restore(&history, snapshot)
+                    .project(&history)
+                    .as_ref(),
+                history
+            );
+        }
+        let mut wrong = saved.clone();
+        wrong["2"]["ids"] = json!(ids);
+        assert_eq!(Folds::restore(&history, wrong).snapshot(), json!({}));
+        assert_eq!(f.snapshot(), saved);
+        let view = f.project(&history);
+        crate::history::validate_history(&view)?;
+        assert_eq!(view[..3], history[..3]);
+        for (index, expected) in [
+            (3, "id=pack-3"),
+            (4, "id=pack_2"),
+            (5, "read original at message 5"),
+            (6, "read original at message 6"),
+        ] {
+            let preview = view[index]["content"].as_str().unwrap();
+            assert!(preview.contains(expected));
+            assert_eq!(preview.contains("retained fact"), index == 3);
+            assert_eq!(view[index]["tool_call_id"], history[index]["tool_call_id"]);
+        }
+        f.call(&history, &json!({"action":"unfold","batch":2}))?;
+        assert_eq!(f.trim_batches(&history, usize::MAX, 0), 0);
+        assert_eq!(f.project(&history).as_ref(), history);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_folding_keeps_pending_reopened_and_failed_work_separate() -> Result<()> {
+        let mut history = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"task"}),
+        ];
+        for n in 0..8 {
+            history.push(
+                json!({"role":"assistant","content":format!("progress {n} {}", "x".repeat(1100))}),
+            );
+        }
+        history.extend([
+            json!({"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"shell","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"x".repeat(4096)}),
+            json!({"role":"assistant","content":"conclusion".repeat(150)}),
+            json!({"role":"user","content":"next"}),
+        ]);
+        let mut f = Folds::default();
+        assert_eq!(f.trim(&history, 1), 1);
+        let view = f.project(&history);
+        let marker = view[2]["content"].as_str().unwrap();
+        assert!(!marker.contains("progress 0"));
+        assert!(marker.contains("progress 7"));
+        assert_eq!(view[3..], history[12..]);
+        assert_eq!(f.trim_replies(&history, usize::MAX), 0);
+        for index in [2, 12] {
+            let mut pinned = f.clone();
+            pinned.call(&history, &json!({"action":"fold_reply","index":index}))?;
+            assert_eq!(pinned.project(&history)[3], history[3]);
+        }
+        f.call(&history, &json!({"action":"fold_reply","index":2}))?;
+        f.call(&history, &json!({"action":"unfold_reply","index":2}))?;
+        assert_eq!(f.trim_replies(&history, 1), 1);
+        assert_eq!(f.project(&history)[2], history[2]);
+        for (row, field, value) in [
+            (2, "_i_verification_status", json!("pending")),
+            (2, "content", json!([{"type":"text","text":"retain block"}])),
+            (
+                11,
+                "content",
+                json!(format!(
+                    "status: exit status: 2; timed_out: false; cancelled: false;\n{}",
+                    "x".repeat(1024)
+                )),
+            ),
+        ] {
+            let mut variant = history.clone();
+            variant[row][field] = value;
+            let mut folds = Folds::default();
+            assert_eq!(folds.trim(&variant, usize::MAX), 1);
+            let projected = folds.project(&variant);
+            assert_eq!(projected[..10], variant[..10]);
+            assert_eq!(projected.last(), variant.last());
+            crate::history::validate_history(&projected)?;
+        }
+        Ok(())
     }
 }

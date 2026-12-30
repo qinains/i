@@ -1,5 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
+const EXECUTABLE_LIMIT: usize = 128 * 1024 * 1024;
+
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -20,7 +22,7 @@ pub(super) fn copy(
     expected: Option<&str>,
 ) -> Result<PathBuf> {
     ensure!(dir.is_absolute(), "installation directory must be absolute");
-    let bytes = state::read_bounded(source, 64 * 1024 * 1024)?;
+    let bytes = state::read_bounded(source, EXECUTABLE_LIMIT)?;
     let digest = hash(&bytes);
     if let Some(expected) = expected {
         ensure!(
@@ -36,14 +38,14 @@ pub(super) fn copy(
     let target = dir.join(format!("i{}", env::consts::EXE_SUFFIX));
     regular(&target)?;
     let before = if target.try_exists()? {
-        Some(state::read_bounded(&target, 64 * 1024 * 1024)?)
+        Some(state::read_bounded(&target, EXECUTABLE_LIMIT)?)
     } else {
         None
     };
     if before.as_deref() == Some(bytes.as_slice()) {
         return Ok(target);
     }
-    if before.is_some() {
+    if let Some(original) = &before {
         ensure!(
             replace
                 || confirm(&format!(
@@ -52,7 +54,7 @@ pub(super) fn copy(
                 ))?,
             "existing executable preserved; use --replace to authorize replacement"
         );
-        let saved = backup(&target)?;
+        let saved = backup_bytes(&target, original)?;
         std::fs::set_permissions(&saved, std::fs::metadata(&target)?.permissions())?;
         eprintln!("Executable backup: {}", saved.display());
     }
@@ -67,14 +69,14 @@ pub(super) fn copy(
     }
     temporary.as_file().sync_all()?;
     ensure!(
-        hash(&state::read_bounded(temporary.path(), 64 * 1024 * 1024)?).as_bytes()
+        hash(&state::read_bounded(temporary.path(), EXECUTABLE_LIMIT)?).as_bytes()
             == digest.as_bytes(),
         "copied executable verification failed"
     );
     regular(&target)?;
     if let Some(before) = before {
         ensure!(
-            state::read_bounded(&target, 64 * 1024 * 1024)? == before,
+            state::read_bounded(&target, EXECUTABLE_LIMIT)? == before,
             "installed executable changed concurrently"
         );
         temporary.persist(&target)?;
@@ -133,7 +135,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     println!(
         "Installed: {}\nSHA256: {}",
         target.display(),
-        hash(&state::read_bounded(&target, 64 * 1024 * 1024)?)
+        hash(&state::read_bounded(&target, EXECUTABLE_LIMIT)?)
     );
     let in_path = env::var_os("PATH").is_some_and(|v| {
         env::split_paths(&v)

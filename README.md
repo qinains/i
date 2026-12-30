@@ -188,7 +188,13 @@ i --runtime console --bin /path/to/i -C /path/to/project --session-name main
 While a request or tool is running:
 
 - `/steer TEXT`: apply at the next safe boundary.
-- `/queue TEXT`: submit after the current task ends.
+- `/supplement TEXT`: include context at the next model step without interrupting the tool batch. Web supports both explicit commands; ordinary Web messages still queue.
+- Local interactive terminal: Shift+Enter (if supported) or `/questions` opens the asynchronous question picker. Use `/reply ID 2`, `/reply ID TEXT` or `/skip ID`. Web shows separate question cards. Independent work can continue. The original options stay in history; a separate `↪ Re:` entry shows your answer.
+- Async question kinds: `optional` allows completion, `decision` (default) allows only independent reads and more questions, `blocking` waits before any more work. Replies are not approvals.
+- After a terminal restart, use `/recover` to check tool outcomes and `/questions` for unanswered questions. Replies at idle are drafts: use `/restore`, review and press Enter to send. Opening a draft does not acknowledge it. Use `/restore --discard` to discard reviewed copies.
+- During a local Goal, `/goal append` and `/goal append-doc` version the requirements. At a safe boundary the worker drops outstanding calls from the old plan and hands off for replanning, subject to budget and safety checks.
+- `/queue TEXT`: submit after the current task ends. `/queue` lists follow-ups and recent input status. Interrupted local follow-ups are held for review, not replayed.
+- Managed ChatGPT requests with uncertain submission stop by default. Local foreground interactive users can opt into potentially billable retries with `uncertain_retries` (1–3 or `"unlimited"`), subject to other limits. See [Networking](docs/network.md).
 - `/approve`, `/deny`: answer a pending approval.
 - When the model asks a question, the console flashes `!`. Enter a choice number or `/answer TEXT`; neither grants tool permission. In Web, answer in the separate question panel. Esc twice in the console, or **Stop task** in Web, cancels the task.
 - `/jobs` shows local task state, elapsed time and queued work. It does not poll the model or reconnect a process after a restart.
@@ -197,7 +203,7 @@ While a request or tool is running:
 - `/new` starts a fresh session; `/resume [NAME]` lists or selects saved workspace sessions. Neither sends a model request.
 - `/exit`: finish the current task, then exit; Ctrl-C aborts the active task and cleans up the console child.
 
-Applied steering is persisted and acknowledged only after a successful save. Pending inbox entries and queued follow-ups are temporary and are not crash-durable. Approval frames on stderr use a per-child token.
+Local steering, supplements and asynchronous replies are kept in a session-scoped inbox until saved. After failure or restart, use `/restore` to review unconsumed inputs; they do not carry into unrelated work. Goal settlement can save late guidance directly to the original goal. Queued follow-ups and unanswered prompts are not crash-durable. Approval frames on stderr use a per-child token.
 
 `/fork --worktree NAME` is native-only and runs from the Git repository root. It creates a detached sibling worktree from committed `HEAD` and a separate saved conversation. Uncommitted files are not copied; the original worktree is not switched. Open the printed directory and run `/resume NAME`.
 

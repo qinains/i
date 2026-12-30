@@ -64,7 +64,7 @@ impl Tool {
     }
 }
 
-fn safe(text: &str) -> String {
+pub(crate) fn safe(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control() && !matches!(ch, '\n' | '\t') {
@@ -180,59 +180,44 @@ impl TurnChanges {
         }
     }
 
-    pub fn finish(self) -> Vec<ToolLog> {
-        self.finish_groups(true)
-    }
-
-    pub fn inline(self) -> Option<ToolLog> {
-        self.finish_groups(false).pop()
-    }
-
-    fn finish_groups(self, separate: bool) -> Vec<ToolLog> {
-        let mut files = self.files.into_values().collect::<Vec<_>>();
-        let visible = if separate { 5 } else { 1 };
-        if files.len() > visible {
-            let rest = files.drain(visible - 1..).flatten().collect();
-            files.push(rest);
+    pub fn snapshot(&self) -> Option<ToolLog> {
+        if self.files.is_empty() {
+            return None;
         }
-        files
-            .into_iter()
-            .map(|files| {
-                let outcome = OnceLock::new();
-                let mut result = Value::Null;
-                result["display"]["diff"]["files"] = Value::Array(files);
-                let _ = outcome.set(Settlement {
-                    status: Outcome::Done,
-                    result: Some(result),
-                });
-                let tool = Tool {
-                    progress: None,
-                    number: 1,
-                    call: Value::Null,
-                    summary: crate::labels::WORK[1].clone(),
-                    outcome: Arc::new(outcome),
-                };
-                ToolLog {
-                    changes_only: true,
-                    next: 1,
-                    entries: VecDeque::from([tool]),
-                    preview: if self.partial {
-                        "…".into()
-                    } else {
-                        String::new()
-                    },
-                    ..Default::default()
-                }
-            })
-            .collect()
+        let files = self.files.values().flatten().cloned().collect();
+        let outcome = OnceLock::new();
+        let mut result = Value::Null;
+        result["display"]["diff"]["files"] = Value::Array(files);
+        let _ = outcome.set(Settlement {
+            status: Outcome::Done,
+            result: Some(result),
+        });
+        let tool = Tool {
+            progress: None,
+            number: 1,
+            call: Value::Null,
+            summary: crate::labels::WORK[1].clone(),
+            outcome: Arc::new(outcome),
+        };
+        Some(ToolLog {
+            changes_only: true,
+            next: 1,
+            entries: VecDeque::from([tool]),
+            preview: if self.partial {
+                "…".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        })
     }
 }
 
 impl ToolLog {
     pub fn changes_title(&self, open: bool) -> String {
         format!(
-            "  {} Δ {}{}{}",
-            if open { "▼" } else { "▸" },
+            "  {} {}{}{}",
+            if open { "▾" } else { "▸" },
             crate::labels::WORK[1],
             self.changes_since(0),
             self.preview
@@ -373,6 +358,17 @@ impl ToolLog {
             .collect()
     }
 
+    pub fn remap_file(&self, old: &Self, (id, index): (usize, usize)) -> Option<(usize, usize)> {
+        fn diffs(log: &ToolLog, id: usize) -> Option<&Value> {
+            log.entries.iter().find(|t| t.number == id)?.result()
+        }
+        let path = file_diffs(&diffs(old, id)?["display"]["diff"]).get(index)?["path"].as_str()?;
+        let index = file_diffs(&diffs(self, id)?["display"]["diff"])
+            .iter()
+            .position(|f| f["path"] == path)?;
+        Some((id, index))
+    }
+
     pub fn file_details(
         &self,
         start: usize,
@@ -447,6 +443,16 @@ impl ToolLog {
     pub fn latest_failed(&self) -> Option<usize> {
         let t = self.entries.back()?;
         (t.outcome.get()?.status.state() == "Failed").then_some(t.number)
+    }
+    // Shell timing frames carry no call ID. Never guess between concurrent shells.
+    pub fn pending_shell_number(&self) -> Option<usize> {
+        let mut shells = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|t| t.call["name"] == "shell" && t.outcome.get().is_none());
+        let first = shells.next()?;
+        shells.next().is_none().then_some(first.number)
     }
     pub fn live_shell(&self, id: usize) -> bool {
         self.entries.back().is_some_and(|t| {
@@ -722,6 +728,109 @@ fn diff(body: &mut String, path: &str, diff: &Value, color: bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn restored_tool_results_do_not_accept_late_outputs_or_invalid_archive_links() {
+        let call = json!({"type":"tool","id":"a","name":"shell","_progress":"checking",
+            "arguments":r#"{"command":"echo ok","description":" "}"#});
+        for (id, valid) in [
+            ("pack-42", true),
+            ("", false),
+            ("x/y", false),
+            (&"x".repeat(97), false),
+        ] {
+            let result = json!({"type":"tool_result","id":"a","text":format!("[Tool output {id}: ...]"),
+                "display":{"output":"snippet","truncated":true}});
+            let mut log = ToolLog::from_archive(&[call.clone(), result]);
+            assert_eq!(log.command(1).as_deref(), Some("echo ok"));
+            assert!(log.command(2).is_none());
+            let before = log.details(1, false).unwrap();
+            assert!(before.contains("checking") && before.contains("snippet"));
+            assert_eq!(before.contains("/outputs "), valid);
+            log.apply(json!({"type":"shell_preview","delta":"late"}));
+            log.apply(json!({"type":"tool_result","id":"a","text":"ERROR: late"}));
+            assert_eq!(log.details(1, false).unwrap(), before);
+            assert!(log.settled_success(1));
+        }
+        let mut log = ToolLog::from_archive(&[call]);
+        log.apply(json!({"type":"tool_result","id":"a","text":"late success"}));
+        assert!(!log.settled_success(1));
+        assert!(!log.details(1, false).unwrap().contains("late success"));
+        assert!(log.list()[0].1.contains(&crate::labels::OUTCOME[1]));
+        log.apply(json!({"type":"tool","id":"b","name":"read","arguments":"{}"}));
+        log.apply(json!({"type":"tool_result","id":"b","interrupted":true}));
+        assert!(!log.settled_success(2));
+        assert!(log.command(2).is_none());
+    }
+
+    #[test]
+    fn turn_summary_retains_earlier_changes_when_file_row_or_byte_limits_are_reached() {
+        let mut changes = TurnChanges::default();
+        changes.record(
+            1,
+            &json!({"files":[{},{"path":""},{"path":"x".repeat(1025)}]}),
+        );
+        assert!(changes.snapshot().is_none());
+        changes.record(
+            2,
+            &json!({"path":"large","rows":[{"text":"a".repeat(512*1024)}]}),
+        );
+        for n in 0..128 {
+            changes.record(
+                3,
+                &json!({"path":format!("file-{n:03}"),"added":1,"removed":2}),
+            );
+        }
+        for n in 0..128 {
+            changes.record(n + 4, &json!({"path":"file-000","added":1,"removed":0}));
+        }
+        let log = changes.snapshot().unwrap();
+        let files = log.file_entries_since(0);
+        assert_eq!(files.len(), 128);
+        assert_eq!(files[126].2, "file-126");
+        assert_eq!(log.file_details(0, 1, 0).unwrap().1.count(), 128);
+        let (id, index, path) = files.last().unwrap();
+        assert_eq!(path, "large");
+        let omitted = log.file_details(0, *id, *index).unwrap().1.next().unwrap();
+        assert!(omitted.contains(&crate::labels::DIFF[6]) && !omitted.contains("aaaa"));
+        assert!(log.changes_title(false).contains("+254 -254…"));
+    }
+
+    #[test]
+    fn result_diff_distinguishes_partial_renames_empty_files_and_truncated_edits() {
+        let mut log = ToolLog::default();
+        let args = json!({"edits":[{"old":"old\n".repeat(65),"new":"unused"}]});
+        log.apply(json!({"type":"tool","name":"edit","id":"e","arguments":args.to_string()}));
+        assert_eq!(
+            log.details(1, false).unwrap().matches("- old\n").count(),
+            64
+        );
+        assert!(log.changes_since(0).is_empty());
+        let files = json!([
+            {},{"path":"new","from":"old\nname","status":"R"},
+            {"path":"deleted","status":"D","rows":[]},
+            {"path":"added","status":"A","new_file":true,"rows":[]},
+            {"path":"modified","status":"M","rows":[]},
+            {"path":"other","status":"R","truncated":true,"rows":[
+                {"kind":"add","text":"up","no_newline":true},{"kind":"remove","text":"down"},
+                {"kind":"context","text":"around"},{"kind":"gap"}]}
+        ]);
+        log.apply(json!({"type":"tool_result","id":"e","display":{"diff":{"files":files}}}));
+        let detail = log.details(1, true).unwrap();
+        assert!(detail.contains("R old name → new"));
+        assert!(detail.contains("\x1b[32m") && detail.contains("\x1b[31m"));
+        assert!(detail.contains("around") && !detail.contains("- old\n"));
+        for index in [5, 7, 8, 9, 10] {
+            assert!(detail.contains(&crate::labels::DIFF[index]));
+        }
+        assert!(log.changes_since(0).ends_with("+1 -1…"));
+        assert_eq!(log.file_entries_since(0).len(), 5);
+        assert!(log.file_entries_since(1).is_empty());
+        let (name, mut chunks) = log.file_details(0, 1, 5).unwrap();
+        assert_eq!(name, "other");
+        assert!(chunks.next().unwrap().contains("#1 other"));
+    }
+
     #[test]
     fn live_shell_preview_is_bounded_and_replaced_on_failure() {
         let mut log = ToolLog::default();

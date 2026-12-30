@@ -281,6 +281,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn samples_are_bounded_but_totals_include_unsampled_work() {
+        let meter = Meter::enabled();
+        let history = [
+            json!({"role":"developer","content":"a"}),
+            json!({"role":"user","content":"old"}),
+            json!({"role":"assistant","tool_calls":[{"function":{"arguments":"{}"}}]}),
+            json!({"role":"tool","content":"done"}),
+            json!({"role":"user","content":[{"type":"input_text","text":"go"},
+                {"type":"image_url","image_url":{"url":"PRIVATE_IMAGE"}}]}),
+        ];
+        let body = json!({"messages": history});
+        for i in 0..33 {
+            meter.model_input(&history);
+            meter.wire_request("http", Shape::from_body(&body), i == 1);
+        }
+        let report = meter.snapshot();
+        let samples = &report["request_composition"];
+        assert_eq!(samples["requests"], 33);
+        assert_eq!(
+            samples["first_32_requests_text_bytes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            32
+        );
+        assert_eq!(
+            samples["text_bytes"],
+            json!({"system":33,"history":165,"tool_output":132,"current_input":66})
+        );
+        let wire = samples["http_body_samples"].as_array().unwrap();
+        assert_eq!(wire.len(), 32);
+        assert_eq!(wire[1]["kind"], "summary");
+        assert!(wire[1]["data"]["compared_prefix_items"].is_null());
+        assert_eq!(wire[2]["data"]["compared_prefix_items"], history.len());
+        assert!(!report.to_string().contains("PRIVATE_IMAGE"));
+    }
+
+    #[test]
+    fn disabled_meter_stays_inert_and_reset_only_clears_timing() {
+        let off = Meter::default();
+        assert!(!off.audits_requests());
+        drop(off.span("disabled"));
+        off.tool_input("read", &json!({}));
+        off.tool_output("read", 1, 1);
+        off.model_input(&[]);
+        off.wire_request("http", Shape::from_body(&json!({})), false);
+        assert_eq!(off.snapshot(), Value::Null);
+
+        let meter = Meter::enabled();
+        assert!(meter.audits_requests());
+        drop(meter.span("setup"));
+        meter.folded(2, 3);
+        meter.folded_inputs(4);
+        for id in 0..513 {
+            meter.tool_input("read", &json!({"id":id}));
+        }
+        meter.tool_input("read", &json!({"id":0}));
+        meter.tool_input("edit", &json!({"id":0}));
+        meter.tool_output("read", 5, 2);
+        meter.tool_output("edit", 4, 3);
+        meter.reset_clock();
+        let report = meter.snapshot();
+        assert!(report["exclusive_ms"].get("setup").is_none());
+        assert_eq!(
+            report["folding"],
+            json!({"tool_batches":2,"older_replies":3})
+        );
+        assert_eq!(report["older_inputs_folded"], 4);
+        assert_eq!(
+            report["tool"],
+            json!({"calls":515,"captured_text_bytes":9,
+            "rendered_text_bytes":5,"largest_captured":{"name":"read","bytes":5},
+            "repeated_read_patterns":1,"untracked_read_patterns":1})
+        );
+    }
+
+    #[test]
     fn host_diagnostics_are_not_wire_evidence() {
         let meter = Meter::enabled();
         let body = json!({"messages":[{"role":"user","content":"PRIVATE_TEXT"}]});

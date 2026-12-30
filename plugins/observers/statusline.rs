@@ -124,7 +124,9 @@ pub struct Resources {
     last_usage: Option<LastUsage>,
     last_main_usage: Option<LastUsage>,
     model: Option<Lane>,
+    cache_refresh: Option<Lane>,
     summary: Option<Lane>,
+    delegate: Option<Lane>,
     fold_stats: Option<FoldStats>,
     prefix: Option<Prefix>,
     prefix_stats: Option<PrefixStats>,
@@ -156,6 +158,8 @@ struct ImageUsage {
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 struct Lane {
+    input: Option<ImageUsage>,
+    output: Option<ImageUsage>,
     paired_input: Option<u64>,
     paired_cached: Option<u64>,
     requests: u64,
@@ -168,6 +172,10 @@ struct Lane {
     cache_zero_after_append: u64,
     priced_responses: Option<u64>,
     estimated_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_micros: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 struct Prefix {
@@ -233,19 +241,21 @@ impl Resources {
         })
     }
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let meter = serde_json::from_slice::<Self>(bytes).ok()?;
-        (meter.requests > 0
-            && meter.priced_responses <= meter.requests
-            && meter
+        serde_json::from_slice(bytes).ok().filter(Self::valid)
+    }
+
+    fn valid(&self) -> bool {
+        self.requests > 0
+            && self.priced_responses <= self.requests
+            && self
                 .request_limit
-                .is_none_or(|limit| limit >= meter.requests)
-            && meter
+                .is_none_or(|limit| limit >= self.requests)
+            && self
                 .estimated_usd
                 .is_none_or(|value| value.is_finite() && value >= 0.0)
-            && meter
+            && self
                 .price_limit_usd
-                .is_none_or(|value| value.is_finite() && value > 0.0))
-        .then_some(meter)
+                .is_none_or(|value| value.is_finite() && value > 0.0)
     }
 
     fn display(self) -> String {
@@ -268,6 +278,9 @@ impl Resources {
         }
         if let Some(summary) = self.summary.filter(|lane| lane.requests > 0) {
             label.push_str(&format!(" · Summary {}", summary.requests));
+        }
+        if let Some(delegate) = self.delegate.filter(|lane| lane.requests > 0) {
+            label.push_str(&format!(" · Delegated {}", delegate.requests));
         }
         label
     }
@@ -306,7 +319,11 @@ pub fn detail(context: Option<ContextMeter>, resources: Option<Resources>) -> St
                 image.0, image.1
             ));
         }
-        for (label, lane) in [("Task", resources.model), ("Summary", resources.summary)] {
+        for (label, lane) in [
+            ("Task", resources.model),
+            ("Summary", resources.summary),
+            ("Delegated", resources.delegate),
+        ] {
             if let Some(lane) = lane.filter(|lane| lane.requests > 0) {
                 let cache = lane.cache_basis_points.map_or_else(
                     || "not reported".into(),
@@ -331,6 +348,9 @@ pub fn detail(context: Option<ContextMeter>, resources: Option<Resources>) -> St
                     "{label}: {} requests; provider cache {cache}{cost}",
                     lane.requests
                 ));
+                if let Some(pending) = lane.pending.filter(|n| *n > 0 && *n <= lane.requests) {
+                    lines.push(format!("{label}: {pending} awaiting confirmation"));
+                }
                 if let (Some(input), Some(cached)) = (lane.paired_input, lane.paired_cached)
                     && input > 0
                     && cached <= input
@@ -570,7 +590,9 @@ pub fn items(data: &Value, fields: &[Bottom]) -> Vec<(Bottom, String)> {
     let meter = serde_json::from_value::<ContextMeter>(data["context"].clone())
         .ok()
         .filter(|meter| meter.capacity > 0 || meter.used == 0);
-    let resources = serde_json::from_value::<Resources>(data["resources"].clone()).ok();
+    let resources = serde_json::from_value::<Resources>(data["resources"].clone())
+        .ok()
+        .filter(Resources::valid);
     let mut parts = Vec::new();
     use Bottom::*;
     for selected in fields {
@@ -586,7 +608,23 @@ pub fn items(data: &Value, fields: &[Bottom]) -> Vec<(Bottom, String)> {
                     if let Ok(slot) = serde_json::from_value::<Slot>(value.clone())
                         && slot.valid()
                     {
-                        parts.push((*selected, slot.display()));
+                        // The wire slot remains the latest response. Use the model lane's
+                        // token-weighted totals, never an average of per-response rates.
+                        let mut shown = slot;
+                        if data["cache_last_request"] != true
+                            && shown.label.eq_ignore_ascii_case("cache")
+                            && let Some(lane) = resources.and_then(|r| r.model)
+                            && lane.responses > 0
+                        {
+                            shown.bps = lane.cache_basis_points;
+                            shown.paired = lane.cache_paired_responses;
+                            shown.responses = lane.responses;
+                            if !shown.valid() {
+                                shown.bps = None;
+                                shown.paired = 0;
+                            }
+                        }
+                        parts.push((*selected, shown.display()));
                     }
                 }
                 (parts.len() == before && data["show_provider_stats"] == true)
@@ -703,6 +741,39 @@ mod tests {
         }
         assert!(Layout::toggle(path, "top:unknown").is_err());
         assert!(!Layout::load(path).unwrap().emoji);
+    }
+
+    #[test]
+    fn cache_mode_uses_weighted_main_totals_and_preserves_last_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("statusline.json"), r#"{"bottom":["cache"]}"#).unwrap();
+        let mut data = json!({
+            "slots":[{"label":"Cache","bps":0,"paired":1,"responses":1},
+                     {"label":"Other","bps":5000,"paired":1,"responses":1}],
+            "resources":{"requests":4,"priced_responses":0,
+                "model":{"requests":3,"responses":3,"cache_paired_responses":2,
+                         "cache_basis_points":9880,"paired_input":10000,"paired_cached":9880},
+                "summary":{"requests":1,"responses":1,"cache_paired_responses":1,"cache_basis_points":10000}}
+        });
+        let render = |data: &Value| parts(data, &[Bottom::Cache]);
+        assert!(!Layout::load(path).unwrap().cache_last_request);
+        assert_eq!(render(&data), ["Cache 98.8% (2/3)", "Other 50%"]);
+        Layout::toggle(path, "cache_last_request").unwrap();
+        data["cache_last_request"] = json!(Layout::load(path).unwrap().cache_last_request);
+        assert_eq!(render(&data), ["Cache 0%", "Other 50%"]);
+        data["slots"][0]["bps"] = Value::Null;
+        data["slots"][0]["paired"] = json!(0);
+        assert_eq!(render(&data)[0], "Cache:n/a");
+        data["cache_last_request"] = json!(
+            Layout::toggle(path, "reset_bottom")
+                .unwrap()
+                .cache_last_request
+        );
+        assert_eq!(render(&data)[0], "Cache 98.8% (2/3)");
+        data["resources"]["model"]["cache_paired_responses"] = json!(0);
+        data["resources"]["model"]["cache_basis_points"] = Value::Null;
+        assert_eq!(render(&data)[0], "Cache:n/a");
     }
 
     #[test]
@@ -841,6 +912,23 @@ mod tests {
     }
 
     #[test]
+    fn delegated_receipts_survive_the_console_round_trip() {
+        let frame = json!({"requests":3,"priced_responses":2,"estimated_usd":0.5,
+            "delegate":{"requests":2,"responses":1,"cache_paired_responses":0,
+                "pending":1,"reserved_micros":425,"estimated_usd":0.25,"priced_responses":1,
+                "input":{"tokens":4,"reported_responses":1},"output":{"tokens":3,"reported_responses":1}}});
+        let meter = Resources::parse(frame.to_string().as_bytes()).unwrap();
+        let saved = json!(meter);
+        for (key, value) in frame["delegate"].as_object().unwrap() {
+            assert_eq!(saved["delegate"][key], *value, "{key}");
+        }
+        let text = detail(None, Some(meter));
+        assert!(text.contains("Delegated: 2 requests; provider cache not reported; reference cost $0.250000 (priced 1/2)"));
+        assert!(text.contains("Delegated: 1 awaiting confirmation"));
+        assert!(text.contains(" · Delegated 2"));
+    }
+
+    #[test]
     fn resource_meter_distinguishes_unknown_window_and_reference_cost_soft_cap() {
         let data = json!({"context":{"used":0,"capacity":0},"resources":{
             "requests":2,"request_limit":8,"estimated_usd":0.014,"priced_responses":1,"price_limit_usd":0.05
@@ -931,5 +1019,177 @@ mod tests {
         );
         let unknown: ContextMeter = serde_json::from_value(json!({"used":0,"capacity":0})).unwrap();
         assert_eq!(unknown.display(), "Ctx --");
+    }
+
+    #[test]
+    fn statusline_cannot_render_rejected_resource_frames() {
+        let mut data = json!({"model":"local","resources":{
+            "requests":1,"priced_responses":1,"estimated_usd":0.01,"price_limit_usd":0.05}});
+        let fields = [
+            Bottom::Model,
+            Bottom::Requests,
+            Bottom::Cost,
+            Bottom::Budget,
+        ];
+        assert_eq!(
+            parts(&data, &fields),
+            ["local", "Req:1", "~$0.010", "SoftCap:$0.0500"]
+        );
+        data["resources"]["estimated_usd"] = json!(-1);
+        assert!(Resources::parse(data["resources"].to_string().as_bytes()).is_none());
+        assert_eq!(render(&data), "local");
+        assert_eq!(parts(&data, &fields), ["local"]);
+    }
+
+    #[test]
+    fn budget_meter_rejects_impossible_totals_without_discarding_reported_zero() {
+        assert!(ContextMeter::parse(br#"{"used":1,"capacity":0}"#).is_none());
+        let empty = ContextMeter::parse(br#"{"used":0,"capacity":0}"#);
+        assert_eq!(
+            detail(empty, None),
+            "Ctx --\nNo usage reported for the current task"
+        );
+        let frame = json!({"requests":2, "request_limit":2, "priced_responses":2,
+                           "estimated_usd":0, "price_limit_usd":0.125});
+        let parse = |frame: &Value| Resources::parse(frame.to_string().as_bytes());
+        for (field, invalid) in [
+            ("requests", json!(0)),
+            ("request_limit", json!(1)),
+            ("priced_responses", json!(3)),
+            ("estimated_usd", json!(-0.1)),
+            ("price_limit_usd", json!(0)),
+            ("price_limit_usd", json!("unknown")),
+        ] {
+            let mut broken = frame.clone();
+            broken[field] = invalid;
+            assert!(parse(&broken).is_none(), "{broken}");
+        }
+        let meter = parse(&frame).unwrap();
+        assert_eq!(meter.display(), "Req 2/2 · Est. $0.0000 · Soft cap $0.1250");
+        let mut report = json!({"resources":frame});
+        for (cost, expected) in [
+            (0.0, "~$0.0000"),
+            (0.00001, "<$0.0001"),
+            (0.005, "~$0.0050"),
+            (1.25, "~$1.25"),
+        ] {
+            report["resources"]["estimated_usd"] = json!(cost);
+            assert_eq!(parts(&report, &[Bottom::Cost, Bottom::Pricing]), [expected]);
+        }
+    }
+
+    #[test]
+    fn budget_meter_separates_estimates_measurements_and_shared_receipts() {
+        let frame = json!({
+            "context":{"used":8000,"capacity":10000,"display_estimate":3000,"source":"estimate",
+                "state":"fold_threshold","changes":2,"image_count":2,"image_count_estimated":1,
+                "usage_prefix_messages":4,"measured_image_tokens":500},
+            "resources":{"requests":3,"priced_responses":2,"estimated_usd":0.5,
+                "last_usage":{"input":10,"cached":0,"output":4},
+                "last_main_usage":{"input":80,"cached":20},
+                "reported_image_input":{"tokens":700,"reported_responses":2},
+                "summary":{"requests":1,"responses":1,"cache_paired_responses":0},
+                "fold_stats":{"changes":2,"provider_input_pair":[100,80]}}
+        });
+        let context = ContextMeter::parse(frame["context"].to_string().as_bytes()).unwrap();
+        let meter = Resources::parse(frame["resources"].to_string().as_bytes()).unwrap();
+        assert_eq!(
+            parts(
+                &frame,
+                &[
+                    Bottom::Context,
+                    Bottom::Images,
+                    Bottom::Summary,
+                    Bottom::Compression
+                ]
+            ),
+            [
+                "Ctx 30% (fold threshold) ↓2",
+                "Img:2",
+                "Summary:1",
+                "Fold ×2"
+            ]
+        );
+        assert_eq!(meter.provider_input_pair(), Some((100, 80)));
+        assert_eq!(meter.fold_totals(), Some((2, None, None)));
+        let text = detail(Some(context), Some(meter));
+        for message in [
+            "8000 / 10000 (conservative UTF-8 byte estimate)",
+            "Ctx ≈ 3000 / 10000 · UTF-8 ≤ 8000",
+            "Measured prefix: 4 messages; 1 image(s) use the per-image estimate",
+            "Measured single-image sample: 500 tokens",
+            "Provider-reported image input: 700 tokens (2 responses)",
+            "provider cache 25.0% (20/80 input tokens) · main model",
+            "Last provider response: input 10; cached input 0; output 4",
+            "Req 3 · Est. $0.5000 · Priced 2/3 · Summary 1",
+        ] {
+            assert!(text.contains(message), "{text}");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            meter.share_meter(std::time::Duration::from_millis(2300), &[]),
+            json!({"elapsed_seconds":2,"requests":3,"estimated_usd":0.5,"priced_responses":2,
+                "last_usage":frame["resources"]["last_usage"],"slots":[]})
+        );
+    }
+
+    #[test]
+    fn cache_meter_rejects_invalid_slots_and_never_falls_back_to_a_stale_rate() {
+        let slot = json!({"label":"Cache","paired":1,"responses":1,"bps":4});
+        let valid = parse(json!([slot]).to_string().as_bytes()).unwrap();
+        assert_eq!(valid[0].display(), "Cache <0.1%");
+        for (field, value) in [
+            ("label", json!(" ")),
+            ("label", json!("x".repeat(21))),
+            ("label", json!("A\nB")),
+            ("responses", json!(0)),
+            ("paired", json!(2)),
+            ("paired", json!(0)),
+            ("bps", Value::Null),
+        ] {
+            let mut invalid = slot.clone();
+            invalid[field] = value;
+            assert!(parse(json!([slot, invalid]).to_string().as_bytes()).is_none());
+        }
+        let mut data = json!({"slots":[null, slot], "resources":{"requests":1,"priced_responses":0,
+            "model":{"requests":1,"responses":1,"cache_paired_responses":2,"cache_basis_points":7000}}});
+        assert_eq!(parts(&data, &[Bottom::Cache]), ["Cache:n/a"]);
+        data["resources"]["model"]["responses"] = json!(0);
+        assert_eq!(parts(&data, &[Bottom::Cache]), ["Cache <0.1%"]);
+    }
+
+    #[test]
+    fn cache_meter_omits_unpaired_counts_and_labels_unknown_prefixes() {
+        let mut frame = json!({"requests":2,"priced_responses":0,
+            "prefix_stats":{"stable":0,"system":0,"tools":0,"history":0,"images":0,"unknown":1,"paired":0},
+            "prefix":{"compared_prefix_items":1,"input_items":3,"prefix_scan_capped":true,
+                "first_change":"scan_capped","first_changed_item":1,"image_changed":true},
+            "model":{"requests":2,"responses":2,"cache_zero_reads":2,"cache_zero_after_append":1,
+                "cache_paired_responses":1}});
+        let report = |v: &Value| detail(None, Resources::parse(v.to_string().as_bytes()));
+        for (input, cached, pairs, pending) in [(0, 0, 1, 0), (10, 11, 1, 3), (10, 5, 0, 0)] {
+            frame["last_usage"] = json!({"input":input,"cached":cached});
+            frame["model"]["paired_input"] = json!(input);
+            frame["model"]["paired_cached"] = json!(cached);
+            frame["model"]["cache_paired_responses"] = json!(pairs);
+            frame["model"]["pending"] = json!(pending);
+            let text = report(&frame);
+            assert!(!text.contains("paired tokens:"), "{text}");
+            assert!(!text.contains("awaiting confirmation"));
+            assert_eq!(text.contains("Last request:"), input > 0 && cached <= input);
+        }
+        let text = report(&frame);
+        assert!(text.contains("2 responses with zero cached tokens; 1 after append-only changes"));
+        assert!(text.contains("Turn prefix: 1 unknown comparisons"));
+        assert!(
+            text.contains(
+                "scan limit reached; first differing index 1; image changed; scan capped"
+            )
+        );
+        frame["model"]["cache_zero_after_append"] = json!(0);
+        frame["prefix_stats"]["stable"] = json!(1);
+        let text = report(&frame);
+        assert!(text.contains("Provider cache on stable prefixes: not reported"));
+        assert!(!text.contains("after append-only changes"));
     }
 }

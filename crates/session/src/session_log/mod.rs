@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SNAPSHOT_MAX: usize = 64 * 1024 * 1024;
+pub const SNAPSHOT_MAX: usize = 128 * 1024 * 1024;
 const LOG_TARGET: usize = 4 * 1024 * 1024;
 const LOG_MAX: usize = 64 * 1024 * 1024;
 const RECORD_TARGET: u64 = 128;
@@ -19,8 +19,14 @@ fn rotation_due(seq: u64, bytes: usize, snapshot: usize) -> bool {
     bytes > LOG_TARGET || seq > 4096 || (seq > RECORD_TARGET && bytes >= snapshot / 4)
 }
 pub use i_context_budget::SAVED_TOOL_DIFF;
+mod effect;
 pub mod index;
 mod resume;
+mod segments;
+pub use segments::{
+    Checkpoint, FULL_MAX, rebuild_positions, remove_segments, split as segment_snapshot,
+    visit_history, visit_history_until,
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -44,6 +50,11 @@ enum Change {
     },
     TaskCard {
         card: Option<Value>,
+    },
+    Forked {
+        parent: String,
+        through: usize,
+        anchor: Option<String>,
     },
     Meter {
         totals: super::session_meter::Totals,
@@ -126,6 +137,16 @@ fn apply_after(
     change: Change,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    apply_offset(state, change, 0, publish)
+}
+
+// WAL positions and message IDs are global even when immutable segments stay on disk.
+fn apply_offset(
+    state: &mut Value,
+    change: Change,
+    base: usize,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     ensure!(state.is_object(), "invalid session checkpoint");
     match change {
         Change::Commit {
@@ -143,10 +164,13 @@ fn apply_after(
             let messages = state["messages"]
                 .as_array_mut()
                 .context("missing session messages")?;
-            ensure!(keep <= messages.len(), "invalid session commit prefix");
-            let replaced = keep < messages.len();
+            let local = keep
+                .checked_sub(base)
+                .context("commit replaces an immutable segment")?;
+            ensure!(local <= messages.len(), "invalid session commit prefix");
+            let replaced = local < messages.len();
             publish()?;
-            messages.truncate(keep);
+            messages.truncate(local);
             messages.extend(tail);
             if replaced {
                 state.as_object_mut().unwrap().remove("older_projections");
@@ -252,6 +276,18 @@ fn apply_after(
                 calls[index]["result"] = result;
             }
         }
+        Change::Forked {
+            parent,
+            through,
+            anchor,
+        } => {
+            ensure!(
+                state["fork_origin"].is_null(),
+                "thread already has an origin"
+            );
+            publish()?;
+            state["fork_origin"] = json!({"parent":parent,"through":through,"anchor":anchor});
+        }
         Change::TaskCard { card } => {
             publish()?;
             if let Some(card) = card {
@@ -324,9 +360,32 @@ struct Loaded {
 }
 
 fn load(path: &Path, hydrate_images: bool) -> Result<Loaded> {
+    load_window(path, hydrate_images, false).map(|(loaded, _)| loaded)
+}
+fn load_window(
+    path: &Path,
+    hydrate_images: bool,
+    window: bool,
+) -> Result<(Loaded, Vec<segments::Part>)> {
     for _ in 0..3 {
         let mut state: Value = serde_json::from_slice(&bytes(path, SNAPSHOT_MAX)?)
             .context("parse session snapshot")?;
+        let parts: Vec<segments::Part> = if window && state["version"] == 2 {
+            let parts = serde_json::from_value::<Vec<segments::Part>>(
+                state
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("segments")
+                    .context("missing segments")?,
+            )?;
+            segments::validate(2, &parts)?;
+            state["version"] = json!(1);
+            parts
+        } else {
+            segments::expand(path, &mut state)?;
+            Vec::new()
+        };
+        let base = parts.iter().map(|p| p.count).sum::<usize>();
         ensure!(
             state["version"] == 1 && state["messages"].is_array(),
             "invalid session snapshot"
@@ -335,12 +394,15 @@ fn load(path: &Path, hydrate_images: bool) -> Result<Loaded> {
             if hydrate_images {
                 super::session_images::convert(path, &mut state, false)?;
             }
-            return Ok(Loaded {
-                state,
-                log: None,
-                seq: 0,
-                end: 0,
-            });
+            return Ok((
+                Loaded {
+                    state,
+                    log: None,
+                    seq: 0,
+                    end: 0,
+                },
+                parts,
+            ));
         };
         let log = log_path(
             path,
@@ -372,19 +434,22 @@ fn load(path: &Path, hydrate_images: bool) -> Result<Loaded> {
                 record.seq == seq + 1,
                 "missing or reordered session log entry"
             );
-            apply(&mut state, record.change)?;
+            apply_offset(&mut state, record.change, base, || Ok(()))?;
             seq = record.seq;
             end += line.len() + 1;
         }
         if hydrate_images {
             super::session_images::convert(path, &mut state, false)?;
         }
-        return Ok(Loaded {
-            state,
-            log: Some(log),
-            seq,
-            end,
-        });
+        return Ok((
+            Loaded {
+                state,
+                log: Some(log),
+                seq,
+                end,
+            },
+            parts,
+        ));
     }
     bail!("session log missing or snapshot changed while reading");
 }
@@ -641,7 +706,7 @@ impl Writer {
         Ok(std::borrow::Cow::Owned(rows))
     }
 
-    fn snapshot(&mut self, mut state: Value) -> Result<()> {
+    fn snapshot(&mut self, mut state: Value, parts: Vec<segments::Part>) -> Result<()> {
         let started = std::time::Instant::now();
         let generation = uuid::Uuid::new_v4().simple().to_string();
         let new_log = log_path(&self.path, &generation)?;
@@ -649,6 +714,7 @@ impl Writer {
         let mut temp = tempfile::NamedTempFile::new_in(parent(&self.path))?;
         let mut encoded = state.clone();
         super::session_images::convert_known(&self.path, &mut encoded, true, &self.image_refs)?;
+        segments::extend(&self.path, &mut encoded, parts)?;
         {
             let mut buffer = io::BufWriter::with_capacity(64 * 1024, &mut temp);
             serde_json::to_writer(&mut buffer, &encoded)?;
@@ -657,7 +723,7 @@ impl Writer {
         let bytes = temp.as_file().metadata()?.len();
         ensure!(
             bytes <= SNAPSHOT_MAX as u64,
-            "session checkpoint exceeds 64 MiB"
+            "session checkpoint exceeds 128 MiB"
         );
         temp.as_file().sync_all()?;
         let log = tempfile::NamedTempFile::new_in(parent(&self.path))?;
@@ -696,6 +762,7 @@ impl Writer {
     }
 
     fn append(&mut self, change: Change, rotate: bool) -> Result<()> {
+        let _worker = crate::steering::checkpoint_guard()?;
         ensure!(
             !self.poisoned,
             "session log must be reopened after a write failure"
@@ -731,28 +798,32 @@ impl Writer {
             let mut state = self.loaded.state.clone();
             apply(&mut state, record.change)?;
             if self.hidden != 0 {
-                // Rotation is the only fast-path operation that needs the whole archive.
-                let mut full = load(&self.path, false)?;
+                let (mut full, parts) = load_window(&self.path, false, true)?;
+                let base = parts.iter().map(|p| p.count).sum::<usize>();
                 ensure!(
                     full.log == self.loaded.log
                         && full.seq == self.loaded.seq
-                        && full.state["messages"].as_array().map(Vec::len)
+                        && full.state["messages"]
+                            .as_array()
+                            .and_then(|v| base.checked_add(v.len()))
                             == Some(
                                 self.hidden
                                     + self.loaded.state["messages"].as_array().unwrap().len()
                             ),
                     "session changed before rotation"
                 );
-                apply(
+                apply_offset(
                     &mut full.state,
                     serde_json::from_value(encoded["change"].take())?,
+                    base,
+                    || Ok(()),
                 )?;
-                self.snapshot(full.state)?;
+                self.snapshot(full.state, parts)?;
                 state["log_generation"] = self.loaded.state["log_generation"].clone();
                 self.loaded.state = state;
                 return Ok(());
             }
-            return self.snapshot(state);
+            return self.snapshot(state, Vec::new());
         }
         ensure!(
             self.loaded.end + length <= LOG_MAX,
@@ -817,14 +888,16 @@ impl Writer {
                 .zip(&history[system_slot..])
                 .take_while(|(a, b)| a == b)
                 .count();
-        let folds = (self.hidden == 0
-            && self
-                .loaded
-                .state
-                .get("context_folds")
-                .unwrap_or(&Value::Null)
-                != folds)
-            .then(|| folds.clone());
+        let current = &self.loaded.state["context_folds"];
+        // A null WAL field means "unchanged" to both readers. Encode an
+        // explicit clear as the empty projection returned by fold_snapshot().
+        let folds = if self.hidden != 0 || current == folds {
+            None
+        } else if folds.is_null() {
+            (!current.as_object().is_some_and(serde_json::Map::is_empty)).then(|| json!({}))
+        } else {
+            Some(folds.clone())
+        };
         if self.loaded.log.is_some()
             && self.loaded.state["journal"].is_null()
             && keep == previous.len()
@@ -833,11 +906,14 @@ impl Writer {
         {
             return Ok(());
         }
-        let size = self.message_bytes - previous[keep..].iter().map(message_len).sum::<usize>()
-            + history[keep..].iter().map(message_len).sum::<usize>();
+        let size = self
+            .message_bytes
+            .checked_sub(previous[keep..].iter().map(message_len).sum::<usize>())
+            .and_then(|v| v.checked_add(history[keep..].iter().map(message_len).sum::<usize>()))
+            .context("invalid transcript byte count")?;
         ensure!(
-            size <= self.message_bytes.max(SNAPSHOT_MAX - 1024),
-            "session transcript exceeds 64 MiB"
+            self.hidden != 0 || size <= self.message_bytes.max(segments::FULL_MAX - 1024),
+            "full-history memory guard reached; previous checkpoint retained"
         );
         self.append(
             Change::Commit {
@@ -849,10 +925,11 @@ impl Writer {
             },
             true,
         )?;
-        if self.message_bytes < SNAPSHOT_MAX * 4 / 5 && size >= SNAPSHOT_MAX * 4 / 5 {
-            eprintln!(
-                "[session transcript reached 80% of 64 MiB; consider starting a new session]"
-            );
+        if self.hidden == 0
+            && self.message_bytes < segments::FULL_MAX * 4 / 5
+            && size >= segments::FULL_MAX * 4 / 5
+        {
+            eprintln!("[full-history memory guard reached 80%; consider starting a new session]");
         }
         self.message_bytes = size;
         // The console sorts sessions by the snapshot's modification time.
@@ -872,6 +949,7 @@ impl Writer {
     }
 
     pub fn tool(&mut self, id: &str, status: &str, result: Option<&Value>) -> Result<()> {
+        effect::validate(self.state(), id, status, result, false)?;
         self.append(
             Change::Tool {
                 id: id.into(),
@@ -886,9 +964,24 @@ impl Writer {
         if outputs.is_empty() {
             return Ok(());
         }
+        let mut unique = std::collections::HashSet::new();
+        for (id, result) in &outputs {
+            ensure!(unique.insert(id), "duplicate archive result");
+            effect::validate(self.state(), id, "finished", Some(result), true)?;
+        }
         self.append(Change::Archived { outputs }, false)
     }
 
+    pub fn forked(&mut self, parent: String, through: usize, anchor: Option<String>) -> Result<()> {
+        self.append(
+            Change::Forked {
+                parent,
+                through,
+                anchor,
+            },
+            true,
+        )
+    }
     pub fn set_task_card(&mut self, card: Option<Value>) -> Result<()> {
         self.append(Change::TaskCard { card }, true)
     }
@@ -987,6 +1080,134 @@ mod tests {
         fs::write(path.with_extension("ready"), b"")?;
         std::thread::sleep(std::time::Duration::from_secs(30));
         bail!("parent did not terminate the writer")
+    }
+
+    #[test]
+    fn cleared_projection_stays_cleared_after_reopening_the_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let history = [json!({"role":"user","content":"task"})];
+        let prior = json!({"image_folds":{"0:0":"earlier"}});
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.commit(&history, &prior)?;
+        writer.commit(&history, &Value::Null)?;
+        assert_eq!(writer.state()["context_folds"], json!({}));
+        let end = writer.loaded.end;
+        writer.commit(&history, &Value::Null)?;
+        assert_eq!(writer.loaded.end, end);
+        assert_eq!(writer.state(), &read(&path)?);
+        let stats = index::Index::build(&path, dir.path())?.projection_stats()?;
+        assert_eq!(stats.folded_images, 0);
+        drop(writer);
+        let mut reopened = Writer::open(&path, dir.path())?;
+        reopened.undo_context()?;
+        assert_eq!(read(&path)?["context_folds"], prior);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_limits_undo_history_without_losing_the_latest_projection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = Writer::open(&path, dir.path())?;
+        let rows = [json!({"role":"user","content":"current"})];
+        let keep = json!({"1":"keep"});
+        writer.commit(&rows, &json!({"1":"x".repeat(512*1024)}))?;
+        writer.commit(&rows, &keep)?;
+        writer.commit(&rows, &json!({"2":"latest"}))?;
+        assert_eq!(writer.state()["older_projections"], json!([]));
+        writer.archived(vec![])?;
+        drop(writer);
+        let mut reopened = Writer::open(&path, dir.path())?;
+        reopened.undo_context()?;
+        let restored = read(&path)?;
+        assert_eq!(restored["context_folds"], keep);
+        assert_eq!(restored["messages"], json!(rows));
+        assert!(reopened.undo_context().is_err());
+        assert_eq!(read(&path)?, restored);
+        assert_eq!(reopened.state(), &restored);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_display_waits_for_the_writer_and_never_creates_locks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let locks = dir.path().join(".i-session-locks");
+        let mut watch = DisplayWatch::new(&path);
+        assert!(!watch.changed(&path));
+        assert!(!locks.exists());
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.commit(&[json!({"role":"user","content":"current"})], &Value::Null)?;
+        assert!(watch.changed(&path));
+        assert!(!watch.changed(&path));
+        fs::create_dir(&locks)?;
+        let entry = locks.join("session.json");
+        let guard = File::create_new(&entry)?;
+        guard.lock()?;
+        writer.record_usage(&json!({"resources":{"requests":1}}))?;
+        assert!(!watch.changed(&path));
+        guard.unlock()?;
+        assert!(watch.changed(&path));
+        assert!(!watch.changed(&path));
+        assert!(!watch.changed(&dir.path().join("another.json")));
+        drop(guard);
+        fs::remove_file(&entry)?;
+        fs::create_dir(&entry)?;
+        assert!(is_busy(&path).is_err());
+        assert!(entry.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_rejects_invalid_generation_and_shape_without_rewriting_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("invalid.json");
+        let valid = json!({"workspace":dir.path(),"version":1,"messages":[]});
+        for (key, value) in [
+            ("messages", json!("damaged")),
+            ("log_generation", json!("short")),
+            ("log_generation", json!("z".repeat(32))),
+            ("log_generation", json!(42)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            let bytes = serde_json::to_vec(&invalid)?;
+            fs::write(&path, &bytes)?;
+            assert!(Writer::open(&path, dir.path()).is_err(), "{invalid}");
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_tool_result_crosses_legacy_limit_and_reopens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut history: Vec<_> = (0..63)
+            .map(|_| json!({"role":"user","content":"x".repeat(1024 * 1024)}))
+            .collect();
+        history.push(json!({"role":"assistant","tool_calls":[{"id":"once","type":"function","function":{"name":"read","arguments":"{}"}}]}));
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.commit(&history, &Value::Null)?;
+        history.push(
+            json!({"role":"tool","tool_call_id":"once","content":"y".repeat(2 * 1024 * 1024)}),
+        );
+        writer.commit(&history, &Value::Null)?;
+        drop(writer);
+        let mut writer = Writer::open(&path, dir.path())?;
+        history.push(json!({"role":"user","content":"z".repeat(LOG_TARGET)}));
+        writer.commit(&history, &Value::Null)?;
+        drop(writer);
+        assert!(fs::metadata(&path)?.len() < 32 * 1024 * 1024);
+        let idx = index::Index::build(&path, dir.path())?;
+        assert_eq!(idx.len(), history.len());
+        assert_eq!(idx.read(0)?, history[0]);
+        assert_eq!(idx.read(64)?, history[64]);
+        assert_eq!(idx.user_positions().len(), 64);
+        assert_eq!(read(&path)?["messages"].as_array().unwrap(), &history);
+        Ok(())
     }
 
     #[test]
@@ -1335,14 +1556,28 @@ mod tests {
             json!({"role":"user","content":"x".repeat(32 * 1024)}),
         ];
         if let Some(root) = std::env::var_os(CHILD) {
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
             let root = PathBuf::from(root);
             let mut writer = Writer::open(&root.join("session.json"), &root)?;
-            let err = writer.commit(&rows, &Value::Null).unwrap_err();
+            // Restrict only the journal write, not exit-time LLVM profile writes.
+            let original = getrlimit(Resource::Fsize);
+            setrlimit(
+                Resource::Fsize,
+                Rlimit {
+                    current: Some(8192),
+                    ..original
+                },
+            )?;
+            let result = writer.commit(&rows, &Value::Null);
+            setrlimit(Resource::Fsize, original)?;
+            assert_eq!(getrlimit(Resource::Fsize), original);
+            let err = result.unwrap_err();
             assert_eq!(
                 err.downcast_ref::<io::Error>().unwrap().kind(),
                 io::ErrorKind::FileTooLarge
             );
             assert_eq!(writer.state()["messages"], json!(&rows[..2]));
+            assert!(writer.requires_reopen());
             assert!(writer.commit(&rows, &Value::Null).is_err());
             std::process::exit(73);
         }
@@ -1357,16 +1592,11 @@ mod tests {
         // Confine RLIMIT_FSIZE and SIGXFSZ handling to the child; exercise
         // the real write_all path without exhausting the host filesystem.
         let status = std::process::Command::new("/bin/sh")
-            .args([
-                "-ec",
-                r#"trap '' XFSZ
-ulimit -f 8
-exec "$@""#,
-                "limited-writer",
-            ])
+            .args(["-ec", r#"trap '' XFSZ; exec "$@""#, "limited-writer"])
             .arg(std::env::current_exe()?)
             .arg("kernel_file_limit_interrupts_append_without_publishing_the_tail")
             .env(CHILD, dir.path())
+            .stdout(std::process::Stdio::null())
             .status()?;
         assert_eq!(status.code(), Some(73));
         let partial = fs::read(&log)?;
@@ -1548,6 +1778,62 @@ exec "$@""#,
     }
 
     #[test]
+    fn archive_finalizes_a_preview_once_and_as_a_batch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.begin(&batch())?;
+        writer.tool("read", "executing", None)?;
+        let keyed = |key: &str| json!({"output":"preview","_i_harness_outcome":"tool_finished", (key):true});
+        for marker in ["_i_output_pending", "_i_archive_pending"] {
+            writer.tool("read", "finished", Some(&keyed(marker)))?;
+        }
+        let result = (
+            "read".to_string(),
+            json!({"output":"saved","_i_harness_outcome":"tool_finished"}),
+        );
+        let before = read(&path)?;
+        assert!(
+            writer
+                .archived(vec![result.clone(), result.clone()])
+                .is_err()
+        );
+        assert!(
+            writer
+                .archived(vec![result.clone(), ("bad".to_string(), json!({}))])
+                .is_err()
+        );
+        assert_eq!(read(&path)?, before);
+        writer.archived(vec![result.clone()])?;
+        assert!(writer.archived(vec![result]).is_err());
+        assert_eq!(
+            read(&path)?["journal"]["calls"][0]["result"]["output"],
+            "saved"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn async_safety_finished_receipt_is_not_an_upsert() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.begin(&batch())?;
+        let original = json!({"output":"original"});
+        writer.tool("read", "finished", Some(&original))?;
+        let before = read(&path)?;
+        assert!(
+            writer
+                .tool("read", "finished", Some(&json!({"output":"late"})))
+                .is_err()
+        );
+        assert!(writer.archived(vec![("read".into(), original)]).is_err());
+        assert_eq!(read(&path)?, before);
+        assert_eq!(writer.state(), &before);
+        Ok(())
+    }
+
+    #[test]
     fn failed_finish_keeps_executing_visible_until_reopen() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.json");
@@ -1647,5 +1933,173 @@ exec "$@""#,
         let reopened = Writer::open(&path, dir.path()).unwrap();
         assert!(stale.exists());
         assert_eq!(reopened.loaded.state["messages"], json!(history));
+    }
+
+    #[test]
+    fn lazy_image_recovery_rejects_foreign_and_damaged_blobs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("session.json");
+        let url = "data:image/png;base64,AA==";
+        let id = i_protocol::image_blob_id(url);
+        let original =
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]});
+        let mut row = original.clone();
+        let mut writer = Writer::open_for_turn(&path, root)?;
+        assert!(matches!(
+            writer.outgoing(&[json!({"role":"user","content":"text"})])?,
+            std::borrow::Cow::Borrowed(_)
+        ));
+        writer.capture_images(&mut row)?;
+        assert!(writer.contains_image(&id));
+        assert_eq!(row["content"][0]["image_url"]["url"]["_i_image_blob"], id);
+        let history = [row];
+        writer.commit(&history, &Value::Null)?;
+        drop(writer);
+        let other = root.join("other.json");
+        let mut unrelated = Writer::open_for_turn(&other, root)?;
+        assert!(unrelated.outgoing(&history).is_err());
+        let mut foreign = history[0].clone();
+        assert!(unrelated.capture_images(&mut foreign).is_err());
+        assert_eq!(foreign, history[0]);
+        assert!(!unrelated.contains_image(&id) && !other.exists());
+        assert!(!root.join("other.json.blobs").exists());
+
+        let before = inspect(&path)?;
+        let blob = root.join("session.json.blobs").join(format!("{id}.img"));
+        fs::write(&blob, url.replace("AA==", "AQ=="))?;
+        let reopened = Writer::open_for_turn(&path, root)?;
+        assert!(reopened.contains_image(&id));
+        assert!(reopened.outgoing(&history).is_err());
+        assert!(read(&path).is_err());
+        assert_eq!(inspect(&path)?, before);
+        fs::write(blob, url)?;
+        assert_eq!(reopened.outgoing(&history)?.as_ref(), &[original]);
+        assert_eq!(inspect(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_rewind_entry_does_not_evict_the_oldest_saved_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.commit(&[], &Value::Null)?;
+        assert!(writer.file_change(Value::Null).is_err());
+        for n in 0..8 {
+            writer.file_change(json!({"path":format!("edit-{n}"),"turn":"stale","position":99}))?;
+        }
+        let before = inspect(&path)?;
+        let entries = before["file_changes"].as_array().unwrap();
+        assert_eq!(entries.len(), 8);
+        let turn = entries[0]["turn"].as_str().unwrap();
+        assert_ne!(turn, "stale");
+        for (n, entry) in entries.iter().enumerate() {
+            assert_eq!(entry["turn"], turn);
+            assert_eq!(entry["position"], n);
+        }
+        writer.fault = Some(WriteFault::DiskFull);
+        let change = json!({"path":"last"});
+        assert!(crate::state::storage::full(
+            &writer.file_change(change.clone()).unwrap_err()
+        ));
+        assert!(writer.requires_reopen());
+        assert_eq!(writer.state(), &before);
+        drop(writer);
+        assert_eq!(inspect(&path)?, before);
+        Writer::open(&path, dir.path())?.file_change(change)?;
+        let after = inspect(&path)?;
+        let saved = after["file_changes"].as_array().unwrap();
+        assert_eq!(saved.len(), 8);
+        assert_eq!(saved[..7], entries[1..]);
+        assert_eq!(saved[7]["path"], "last");
+        assert_eq!(saved[7]["position"], 0);
+        assert_ne!(saved[7]["turn"], turn);
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_a_journal_preserves_the_active_generation_and_user_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rotate.json");
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.commit(&[json!({"role":"user","content":"first"})], &Value::Null)?;
+        writer.mark_private_context()?;
+        let active = writer.loaded.log.clone().unwrap();
+        drop(writer);
+        let state = inspect(&path)?;
+        let archived = log_path(&path, &"A".repeat(32))?;
+        fs::copy(&active, &archived)?;
+        let folder = log_path(&path, &"b".repeat(32))?;
+        fs::create_dir(&folder)?;
+        let keep = [
+            folder.join("notes"),
+            dir.path().join("rotate.json.journal-old"),
+            dir.path()
+                .join(format!("rotate.json.journal-{}", "z".repeat(32))),
+            log_path(&dir.path().join("other.json"), &"c".repeat(32))?,
+        ];
+        for file in &keep {
+            fs::write(file, b"unrelated")?;
+        }
+        remove_other_logs(&path, Some(&active))?;
+        assert!(!archived.try_exists()?);
+        assert_eq!(inspect(&path)?, state);
+        remove_log(&path)?;
+        assert!(!active.try_exists()?);
+        for file in keep {
+            assert_eq!(fs::read(file)?, b"unrelated");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_journal_never_falls_back_to_stale_fork_metadata() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fork.json");
+        let mut writer = Writer::open(&path, dir.path())?;
+        writer.commit(&[], &Value::Null)?;
+        writer.forked("parent".into(), 0, None)?;
+        writer.set_task_card(Some(json!({"goal":"fixture"})))?;
+        let log = writer.loaded.log.clone().unwrap();
+        let stale = log_path(&path, &"a".repeat(32))?;
+        fs::copy(&log, &stale)?;
+        writer.set_task_card(None)?;
+        writer.mark_private_context()?;
+        let bytes = fs::read(&log)?;
+        writer.mark_private_context()?;
+        assert!(writer.forked("replacement".into(), 1, None).is_err());
+        assert_eq!(fs::read(&log)?, bytes);
+        drop(writer);
+        let snapshot = fs::read(&path)?;
+        fs::remove_file(&log)?;
+        assert!(Writer::open(&path, dir.path()).is_err());
+        assert!(inspect(&path).is_err());
+        assert_eq!(fs::read(&path)?, snapshot);
+        assert!(!log.exists() && stale.exists());
+        // Unlike a missing generation during rotation, a directory in its place
+        // is a hard failure. Neither reader may repair it with the older fork.
+        let saved_stale = fs::read(&stale)?;
+        fs::create_dir(&log)?;
+        let unrelated = log.join("unrelated");
+        fs::write(&unrelated, b"keep")?;
+        assert!(
+            inspect(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("regular session file")
+        );
+        assert!(Writer::open(&path, dir.path()).is_err());
+        assert_eq!(fs::read(&unrelated)?, b"keep");
+        assert_eq!(fs::read(&path)?, snapshot);
+        assert_eq!(fs::read(&stale)?, saved_stale);
+        fs::remove_file(unrelated)?;
+        fs::remove_dir(&log)?;
+        fs::write(log, bytes)?;
+        let state = inspect(&path)?;
+        assert_eq!(state["fork_origin"]["parent"], "parent");
+        assert_eq!(state["private_context_used"], true);
+        assert!(state.get("task_card").is_none());
+        Ok(())
     }
 }

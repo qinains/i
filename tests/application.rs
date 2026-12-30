@@ -91,7 +91,9 @@ impl ApplicationHost<BrowserConfig, Workspace<NativeFs>> for Host {
         _: &[Value],
         _: &Value,
         result: &Value,
+        superseded: bool,
     ) -> Result<()> {
+        assert!(!superseded);
         assert!(result["output"].as_str().unwrap().contains("Wrote"));
         self.journal.push("after");
         Ok(())

@@ -13,6 +13,48 @@ pub(super) fn elapsed_label(seconds: u64) -> String {
         (d, h, m, s) => format!("{d}{} {h:02}:{m:02}:{s:02}", UI.timing.day),
     }
 }
+#[derive(Clone, Copy, Default)]
+pub(super) struct GoalTimer {
+    pub elapsed: Duration,
+    pub counts: Option<(usize, usize)>,
+    pub status: Option<&'static str>,
+}
+impl GoalTimer {
+    pub fn advance(&mut self, delta: Duration) {
+        self.status = None;
+        self.elapsed = self.elapsed.saturating_add(delta);
+    }
+}
+
+pub(super) fn with_goal(
+    layout: &statusline::Layout,
+    labels: [String; 3],
+    timer: Option<GoalTimer>,
+) -> Option<Vec<String>> {
+    let mut lines = layout.timings(labels)?;
+    if let Some(timer) = timer {
+        let state = timer.status.unwrap_or_else(super::goal::running_label);
+        let counts = match timer.counts {
+            Some((done, total)) => format!("({done}/{total} {state})"),
+            None => format!("({state})"),
+        };
+        let position = layout
+            .top
+            .iter()
+            .position(|k| *k == statusline::Top::Session)
+            .map_or(0, |i| i + 1);
+        lines.insert(
+            position,
+            format!(
+                "{}{counts} {}",
+                UI.timing.goal,
+                elapsed_label(timer.elapsed.as_secs())
+            ),
+        );
+    }
+    Some(lines)
+}
+
 pub(super) fn idle_labels(saved: Duration, last: Option<TurnTiming>) -> [String; 3] {
     last.map_or_else(
         || {
@@ -103,4 +145,69 @@ pub(super) fn remember_turn(
         tool_running: false,
         ..timing
     }
+}
+
+#[test]
+fn goal_timer_follows_session_and_respects_hidden_header() {
+    let mut layout = statusline::Layout::default();
+    let labels = ["session".to_owned(), "turn".to_owned(), "phase".to_owned()];
+    assert_eq!(with_goal(&layout, labels.clone(), None).unwrap(), labels);
+    let active = if UI.timing.goal.starts_with('目') {
+        "进行中"
+    } else {
+        "running"
+    };
+    let elapsed = Some(GoalTimer {
+        elapsed: Duration::from_secs(1299),
+        counts: Some((8, 14)),
+        status: None,
+    });
+    assert_eq!(
+        with_goal(&layout, labels.clone(), elapsed).unwrap(),
+        [
+            "session",
+            &format!("{}(8/14 {active}) 21:39", UI.timing.goal),
+            "turn",
+            "phase"
+        ]
+    );
+    for (counts, status, expected) in [
+        (Some((1, 14)), Some("已暂停"), "(1/14 已暂停)"),
+        (Some((17, 27)), Some("执行受阻"), "(17/27 执行受阻)"),
+        (None, Some("执行受阻"), "(执行受阻)"),
+        (None, Some("paused"), "(paused)"),
+        (Some((0, 3)), Some("预算耗尽"), "(0/3 预算耗尽)"),
+        (
+            None,
+            None,
+            if active == "running" {
+                "(running)"
+            } else {
+                "(进行中)"
+            },
+        ),
+    ] {
+        let mut timer = GoalTimer {
+            elapsed: Duration::from_secs(33207),
+            counts,
+            status,
+        };
+        let row = with_goal(&layout, labels.clone(), Some(timer)).unwrap();
+        assert_eq!(
+            row,
+            [
+                "session",
+                &format!("{}{expected} 09:13:27", UI.timing.goal),
+                "turn",
+                "phase"
+            ]
+        );
+        timer.advance(Duration::from_secs(1));
+        let resumed = with_goal(&layout, labels.clone(), Some(timer)).unwrap();
+        assert!(resumed[1].contains(active));
+        assert!(resumed[1].ends_with(" 09:13:28"));
+        assert!(!resumed[1].contains(status.unwrap_or("()")));
+    }
+    layout.top.clear();
+    assert!(with_goal(&layout, labels, elapsed).is_none());
 }

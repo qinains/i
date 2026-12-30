@@ -13,6 +13,7 @@ pub(super) struct Workspace {
 
 pub(super) struct Api {
     pub(super) model_facts: Value,
+    pub(super) catalog_scope: Option<String>,
     pub(super) client: reqwest::Client,
     pub(super) url: String,
     pub(super) key: String,

@@ -91,12 +91,16 @@ impl ToolPanel {
             String::new()
         };
         if self.folds > 0 {
-            suffix.push_str(&format!(" · ↓{}", self.folds));
+            suffix.push_str(" · ");
+            suffix.push_str(
+                &crate::labels::UI
+                    .context_folds
+                    .replace("{count}", &self.folds.to_string()),
+            );
         }
-        suffix.push_str(&self.log.changes_since(self.previous_turn));
         Some(format!(
             "  {} {}{suffix} · {}{}",
-            if open { "▼" } else { "▸" },
+            if open { "▾" } else { "▸" },
             crate::console_tools::group_title(count, self.archived),
             if !self.mouse_mode.enabled(true) {
                 format!("{} · ", crate::labels::GROUP[5])
@@ -106,7 +110,7 @@ impl ToolPanel {
             self.log
                 .input_note
                 .as_ref()
-                .map_or(latest, |(label, _)| format!("↳ {label}"))
+                .map_or(latest, |(label, _)| (*label).to_owned())
         ))
     }
 
@@ -132,9 +136,9 @@ impl ToolPanel {
             && let Some((path, chunks)) = self.log.file_details(self.previous_turn, id, index)
         {
             rows.push(ToolRow {
-                text: format!("    ▼ Δ {path}"),
+                text: format!("    ▾ [{}] {path}", crate::labels::WORK[1]),
                 hit: Some(ToolHit::Item(id)),
-                color: DIM,
+                color: ATTENTION,
             });
             rows.extend(file_page(chunks, width, height - 3, self.detail_page));
             return rows;
@@ -157,7 +161,7 @@ impl ToolPanel {
                             .file_entries_since(0)
                             .into_iter()
                             .find(|(n, i, _)| (*n, *i) == selected)
-                            .map(|(_, _, path)| format!("Δ {path}"))
+                            .map(|(_, _, path)| path)
                     })
                     .unwrap_or_else(|| crate::labels::WORK[1].clone())
             } else if details.starts_with(&format!("#{id} shell\n")) {
@@ -169,7 +173,7 @@ impl ToolPanel {
                 label
             };
             rows.push(ToolRow {
-                text: format!("    ▼ {step_label}{label}"),
+                text: format!("    ▾ {step_label}{label}"),
                 hit: Some(ToolHit::Item(id)),
                 color: DIM,
             });
@@ -224,11 +228,10 @@ impl ToolPanel {
             }
         } else {
             let per_page = (height - 2 - usize::from(self.log.input_note.is_some())).min(12);
-            let files = self.log.file_entries_since(self.previous_turn);
-            let item_count = if self.log.changes_only {
-                0
+            let (item_count, files) = if self.log.changes_only {
+                (0, self.log.file_entries_since(self.previous_turn))
             } else {
-                items.len()
+                (items.len(), Vec::new())
             };
             let pages = (item_count + files.len()).div_ceil(per_page);
             let page = self.list_page.min(pages - 1);
@@ -242,7 +245,7 @@ impl ToolPanel {
                         color: DIM,
                     })
                     .chain(files.into_iter().map(|(id, index, path)| ToolRow {
-                        text: format!("    ▸ Δ {path}"),
+                        text: format!("    ▸ [{}] {path}", crate::labels::WORK[1]),
                         hit: Some(ToolHit::File(id, index)),
                         color: ATTENTION,
                     }))
@@ -253,7 +256,7 @@ impl ToolPanel {
                 && let Some((label, preview)) = &self.log.input_note
             {
                 rows.push(ToolRow {
-                    text: format!("    ↳ {label}: {preview}"),
+                    text: format!("      {label}: {preview}"),
                     hit: None,
                     color: ATTENTION,
                 });
@@ -329,7 +332,7 @@ fn diff_pages_stop_after_lookahead_and_clamp_after_resize() {
     assert!(matches!(last[4].hit, Some(ToolHit::Page(24, 25))));
 }
 
-fn page_text(page: usize, total: impl std::fmt::Display) -> String {
+pub(super) fn page_text(page: usize, total: impl std::fmt::Display) -> String {
     format!(
         "    < {} | {} >  {}/{total}",
         crate::labels::DIFF[0],
@@ -356,6 +359,14 @@ fn wrap_tool_row(
     let padding = " ".repeat(indent);
     let mut line = padding.clone();
     let mut used = indent;
+    // Match streamed output before measuring rows; leave literal backslashes alone.
+    let expanded;
+    let text = if text.contains('\t') {
+        expanded = text.replace('\t', "    ");
+        &expanded
+    } else {
+        text
+    };
     for cluster in text.graphemes(true) {
         let (glyph, cells) = glyph(cluster);
         if used + cells >= width && used > indent {
@@ -376,4 +387,20 @@ fn wrap_tool_row(
         hit: None,
         color,
     });
+}
+
+#[test]
+fn tool_tabs_expand_before_wrapping_without_unescaping_source() {
+    let mut rows = Vec::new();
+    wrap_tool_row("658 \t\treturn", 80, 2, DIM, &mut rows);
+    assert_eq!(rows[0].text, "  658         return");
+    wrap_tool_row(r"C:\temp\new", 80, 2, DIM, &mut rows);
+    assert_eq!(rows[1].text, r"  C:\temp\new");
+    let page = file_page(std::iter::once("中\t文\r\n\t末".into()), 8, 3, 0);
+    assert_eq!(page[0].text, "  中   ");
+    assert_eq!(page[1].text, "   文");
+    assert_eq!(page[2].text, "      ");
+    assert!(matches!(page[3].hit, Some(ToolHit::Page(0, 2))));
+    wrap_tool_row("\t\x1b[2J", 80, 2, DIM, &mut rows);
+    assert_eq!(rows[2].text, r"      \u{1b}[2J");
 }

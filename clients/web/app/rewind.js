@@ -8,7 +8,7 @@ export function summarizeChanges(record,previous,redact){
     if(!turn||turn===previous)return;
     const rows=record.fileChanges.filter(row=>row.turn===turn);
     const names=[...new Set(rows.map(row=>redact(row.path)))];
-    const prefix=rows[0].position===0?'Δ ':'Δ … ';
+    const prefix=uiText('Changes')+(rows[0].position===0?' · ':' · … ');
     record.transcript.push({type:'system',text:prefix+names.join(' · '),changeTurn:turn});
 }
 
@@ -24,8 +24,8 @@ export function changeButtons(el,record,turn,redact,open){
     el.classList.add('turn-changes');
     el.replaceChildren();
     if(rows.every((row,i)=>row.position===i)){
-        el.append(button('Δ '+files.size,()=>open('turn-'+turn+'-'+rows.length)));
-    }else el.append('Δ … ');
+        el.append(button(uiText('Changes')+' · '+files.size,()=>open('turn-'+turn+'-'+rows.length)));
+    }else el.append(uiText('Changes')+' · … ');
     for(const [path,id] of files)el.append(button(redact(path),()=>open(id)));
 }
 

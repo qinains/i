@@ -71,6 +71,18 @@ pub fn description(paths: &AppPaths, scope: &str) -> Result<Value> {
     Ok(json!({"scope":scope,"source":source,"mode":mode}))
 }
 impl Setting {
+    // Only a saved numeric loopback endpoint. Do not resolve hosts or probe remote proxies.
+    pub(crate) fn loopback(&self) -> Option<std::net::SocketAddr> {
+        let Self::Url(value) = self else { return None };
+        let url = url::Url::parse(value).ok()?;
+        let ip = match url.host()? {
+            url::Host::Ipv4(ip) if ip.is_loopback() => ip.into(),
+            url::Host::Ipv6(ip) if ip.is_loopback() => ip.into(),
+            _ => return None,
+        };
+        Some(std::net::SocketAddr::new(ip, url.port_or_known_default()?))
+    }
+
     fn parse(input: &str) -> Result<Self> {
         const INVALID: &str = "Invalid proxy. Use no, noproxy, env, PORT, :PORT, HOST:PORT or an http/https/socks5/socks5h URL (no credentials, path, query or fragment).";
         let input = input.trim();
@@ -207,6 +219,22 @@ pub(crate) fn model() -> Result<Option<String>> {
         Setting::Direct => Some(String::new()),
         Setting::Url(url) => Some(url),
     })
+}
+
+#[test]
+fn reconnect_checks_only_explicit_loopback_proxies() {
+    for input in ["env", "no", "https://example.com", "http://192.0.2.1:80"] {
+        assert_eq!(Setting::parse(input).unwrap().loopback(), None);
+    }
+    for (input, expected) in [
+        ("7890", "127.0.0.1:7890"),
+        ("socks5h://[::1]:1080", "[::1]:1080"),
+    ] {
+        assert_eq!(
+            Setting::parse(input).unwrap().loopback(),
+            Some(expected.parse().unwrap())
+        );
+    }
 }
 pub(crate) fn apply_connection(command: &mut Command, id: &str) -> Result<()> {
     ensure!(

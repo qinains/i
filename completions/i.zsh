@@ -15,6 +15,12 @@ _i() {
 
     local context curcontext="$curcontext" state line
     _arguments "${_arguments_options[@]}" : \
+'*--fleet[Durable workspace threads\: init NAME PLAN | run/status/cancel NAME | start/stop/resume/takeover NAME (detached static count/sum) | reconcile NAME \[apply|receipts\] (read-only by default) | results NAME \[AFTER\] | history NAME ID \[AFTER\] | pull/stream NAME WORKER | pool WORKER (stdin JSONL) | heartbeat/submit/expand NAME (stdin JSON) | control NAME ID EPOCH pause/resume/cancel/steer (steer\: stdin JSON) | review NAME ID EPOCH accept/retry | fork NAME ID EPOCH | patch NAME stage/check/brief/approve/clean ID EPOCH]:ACTION:_default:ACTION:_default' \
+'--fleet-simulate[Run an offline synthetic fleet with 1..1000000 logical agents (no model requests)]:AGENTS:_default' \
+'*--fleet-simulate-evaluated[Route offline synthetic workers by verified panel results (60+ mock requests, pattern 0 or 1; no network)]:AGENTS:_default:AGENTS:_default:AGENTS:_default' \
+'*--fleet-simulate-priced[Offline synthetic fleet with a shared fixed-unit budget (no model requests)]:AGENTS:_default:AGENTS:_default:AGENTS:_default:AGENTS:_default' \
+'*--fleet-simulate-limited[Offline synthetic fleet with worker (1..4) and lease (1..128) ceilings; no model requests]:AGENTS:_default:AGENTS:_default:AGENTS:_default:AGENTS:_default:AGENTS:_default:AGENTS:_default' \
+'*--goal-append-document[Queue a local goal amendment with exact checkpoint and document digests; no model requests]:GOAL_JSON:_default:GOAL_JSON:_default:GOAL_JSON:_default:GOAL_JSON:_default' \
 '--config[API config JSON, relative to launch directory]:CONFIG:_files' \
 '(--image --session --session-name --sessions)--provider-action[Provider management JSON; no model generation; DELETE always asks]:PROVIDER_ACTION:_default' \
 '(--image --provider-action --sessions)--analyze[Run a named analysis plugin without changing the saved session]:ANALYZE:_default' \
@@ -26,10 +32,14 @@ _i() {
 '--max-tokens[Maximum generated tokens per model call]:MAX_TOKENS:_default' \
 '-m+[Model (or config.model / API_MODEL)]:MODEL:_default' \
 '--model[Model (or config.model / API_MODEL)]:MODEL:_default' \
+'--fleet-task[Narrow fleet preferences for this task (requires user fleet.json)]:JSON:_default' \
+'--agent-mode[Override this session'\''s agent mode for one task; never grants delegation]:auto|solo|parallel|fleet:_default' \
 '--base-url[API base URL (or config.base_url / API_BASE_URL)]:BASE_URL:_default' \
 '(--session-name)--session[Session JSON file]:SESSION:_files' \
 '--session-name[Named session in WORKSPACE/.i/sessions]:SESSION_NAME:_default' \
-'(--clean-disk --provider-action --analyze)--sessions[]:SESSIONS:(list show delete backup restore)' \
+'(--clean-disk --provider-action --analyze)--sessions[]:SESSIONS:(list show delete backup restore page search verify-history reindex-history)' \
+'--history-start[Zero-based start for --sessions page or search]:HISTORY_START:_default' \
+'--history-query[Literal text for --sessions search (strings and text parts only); up to 4096 records per page]:HISTORY_QUERY:_default' \
 '--session-bundle[Directory for session backup or restore]:SESSION_BUNDLE:_files' \
 '--cleanup-age-hours[Minimum age of stale journals in hours (at least 24)]:CLEANUP_AGE_HOURS:_default' \
 '--cleanup-keep-mib[Keep up to this many MiB of eligible stale journals, oldest removed first]:CLEANUP_KEEP_MIB:_default' \
@@ -88,6 +98,12 @@ _i() {
         case $line[1] in
             (start)
 _arguments "${_arguments_options[@]}" : \
+'*--fleet[Durable workspace threads\: init NAME PLAN | run/status/cancel NAME | start/stop/resume/takeover NAME (detached static count/sum) | reconcile NAME \[apply|receipts\] (read-only by default) | results NAME \[AFTER\] | history NAME ID \[AFTER\] | pull/stream NAME WORKER | pool WORKER (stdin JSONL) | heartbeat/submit/expand NAME (stdin JSON) | control NAME ID EPOCH pause/resume/cancel/steer (steer\: stdin JSON) | review NAME ID EPOCH accept/retry | fork NAME ID EPOCH | patch NAME stage/check/brief/approve/clean ID EPOCH]:ACTION:_default:ACTION:_default' \
+'--fleet-simulate[Run an offline synthetic fleet with 1..1000000 logical agents (no model requests)]:AGENTS:_default' \
+'*--fleet-simulate-evaluated[Route offline synthetic workers by verified panel results (60+ mock requests, pattern 0 or 1; no network)]:AGENTS:_default:AGENTS:_default:AGENTS:_default' \
+'*--fleet-simulate-priced[Offline synthetic fleet with a shared fixed-unit budget (no model requests)]:AGENTS:_default:AGENTS:_default:AGENTS:_default:AGENTS:_default' \
+'*--fleet-simulate-limited[Offline synthetic fleet with worker (1..4) and lease (1..128) ceilings; no model requests]:AGENTS:_default:AGENTS:_default:AGENTS:_default:AGENTS:_default:AGENTS:_default:AGENTS:_default' \
+'*--goal-append-document[Queue a local goal amendment with exact checkpoint and document digests; no model requests]:GOAL_JSON:_default:GOAL_JSON:_default:GOAL_JSON:_default:GOAL_JSON:_default' \
 '--config[API config JSON, relative to launch directory]:CONFIG:_files' \
 '(--task --image --session --session-name --sessions)--provider-action[Provider management JSON; no model generation; DELETE always asks]:PROVIDER_ACTION:_default' \
 '(--task --image --provider-action --sessions)--analyze[Run a named analysis plugin without changing the saved session]:ANALYZE:_default' \
@@ -99,10 +115,14 @@ _arguments "${_arguments_options[@]}" : \
 '--max-tokens[Maximum generated tokens per model call]:MAX_TOKENS:_default' \
 '-m+[Model (or config.model / API_MODEL)]:MODEL:_default' \
 '--model[Model (or config.model / API_MODEL)]:MODEL:_default' \
+'--fleet-task[Narrow fleet preferences for this task (requires user fleet.json)]:JSON:_default' \
+'--agent-mode[Override this session'\''s agent mode for one task; never grants delegation]:auto|solo|parallel|fleet:_default' \
 '--base-url[API base URL (or config.base_url / API_BASE_URL)]:BASE_URL:_default' \
 '(--session-name)--session[Session JSON file]:SESSION:_files' \
 '--session-name[Named session in WORKSPACE/.i/sessions]:SESSION_NAME:_default' \
-'(--task --clean-disk --provider-action --analyze)--sessions[]:SESSIONS:(list show delete backup restore)' \
+'(--task --clean-disk --provider-action --analyze)--sessions[]:SESSIONS:(list show delete backup restore page search verify-history reindex-history)' \
+'--history-start[Zero-based start for --sessions page or search]:HISTORY_START:_default' \
+'--history-query[Literal text for --sessions search (strings and text parts only); up to 4096 records per page]:HISTORY_QUERY:_default' \
 '--session-bundle[Directory for session backup or restore]:SESSION_BUNDLE:_files' \
 '--cleanup-age-hours[Minimum age of stale journals in hours (at least 24)]:CLEANUP_AGE_HOURS:_default' \
 '--cleanup-keep-mib[Keep up to this many MiB of eligible stale journals, oldest removed first]:CLEANUP_KEEP_MIB:_default' \
@@ -324,7 +344,7 @@ _arguments "${_arguments_options[@]}" : \
 '-h[Print help]' \
 '--help[Print help]' \
 '::name:_default' \
-'::action:(status wait stop)' \
+'::action:(run status wait stop)' \
 && ret=0
 ;;
 (share)

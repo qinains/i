@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "date": "2026-12-26",
+  "scope": "Loopback CLI only, not production. P8.6 opening working tree (dirty edaed70) vs P9. Four alternating pairs; all non-timing fields identical across repetitions per side.",
+  "binary_sha256": {
+    "base": "e42bc43a4f5c696036452bd8267fd5577d0b647e5a5761732c9625aebd154682",
+    "candidate": "99b033eebf09983adf1c2f0662377302dbee9744c6ecb503a87e929ca9e11ae6"
+  },
+  "runner_sha256": "aaa270229a3b9a59ef8f04fac450e4c330bd40b857351910c486745243edb16c",
+  "simulated_micros_per_token": {
+    "input": 2,
+    "output": 10
+  },
+  "pairs": 4,
+  "base": {
+    "summary": {
+      "attempts": 4,
+      "accepted": 3,
+      "requests": 47,
+      "children": 20,
+      "unknownCosts": 0,
+      "findingReports": 0,
+      "findings": {
+        "corroborated": null,
+        "not_observed": null,
+        "duplicate": null,
+        "unverified": null
+      },
+      "perAccepted": {
+        "input": 26282.666666666668,
+        "output": 548,
+        "micros": 58045.333333333336
+      }
+    },
+    "rows": [
+      {"kind":"clean","workers":2,"extra":2,"reviews":1,"fixes":0,"delivery":"verified","requests":12,"input":12260,"output":418,"micros":28700},
+      {"kind":"repair","workers":2,"extra":2,"reviews":1,"fixes":1,"delivery":"verified","requests":13,"input":21019,"output":448,"micros":46518,"route":"verifier_repair"},
+      {"kind":"repeat","workers":2,"extra":2,"reviews":1,"fixes":0,"delivery":"verified","requests":11,"input":20617,"output":385,"micros":45084},
+      {"kind":"failure","workers":2,"extra":2,"reviews":1,"fixes":0,"delivery":"failed","requests":11,"input":24952,"output":393,"micros":53834}
+    ],
+    "elapsed_ms_per_accepted": [
+      426.24227766666667,
+      404.646972,
+      414.3573333333334,
+      423.60023633333327
+    ]
+  },
+  "candidate": {
+    "summary": {
+      "attempts": 4,
+      "accepted": 3,
+      "requests": 35,
+      "children": 12,
+      "unknownCosts": 0,
+      "findingReports": 4,
+      "findings": {
+        "corroborated": 2,
+        "not_observed": 4,
+        "duplicate": 2,
+        "unverified": 4
+      },
+      "perAccepted": {
+        "input": 20138.333333333332,
+        "output": 457,
+        "micros": 44846.666666666664
+      }
+    },
+    "rows": [
+      {"kind":"clean","workers":2,"extra":0,"reviews":1,"fixes":0,"delivery":"verified","requests":9,"input":9890,"output":350,"micros":23280,"route":"no_overlap","findings":{"corroborated":0,"duplicate":0,"not_observed":1,"unverified":1}},
+      {"kind":"repair","workers":2,"extra":0,"reviews":1,"fixes":1,"delivery":"verified","requests":10,"input":16794,"output":380,"micros":37388,"route":"verifier_repair","findings":{"corroborated":1,"duplicate":1,"not_observed":1,"unverified":1}},
+      {"kind":"repeat","workers":2,"extra":0,"reviews":1,"fixes":0,"delivery":"verified","requests":8,"input":15375,"output":317,"micros":33920,"route":"no_overlap","findings":{"corroborated":0,"duplicate":0,"not_observed":1,"unverified":1}},
+      {"kind":"failure","workers":2,"extra":0,"reviews":1,"fixes":0,"delivery":"failed","requests":8,"input":18356,"output":324,"micros":39952,"route":"no_overlap","findings":{"corroborated":1,"duplicate":1,"not_observed":1,"unverified":1}}
+    ],
+    "elapsed_ms_per_accepted": [
+      365.1068333333333,
+      370.96618033333334,
+      336.9089173333333,
+      372.010139
+    ]
+  }
+}

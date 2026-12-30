@@ -6,6 +6,49 @@ use i_session::state::storage::{self, EMERGENCY, MIN_FREE as RESERVE};
 const MAX_DELAY: u64 = 30;
 const WARN: u64 = 1024 * 1024 * 1024;
 
+// Keep the runtime diagnostic independent of the UI locale and workspace files.
+#[derive(serde::Deserialize)]
+struct Messages {
+    low: String,
+    full: String,
+    notifying: String,
+    omitted: String,
+    compact: String,
+    deferred: String,
+    workspace: String,
+    session: String,
+    stop: String,
+}
+static MESSAGES: std::sync::LazyLock<Messages> = std::sync::LazyLock::new(|| {
+    let lang =
+        i_services::paths::preferred_language().unwrap_or_else(i::i18n::detect_system_language);
+    messages(&lang)
+});
+fn messages(lang: &str) -> Messages {
+    let mut all: std::collections::HashMap<String, Messages> =
+        serde_json::from_str(include_str!("storage_messages.json")).expect("storage messages");
+    i_protocol::locale_codes(lang)
+        .iter()
+        .find_map(|key| all.remove(key))
+        .expect("English storage messages")
+}
+impl Messages {
+    fn diagnostic(&self, failed: bool, sent: bool) -> String {
+        let reason = if failed { &self.full } else { &self.low };
+        let action = if sent { &self.notifying } else { &self.omitted };
+        format!("[{reason} {action}]")
+    }
+}
+pub(super) fn diagnostic(failed: bool, sent: bool) -> String {
+    MESSAGES.diagnostic(failed, sent)
+}
+pub(super) fn skipped_compaction() -> &'static str {
+    &MESSAGES.compact
+}
+pub(super) fn deferred_save() -> &'static str {
+    &MESSAGES.deferred
+}
+
 pub(super) fn local() -> bool {
     std::env::var_os("I_CONSOLE_SHARED_TASK").is_none()
         && std::env::var_os("I_CONSOLE_TOOL_DETAILS").is_some()
@@ -92,20 +135,22 @@ fn session_reserve(session: &Path) -> u64 {
         + std::fs::symlink_metadata(session)
             .ok()
             .filter(|m| m.is_file())
-            .map_or(0, |m| m.len().min(64 * 1024 * 1024))
+            .map_or(0, |m| {
+                m.len().min(i_session::session_log::SNAPSHOT_MAX as u64)
+            })
 }
 
 fn check(workspace: &Path, session: Option<&Path>) -> Result<Option<&'static str>> {
     let available =
         |path| i_services::available_space(volume(path)?).context("check free disk space");
     if available(workspace)? < RESERVE {
-        return Ok(Some("workspace volume"));
+        return Ok(Some(&MESSAGES.workspace));
     }
     if let Some(path) = session
         && let Some(parent) = path.parent()
         && available(parent)? < session_reserve(path)
     {
-        return Ok(Some("session volume"));
+        return Ok(Some(&MESSAGES.session));
     }
     Ok(None)
 }
@@ -154,9 +199,7 @@ async fn wait_until(
             return Ok(());
         };
         if cancel.is_none() {
-            bail!(
-                "Low disk space on {volume}; free 16 MiB plus room for a session snapshot and resume. No task was automatically replayed."
-            );
+            bail!("{}", MESSAGES.stop.replace("{volume}", volume));
         }
         let duration = interval(attempt);
         let seconds = duration.as_secs();
@@ -176,6 +219,38 @@ async fn wait_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_locales_and_diagnostic_branches() {
+        assert!(diagnostic(true, false).contains("ENOSPC"));
+        assert!(diagnostic(false, true).contains("1 GiB"));
+        assert!(!skipped_compaction().is_empty());
+        assert_ne!(skipped_compaction(), deferred_save());
+        let cn = messages("zh_CN.UTF-8");
+        assert_eq!(
+            cn.diagnostic(false, true),
+            "[工作区或会话所在磁盘的可用空间不超过 1 GiB。 正在通知模型。]"
+        );
+        assert!(cn.diagnostic(true, false).contains("未通知模型"));
+        assert_eq!(messages("zh-Hant-HK").workspace, "工作區");
+        assert_eq!(messages("unknown").low, messages("en").low);
+        assert_eq!(messages("pt-BR").session, "sessão");
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("storage_messages.json")).unwrap();
+        assert_eq!(all.as_object().unwrap().len(), 17);
+        for (lang, row) in all.as_object().unwrap() {
+            let m = messages(lang);
+            assert_eq!(row["low"], m.low);
+            assert!(m.low.contains("1 GiB") && m.full.contains("ENOSPC"));
+            assert!(m.stop.contains("16 MiB") && m.stop.matches("{volume}").count() == 1);
+            assert_ne!(m.notifying, m.omitted);
+        }
+        assert!(
+            notice("ENOSPC")["content"]
+                .as_str()
+                .unwrap()
+                .contains("not new authorization")
+        );
+    }
     #[test]
     fn emergency_reclaims_only_owned_reserve() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -226,7 +301,7 @@ mod tests {
             || {
                 probes += 1;
                 if probes <= 100 {
-                    return Ok(Some("session volume"));
+                    return Ok(Some(&MESSAGES.session));
                 }
                 std::fs::write(&cancel, [])?;
                 Ok(None)
@@ -240,7 +315,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_recheck_stops_waiting_without_claiming_recovery_or_cancellation() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let cancel = temp.path().join("cancel");
+        let mut probes = 0;
+        let waits = std::cell::Cell::new(0);
+        let error = wait_until(
+            || {
+                probes += 1;
+                match probes {
+                    1 => Ok(Some(&MESSAGES.workspace)),
+                    2 => Ok(Some(&MESSAGES.session)),
+                    3 => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
+                    _ => panic!("a failed volume probe must stop automatic polling"),
+                }
+            },
+            Some(&cancel),
+            |attempt| {
+                assert_eq!(attempt, waits.get());
+                waits.set(attempt + 1);
+                Duration::ZERO
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(probes, 3);
+        assert_eq!(waits.get(), 2);
+        assert!(!cancel.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn waiting_rechecks_until_ready_and_can_be_cancelled() {
+        let reason = wait_until(|| Ok(Some("session volume")), None, |_| Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(reason.to_string().contains("session volume"));
         let temp = tempfile::tempdir().unwrap();
         let cancel = temp.path().join("cancel");
         let mut probes = 0;

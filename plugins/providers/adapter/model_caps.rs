@@ -6,6 +6,11 @@ mod catalog;
 mod discovery;
 pub use catalog::report;
 pub(crate) use catalog::{remember, visible_models};
+/// Store only an opaque model/account binding in the session meter.
+pub fn meter_key(scope: &str, model: &str) -> String {
+    crate::context::digest(&json!(["main-input-v1", scope, model]))
+}
+
 pub fn prompt_models(
     paths: &crate::paths::AppPaths,
     config: &Value,
@@ -132,11 +137,9 @@ fn facts(row: &Value) -> Value {
         let ids: Option<Vec<_>> = list
             .iter()
             .map(|r| {
-                r.as_str().or_else(|| r["effort"].as_str()).filter(|s| {
-                    !s.is_empty()
-                        && s.len() <= 32
-                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
+                r.as_str()
+                    .or_else(|| r["effort"].as_str())
+                    .filter(|s| valid_effort(s))
             })
             .collect();
         if let Some(ids) = ids
@@ -253,6 +256,15 @@ pub fn resolve(
         resolved["catalog_generation"] = metadata["generation"].clone();
     }
     Ok(resolved)
+}
+
+// Catalog, command and settings paths accept the same bounded identifier format.
+pub(super) fn valid_effort(effort: &str) -> bool {
+    !effort.is_empty()
+        && effort.len() <= 32
+        && effort
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 pub fn check(facts: &Value, effort: Option<&str>, images: bool, tools: bool) -> Result<()> {

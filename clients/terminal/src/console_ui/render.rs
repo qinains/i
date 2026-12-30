@@ -1,14 +1,62 @@
 use super::*;
 use crate::console_editor::padded_command_icon;
 
-fn append_prompt_hint(line: &mut String, columns: usize, label: &str) {
+fn command_row(name: &str, description: &str, emoji: bool) -> String {
+    let command = name.split_whitespace().next().unwrap_or("");
+    let icon = if emoji {
+        padded_command_icon(command)
+    } else {
+        String::new()
+    };
+    if command == "/goal" {
+        return format!(
+            "{icon}{}",
+            crate::command_catalog::goal_row(name, description)
+        );
+    }
+    format!("{icon}{name}  {description}")
+}
+
+// The whole goal label is a single click target. Never clip a status or clock.
+fn fit_goal(label: &str, name: &str, columns: usize) -> String {
     use unicode_width::UnicodeWidthStr;
-    let remaining = columns.saturating_sub(line.width() + 1);
-    if remaining >= " · Ctrl+P ".width() + label.width() {
-        line.push_str(" · Ctrl+P ");
-        line.push_str(label);
-    } else if remaining >= " · Ctrl+P".width() {
+    if label.width() < columns {
+        return label.to_owned();
+    }
+    if let Some((group, _)) = label.split_once(") ") {
+        if group.width() + 1 < columns {
+            return format!("{group})");
+        }
+        if let Some((_, status)) = group.split_once(' ') {
+            let short = format!("{name}({status})");
+            if short.width() < columns {
+                return short;
+            }
+        }
+    }
+    if name.width() < columns {
+        name.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn append_prompt_hint(lines: &mut Vec<String>, columns: usize, capacity: usize, label: &str) {
+    use unicode_width::UnicodeWidthStr;
+    let hint = format!("Ctrl+P {label}");
+    if let Some(line) = lines.last_mut()
+        && line.width() + 3 + hint.width() < columns
+    {
+        line.push_str(" · ");
+        line.push_str(&hint);
+    } else if lines.len() < capacity && hint.width() < columns {
+        lines.push(hint);
+    } else if let Some(line) = lines.last_mut()
+        && line.width() + " · Ctrl+P".width() < columns
+    {
         line.push_str(" · Ctrl+P");
+    } else if lines.len() < capacity && "Ctrl+P".width() < columns {
+        lines.push("Ctrl+P".to_owned());
     }
 }
 
@@ -141,6 +189,36 @@ impl Selection {
 pub(super) struct Frame {
     size: (usize, usize),
     lines: Vec<Vec<u8>>,
+}
+
+// Keep history and composer in one synchronized update, without enclosing
+// layout or any asynchronous work. Leave clock ticks and cursor moves alone.
+fn write_screen_update(writer: &mut impl Write, mut bytes: Vec<u8>) -> io::Result<()> {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    if bytes
+        .windows(4)
+        .filter(|s| *s == b"\x1b[2K")
+        .nth(1)
+        .is_some()
+    {
+        bytes.splice(..0, BEGIN.iter().copied());
+        bytes.extend_from_slice(END);
+    }
+    writer.write_all(&bytes)
+}
+
+#[test]
+fn synchronized_output_covers_multiline_repaint_only() {
+    let mut out = Vec::new();
+    write_screen_update(&mut out, b"\x1b[2Kclock".to_vec()).unwrap();
+    assert_eq!(out, b"\x1b[2Kclock");
+    out.clear();
+    write_screen_update(&mut out, b"\x1b[2Kold\x1b[2Kdraft\x1b[3;4H".to_vec()).unwrap();
+    assert_eq!(
+        out,
+        b"\x1b[?2026h\x1b[2Kold\x1b[2Kdraft\x1b[3;4H\x1b[?2026l"
+    );
 }
 
 impl Frame {
@@ -290,7 +368,7 @@ impl Ui {
         self.drawn = View::default();
         Ok(())
     }
-    pub(super) fn draw(&mut self) -> io::Result<()> {
+    pub(crate) fn draw(&mut self) -> io::Result<()> {
         if self.mode.is_none() {
             return Ok(());
         }
@@ -318,7 +396,8 @@ impl Ui {
             .or(choice_status)
             .filter(|_| rows >= 3 && columns > 1);
         let footer = self.footer.as_deref().filter(|_| rows >= 4 && columns > 1);
-        let picker = self.picker.as_ref();
+        let notes = self.notes.open;
+        let picker = self.picker.as_ref().filter(|_| !notes);
         let finished =
             (self.task_finished || self.inline_changes.is_some()) && rows >= 5 && columns > 1;
         let show_bottom = self
@@ -328,31 +407,33 @@ impl Ui {
             && self.picker.is_none()
             && rows >= 7
             && columns >= 20;
-        let status_line = status.map(|value| {
-            if self.tools.current_step > 0 && self.task_status.is_some() {
-                clip_row(
-                    &format!(
-                        "{value} · {} {}",
-                        crate::labels::UI.timing.step,
-                        self.tools.current_step
-                    ),
-                    columns,
-                )
-            } else {
-                clip_row(value, columns)
-            }
-        });
+        let status_line = status.map(|value| clip_row(value, columns));
         let return_button = show_bottom.then(|| return_hint(columns, status_line.as_deref()));
         let extras_without_timing = usize::from(status.is_some())
             + usize::from(footer.is_some())
             + usize::from(finished)
             + usize::from(return_button.as_ref().is_some_and(|button| !button.merged));
+        let mut goal_span = None;
         let mut timing_rows: Vec<String> = Vec::new();
         if columns > 1
             && let Some(timings) = &self.timings
         {
             let mut used = 0;
             for label in timings {
+                let name = &crate::labels::UI.timing.goal;
+                let is_goal = label
+                    .strip_prefix(name)
+                    .is_some_and(|tail| tail.starts_with(['(', ' ']));
+                let fitted;
+                let label = if is_goal {
+                    fitted = fit_goal(label, name, columns);
+                    if fitted.is_empty() {
+                        continue;
+                    }
+                    &fitted
+                } else {
+                    label
+                };
                 let width = unicode_width::UnicodeWidthStr::width(label.as_str());
                 if let Some(line) = timing_rows.last_mut()
                     && used + 3 + width < columns
@@ -364,10 +445,21 @@ impl Ui {
                     timing_rows.push(label.clone());
                     used = width;
                 }
+                if is_goal {
+                    goal_span = Some((timing_rows.len() - 1, used - width, label.clone()));
+                }
             }
             timing_rows.truncate(rows.saturating_sub(2 + extras_without_timing));
         }
-        if picker.is_none()
+        if notes {
+            timing_rows.clear();
+            goal_span = None;
+            if rows > 2 + extras_without_timing {
+                timing_rows.push(self.notes.hint());
+            }
+        }
+        if !notes
+            && picker.is_none()
             && (self.editor.history_pending || self.editor.paste_at_cursor().is_some())
         {
             use unicode_width::UnicodeWidthStr;
@@ -388,20 +480,40 @@ impl Ui {
                 timing_rows.truncate(rows - 3 - extras_without_timing);
                 timing_rows.push(hint.to_owned());
             }
-        } else if picker.is_none()
+        }
+        if !notes
+            && picker.is_none()
             && !show_bottom
             && !self.editor.approval_pending
-            && matches!(
+            && !matches!(
                 self.program_status,
-                ProgramStatus::Idle | ProgramStatus::Done | ProgramStatus::Failed
+                ProgramStatus::Choice | ProgramStatus::Approval
             )
             && !self.editor.text.trim_start().starts_with(['/', '!'])
-            && let Some(line) = timing_rows.last_mut()
         {
-            append_prompt_hint(line, columns, &crate::labels::PROMPT["improve"]);
+            let capacity = rows.saturating_sub(2 + extras_without_timing);
+            if self.editor.text.is_empty() && self.images.is_empty() && self.media.is_none() {
+                append_prompt_hint(
+                    &mut timing_rows,
+                    columns,
+                    capacity,
+                    notebook::label("打开笔记", "Open notes"),
+                );
+            } else {
+                append_prompt_hint(
+                    &mut timing_rows,
+                    columns,
+                    capacity,
+                    &format!(
+                        "{} / {}",
+                        crate::labels::PROMPT["improve"],
+                        notebook::label("加入笔记", "Add to notes")
+                    ),
+                );
+            }
         }
         let base_extras = extras_without_timing + timing_rows.len();
-        let tool_budget = if picker.is_none() && columns >= 24 {
+        let tool_budget = if !notes && picker.is_none() && columns >= 24 {
             let available = rows.saturating_sub(base_extras);
             // Leave room for the editor, but don't strand an expanded group
             // below its four-row minimum in short terminal panes.
@@ -439,7 +551,9 @@ impl Ui {
             );
             tool_rows.clear();
         }
-        let hint = picker.is_some() && rows >= 4 + base_extras;
+        let bar = picker.and_then(|p| p.page_bar.as_ref());
+        let pagination = bar.is_some();
+        let hint = !pagination && picker.is_some() && rows >= 4 + base_extras;
         let extras_below = extras_without_timing + usize::from(hint);
         let reserved = 2 + extras_below + timing_rows.len() + tool_rows.len();
         let menu_limit = if picker.is_some_and(|p| {
@@ -453,14 +567,27 @@ impl Ui {
             8
         };
         let limit = rows.saturating_sub(reserved).min(menu_limit);
-        let (menu, selected): (Vec<String>, usize) = if let Some(picker) = picker {
+        let (menu, selected): (Vec<String>, usize) = if notes {
+            self.notes.menu(limit)
+        } else if let Some(label) = bar {
+            (std::iter::once(label.clone()).take(limit).collect(), 0)
+        } else if let Some(picker) = picker {
             (
                 picker
                     .options
                     .iter()
                     .skip(picker.selected.saturating_sub(limit.saturating_sub(1)))
                     .take(limit)
-                    .map(|(label, _)| label.clone())
+                    .map(|(label, _)| {
+                        if self.emoji
+                            && picker.kind == PickerKind::Goal
+                            && label.starts_with("/goal ")
+                        {
+                            format!("{}{label}", padded_command_icon("/goal"))
+                        } else {
+                            label.clone()
+                        }
+                    })
                     .collect(),
                 picker.selected.min(limit.saturating_sub(1)),
             )
@@ -473,17 +600,7 @@ impl Ui {
                     .iter()
                     .skip(start)
                     .take(limit)
-                    .map(|(name, description)| {
-                        let label = &name;
-                        if self.emoji {
-                            format!(
-                                "{}{label}  {description}",
-                                padded_command_icon(name.split_whitespace().next().unwrap_or(""))
-                            )
-                        } else {
-                            format!("{label}  {description}")
-                        }
-                    })
+                    .map(|(name, description)| command_row(name, description, self.emoji))
                     .collect(),
                 selected - start,
             )
@@ -510,15 +627,29 @@ impl Ui {
             }
             DIM
         };
+        // A paste hint can replace the last timing row on short screens.
+        let goal_hit = goal_span.and_then(|(offset, start, label)| {
+            let visible = timing_rows.get(offset)?;
+            let text = clip_row(&label, columns.saturating_sub(start));
+            let width = unicode_width::UnicodeWidthStr::width(text.as_str());
+            (width > 0 && visible.contains(label.as_str()))
+                .then_some((offset, start + 1..=start + width))
+        });
         let mouse_enabled = self.tools.mouse_mode.enabled(
-            self.history.is_some()
+            pagination
+                || self.history.is_some()
+                || goal_hit.is_some()
                 || !tool_rows.is_empty()
                 || self.inline_changes.is_some()
                 || footer.is_some(),
         );
         (self.drawn, self.tools.editor_hits) = view_with_hits(
-            &self.editor,
-            &self.tail,
+            if notes {
+                &self.notes.editor
+            } else {
+                &self.editor
+            },
+            if notes { "" } else { &self.tail },
             columns,
             rows.saturating_sub(menu_rows + reserved).clamp(1, 6),
             mouse_enabled && picker.is_none(),
@@ -570,7 +701,14 @@ impl Ui {
         if self.dock.is_some() {
             header.extend(menu.iter().enumerate().map(|(index, name)| {
                 clip_row(
-                    &format!("{} {name}", if index == selected { ">" } else { " " }),
+                    &format!(
+                        "{} {name}",
+                        if !pagination && index == selected {
+                            ">"
+                        } else {
+                            " "
+                        }
+                    ),
                     columns,
                 )
             }));
@@ -580,6 +718,7 @@ impl Ui {
         }
         let menu_end = header.len();
         header.extend(timing_rows.iter().map(|row| clip_row(row, columns)));
+        self.goal_hit = goal_hit.map(|(offset, columns)| (menu_end + offset, columns));
         let header_count = header.len();
         self.tools.editor_start = header_count;
         if header_count > 0 {
@@ -596,7 +735,7 @@ impl Ui {
             matches!(
                 p.kind,
                 PickerKind::Connection | PickerKind::Session | PickerKind::Approval
-            )
+            ) || pagination
         });
         let tracking = mouse_enabled
             && (self.history.is_some() || picker.is_none() || clickable.is_some())
@@ -613,6 +752,7 @@ impl Ui {
                 self.tools.awaiting = None;
             }
         }
+        let mut update = Vec::new();
         let mut fixed = self
             .history
             .as_ref()
@@ -635,7 +775,7 @@ impl Ui {
                 }
             }
             if let Some(history) = &mut self.history {
-                history.paint(&mut stderr, columns, top - 1)?;
+                history.paint(&mut update, columns, top - 1)?;
             } else {
                 let overlap = dock.output_row.saturating_sub(top);
                 if overlap > 0 {
@@ -711,17 +851,25 @@ impl Ui {
         }
         if let Some(lines) = fixed {
             self.dock.as_mut().unwrap().frame.patch(
-                &mut stderr,
+                &mut update,
                 self.size,
                 lines,
                 self.drawn.row,
                 self.drawn.column,
             )?;
+            write_screen_update(&mut stderr, update)?;
             return stderr.flush();
         }
         for (index, name) in menu.iter().enumerate().filter(|_| self.dock.is_none()) {
             let label = clip_row(
-                &format!("{} {name}", if index == selected { ">" } else { " " }),
+                &format!(
+                    "{} {name}",
+                    if !pagination && index == selected {
+                        ">"
+                    } else {
+                        " "
+                    }
+                ),
                 columns,
             );
             stderr.write_all(b"\r\n")?;
@@ -758,20 +906,30 @@ impl Ui {
 
 #[test]
 fn prompt_hint_respects_cell_width_and_never_wraps() {
-    let mut line = "Turn --".to_owned();
-    append_prompt_hint(&mut line, 16, "完善提示词");
-    assert_eq!(line, "Turn --");
-    append_prompt_hint(&mut line, 17, "完善提示词");
-    assert_eq!(line, "Turn -- · Ctrl+P");
-    let mut line = "Turn --".to_owned();
-    append_prompt_hint(&mut line, 28, "完善提示词");
-    assert_eq!(line, "Turn -- · Ctrl+P 完善提示词");
+    let mut lines = vec!["Turn --".to_owned()];
+    append_prompt_hint(&mut lines, 16, 1, "完善提示词");
+    assert_eq!(lines, ["Turn --"]);
+    append_prompt_hint(&mut lines, 17, 1, "完善提示词");
+    assert_eq!(lines, ["Turn -- · Ctrl+P"]);
+    let mut lines = vec!["Turn --".to_owned()];
+    append_prompt_hint(&mut lines, 28, 1, "完善提示词");
+    assert_eq!(lines, ["Turn -- · Ctrl+P 完善提示词"]);
+    append_prompt_hint(&mut lines, 28, 2, "打开笔记");
+    assert_eq!(lines[1], "Ctrl+P 打开笔记");
+    let mut lines = Vec::new();
+    append_prompt_hint(&mut lines, 80, 0, "Open notes");
+    assert!(lines.is_empty());
+    append_prompt_hint(&mut lines, 16, 1, "打开笔记");
+    assert_eq!(lines, ["Ctrl+P 打开笔记"]);
+    lines.clear();
+    append_prompt_hint(&mut lines, 7, 1, "Open notes");
+    assert_eq!(lines, ["Ctrl+P"]);
 }
 
 #[test]
 fn return_hint_shares_space_without_moving_the_click_target() {
     use unicode_width::UnicodeWidthStr;
-    let status = "[Shell running | 04:00] · Step 41";
+    let status = "[⏳ 02:15/09:00 · #234 shell · Esc ×2]";
     for columns in [20, 64, 80, 120, 180] {
         let standalone = return_hint(columns, None);
         for label in [status, "等待模型"] {
@@ -862,4 +1020,173 @@ fn clock_repaint_only_emits_changed_line_and_cursor() {
     frame.patch(&mut resize, (101, 24), make(2), 2, 7).unwrap();
     assert_eq!(resize.len(), first.len());
     println!("full={} tick={}", first.len(), tick.len());
+}
+
+#[test]
+fn goal_timer_never_clips_inside_status() {
+    use unicode_width::UnicodeWidthStr;
+    assert_eq!(fit_goal("目标(17/27) 01:23", "目标", 12), "目标(17/27)");
+    assert_eq!(fit_goal("目标(17/27) 01:23", "目标", 11), "目标");
+    assert_eq!(fit_goal("目标 01:23", "目标", 9), "目标");
+    for (name, state) in [
+        ("目标", "等待处理"),
+        ("目标", "已暂停"),
+        ("目标", "预算耗尽"),
+        ("目标", "执行中"),
+        ("Goal", "blocked"),
+    ] {
+        for progress in ["17/27 ", ""] {
+            let group = format!("{name}({progress}{state})");
+            let compact = format!("{name}({state})");
+            let full = format!("{group} 12:12:35");
+            for columns in 1..=90 {
+                let expected = [&*full, &*group, &*compact, name, ""]
+                    .into_iter()
+                    .find(|s| s.width() < columns)
+                    .unwrap();
+                assert_eq!(
+                    fit_goal(&full, name, columns),
+                    expected,
+                    "{columns} columns"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn goal_rows_follow_the_command_icon_preference() {
+    for name in ["/goal", "/goal resume", "/goal history", "/model status"] {
+        let plain = command_row(name, "hint", false);
+        assert!(plain.starts_with(name) && plain.ends_with("  hint"));
+        let icon = if name.starts_with("/goal") {
+            "🎯"
+        } else {
+            "🤖"
+        };
+        assert_eq!(command_row(name, "hint", true), format!("{icon} {plain}"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_ui_config_styles_and_search_targets_follow_the_visible_picker() -> anyhow::Result<()> {
+    isolated_screen(|ui| {
+        let options = [
+            ("session", "scope", QUESTION),
+            ("clear", "clear", "\x1b[33m"),
+            ("back", "back", "\x1b[36m"),
+            ("default", "reset_model", "\x1b[36m"),
+            ("[ ] low", "low", DIM),
+            ("[x] high", "high", "\x1b[32m"),
+            ("reset", "reset_context", WORKING),
+            ("selected", "chosen", SELECTED_PANEL),
+        ];
+        ui.program_status = ProgramStatus::Choice;
+        ui.open_picker(
+            PickerKind::Config,
+            options
+                .iter()
+                .map(|(k, v, _)| ((*k).into(), (*v).into()))
+                .collect(),
+            options.len() - 1,
+        )?;
+        let lines = &ui.dock.as_ref().unwrap().frame.lines;
+        assert!(lines[0].starts_with(ATTENTION.as_bytes()));
+        for ((label, _, style), line) in options.iter().zip(&lines[1..]) {
+            let painted = std::str::from_utf8(line)?;
+            assert!(
+                painted.starts_with(*style) && plain(painted).ends_with(*label),
+                "{painted:?}"
+            );
+        }
+        assert!(ui.menu_hits.is_none());
+        ui.open_picker(
+            PickerKind::Search,
+            vec![
+                ("heading".into(), String::new()),
+                ("file".into(), "fixture:local".into()),
+            ],
+            0,
+        )?;
+        let top = ui.dock.as_ref().unwrap().frame_top.unwrap();
+        assert_eq!(
+            ui.tools.search_rows,
+            [(top + 2, 6, Arc::<str>::from("fixture:local"))]
+        );
+        ui.close_picker()?;
+        assert!(ui.tools.search_rows.is_empty());
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_ui_inline_resize_preserves_input_interleaved_with_cursor_reports() -> anyhow::Result<()>
+{
+    isolated_screen(|ui| {
+        ui.history = None;
+        ui.editor.replace_draft("draft\nsecond line");
+        ui.footer = Some(vec![(crate::statusline::Bottom::Approval, "ask".into())]);
+        ui.open_numbered_picker(PickerKind::Session, vec!["first".into(), "second".into()])?;
+        let docked = ui.menu_hits.clone().unwrap().0;
+        assert_eq!(docked, 0..2);
+        ui.clear()?;
+        assert!(ui.dock.as_ref().unwrap().frame_top.is_none());
+        ui.clear()?;
+        ui.draw()?;
+        let (tx, rx) = mpsc::channel();
+        ui.input = rx;
+        tx.send(RawInput::Bytes(b"a\x1b[7;".to_vec())).unwrap();
+        tx.send(RawInput::Bytes(b"1Rb".to_vec())).unwrap();
+        ui.size.0 -= 1;
+        ui.clear()?;
+        assert_eq!(ui.dock.as_ref().unwrap().output_row, 7);
+        assert_eq!(ui.draft_text(), "draft\nsecond line");
+        ui.dock = None;
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        assert_eq!(ui.draft_text(), "draft\nsecond lineab");
+        assert_eq!(ui.menu_hits.as_ref().unwrap().0, 3..5);
+        ui.markdown = false;
+        ui.draw()?;
+        tx.send(RawInput::Eof).unwrap();
+        assert!(ui.report_cursor_row()?.is_none());
+        assert!(matches!(ui.next(Duration::ZERO)?, Some(Input::Eof)));
+        assert!(ui.next(Duration::ZERO)?.is_none());
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_ui_goal_hit_tracks_visible_rows_when_paste_hints_replace_timing() -> anyhow::Result<()>
+{
+    isolated_screen(|ui| {
+        let goal = format!("{}(1/2) 2s", crate::labels::UI.timing.goal);
+        ui.timings = Some(vec!["Turn".into(), goal.clone()]);
+        ui.draw()?;
+        let (row, cells) = ui.goal_hit.clone().unwrap();
+        assert_eq!(row, 0);
+        assert_eq!(*cells.start(), 8);
+        assert_eq!(
+            cells.count(),
+            unicode_width::UnicodeWidthStr::width(goal.as_str())
+        );
+        assert!(ui.editor.paste(&"x".repeat(650)));
+        ui.editor.cursor = 0;
+        ui.draw()?;
+        assert!(ui.drawn.text.contains(&crate::labels::UI.edit));
+        let mut timings = vec!["t".repeat(ui.size.0 - 1); ui.size.1 - 3];
+        timings.push(goal.clone() + &" ".repeat(ui.size.0 - 1 - goal.len()));
+        ui.timings = Some(timings);
+        ui.editor.history_pending = true;
+        ui.draw()?;
+        assert!(ui.goal_hit.is_none());
+        assert!(!ui.drawn.text.contains(&goal));
+        assert!(ui.drawn.text.contains(&crate::labels::UI.older));
+        ui.notes.open = true;
+        ui.draw()?;
+        assert!(ui.goal_hit.is_none() && !ui.drawn.text.contains(&crate::labels::UI.older));
+        Ok(())
+    })
 }

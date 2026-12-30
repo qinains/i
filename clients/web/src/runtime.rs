@@ -6,7 +6,7 @@ use crate::{
     agent::{self, AgentHost, blockers, compression, harness, usage::TaskUsage},
     platform::{
         FileSystem,
-        wasm::{OpfsFileSystem, WebTerminal, js_error, to_js},
+        wasm::{OpfsFileSystem, UnknownEffect, WebTerminal, js_error, to_js},
     },
     workspace::WorkspaceTools,
     workspace::{
@@ -15,8 +15,10 @@ use crate::{
         field,
     },
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use i_context_budget::request_audit::Shape;
+use i_protocol::goal_progress::ToolReceipt;
+use i_protocol::harness::{Action, Boundary, HarnessEvent, Scheduler};
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use serde_json::{Value, json};
 use std::{
@@ -121,9 +123,59 @@ struct State {
     previous_request_shape: Option<Shape>,
 }
 
+struct PendingInput {
+    interrupt: bool,
+    text: String,
+    receipt: Option<Promise>,
+}
+
+#[derive(Default)]
+struct LiveInput {
+    turn: u32,
+    open: bool,
+    revisable: bool,
+    revised: bool,
+    awaiting_response: bool,
+    pending: Vec<PendingInput>,
+    questions: Vec<Value>,
+    sequence: u32,
+    wake: Option<Function>,
+}
+
+impl LiveInput {
+    fn interrupted(&self) -> bool {
+        self.revised || self.pending.iter().any(|row| row.interrupt)
+    }
+
+    fn push(&mut self, interrupt: bool, text: String, receipt: Option<Promise>) {
+        self.pending.push(PendingInput {
+            interrupt,
+            text,
+            receipt,
+        });
+        self.wake();
+    }
+
+    fn wake(&mut self) {
+        if let Some(resolve) = self.wake.take() {
+            let _ = resolve.call0(&JsValue::NULL);
+        }
+    }
+
+    fn answer(&mut self, id: &str, response: &str, receipt: Option<Promise>) -> Result<()> {
+        let (interrupt, event) =
+            super::input::take_async_answer(&mut self.questions, id, response)?;
+        self.push(interrupt, event.to_string(), receipt);
+        Ok(())
+    }
+}
+
 #[wasm_bindgen]
 pub struct BrowserAgent {
+    input: Rc<RefCell<LiveInput>>,
+    async_question: RefCell<Option<Function>>,
     goal_notice: Rc<RefCell<Option<String>>>,
+    goal_snapshot: RefCell<Option<Value>>,
     goal_allowance: Cell<(Option<u32>, Option<f64>)>,
     workspace: Rc<Workspace<OpfsFileSystem>>,
     state: RefCell<State>,
@@ -153,7 +205,10 @@ impl BrowserAgent {
     ) -> std::result::Result<BrowserAgent, JsValue> {
         let fs = OpfsFileSystem::open_workspace(id).await.map_err(failure)?;
         Ok(Self {
+            input: Rc::default(),
+            async_question: RefCell::default(),
             goal_notice: Rc::default(),
+            goal_snapshot: RefCell::default(),
             goal_allowance: Cell::default(),
             workspace: Rc::new(Workspace::new(fs, Limits::browser())),
             state: RefCell::new(State {
@@ -285,6 +340,30 @@ impl BrowserAgent {
         self.state.borrow_mut().question = Some(callback);
         Ok(())
     }
+    pub fn set_async_question_handler(
+        &self,
+        callback: Option<Function>,
+    ) -> std::result::Result<(), JsValue> {
+        let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
+        self.async_question.replace(callback);
+        Ok(())
+    }
+    pub fn answer_async(
+        &self,
+        turn: u32,
+        id: &str,
+        response: &str,
+        receipt: Option<Promise>,
+    ) -> bool {
+        let mut input = self.input.borrow_mut();
+        self.busy.get()
+            && !self.cancelled.get()
+            && input.open
+            && input.turn == turn
+            && response.len() <= 8192
+            && input.pending.len() < 23
+            && input.answer(id, response, receipt).is_ok()
+    }
     pub fn goal_promotion(text: &str) -> Option<String> {
         i_protocol::goal_input::promotion(text).map(str::to_owned)
     }
@@ -295,17 +374,59 @@ impl BrowserAgent {
             reply.as_ref(),
         )
     }
-    pub fn goal_until_done(input: &str) -> bool {
-        i_protocol::goal_input::until_done(input)
-    }
     pub fn goal_prompt(objective: &str, turn: u32, turns: u8) -> String {
-        i_protocol::goal_progress::prompt(objective, turn as usize, turns)
+        let bound = if turns == 0 {
+            format!("Continuous goal turn {turn}")
+        } else {
+            format!("Bounded goal turn {turn}/{turns}")
+        };
+        format!(
+            "Session goal: {objective}\n{bound}. Read get_goal. Work on ready items, skip blockers, never bypass approvals or repeat side effects. Submit one update_goal with the initial checklist or changed items before your final reply. Verify the entire objective before complete. No control markers."
+        )
     }
     pub fn goal_limits(&self, requests: Option<u32>, usd: Option<f64>) {
         self.goal_allowance.set((requests, usd));
     }
+    pub fn inject_input(
+        &self,
+        turn: u32,
+        text: &str,
+        interrupt: bool,
+        receipt: Option<Promise>,
+    ) -> bool {
+        let mut input = self.input.borrow_mut();
+        if !self.busy.get()
+            || self.cancelled.get()
+            || !input.open
+            || turn != input.turn
+            || input.pending.len() >= 20
+            || text.trim().is_empty()
+            || text.len() > 8192
+        {
+            return false;
+        }
+        input.push(interrupt, text.to_owned(), receipt);
+        true
+    }
+    /// Freeze the old plan before the durable amendment. A failed save must not re-arm it.
+    pub fn revise_goal(&self, turn: u32) -> bool {
+        let mut input = self.input.borrow_mut();
+        if !self.busy.get()
+            || self.cancelled.get()
+            || input.turn != turn
+            || !input.revisable
+            || input.revised
+        {
+            return false;
+        }
+        input.open = false;
+        input.revised = true;
+        input.wake();
+        true
+    }
     pub fn notify_goal(&self, prompt: &str) -> bool {
         if !self.busy.get()
+            || !self.input.borrow().open
             || self.controller.borrow().is_none()
             || self.cancelled.get()
             || !prompt.starts_with("Session goal: ")
@@ -315,7 +436,22 @@ impl BrowserAgent {
             return false;
         }
         self.goal_notice.replace(Some(prompt.to_owned()));
+        self.input.borrow_mut().revisable = true;
         true
+    }
+    pub fn goal_snapshot(&self, input: Option<String>) -> std::result::Result<(), JsValue> {
+        let parse = || -> Result<Option<Value>> {
+            ensure!(!self.busy.get(), "busy");
+            let Some(input) = input else { return Ok(None) };
+            ensure!(input.len() <= 65536, "goal snapshot too large");
+            let mut data: Value = serde_json::from_str(&input)?;
+            let tasks: i_protocol::goal_tools::Checklist =
+                serde_json::from_value(data["tasks"].clone())?;
+            data["ready_ids"] = json!(tasks.ready_ids());
+            Ok(Some(data))
+        };
+        self.goal_snapshot.replace(parse().map_err(failure)?);
+        Ok(())
     }
     pub fn goal_review(
         &self,
@@ -327,12 +463,22 @@ impl BrowserAgent {
                 !self.busy.get() && progress.len() <= 65536,
                 "goal report unavailable"
             );
-            let mut progress: i_protocol::goal_progress::Progress = serde_json::from_str(progress)?;
-            let result = progress.review(expected, &self.state.borrow().history);
-            let mut fields = json!(progress);
-            fields["status"] = json!(result.status);
-            fields["detail"] = json!(result.detail);
-            Ok(fields.to_string())
+            let data: Value = serde_json::from_str(progress)?;
+            let mut previous: i_protocol::goal_progress::Progress =
+                serde_json::from_value(data.clone())?;
+            let mut recent = previous.observations.iter().cloned().collect();
+            if let Some(window) = data.get("recent") {
+                recent = serde_json::from_value(window.clone())?;
+            }
+            let old = serde_json::from_value(data["tasks"].clone())?;
+            let report = i_protocol::goal_tools::review_browser(
+                expected,
+                &self.state.borrow().history,
+                &old,
+                &mut previous,
+                &mut recent,
+            );
+            Ok(report.to_string())
         };
         run().map_err(failure)
     }
@@ -572,8 +718,12 @@ impl BrowserAgent {
         state.plugins = PluginRegistry::default();
         Ok(())
     }
-    pub async fn run(&self, task: &str) -> std::result::Result<JsValue, JsValue> {
-        self.run_message(task, "[]").await
+    pub async fn run(
+        &self,
+        task: &str,
+        admission: Option<String>,
+    ) -> std::result::Result<JsValue, JsValue> {
+        self.run_message(task, "[]", admission).await
     }
     pub async fn reflect(&self, scope: &str) -> std::result::Result<String, JsValue> {
         let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
@@ -627,8 +777,10 @@ impl BrowserAgent {
         &self,
         task: &str,
         images_json: &str,
+        admission: Option<String>,
     ) -> std::result::Result<JsValue, JsValue> {
-        self.run_with_memory(task, images_json, "[]").await
+        self.run_task(task, images_json, "[]", "null", admission)
+            .await
     }
 
     pub async fn run_with_memory(
@@ -637,7 +789,8 @@ impl BrowserAgent {
         images_json: &str,
         notes_json: &str,
     ) -> std::result::Result<JsValue, JsValue> {
-        self.run_task(task, images_json, notes_json, "null").await
+        self.run_task(task, images_json, notes_json, "null", None)
+            .await
     }
 
     pub async fn run_verified(
@@ -646,7 +799,7 @@ impl BrowserAgent {
         images_json: &str,
         completion_plan_json: &str,
     ) -> std::result::Result<JsValue, JsValue> {
-        self.run_task(task, images_json, "[]", completion_plan_json)
+        self.run_task(task, images_json, "[]", completion_plan_json, None)
             .await
     }
 }
@@ -658,10 +811,11 @@ impl BrowserAgent {
         images_json: &str,
         notes_json: &str,
         plan_json: &str,
+        admission: Option<String>,
     ) -> std::result::Result<JsValue, JsValue> {
         let _busy = acquire(&self.busy, &self.operations).map_err(failure)?;
         let result = self
-            .run_inner(task, images_json, notes_json, plan_json)
+            .run_inner(task, images_json, notes_json, plan_json, admission)
             .await;
         self.controller.replace(None);
         result.map_err(|error| {
@@ -813,6 +967,9 @@ fn browser_schemas() -> [Value; 3] {
 }
 
 struct BrowserHost {
+    input: Rc<RefCell<LiveInput>>,
+    async_question: Option<Function>,
+    goal_snapshot: Option<Value>,
     files_loaded: bool,
     repairs: i_context_budget::rejection::Repairs,
     goal_notice: Rc<RefCell<Option<String>>>,
@@ -829,6 +986,7 @@ struct BrowserHost {
     history_reader: Option<Function>,
     saved: Vec<Value>,
     journal: Option<Value>,
+    tool_succeeded: bool,
     run: harness::Run,
     usage: TaskUsage,
     private_context: Option<String>,
@@ -893,15 +1051,121 @@ impl BrowserHost {
     }
 }
 impl AgentHost for BrowserHost {
+    fn goal_mode(&self) -> bool {
+        self.goal_snapshot.is_some()
+    }
+    fn schedule(&self, boundary: Boundary) -> Result<Action> {
+        let input = self.input.borrow();
+        let has = |kind| {
+            input
+                .questions
+                .iter()
+                .any(|q| agent::question::kind(q) == kind)
+        };
+        Ok(Scheduler {
+            cancelled: self.cancelled(),
+            goal_changed: input.revised,
+            steering: input.pending.iter().any(|row| row.interrupt),
+            pending_input: !input.pending.is_empty(),
+            decision: has(agent::question::Kind::Decision),
+            blocking: has(agent::question::Kind::Blocking),
+        }
+        .decide(boundary))
+    }
+    async fn handoff_revised_goal(&mut self, _: &[Value]) -> Result<bool> {
+        Ok(self.input.borrow().revised)
+    }
+    fn question_gate(&self, next_tool: Option<&str>) -> bool {
+        super::input::question_gate(
+            &self.input.borrow().questions,
+            next_tool,
+            next_tool.is_some_and(|name| self.plugins.find(name).is_some()),
+        )
+    }
+    async fn settle_input(&mut self) -> Result<bool> {
+        let wait = {
+            let input = self.input.borrow();
+            !input.revised
+                && input.pending.is_empty()
+                && input
+                    .questions
+                    .iter()
+                    .any(|q| agent::question::kind(q) != agent::question::Kind::Optional)
+        };
+        if wait {
+            let turn = self.input.borrow().turn;
+            let pending = Promise::new(&mut |resolve, _| {
+                self.input.borrow_mut().wake = Some(resolve);
+            });
+            self.emit(json!({"type":"await_answers","turn":turn}))?;
+            let result = await_with_controller(&pending, &self.controller).await;
+            ensure!(!self.cancelled(), blockers::Kind::Cancelled);
+            result.map_err(js_error)?;
+        }
+        let input = self.input.borrow();
+        Ok(input.revised || !input.pending.is_empty())
+    }
+    fn seal_reply(&mut self) -> Result<bool> {
+        // Checkpointing yields to JS. Seal the same turn synchronously before publication.
+        if self.schedule(Boundary::BeforeFinish)? != Action::Continue {
+            return Ok(false);
+        }
+        let mut input = self.input.borrow_mut();
+        input.open = false;
+        input.revisable = false;
+        Ok(true)
+    }
     async fn before_turn(&mut self, history: &mut Vec<Value>) -> Result<()> {
+        if self.input.borrow().revised {
+            return Ok(());
+        }
         if let Some(prompt) = self.goal_notice.take() {
+            let objective = prompt
+                .strip_prefix("Session goal: ")
+                .and_then(|s| s.rsplit_once("\nContinuous goal turn "))
+                .context("invalid promoted goal")?
+                .0;
+            self.goal_snapshot = Some(
+                json!({"prompt":prompt,"objective":objective,"tasks":[],"ready_ids":[],"recent_evidence":[],"constraints":[]}),
+            );
             history.push(json!({"role":"user","content":prompt}));
         }
-        if self.usage.resources()["requests"] == 0 {
-            Ok(())
-        } else {
-            self.checkpoint(history).await
+        let (turn, pending) = {
+            let mut input = self.input.borrow_mut();
+            input.open = self.private_context.is_none();
+            input.revisable = input.open && self.goal_mode();
+            (input.turn, std::mem::take(&mut input.pending))
+        };
+        let included = pending.len();
+        let mut rows = Vec::with_capacity(included);
+        for item in pending {
+            // Reserve the boundary synchronously, but do not send until the inbox save commits.
+            let id = if let Some(receipt) = item.receipt {
+                await_with_controller(&receipt, &self.controller)
+                    .await
+                    .map_err(js_error)?
+                    .as_string()
+                    .context("live input was not saved; review before resending")?
+            } else {
+                format!("browser-{turn}-{}", history.len() + rows.len())
+            };
+            rows.push(json!({"role":"user","content":item.text,"_steering_id":id}));
         }
+        if self.input.borrow().revised {
+            return Ok(());
+        }
+        if included > 0 {
+            self.input.borrow_mut().awaiting_response = true;
+            history.extend(rows);
+        }
+        let first = self.usage.resources()["requests"] == 0;
+        if !first {
+            self.checkpoint(history).await?;
+        }
+        if self.private_context.is_none() && (first || included > 0) {
+            self.emit(json!({"type":"live_input","turn":turn,"included":included}))?;
+        }
+        Ok(())
     }
     async fn complete(&mut self, history: &[Value]) -> Result<Value> {
         let definitions = self.tool_schemas();
@@ -936,8 +1200,15 @@ impl AgentHost for BrowserHost {
             } else {
                 (body, folded)
             };
-        if first || folded {
-            self.persist(history, None).await?;
+        if (first || folded)
+            && let Err(error) = self.persist(history, None).await
+        {
+            // Failed admission must also roll back the in-memory input before a retry.
+            self.unsent_context = first
+                && history
+                    .last()
+                    .is_some_and(|row| row["_i_admission_id"].is_string());
+            return Err(error);
         }
         self.run.measure_folds(history, &mut self.usage);
         let result = self.fetch_attempt(&body).await;
@@ -950,7 +1221,9 @@ impl AgentHost for BrowserHost {
                 !self.cancelled(),
             )
         });
+        // A superseded retry must still roll back the rejected projection before replanning.
         let response = if recovery == Recovery::CompactPending
+            && self.schedule(Boundary::BeforeRetry)? == Action::Continue
             && let Some(shorter) = self.try_summary(history, &definitions, true).await?
         {
             self.persist(history, None).await?;
@@ -960,6 +1233,7 @@ impl AgentHost for BrowserHost {
             && !self.cancelled()
             && self.run.reject_with_detail(reason)
         {
+            self.require_current(Boundary::BeforeRetry)?;
             let (repaired, _) = self.fit_request(history, &definitions)?;
             anyhow::ensure!(repaired != body, blockers::Kind::ProviderHttpError);
             self.emit(json!({"type":"tool_result","text":reason.note(Rejection::Transcript)}))?;
@@ -968,11 +1242,13 @@ impl AgentHost for BrowserHost {
             && !self.cancelled()
             && self.repairs.record(reason, &self.run.request_view(history))
         {
+            self.require_current(Boundary::BeforeRetry)?;
             let (repaired, _) = self.fit_request(history, &definitions)?;
             anyhow::ensure!(repaired != body, blockers::Kind::ProviderHttpError);
             self.emit(json!({"type":"tool_result","text":reason.note(reason.kind)}))?;
             self.fetch_attempt(&repaired).await?
         } else if recovery == Recovery::Compact && !self.cancelled() {
+            self.require_current(Boundary::BeforeRetry)?;
             let shorter = match self.relieve_rejected_context(history, &definitions, &body) {
                 Ok(Some(body)) => Some(body),
                 Ok(None) => self.try_summary(history, &definitions, true).await?,
@@ -997,23 +1273,29 @@ impl AgentHost for BrowserHost {
         };
         self.usage.record(&response["usage"], &self.config.protocol);
         self.emit(json!({"type":"resources","data":self.usage.resources(),"usage":self.usage.snapshot(),"context":self.run.context}))?;
-        let mut normalized = self
+        let normalized = self
             .config
             .normalize_response_with_tools(response, &definitions)
             .context(blockers::Kind::ProviderInvalidResponse)?;
-        if let (Some(identity), Some(weight), Some(reported), Some((items, prefix))) = (
-            &self.budget_identity,
-            self.last_wire_weight,
-            self.usage.last_provider_input(),
-            self.last_shape.as_ref().and_then(Shape::complete_prefix),
-        ) {
-            normalized["choices"][0]["message"]["_i_budget_baseline"] = json!({
-                "scope":identity,"items":items,"prefix":prefix,"weight":weight,"reported":reported,
-                "image":self.last_wire_image
-            });
+        let turn = {
+            let mut input = self.input.borrow_mut();
+            std::mem::take(&mut input.awaiting_response).then_some(input.turn)
+        };
+        if let Some(turn) = turn {
+            self.emit(json!({"type":"live_input","turn":turn,"responded":true}))?;
         }
         self.run.accept_edit();
         Ok(normalized)
+    }
+    fn budget_baseline(&self) -> Option<Value> {
+        let identity = self.budget_identity.as_ref()?;
+        let weight = self.last_wire_weight?;
+        let reported = self.usage.last_provider_input()?;
+        let (items, prefix) = self.last_shape.as_ref()?.complete_prefix()?;
+        Some(json!({
+            "scope":identity,"items":items,"prefix":prefix,"weight":weight,"reported":reported,
+            "image":self.last_wire_image
+        }))
     }
     async fn before_tools(&mut self, history: &[Value], pending: usize) -> Result<usize> {
         self.output_limit = self.workspace.limits.output_bytes;
@@ -1059,7 +1341,12 @@ impl AgentHost for BrowserHost {
         Ok(usize::MAX)
     }
     async fn dispatch(&mut self, call: &Value, slots: usize) -> Result<Value> {
-        let (name, args) = match self.authorize(call, slots).await {
+        let authorized = self.authorize(call, slots).await;
+        // Revocation may have dismissed an approval while authorize() was waiting.
+        if self.input.borrow().interrupted() {
+            bail!(agent::RefreshInput);
+        }
+        let (name, args) = match authorized {
             Ok(value) => value,
             Err(error) => {
                 self.run.blockers.tool_error(&error);
@@ -1077,10 +1364,27 @@ impl AgentHost for BrowserHost {
             None,
         )
         .await?;
-        let mut result = self.execute(&name, &args).await.unwrap_or_else(|error| {
-            self.run.blockers.tool_error(&error);
-            self.tool_failure(call, &error)
-        });
+        let independent =
+            agent::question::can_run_while_deciding(&name) && self.plugins.find(&name).is_none();
+        self.require_current(if independent {
+            Boundary::BeforeTool { independent }
+        } else {
+            Boundary::BeforeEffect
+        })?;
+        self.emit(agent::lifecycle::Phase::ToolStarted.event())?;
+        self.emit(json!({"type":"harness_tool","id":call["id"],"kind":HarnessEvent::ToolStarted}))?;
+        let executed = self.execute(&name, &args).await;
+        let _ = self.emit(agent::lifecycle::Phase::ToolCompleted.event());
+        self.tool_succeeded = executed.is_ok();
+        let mut result = match executed {
+            Ok(result) => result,
+            // Leave the executing journal intact instead of asking the model to try again.
+            Err(error) if error.is::<UnknownEffect>() => return Err(error),
+            Err(error) => {
+                self.run.blockers.tool_error(&error);
+                self.tool_failure(call, &error)
+            }
+        };
         let diff = result
             .as_object_mut()
             .and_then(|object| object.remove("_i_diff"))
@@ -1112,9 +1416,37 @@ impl AgentHost for BrowserHost {
             },
         )?;
         result["_i_tool_display"] = display;
+        if self.tool_succeeded {
+            // A plugin can return arbitrary fields, but cannot certify its own progress.
+            result["_i_goal_receipt"] = json!(if question && self.input.borrow().revised {
+                ToolReceipt::Blocked
+            } else if name == "update_goal" {
+                ToolReceipt::Staged
+            } else {
+                ToolReceipt::Done
+            });
+        }
         Ok(result)
     }
-    async fn after_dispatch(&mut self, _: &[Value], call: &Value, result: &Value) -> Result<()> {
+    async fn after_dispatch(
+        &mut self,
+        _: &[Value],
+        call: &Value,
+        result: &Value,
+        superseded: bool,
+    ) -> Result<()> {
+        let succeeded = std::mem::take(&mut self.tool_succeeded);
+        let kind = if superseded {
+            HarnessEvent::ToolSkipped
+        } else if succeeded {
+            HarnessEvent::ToolFinished
+        } else if self.cancelled() {
+            HarnessEvent::ToolCancelled
+        } else {
+            HarnessEvent::ToolFailed
+        };
+        // The terminal event and result must be in the same journal checkpoint.
+        self.emit(json!({"type":"harness_tool","id":call["id"],"kind":kind}))?;
         self.update_journal(call, "finished", Some(result)).await
     }
     async fn checkpoint(&mut self, history: &mut Vec<Value>) -> Result<()> {
@@ -1175,11 +1507,24 @@ impl AgentHost for BrowserHost {
     }
 }
 impl BrowserHost {
+    fn require_current(&self, boundary: Boundary) -> Result<()> {
+        match self.schedule(boundary)? {
+            Action::Continue => Ok(()),
+            Action::Cancel => bail!(blockers::Kind::Cancelled),
+            Action::Refresh | Action::Revise | Action::Wait => bail!(agent::RefreshInput),
+        }
+    }
     fn tool_schemas(&self) -> Vec<Value> {
         let mut schemas = self.plugins.schemas();
         schemas.extend(browser_schemas());
+        if self.goal_mode() {
+            schemas.extend(i_protocol::goal_tools::tool_schemas());
+        }
         if self.question.is_some() {
             schemas.push(agent::question::schema());
+        }
+        if self.async_question.is_some() {
+            schemas.push(agent::question::async_schema());
         }
         if self.config.report_blockers {
             schemas.push(blockers::schema());
@@ -1189,12 +1534,25 @@ impl BrowserHost {
     fn tool_failure(&self, call: &Value, error: &anyhow::Error) -> Value {
         let schemas = self.tool_schemas();
         let f = &call["function"];
-        agent::tool_failure(
+        let mut result = agent::tool_failure(
             error,
             f["name"].as_str().unwrap_or(""),
             f["arguments"].as_str().unwrap_or(""),
             schemas.iter(),
-        )
+        );
+        let blocked = self.cancelled()
+            || matches!(
+                blockers::terminal(error),
+                blockers::Kind::ApprovalDenied
+                    | blockers::Kind::PolicyDenied
+                    | blockers::Kind::Cancelled
+            );
+        result["_i_goal_receipt"] = json!(if blocked {
+            ToolReceipt::Blocked
+        } else {
+            ToolReceipt::Failed
+        });
+        result
     }
     async fn authorize(&mut self, call: &Value, slots: usize) -> Result<(String, Value)> {
         let name = field(&call["function"], "name")?.to_string();
@@ -1206,6 +1564,20 @@ impl BrowserHost {
         let schemas = self.tool_schemas();
         self.run.preflight(&name, &args, schemas.iter())?;
         let mut mandatory = self.config.tool_policy.requires_confirmation(&name, &args);
+        if name == agent::question::ASYNC_TOOL {
+            ensure!(
+                self.async_question.is_some() && self.plugins.find(&name).is_none(),
+                "asynchronous question channel unavailable"
+            );
+            ensure!(
+                !self.config.tool_policy.denies(agent::question::TOOL, &args),
+                blockers::Kind::PolicyDenied
+            );
+            mandatory |= self
+                .config
+                .tool_policy
+                .requires_confirmation(agent::question::TOOL, &args);
+        }
         if name == harness::OUTPUT_PAGE_TOOL && args.get("ranges").is_some() {
             for row in harness::ranges(&args)? {
                 ensure!(
@@ -1224,6 +1596,12 @@ impl BrowserHost {
                 mandatory |= self.config.tool_policy.requires_confirmation(&name, op);
             }
         }
+        if matches!(name.as_str(), "get_goal" | "update_goal") {
+            ensure!(
+                self.goal_mode() && self.plugins.find(&name).is_none(),
+                "goal tool unavailable or shadowed"
+            );
+        }
         if self.plugins.find(&name).is_some() {
             self.plugins.validate_call(&name, &args)?;
             self.update_journal(call, "waiting_approval", None).await?;
@@ -1234,8 +1612,10 @@ impl BrowserHost {
             );
         } else {
             ensure!(
-                harness::is_query(&name)
+                matches!(name.as_str(), "get_goal" | "update_goal")
+                    || harness::is_query(&name)
                     || name == agent::question::TOOL && self.question.is_some()
+                    || name == agent::question::ASYNC_TOOL && self.async_question.is_some()
                     || matches!(
                         name.as_str(),
                         "read"
@@ -1266,6 +1646,45 @@ impl BrowserHost {
         Ok((name, args))
     }
     async fn execute(&mut self, name: &str, args: &Value) -> Result<Value> {
+        if matches!(name, "get_goal" | "update_goal") {
+            let snapshot = self.goal_snapshot.as_ref().context("goal unavailable")?;
+            if name == "get_goal" {
+                ensure!(args == &json!({}), "no arguments expected");
+                return Ok(json!({"output":snapshot.to_string()}));
+            }
+            let update: i_protocol::goal_tools::Update = serde_json::from_value(args.clone())?;
+            update.merge(&serde_json::from_value(snapshot["tasks"].clone())?, 0)?;
+            return Ok(json!({"output":i_protocol::goal_input::STAGED}));
+        }
+        if name == agent::question::ASYNC_TOOL {
+            let handler = self
+                .async_question
+                .as_ref()
+                .context("no asynchronous question channel")?;
+            let mut spec = agent::question::validate_async(args)?;
+            let id = {
+                let mut input = self.input.borrow_mut();
+                ensure!(
+                    input.open && input.questions.len() < 3,
+                    "await existing questions first"
+                );
+                input.sequence = input
+                    .sequence
+                    .checked_add(1)
+                    .context("question id exhausted")?;
+                let id = format!("web-{}-{}", input.turn, input.sequence);
+                spec["turn"] = json!(input.turn);
+                spec["id"] = json!(id);
+                id
+            };
+            let accepted = handler
+                .call1(&JsValue::NULL, &to_js(&spec)?)
+                .map_err(js_error)?;
+            ensure!(accepted.as_bool() == Some(true), "question not accepted");
+            self.input.borrow_mut().questions.push(spec);
+            let ack = json!({"accepted":true,"question_id":id,"status":"pending"});
+            return Ok(json!({"output":ack.to_string()}));
+        }
         if name == agent::question::TOOL {
             let spec = agent::question::validate(args)?;
             self.emit(agent::lifecycle::Phase::QuestionRequested.event())?;
@@ -1280,6 +1699,9 @@ impl BrowserHost {
                 .await
                 .map_err(js_error)?;
             ensure!(!self.cancelled(), "cancelled");
+            if self.input.borrow().revised {
+                return Ok(json!({"output":"INTERRUPTED: Goal revised before an answer arrived."}));
+            }
             let answer =
                 agent::question::answer(&spec, &crate::platform::wasm::from_js(&response)?)?;
             return Ok(json!({"output":answer.to_string()}));
@@ -1402,7 +1824,17 @@ impl BrowserHost {
             return crate::platform::wasm::from_js(
                 &JsFuture::from(Promise::resolve(&result))
                     .await
-                    .map_err(js_error)?,
+                    .map_err(|error| {
+                        if Reflect::get(&error, &"effectUnknown".into())
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            js_error(error).context(UnknownEffect)
+                        } else {
+                            js_error(error)
+                        }
+                    })?,
             );
         }
         let mode = if matches!(name, "write" | "edit") {
@@ -1431,7 +1863,11 @@ impl BrowserHost {
         }.await;
         let release = workspace.fs.release().await;
         let result = result?;
-        release?;
+        if mode == "exclusive" {
+            release.context(UnknownEffect)?;
+        } else {
+            release?;
+        }
         Ok(result)
     }
 }

@@ -46,6 +46,16 @@ impl<P, W> Services<P, W> {
 }
 
 pub trait ApplicationHost<P, W> {
+    fn reply_turn(&self) -> Option<String> {
+        None
+    }
+    fn seal_reply(&mut self) -> Result<bool> {
+        use i_protocol::harness::{Action, Boundary};
+        Ok(self.schedule(Boundary::BeforeFinish)? == Action::Continue)
+    }
+    fn schedule(&self, _at: i_protocol::harness::Boundary) -> Result<i_protocol::harness::Action> {
+        Ok(i_protocol::harness::Action::Continue)
+    }
     async fn before_turn(
         &mut self,
         _services: &Services<P, W>,
@@ -70,7 +80,17 @@ pub trait ApplicationHost<P, W> {
     ) -> Result<()> {
         Ok(())
     }
-    async fn steering_pending(&mut self, _services: &Services<P, W>) -> Result<bool> {
+    fn question_gate(&self, _next_tool: Option<&str>) -> bool {
+        false
+    }
+    async fn settle_input(&mut self, _services: &Services<P, W>) -> Result<bool> {
+        Ok(false)
+    }
+    async fn handoff_revised_goal(
+        &mut self,
+        _services: &Services<P, W>,
+        _history: &[Value],
+    ) -> Result<bool> {
         Ok(false)
     }
     async fn dispatch(
@@ -79,12 +99,20 @@ pub trait ApplicationHost<P, W> {
         call: &Value,
         slots: usize,
     ) -> Result<Value>;
+    async fn dispatch_reads(
+        &mut self,
+        _services: &Services<P, W>,
+        _calls: &[Value],
+    ) -> Result<Vec<Result<Value>>> {
+        Ok(Vec::new())
+    }
     async fn after_dispatch(
         &mut self,
         _services: &Services<P, W>,
         _history: &[Value],
         _call: &Value,
         _result: &Value,
+        _superseded: bool,
     ) -> Result<()> {
         Ok(())
     }
@@ -100,6 +128,9 @@ pub trait ApplicationHost<P, W> {
         _services: &Services<P, W>,
     ) -> Result<crate::agent::CompletionCheck> {
         Ok(crate::agent::CompletionCheck::Pass)
+    }
+    fn goal_mode(&self) -> bool {
+        false
     }
     fn verifies_completion(&self) -> bool {
         false
@@ -307,6 +338,15 @@ struct ScopedHost<'a, H, P, W> {
     services: &'a Services<P, W>,
 }
 impl<H: ApplicationHost<P, W>, P, W> AgentHost for ScopedHost<'_, H, P, W> {
+    fn reply_turn(&self) -> Option<String> {
+        self.host.reply_turn()
+    }
+    fn seal_reply(&mut self) -> Result<bool> {
+        self.host.seal_reply()
+    }
+    fn schedule(&self, at: i_protocol::harness::Boundary) -> Result<i_protocol::harness::Action> {
+        self.host.schedule(at)
+    }
     async fn before_turn(&mut self, history: &mut Vec<Value>) -> Result<()> {
         self.host.before_turn(self.services, history).await
     }
@@ -323,21 +363,36 @@ impl<H: ApplicationHost<P, W>, P, W> AgentHost for ScopedHost<'_, H, P, W> {
             .before_dispatch(self.services, history, call)
             .await
     }
-    async fn steering_pending(&mut self) -> Result<bool> {
-        self.host.steering_pending(self.services).await
+    fn question_gate(&self, next_tool: Option<&str>) -> bool {
+        self.host.question_gate(next_tool)
+    }
+    async fn handoff_revised_goal(&mut self, history: &[Value]) -> Result<bool> {
+        self.host.handoff_revised_goal(self.services, history).await
+    }
+    async fn settle_input(&mut self) -> Result<bool> {
+        tokio::select! {
+            biased;
+            _ = self.services.cancelled() => anyhow::bail!("cancelled"),
+            result = self.host.settle_input(self.services) => result
+        }
     }
     async fn dispatch(&mut self, call: &Value, slots: usize) -> Result<Value> {
         ensure!(!self.cancelled(), "cancelled");
         self.host.dispatch(self.services, call, slots).await
+    }
+    async fn dispatch_reads(&mut self, calls: &[Value]) -> Result<Vec<Result<Value>>> {
+        ensure!(!self.cancelled(), "cancelled");
+        self.host.dispatch_reads(self.services, calls).await
     }
     async fn after_dispatch(
         &mut self,
         history: &[Value],
         call: &Value,
         result: &Value,
+        superseded: bool,
     ) -> Result<()> {
         self.host
-            .after_dispatch(self.services, history, call, result)
+            .after_dispatch(self.services, history, call, result, superseded)
             .await
     }
     async fn checkpoint(&mut self, history: &mut Vec<Value>) -> Result<()> {
@@ -345,6 +400,9 @@ impl<H: ApplicationHost<P, W>, P, W> AgentHost for ScopedHost<'_, H, P, W> {
     }
     async fn verify_completion(&mut self) -> Result<crate::agent::CompletionCheck> {
         self.host.verify_completion(self.services).await
+    }
+    fn goal_mode(&self) -> bool {
+        self.host.goal_mode()
     }
     fn verifies_completion(&self) -> bool {
         self.host.verifies_completion()

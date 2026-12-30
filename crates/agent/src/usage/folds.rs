@@ -86,3 +86,34 @@ impl Stats {
             "observed_read_increase":(self.paired>0).then_some(self.read_increase)})
     }
 }
+
+#[test]
+fn missing_measurements_and_capped_scans_cannot_invent_savings() {
+    let mut stats = Stats::default();
+    stats.response(Some(100), Some(80), None);
+    let mut audit =
+        json!({"first_change":"history","compared_prefix_items":4,"prefix_scan_capped":true});
+    stats.observe(None);
+    stats.response(None, None, Some(&audit));
+    let gap = stats.snapshot();
+    assert_eq!(gap["changes"], 1);
+    assert_eq!(gap["measured"], 0);
+    assert!(gap["estimated_reduced"].is_null());
+    assert!(gap["observed_read_decrease"].is_null());
+    assert_eq!(gap["compared_prefixes"], 0);
+
+    audit["prefix_scan_capped"] = json!(false);
+    audit["first_change"] = json!("append_only");
+    for items in [0, 3] {
+        audit["compared_prefix_items"] = json!(items);
+        stats.observe(None);
+        stats.response(Some(60 + items), Some(20 + items), Some(&audit));
+    }
+    let report = stats.snapshot();
+    assert_eq!(report["compared_prefixes"], 1);
+    assert_eq!(report["changed_prefixes"], 0);
+    assert_eq!(report["paired_cache_reads"], 1);
+    assert_eq!(report["observed_read_decrease"], 0);
+    assert_eq!(report["observed_read_increase"], 3);
+    assert_eq!(report["provider_input_pair"], json!([60, 63]));
+}

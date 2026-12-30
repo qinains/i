@@ -36,6 +36,37 @@ fn value(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 #[test]
+fn installed_cli_resolves_language_before_rejecting_an_invalid_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("config");
+    fs::create_dir(&config).unwrap();
+    for (saved, requested, expected) in [
+        (None, None, "無効な入力です"),
+        (Some("zh_CN"), None, "输入无效"),
+        (Some("zh_CN"), Some("zh-Hant-HK"), "輸入無效"),
+        (None, Some("es_MX"), "Entrada inválida"),
+        (None, Some("unknown"), "Invalid input"),
+    ] {
+        fs::write(config.join("language.json"), json!(saved).to_string()).unwrap();
+        let output = command(root)
+            .current_dir(root)
+            .env("I_LANG", requested.unwrap_or_default())
+            .env("LC_ALL", "")
+            .env("LC_MESSAGES", "ja_JP.UTF-8")
+            .env("LANG", "en")
+            .args(["--max-steps", "0", "offline"])
+            .output()
+            .unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(message.contains(expected), "{requested:?}: {message}");
+        assert!(output.stdout.is_empty());
+        assert!(!root.join("data").exists());
+    }
+}
+
+#[test]
 fn migrate_lean_switches_only_the_active_plugin_selection() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("config");

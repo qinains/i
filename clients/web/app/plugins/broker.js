@@ -11,6 +11,14 @@ export function createPluginBroker({snapshot,descriptor,context,store}){
     if(!granted||granted.pluginId!==descriptor.pluginId||granted.version!==descriptor.version||granted.digest!==descriptor.digest)throw new Error('Plugin is not authorized in this task.');
     const permission=granted.permissions,owner={workspaceId:context.workspaceId,pluginId:granted.pluginId};let calls=0;
     const check=()=>{context.signal?.throwIfAborted();if(context.isActive&&!context.isActive())throw new Error('Plugin invocation is no longer active.');};
+    const effect=async fn=>{
+        check();
+        context.checkGrant?.();
+        const state=context.effects??={};
+        if(state.unknown)throw new Error('Previous plugin effect unconfirmed; inspect the workspace.');
+        state.started=true;
+        try{await fn();}catch(error){state.unknown=true;throw error;}
+    };
     return async request=>{
         const id=request?.id;
         try{
@@ -35,10 +43,8 @@ export function createPluginBroker({snapshot,descriptor,context,store}){
                         if(!approved)throw new Error('Plugin file write denied.');
                     }
                     check();await context.beforeEffect?.();check();
-                    await opfsWithTransaction(root,'exclusive',async lease=>{
-                        check();if(context.effects)context.effects.started=true;
-                        await opfsWrite(lease,value.path,bytes);
-                    },context.signal);result={bytes:bytes.length};
+                    await opfsWithTransaction(root,'exclusive',lease=>effect(()=>opfsWrite(lease,value.path,bytes)),context.signal);
+                    result={bytes:bytes.length};
                 }
             }else if(['kv.get','kv.put','kv.delete'].includes(op)){
                 if(!permission.storage)throw new Error('Plugin private storage permission denied.');
@@ -53,7 +59,11 @@ export function createPluginBroker({snapshot,descriptor,context,store}){
                     }
                 }
                 if(op==='kv.get')result={value:await store.kvGet(owner,value.key)};
-                else{await context.beforeEffect?.();check();if(context.effects)context.effects.started=true;if(op==='kv.put')await store.kvPut(owner,value.key,value.value);else await store.kvDelete(owner,value.key);result={};}
+                else{
+                    await context.beforeEffect?.();
+                    await effect(()=>op==='kv.put'?store.kvPut(owner,value.key,value.value):store.kvDelete(owner,value.key));
+                    result={};
+                }
             }else throw new Error('Unsupported plugin host operation.');
             check();return {id,ok:true,result};
         }catch(error){return {id,ok:false,error:String(error?.message??error).slice(0,4096)};}

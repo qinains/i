@@ -3,6 +3,7 @@ pub mod compaction;
 pub mod prefix;
 pub mod rejection;
 pub mod request_audit;
+pub mod stream_diagnostic;
 pub mod weight;
 
 /// Numeric portion of /context, safe to expose without summaries or history.
@@ -198,5 +199,64 @@ mod tests {
         assert_eq!(old.trigger, 400_000);
         assert_eq!(old.fold_target(420_000), old.trigger);
         assert_eq!(old.image_target(420_000), old.capacity);
+    }
+
+    #[test]
+    fn pressure_bands_include_the_boundary_and_reject_ambiguous_limits() {
+        let p = PressureThresholds::default();
+        assert_eq!(
+            [59, 60, 74, 75, 84, 85, 94, 95, 100].map(|n| p.band(n)),
+            [0, 1, 1, 2, 2, 3, 3, 4, 4]
+        );
+        for invalid in [
+            PressureThresholds { notice: 0, ..p },
+            PressureThresholds {
+                advise: p.notice,
+                ..p
+            },
+            PressureThresholds {
+                fold: p.advise,
+                ..p
+            },
+            PressureThresholds {
+                urgent: p.fold,
+                ..p
+            },
+            PressureThresholds { urgent: 100, ..p },
+        ] {
+            assert!(Limits::new(100, 10, None, 0.0, invalid).is_none());
+        }
+        for (ratio, safety) in [(None, f64::NAN), (Some(0.0), 0.0), (Some(1.0), 0.0)] {
+            assert!(Limits::new(100, 10, ratio, safety, p).is_none());
+        }
+        assert!(Limits::new(100, 98, None, SAFETY_RATIO, p).is_none());
+        assert!(Limits::new(u64::MAX, 0, None, 0.0, p).is_none());
+    }
+
+    #[test]
+    fn projection_stats_count_folds_without_exposing_history() {
+        let folds = serde_json::json!({
+            "12":"private","14":"private","prefix_summary":{"cut":4,"text":"private"},
+            "reply_folds":{"9":"private"},"input_folds":{"1":{},"3":{}},
+            "image_folds":[],"attempt_folds":{"0":{}}
+        });
+        let stats = ProjectionStats::from_snapshot(18, &folds);
+        assert_eq!(
+            stats,
+            ProjectionStats {
+                original_messages: 18,
+                summary_cut: Some(4),
+                folded_tool_batches: 2,
+                folded_replies: 1,
+                folded_inputs: 2,
+                folded_images: 0,
+                folded_attempts: 1,
+            }
+        );
+        assert!(!serde_json::to_string(&stats).unwrap().contains("private"));
+        assert_eq!(
+            ProjectionStats::from_snapshot(0, &serde_json::Value::Null).summary_cut,
+            None
+        );
     }
 }

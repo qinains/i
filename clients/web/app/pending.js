@@ -1,11 +1,13 @@
 import {composeDraft} from './composer.js';
+import {amendmentIntent} from './goal.js';
 function validMessage(visible,blocks){
     if(typeof visible!=='string'||!visible.trim())throw new Error('Message is empty.');
     if(/^[\/!]/u.test(visible.trimStart()))throw new Error('Commands cannot be queued. Send a message instead.');
     return composeDraft({composerBlocks:blocks},visible);
 }
 export function validatePending(record){
-    const entries=record.pendingMessages??[];
+    let entries=record.pendingMessages??[];
+    if(record.admission&&Array.isArray(entries))entries=[record.admission.message,...entries];
     if(!Array.isArray(entries)||entries.length>20||record.queuePaused!=null&&typeof record.queuePaused!=='boolean')throw new Error('Invalid pending messages.');
     const ids=new Set();let bytes=0;
     for(const entry of entries){
@@ -19,9 +21,13 @@ export function validatePending(record){
     }
     if(bytes>64*1024*1024)throw new Error('Queued images exceed 64 MiB.');
 }
+// Existing saved queues must still load so users can inspect or remove entries.
+function validateEdit(visible,blocks){
+    if(amendmentIntent(validMessage(visible,blocks).text))throw new Error('Review goal amendments in the composer instead of queuing them.');
+}
 export function enqueueMessage(record,visible,{connectionId,connectionIdentity}){
     const blocks=structuredClone((record.composerBlocks??[]).filter(block=>visible.includes(block.token)));
-    validMessage(visible,blocks);
+    validateEdit(visible,blocks);
     const entry={id:crypto.randomUUID(),visible,blocks,connectionId,connectionIdentity};
     const pendingMessages=[...(record.pendingMessages??[]),entry];
     if(pendingMessages.length>20)throw new Error('At most 20 queued messages.');
@@ -29,7 +35,7 @@ export function enqueueMessage(record,visible,{connectionId,connectionIdentity})
 }
 export function editMessage(record,id,visible){
     const entry=record.pendingMessages?.find(item=>item.id===id);if(!entry)throw new Error('Queued message no longer exists.');
-    validMessage(visible,entry.blocks);entry.visible=visible;delete entry.editDraft;
+    validateEdit(visible,entry.blocks);entry.visible=visible;delete entry.editDraft;
 }
 export function removeMessage(record,id){
     const entries=record.pendingMessages??[],next=entries.filter(entry=>entry.id!==id);

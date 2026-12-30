@@ -59,6 +59,13 @@ pub fn js_error(error: JsValue) -> anyhow::Error {
             .unwrap_or_else(|| format!("{error:?}"))
     )
 }
+#[derive(Debug)]
+pub struct UnknownEffect;
+impl std::fmt::Display for UnknownEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tool outcome unknown. Inspect the workspace; do not replay automatically.")
+    }
+}
 pub fn from_js<T: serde::de::DeserializeOwned>(value: &JsValue) -> Result<T> {
     let text = js_sys::JSON::stringify(value)
         .map_err(js_error)?
@@ -122,7 +129,8 @@ impl FileSystem for OpfsFileSystem {
     async fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         write(&self.root, name(path)?, bytes)
             .await
-            .map_err(js_error)?;
+            .map_err(js_error)
+            .context(UnknownEffect)?;
         Ok(())
     }
     async fn create_dir_all(&self, path: &Path) -> Result<()> {

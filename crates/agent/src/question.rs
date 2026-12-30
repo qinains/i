@@ -2,6 +2,18 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 pub const TOOL: &str = "ask_user";
+pub const ASYNC_TOOL: &str = "ask_user_async";
+
+pub fn async_schema() -> Value {
+    let mut tool = schema();
+    tool["function"]["name"] = json!(ASYNC_TOOL);
+    tool["function"]["description"] = json!(
+        "Ask while doing independent work. Returns a pending ID, NOT an answer or approval. kind=decision (default): continue independent reads only; wait before any dependent work, changes or completion. blocking: wait before any more work. optional: a nonessential preference only, never blocks completion. Replies arrive as user messages. Never assume a default or request secrets or authorization. When independent work runs out stop calling tools; the host handles waiting."
+    );
+    tool["function"]["parameters"]["properties"]["kind"] =
+        json!({"type":"string","enum":["optional","decision","blocking"]});
+    tool
+}
 
 pub fn schema() -> Value {
     json!({"type":"function","function":{"name":TOOL,
@@ -11,39 +23,14 @@ pub fn schema() -> Value {
             "required":["question"],"additionalProperties":false}}})
 }
 
-pub fn validate(args: &Value) -> Result<Value> {
-    fn label(value: &Value, limit: usize) -> Result<&str> {
-        let text = value.as_str().context("expected question text")?.trim();
-        ensure!(
-            !text.is_empty()
-                && text.chars().count() <= limit
-                && !text.chars().any(char::is_control),
-            "invalid question text"
-        );
-        Ok(text)
-    }
-    ensure!(
-        args.as_object().is_some_and(|x| x
-            .keys()
-            .all(|k| matches!(k.as_str(), "question" | "options"))),
-        "invalid question"
-    );
-    let question = label(&args["question"], 240)?;
-    let options = match args.get("options") {
-        None => &[][..],
-        Some(value) => value.as_array().context("invalid options")?.as_slice(),
-    };
-    ensure!(
-        options.is_empty() || (2..=6).contains(&options.len()),
-        "expected free text or 2 to 6 choices"
-    );
-    let mut normalized = Vec::new();
-    for option in options {
-        let option = label(option, 120)?;
-        ensure!(!normalized.contains(&option), "duplicate choices");
-        normalized.push(option);
-    }
-    Ok(json!({"question":question,"options":normalized}))
+pub use i_protocol::question::{Kind, kind, validate, validate_async};
+
+/// Only trusted built-ins; hosts must also reject plugin overrides and rewrites.
+pub fn can_run_while_deciding(name: &str) -> bool {
+    matches!(
+        name,
+        "read" | "view_image" | "list" | "search" | "glob" | "get_goal" | ASYNC_TOOL
+    )
 }
 
 pub fn answer(spec: &Value, response: &Value) -> Result<Value> {

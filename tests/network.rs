@@ -67,6 +67,53 @@ fn opt_in_chat_stream_waits_for_done() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("streamed"));
 }
 
+#[test]
+fn incomplete_stream_never_dispatches_a_tool_or_replays_the_post() {
+    let args = json!({"path":"unsafe.txt","content":"must not run"}).to_string();
+    for (arguments, end) in [(args.as_str(), ""), ("{", "data: [DONE]\n\n")] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"write1","type":"function",
+            "function":{"name":"write","arguments":arguments}
+        }]},"finish_reason":"tool_calls"}]});
+        let data = format!("data: {delta}\n\n{end}");
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            assert_eq!(request(&mut stream)["stream"], true);
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
+            listener
+        });
+        let output = run(
+            root.path(),
+            &base,
+            json!({"chat_stream":true,"network_retries":2}),
+        );
+        let listener = server.join().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("provider_invalid_response"),
+            "{stderr}"
+        );
+        assert!(!root.path().join("unsafe.txt").exists());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let saved =
+            i_session::session_log::read(&root.path().join(".i/sessions/net.json")).unwrap();
+        assert!(saved["journal"].is_null());
+        assert!(
+            saved["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] != "tool" && m["tool_calls"].is_null())
+        );
+    }
+}
+
 fn request(stream: &mut TcpStream) -> Value {
     request_with_agent(stream).0
 }
@@ -132,6 +179,11 @@ fn run_observed(
     retry: Option<std::sync::mpsc::Sender<()>>,
 ) -> Output {
     let proxy_env = config.as_object_mut().unwrap().remove("_test_proxy_env");
+    let goal = config
+        .as_object_mut()
+        .unwrap()
+        .remove("_test_goal")
+        .is_some();
     let live = config
         .as_object_mut()
         .unwrap()
@@ -144,11 +196,17 @@ fn run_observed(
     fs::write(&path, config.to_string()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
     support::isolate(&mut command, root);
+    if goal {
+        command
+            .env(i_protocol::goal_input::GOAL_ENV, "1")
+            .env("I_CONSOLE_TOOL_DETAILS", "1");
+    }
     if live {
         command.env("I_CONSOLE_CANCEL_FILE", root.join("cancel"));
         command
             .env("I_CONSOLE_LIVE_RETRY", "1")
-            .env("I_APPROVAL_TOKEN", "fixture");
+            .env("I_APPROVAL_TOKEN", "fixture")
+            .env(i_session::steering::INBOX_ENV, root.join("inbox.json"));
     }
     if let Some(proxy) = proxy_env {
         command.env("ALL_PROXY", proxy.as_str().unwrap());
@@ -525,8 +583,140 @@ fn refused_endpoint() -> (socket2::Socket, std::net::SocketAddr) {
     (socket, address)
 }
 #[test]
+fn revised_goal_hands_off_without_resending_the_old_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let inbox = root.path().join("inbox.json");
+    i_session::steering::start_turn(&inbox, false).unwrap();
+    let (socket, address) = refused_endpoint();
+    let (retry, observed) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        observed.recv_timeout(RETRY_OBSERVATION).unwrap();
+        i_session::steering::mark_revision(&inbox).unwrap();
+        socket
+    });
+    let out = run_observed(
+        root.path(),
+        &format!("http://{address}"),
+        json!({"_test_live_retry":true,"_test_goal":true,"network_retries":1}),
+        Some(retry),
+    );
+    let _reserved = server.join().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(stderr.matches(":goal-revised").count(), 1);
+}
+#[test]
+fn revision_during_retry_observer_stops_the_old_post() {
+    let root = tempfile::tempdir().unwrap();
+    let inbox = root.path().join("inbox.json");
+    i_session::steering::start_turn(&inbox, false).unwrap();
+    let (_socket, address) = refused_endpoint();
+    let hook = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = hook.local_addr().unwrap().port();
+    fs::write(root.path().join("hook.py"), support::python(&format!(
+        "import json,socket,sys\nwith socket.create_connection(('127.0.0.1',{port}),5) as s: assert s.recv(1)==b'1'\njson.dump(json.load(sys.stdin)['data'],sys.stdout)"
+    ))).unwrap();
+    let plugins = root.path().join("plugins.json");
+    fs::write(
+        &plugins,
+        json!({"tools":[], "hooks":[
+            {"events":["request_retry"],"exec":["python3","hook.py"]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let (retry, observed) = std::sync::mpsc::channel();
+    let observer = thread::spawn(move || {
+        observed.recv_timeout(RETRY_OBSERVATION).unwrap();
+        let mut stream = accept(&hook);
+        i_session::steering::mark_revision(&inbox).unwrap();
+        stream.write_all(b"1").unwrap();
+    });
+    let output = run_observed(
+        root.path(),
+        &format!("http://{address}"),
+        json!({"_test_live_retry":true,"_test_goal":true,"network_retries":1,"plugins":plugins}),
+        Some(retry),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    observer
+        .join()
+        .unwrap_or_else(|_| panic!("retry observer: {stderr}"));
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.matches(":goal-revised").count(), 1);
+}
+
+#[test]
 fn connection_refused_then_restored_resumes_automatically() {
     check_reconnect(false);
+}
+#[cfg(feature = "bundled")]
+#[test]
+fn reconnect_sends_only_the_updated_input_after_steering() {
+    let root = tempfile::tempdir().unwrap();
+    let inbox = root.path().join("inbox.json");
+    let plugins = root.path().join("plugins.json");
+    let manifest = json!({"tools":[], "hooks":[{
+        "module":"steering", "events":["before_turn","after_save"],
+        "exec":[env!("CARGO_BIN_EXE_i"),"--runtime","steering","--queue",inbox]
+    }]});
+    fs::write(&plugins, manifest.to_string()).unwrap();
+    let (socket, address) = refused_endpoint();
+    let (retry, observed) = std::sync::mpsc::channel();
+    let pending = inbox.clone();
+    let server = thread::spawn(move || {
+        observed.recv_timeout(RETRY_OBSERVATION).unwrap();
+        i_session::steering::enqueue_local(&pending, "inspect only").unwrap();
+        socket.listen(1).unwrap();
+        let listener = TcpListener::from(socket);
+        let mut stream = accept(&listener);
+        let payload = request(&mut stream);
+        reply(&mut stream, 200, &answer(), "");
+        (listener, payload)
+    });
+    let output = run_observed(
+        root.path(),
+        &format!("http://{address}"),
+        json!({"network_retries":1, "_test_live_retry":true, "plugins":plugins}),
+        Some(retry),
+    );
+    let (listener, payload) = server.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let messages = payload["messages"].as_array().unwrap();
+    assert_eq!(messages.last().unwrap()["content"], "inspect only");
+    assert_eq!(stderr.matches(":included:").count(), 1);
+    assert!(!i_session::steering::has_pending(&inbox).unwrap());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+#[test]
+fn reconnect_stops_if_pending_input_cannot_be_checked() {
+    let root = tempfile::tempdir().unwrap();
+    let (_socket, address) = refused_endpoint();
+    let (retry, observed) = std::sync::mpsc::channel();
+    let inbox = root.path().join("inbox.json");
+    let watcher = thread::spawn(move || {
+        observed.recv_timeout(RETRY_OBSERVATION).unwrap();
+        fs::write(inbox, b"{").unwrap();
+    });
+    let output = run_observed(
+        root.path(),
+        &format!("http://{address}"),
+        json!({"network_retries":3, "_test_live_retry":true}),
+        Some(retry),
+    );
+    watcher.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("could not check new instructions"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("before_model_submission"), "{stderr}");
+    assert_eq!(stderr.matches("fixture:retry:").count(), 1);
 }
 #[test]
 fn cancelling_live_backoff_clears_the_countdown_without_retrying() {

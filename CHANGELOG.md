@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+## 0.1.6
+
+- Show what was kept after a context fold in `/debug`, including manual folds
+  and expansions. Previews do not add entries.
+- Refuse to fork or restore a session over a leftover `.context` directory so
+  an unpublished draft stays separate from the new session.
+- Stop publishing remote questions when Share is interrupted or shutting down.
+- Update bundled SQLite via `libsqlite3-sys` 0.39.1 without changing the
+  session index format.
+- Run dependent Fleet tasks within concurrency and cost limits. Auto keeps
+  optional paid work local when a single lane cannot overlap it, without
+  skipping required independent reviews. Task reports include an anonymous
+  attempt ID to detect duplicate inputs in cost comparisons.
+- Keep questions and their answers together in the terminal and browser.
+  Queue follow-ups while independent work continues, and check for changed
+  instructions before acting on pending approvals.
+
+- Keep recognized failed test commands pending across terminal goal turns
+  until the same check passes. Notify on completion or pause rather than
+  each intermediate automatic turn.
+
+- Detect repeated edit cycles across goal turns, request a revised plan and
+  pause on continued oscillation. Summarize usage, host checks and model
+  review separately at completion.
+
+- Highlight eligible or in-progress tasks in the goal menu and distinguish
+  verification, reconnection and rate-limit waits in the terminal timer.
+
+- Browser goals now use committed tool updates, shared dependency and completion
+  checks, and continuous execution. Reloading never dispatches more work.
+
+- Add opt-in tool-free completion review (`I_GOAL_REVIEW=1`) and extended
+  connection recovery (`I_GOAL_RECONNECT=1`) for local terminal goals.
+
+- Keep queued turns alive under disk pressure and recover failed console and
+  Share writes safely.
+- Default debug requests to formatted JSON, with clearer typed values and
+  previews for Markdown, multiline strings, and JSON-encoded strings.
+- Save final replies before displaying them, and report when saving could not
+  be confirmed.
+- Let the model draft a session goal from conversational `/goal` requests that
+  do not match a built-in phrase. An explicit local request to start it now
+  creates and starts the goal; otherwise the terminal previews it for review.
+- Continue new terminal goals while work advances until checklist completion.
+  Persist model-reported milestones, blockers and active goal time. Show a goal
+  timer with completed/total between session and turn. Use `/goal` for actions.
+- Replace terminal goal markers and manual completion with committed native
+  goal tool updates. Checked goals still require a matching host pass.
+- Track prerequisite IDs across goal turns. Show which tasks are waiting,
+  continue independent work and pause when nothing is ready.
+- Refine the interactive terminal welcome logo.
+
 ## 0.1.5 - Release candidate
 
 - Add per-field user, project and session settings, including model, reasoning

@@ -76,9 +76,17 @@ impl Drop for Lock {
 pub fn atomic(path: &Path, value: &Value) -> Result<()> {
     storage::stage(|| {
         let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-        serde_json::to_writer_pretty(&mut temp, value)?;
+        write_json(&mut temp, value)?;
         commit_temp(temp, path)
     })
+}
+
+fn write_json(output: impl Write, value: &Value) -> Result<()> {
+    let mut buffer = std::io::BufWriter::with_capacity(16 * 1024, output);
+    serde_json::to_writer_pretty(&mut buffer, value)?;
+    // Drop ignores late write errors; report them before syncing or publishing.
+    buffer.flush()?;
+    Ok(())
 }
 
 pub fn commit_temp(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
@@ -138,6 +146,88 @@ fn persist_on_contention(
                 ) && wait() => {}
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn rejects_non_files_and_invalid_state_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("file"), b"old")?;
+        assert!(read_bounded(root, 1024).is_err());
+        assert!(inside(root, root).is_err());
+        #[cfg(unix)]
+        assert!(inside(root, Path::new("file/missing")).is_err());
+        assert_eq!(fs::read(root.join("file"))?, b"old");
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct Sink {
+        writes: usize,
+        bytes: Vec<u8>,
+        full: bool,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.full {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.bytes.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn batches_timing_rows_without_changing_snapshot_bytes() -> Result<()> {
+        let row = serde_json::json!({"route": "a".repeat(64), "ms": 168, "ok": true});
+        let value = Value::Array(vec![row; 128]);
+        let expected = serde_json::to_vec_pretty(&value)?;
+        let mut sink = Sink::default();
+        write_json(&mut sink, &value)?;
+        assert_eq!(sink.bytes, expected);
+        assert!(sink.writes <= 2, "{} writes for 128 rows", sink.writes);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"old")?;
+        atomic(&path, &value)?;
+        assert_eq!(fs::read(&path)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_full_is_detected_during_streaming_and_final_flush() {
+        for value in [Value::Null, Value::String("x".repeat(32 * 1024))] {
+            let mut sink = Sink {
+                full: true,
+                ..Sink::default()
+            };
+            assert!(storage::full(&write_json(&mut sink, &value).unwrap_err()));
+            assert!(sink.bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejected_replacement_preserves_destination_and_cleans_staging() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("occupied");
+        fs::create_dir(&target)?;
+        let path = target.join("state.json");
+        fs::write(&path, b"old")?;
+        assert!(atomic(&target, &Value::Null).is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
     }
 }
 

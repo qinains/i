@@ -212,6 +212,9 @@ fn options(
     Ok(out)
 }
 fn backup(path: &Path) -> Result<PathBuf> {
+    backup_bytes(path, &state::read_bounded(path, 64 * 1024 * 1024)?)
+}
+fn backup_bytes(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
     let dest = path.with_file_name(format!(
         "{}.backup-{}",
         path.file_name()
@@ -228,7 +231,7 @@ fn backup(path: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(&state::read_bounded(path, 64 * 1024 * 1024)?)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     Ok(dest)
 }

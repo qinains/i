@@ -74,3 +74,29 @@ fn top_level_cache_is_an_alias_not_an_extra_charge() {
     usage["cached_tokens"] = json!(8);
     assert!(cache_usage(&usage).is_none());
 }
+
+#[test]
+fn cache_counters_normalize_input_without_double_counting_writes() {
+    let expected = CacheUsage {
+        input: 12,
+        read: 7,
+        write: 2,
+    };
+    for report in [
+        json!({"prompt_tokens":12,"prompt_cache_hit_tokens":7,"prompt_cache_miss_tokens":5,
+            "prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":2}}),
+        json!({"input_tokens":3,"cache_read_input_tokens":7,"cache_creation_input_tokens":2}),
+        json!({"input_tokens":12,"input_tokens_details":{"cached_tokens":7,"cache_write_tokens":2}}),
+    ] {
+        assert_eq!(cache_usage(&report), Some(expected));
+    }
+    for report in [
+        json!({"prompt_tokens":12,"cached_tokens":7,"prompt_cache_miss_tokens":6}),
+        json!({"prompt_tokens":12,"cached_tokens":7,"prompt_cache_miss_tokens":u64::MAX}),
+        json!({"input_tokens":12}),
+        json!({"input_tokens":u64::MAX,"cache_read_input_tokens":1}),
+        json!({"input_tokens":11,"input_tokens_details":{"cached_tokens":10,"cache_write_tokens":2}}),
+    ] {
+        assert_eq!(cache_usage(&report), None);
+    }
+}

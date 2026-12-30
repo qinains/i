@@ -1,4 +1,5 @@
 import {Service} from './plugins/vendor/cordis.js';
+import {hasAdmissionReceipt,holdMessage,releaseMessage} from './event-inbox.js';
 
 export class WorkspaceService extends Service {
     constructor(ctx,{id,Agent}){super(ctx,'workspace');this._state={id,Agent};}
@@ -42,6 +43,10 @@ class AdapterService extends Service {
     run_verified(...args){return this._operation('run_verified',args,true);}
     reflect(...args){return this._operation('reflect',args,true);}
     cancel(){this._state.agent?.cancel();}
+    set_async_question_handler(callback){
+        this._assert();
+        this._state.agent.set_async_question_handler?.(callback);
+    }
     export_history(){return this._state.agent?this._state.agent.export_history():JSON.stringify(this._state.scope.record.history);}
     forget_credentials(){
         this._invoke('forget_credentials',[]);
@@ -49,7 +54,7 @@ class AdapterService extends Service {
     }
 }
 for(const method of ['import_history','import_context','validate_projection','new_session','set_plugin_tools','set_system_prompt','set_request_audit',
-    'notify_goal','goal_review','goal_limits']){
+    'notify_goal','goal_snapshot','goal_review','goal_limits','revise_goal','inject_input','answer_async']){
     Object.defineProperty(AdapterService.prototype,method,{value(...args){return this._invoke(method,args);}});
 }
 for(const method of ['upload','list_files','export_zip','rewind_file','review_changes']){
@@ -71,6 +76,11 @@ const SessionComponent={
                 archive=>scope.hooks.download(record.id,archive),
                 historyCheckpoint(record,async(snapshot,previous)=>{
                     const next=snapshot.context_folds??null,old=record.contextFolds??null;
+                    const admission=record.admission;
+                    if(admission&&!hasAdmissionReceipt(record)){
+                        record.history=previous;
+                        throw new Error('Message checkpoint identity mismatch.');
+                    }
                     // Retain original evidence hashes, not the packed working placeholders.
                     if(JSON.stringify(old)!==JSON.stringify(next))
                         rememberProjection(record,(await originals(record,previous)).contextFolds??null,next);
@@ -78,7 +88,16 @@ const SessionComponent={
                     record.journal=snapshot.journal;
                     record.contextFolds=next;
                     if(!record.journal)scope.hooks.committed?.(record);
-                    await scope.save(record);
+                    if(admission)releaseMessage(record);
+                    try{await scope.save(record);}
+                    catch(error){
+                        if(admission){
+                            record.history=previous;record.contextFolds=old;
+                            const event=record.eventInbox.find(row=>row.event_id===admission.eventId);
+                            holdMessage(record,event,admission.message,admission.queued);
+                        }
+                        throw error;
+                    }
                 }),
             );
             state={agent,model,scope};scope.owned.add(state);

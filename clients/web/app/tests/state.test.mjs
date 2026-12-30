@@ -10,9 +10,49 @@ test('remote commits advance inactive revisions without reading history or media
     const next={...head,revision:2,deferable:true};
     const controller=new SessionController(null,{readSessionHead:async()=>next,readSession:()=>assert.fail('hydration')},{},new Context());
     await controller.restore([],undefined,[head]);
+    next.deferable=false;
+    assert.equal(await controller.refreshCommitted('a',2),undefined);
+    assert.equal(controller.records.get('a'),head);
+    next.deferable=true;
     assert.equal(await controller.refreshCommitted('a',2),next);
     assert.ok(controller.deferred.has(next));
     assert.equal(controller.records.get('a').revision,2);
+});
+
+test('focus rejects stale or unfinished checkpoints and rechecks drafts after preparing attachments',async()=>{
+    const active={id:'a',workspaceId:'default',connectionId:'',connectionIdentity:'',name:'Draft',
+        titleSource:'manual',draft:'',revision:1,history:[],transcript:[],status:'idle'};
+    const ready={...active,revision:2,history:[{role:'system',content:'policy'}],
+        pendingMessages:[{id:'one',visible:'inspect',blocks:[],connectionId:'',connectionIdentity:''}]};
+    let remote,intervene;
+    const context=new Context(),checks=[],errors=[];
+    const controller=new SessionController({validate_history:text=>checks.push(JSON.parse(text))},{
+        readWorkingSession:async()=>remote,
+        prepareSession:async record=>{intervene?.();return {record};},
+    },{error:error=>errors.push(error.message)},context);
+    controller.records.set(active.id,active);
+    controller.scopes.set(active.id,{close:async()=>{throw Error('close failed');}});
+    for(const invalid of [{id:'b'},{workspaceId:'other'},{revision:1},{status:'approval'},{journal:{}}]){
+        remote={...ready,...invalid};
+        assert.equal(await controller.refreshCommitted('a',2),undefined);
+    }
+    assert.deepEqual(checks,[]);
+    remote=ready;
+    intervene=()=>{active.draft='typed';};
+    assert.equal(await controller.refreshCommitted('a',2),undefined);
+    assert.equal(controller.records.get('a').draft,'typed');
+    active.draft='';
+    intervene=()=>{active.revision=2;};
+    assert.equal(await controller.refreshCommitted('a',2),undefined);
+    assert.equal(controller.records.get('a'),active);
+    intervene=null;
+    remote={...ready,revision:3};
+    assert.equal(await controller.refreshCommitted('a',3),remote);
+    assert.equal(remote.queuePaused,true);
+    assert.equal(controller.scopes.size,0);
+    assert.deepEqual(errors,['close failed']);
+    assert.deepEqual(checks,[ready.history,ready.history,ready.history]);
+    await context.fiber.dispose();
 });
 
 test('focus reconciles missed commits and postpones hydration until the draft is clear',async()=>{
@@ -31,6 +71,28 @@ test('focus reconciles missed commits and postpones hydration until the draft is
     assert.equal(controller.records.get('a'),newer);
 });
 
+test('a changed mode or connection during tab handoff requires review without hydration or replay',async()=>{
+    for(const change of [{mode:'auto'},{connectionId:'other'},{connectionIdentity:'private'}]){
+        const head={workspaceId:'default',connectionId:'',connectionIdentity:'',mode:'ask',revision:1};
+        const local={...head,id:'a',name:'Draft',draft:'',titleSource:'manual',history:[],transcript:[],status:'idle'};
+        const remote={...local,...change,revision:2},errors=[];
+        const context=new Context();
+        const controller=new SessionController(null,{readSession:async()=>remote,
+            prepareSession:()=>assert.fail('automatic handoff'),commitSession:()=>assert.fail('automatic save')},
+            {error:e=>errors.push(e.message)},context);
+        controller.remote.set(local.id,head);
+        await controller.watchOwner(local.id,head);
+        assert.equal(controller.records.size,0);
+        assert.match(errors[0],/review.*reload/i);
+        assert.doesNotMatch(errors[0],/private/);
+        controller.records.set(local.id,local);
+        for(let i=0;i<2;i++)assert.equal(await controller.refreshCommitted(local.id,2),undefined);
+        assert.equal(errors.length,2,'warn each observer once, not on every focus');
+        assert.equal(controller.records.get(local.id),local);
+        await context.fiber.dispose();
+    }
+});
+
 test('a remote commit cannot replace a draft typed during hydration',async()=>{
     const record={id:'a',workspaceId:'default',name:'Draft',titleSource:'manual',connectionId:'',connectionIdentity:'',draft:'',revision:1,history:[],transcript:[],status:'idle'};
     const newer={...record,revision:2};
@@ -46,6 +108,74 @@ test('a remote commit cannot replace a draft typed during hydration',async()=>{
     newer.mode='ask';
     assert.equal(await controller.refreshCommitted('a',2),newer);
     await assert.rejects(controller.save(record),SessionRevisionConflict);
+});
+
+test('tab handoff re-reads the owner checkpoint and pauses pending work after normal close or interruption',async t=>{
+    const navigatorDescriptor=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+    t.after(()=>{
+        if(navigatorDescriptor)Object.defineProperty(globalThis,'navigator',navigatorDescriptor);
+        else delete globalThis.navigator;
+    });
+    for(const outcome of ['closed','interrupted','changed','unavailable']){
+        const lease=Promise.withResolvers(),notify=Promise.withResolvers(),messages=[],saved=[];
+        const locks={async request(_id,{ifAvailable},fn){
+            if(ifAvailable)return fn(null);
+            await lease.promise;
+            return fn({});
+        }};
+        Object.defineProperty(globalThis,'navigator',{configurable:true,value:{locks}});
+        const record={id:'a',workspaceId:'default',connectionId:'',connectionIdentity:'',name:'Draft',
+            titleSource:'manual',draft:'',revision:1,history:[],transcript:[],status:'running',mode:'ask'};
+        const latest={...record,step:'[step 4]',revision:2,status:'idle',
+            pendingMessages:[{id:'one',visible:'review this',blocks:[],connectionId:'',connectionIdentity:''}]};
+        if(outcome==='interrupted')Object.assign(latest,{status:'running',eventTurn:'active',
+            transcript:[{type:'assistant',text:'partial',pending:true}],
+            journal:{calls:[{id:'write',status:'executing'},{id:'q',status:'waiting_user'}],
+                assistant:{tool_calls:[{id:'q',function:{name:'ask_user',arguments:JSON.stringify({question:'Pick one'})}}]}}});
+        if(outcome==='changed')latest.mode='auto';
+        const context=new Context();
+        const controller=new SessionController({recover_history:()=>'[]'},
+            {readSession:async()=>{
+                if(outcome==='unavailable')throw Error('unable to read');
+                return structuredClone(latest);
+            },commitSession:async(row,rev)=>{saved.push(row);return rev+1;}},
+            {error:e=>{messages.push(e.message);notify.resolve();}},context);
+        controller.observeCommits(result=>notify.resolve(result));
+        await controller.restore([record]);
+        assert.ok(controller.remote.has(record.id));
+        assert.equal(controller.records.size,0);
+        for(const hint of [{id:1,revision:2},{id:'a',revision:'2'},{id:'a',revision:1}]){
+            controller.channel.onmessage({data:hint});
+            assert.equal(controller.hints.size,0);
+        }
+        controller.channel.onmessage({data:{id:'a',revision:2,mode:'auto'}});
+        lease.resolve();
+        const result=await notify.promise;
+        if(outcome==='unavailable'){
+            assert.deepEqual(messages,['unable to read']);
+            assert.equal(controller.records.size,0);
+        }else if(outcome==='changed'){
+            assert.match(messages[0],/review.*reload/i);
+            assert.equal(controller.records.size,0);
+        }else{
+            assert.deepEqual(messages,[]);
+            assert.equal(controller.remote.size,0);
+            assert.equal(result.mode,'ask');
+            assert.equal(result.step,4);
+            assert.equal(result.queuePaused,true);
+            assert.equal(result.pendingMessages[0].visible,'review this');
+            if(outcome==='interrupted'){
+                assert.equal(result.status,'interrupted');
+                assert.equal(result.journal,null);
+                assert.equal(result.recoveryApproval,true);
+                assert.match(result.transcript[0].text,/interrupted/);
+                assert.ok(result.transcript.some(row=>row.dialogue==='question'&&row.text.includes('Pick one')));
+                assert.deepEqual(result.eventInbox.map(row=>row.kind),['tool_unknown','tool_cancelled']);
+            }
+        }
+        assert.equal(saved.length,Number(outcome==='interrupted'));
+        await context.fiber.dispose();
+    }
 });
 import {Context} from '../plugins/vendor/cordis.js';
 test('overlapping directory refreshes reuse a single agent initialization',async()=>{
@@ -89,10 +219,76 @@ test('a transient write error retains the draft and does not poison the next sav
     const record=await controller.create('default','Draft');record.draft='retained';
     await assert.rejects(controller.save(record),{name:'AbortError'});
     assert.equal(record.revision,1);assert.equal(controller.failed.has(record.id),true);
-    await controller.flush(record.id);
+    await controller.flush();
     assert.equal(writes,3);assert.equal(record.revision,2);assert.equal(controller.failed.has(record.id),false);
     await context.fiber.dispose();
 });
+
+test('a late owner release or attachment preparation cannot restore a retired session',async()=>{
+    const context=new Context(),errors=[];
+    const record={id:'a',workspaceId:'default',connectionId:'',connectionIdentity:'',name:'Draft',
+        titleSource:'manual',draft:'',revision:1,history:[],transcript:[],status:'idle'};
+    const controller=new SessionController(null,{
+        readSession:()=>assert.fail('stale lease must not read the conversation'),
+        prepareSession:async row=>{controller.closingSessions.add(row.id);return {record:row,bytes:0};},
+    },{error:error=>errors.push(error)},context);
+    controller.remote.set(record.id,record);
+    await controller.watchOwner(record.id,{...record});
+    await controller.restore([record]);
+    assert.equal(controller.records.size,0);
+    assert.deepEqual(errors,[]);
+    await context.fiber.dispose();
+});
+
+test('focus never hydrates private or actively saving sessions; failed storage reads are reported',async()=>{
+    let attempts=0;
+    const context=new Context(),errors=[];
+    const controller=new SessionController(null,{readSessionHead:async()=>{attempts++;throw Error('disk');}},
+        {error:error=>errors.push(error.message)},context);
+    controller.records.set('private',{workspaceId:'temp-'+crypto.randomUUID()});
+    controller.records.set('busy',{workspaceId:'default'});
+    controller.writes.add('busy');
+    await controller.checkHeads();
+    assert.equal(attempts,0);
+    controller.writes.delete('busy');
+    await controller.checkHeads();
+    assert.equal(attempts,1);
+    assert.deepEqual(errors,['disk']);
+    await context.fiber.dispose();
+    await controller.checkHeads();
+    assert.equal(attempts,1);
+});
+test('a session fork after handoff pins the revision and does not reuse approvals or queue entries, and previews images as labels',async()=>{
+    const context=new Context(),calls=[];
+    const source={id:'old',workspaceId:'default',name:'Review',revision:4,mode:'auto',contextFolds:{},
+        connectionId:'fixture',connectionIdentity:'configured',history:[],taskCard:{label:'draft'},
+        pendingMessages:[{visible:'stale'}],recoveryApproval:true};
+    const branch={outputs:['output'],folds:{},history:[
+        {role:'system',content:'policy'},{role:'user',content:'inspect'},
+        {role:'assistant',content:[{type:'text',text:'redact'},{type:'image_url',image_url:'data:SECRET'}]},
+        {role:'user',content:'hidden',_i_verification:true}]};
+    const controller=new SessionController({fork_history:()=>JSON.stringify(branch)},
+        {commitSession:async(record,revision,{fork})=>{
+            calls.push([record.id,revision,fork]);
+            if(calls.length===1)throw new SessionRevisionConflict();
+            return 1;
+        }},{},context);
+    controller.records.set(source.id,source);
+    await assert.rejects(controller.fork(source,2),SessionRevisionConflict);
+    assert.deepEqual([...controller.records.keys()],[source.id]);
+    assert.equal(controller.conflicts.size,0);
+    const result=await controller.fork(source,2,text=>text.replace('redact','[removed]'));
+    assert.deepEqual(calls.at(-1),[result.id,0,{id:'old',revision:4,outputs:['output']}]);
+    assert.equal(result.mode,'ask');
+    assert.equal(result.recoveryApproval,undefined);
+    assert.equal(result.pendingMessages,undefined);
+    assert.deepEqual(result.transcript.slice(0,2).map(row=>row.text),['inspect','[removed] [Image]']);
+    assert.match(result.transcript.at(-1).text,/no tools or approvals/);
+    result.taskCard.label='new';
+    assert.equal(source.taskCard.label,'draft');
+    await context.fiber.dispose();
+});
+
 test('a revision conflict blocks queued and later saves without overwriting newer state',async()=>{
     const context=new Context();let writes=0;
     const controller=new SessionController(null,{commitSession:async(_,revision)=>{

@@ -132,3 +132,154 @@ pub(super) fn markdown(
 
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::SessionCommands;
+    use super::*;
+    use crate::{console::activity::Meters, console_ui::tests::decoder, statusline::ContextMeter};
+    use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt};
+
+    fn recorder<'a>(binary: &'a Path, session: &'a Path) -> Result<SessionCommands<'a>> {
+        fs::write(
+            binary,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.args\"\ntest ! -f \"$0.fail\"\n",
+        )?;
+        fs::set_permissions(binary, fs::Permissions::from_mode(0o700))?;
+        Ok(SessionCommands {
+            current_session: session,
+            workspace: binary.parent().unwrap(),
+            binary: binary.to_str().unwrap(),
+            active: false,
+            queued: false,
+            busy: false,
+        })
+    }
+
+    #[test]
+    fn session_dispatch_respects_inbox_and_keeps_paths_and_evidence_literal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let session = root.join("current.json");
+        let inbox = root.join("inbox.json");
+        let binary = root.join("backend");
+        let log = binary.with_extension("args");
+        let mut commands = recorder(&binary, &session)?;
+        let mut ui = decoder();
+        let mut send = |cmd: &SessionCommands<'_>, line: &str| {
+            let words: Vec<_> = line.split_whitespace().collect();
+            cmd.dispatch(&mut ui, &words, line, &inbox)
+        };
+
+        assert!(!send(&commands, "/other")?);
+        assert!(send(&commands, "/export save")?);
+        assert!(send(&commands, "/task set")?);
+        commands.active = true;
+        commands.busy = true;
+        assert!(send(&commands, "/export save result")?);
+        assert!(send(&commands, "/task clear")?);
+        commands.active = false;
+        commands.busy = false;
+        steering::enqueue(&inbox, "keep queued")?;
+        let original = fs::read(&inbox)?;
+        assert!(send(&commands, "/task clear")?);
+        assert_eq!(fs::read(&inbox)?, original);
+        fs::write(&inbox, b"broken")?;
+        assert!(send(&commands, "/task set card").is_err());
+        assert_eq!(fs::read(&inbox)?, b"broken");
+        assert!(!log.exists());
+
+        fs::remove_file(&inbox)?;
+        assert!(send(&commands, "/task set --draft card.json")?);
+        let card = root.join("--draft card.json");
+        let (root, current, card) = (root.display(), session.display(), card.display());
+        let target = format!("--dir\n{root}\n--session\n{current}\n");
+        let set = format!("--task-card\nset\n{target}--task-card-file\n{card}\n");
+        assert_eq!(fs::read_to_string(&log)?, set);
+        assert!(send(&commands, "/export save out.md ref --option")?);
+        let export = format!("{target}--session-export\n--export-to\nout.md\n");
+        let evidence = "--export-evidence=ref\n--export-evidence=--option\n";
+        assert_eq!(fs::read_to_string(log)?, format!("{set}{export}{evidence}"));
+        assert!(!session.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_uses_current_session_and_invalidates_meter_only_on_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let binary = dir.path().join("backend");
+        let session = dir.path().join("current.json");
+        let mut commands = recorder(&binary, &session)?;
+        let backend = ["--session", "other", "--session-name=old", "--ask"].map(String::from);
+        let meter = ContextMeter::parse(br#"{"used":2,"capacity":10}"#).unwrap();
+        let meters = RefCell::new(Meters::default());
+        meters.borrow_mut().context = Some(meter);
+        let mut ui = decoder();
+        let args = ["/context", "undo"];
+        let mut undo = |cmd: &SessionCommands<'_>| {
+            cmd.context(&mut ui, &args, &backend, &meters, &mut None, true)
+        };
+        commands.busy = true;
+        assert!(!undo(&commands)?);
+        assert!(!binary.with_extension("args").exists());
+        commands.busy = false;
+        fs::write(binary.with_extension("fail"), "")?;
+        assert!(!undo(&commands)?);
+        assert_eq!(meters.borrow().context, Some(meter));
+        fs::remove_file(binary.with_extension("fail"))?;
+        assert!(undo(&commands)?);
+        assert_eq!(meters.borrow().context, None);
+        let expected = format!(
+            "--ask\n--session\n{}\n--session-context\nundo\n",
+            session.display()
+        );
+        assert_eq!(
+            fs::read_to_string(binary.with_extension("args"))?,
+            expected.repeat(2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rewind_requires_matching_preview_and_spends_it_even_on_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let binary = dir.path().join("backend");
+        let session = dir.path().join("current.json");
+        let mut commands = recorder(&binary, &session)?;
+        let log = binary.with_extension("args");
+        let mut ui = decoder();
+        let meters = RefCell::new(Meters::default());
+        let args = ["/rewind", "apply", "a"];
+        let mut apply = |cmd: &SessionCommands<'_>, preview: &mut _| {
+            cmd.context(&mut ui, &args, &[], &meters, preview, false)
+        };
+        for entry in [
+            (dir.path().join("other.json"), "a".into()),
+            (session.clone(), "b".into()),
+        ] {
+            let mut preview = Some(entry.clone());
+            assert!(!apply(&commands, &mut preview)?);
+            assert_eq!(preview, Some(entry));
+        }
+        let mut preview = Some((session.clone(), "a".into()));
+        commands.busy = true;
+        assert!(!apply(&commands, &mut preview)?);
+        assert!(preview.is_some());
+        assert!(!log.exists());
+        commands.busy = false;
+        fs::write(binary.with_extension("fail"), "")?;
+        assert!(!apply(&commands, &mut preview)?);
+        assert!(preview.is_none());
+        fs::remove_file(binary.with_extension("fail"))?;
+        assert!(!apply(&commands, &mut preview)?);
+        assert_eq!(
+            fs::read_to_string(log)?,
+            format!(
+                "--dir\n{}\n--session\n{}\n--file-rewind\napply\n--rewind-id=a\n",
+                dir.path().display(),
+                session.display()
+            )
+        );
+        Ok(())
+    }
+}

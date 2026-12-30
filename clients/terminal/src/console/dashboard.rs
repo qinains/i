@@ -191,7 +191,7 @@ fn serve(
                 .replace("@STYLE@", include_str!("dashboard/style.css"))
                 .replace(
                     "@MARKDOWN@",
-                    &include_str!("../../../web/app/markdown.js")
+                    &include_str!("../../../../plugins/share/markdown.mjs")
                         .replace("export function ", "function "),
                 )
                 .replace(
@@ -200,6 +200,8 @@ fn serve(
                         include_str!("dashboard/metrics.js"),
                         "\n",
                         include_str!("dashboard/view.js"),
+                        "\n",
+                        include_str!("dashboard/folds.js"),
                         "\n",
                         include_str!("dashboard/stream.js")
                     ),
@@ -293,7 +295,7 @@ fn delta(state: &Mutex<Snapshot>, after: u64) -> Value {
         let state = state.lock().unwrap();
         (state.usage.clone(), state.enabled, state.samples.clone())
     };
-    let (origin, first, samples, totals, recording, recording_error) = queue
+    let (origin, first, samples, folds, totals, recording, recording_error) = queue
         .filter(|_| enabled)
         .map(|queue| {
             let capture = queue.lock().unwrap();
@@ -308,6 +310,12 @@ fn delta(state: &Mutex<Snapshot>, after: u64) -> Value {
                 capture.origin,
                 first,
                 delta,
+                capture
+                    .folds
+                    .iter()
+                    .filter(|v| v["sequence"].as_u64().is_some_and(|id| id > after))
+                    .cloned()
+                    .collect(),
                 json!(capture.totals),
                 capture.recording(),
                 capture.recording_error.clone(),
@@ -316,6 +324,7 @@ fn delta(state: &Mutex<Snapshot>, after: u64) -> Value {
         .unwrap_or_default();
     let mut frame = json!({"usage":usage,"enabled":enabled,"origin":origin,"first":first,"recording":recording,"recording_error":recording_error});
     frame["samples"] = Value::Array(samples);
+    frame["folds"] = Value::Array(folds);
     frame["totals"] = totals;
     frame
 }
@@ -329,14 +338,14 @@ mod tests {
     fn embedded_dashboard_in_chromium() -> std::io::Result<()> {
         let dashboard = Dashboard::start()?;
         let queue = Samples::default();
-        let append = |id, model| {
+        let append = |id, sequence, model| {
             queue.lock().unwrap().push(json!({
-                "sequence":id, "stage":"metrics.turn",
+                "sequence":sequence, "stage":"metrics.turn",
                 "body":{"model":model,"requests":1,"verified":true,"failed":false}
             }));
             dashboard.sync(format!("turn {id}"), true, Some(queue.clone()));
         };
-        append(1, "first-model");
+        append(1, 1, "first-model");
         let mut browser = Command::new("node")
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/verify"))
             .arg("dashboard-live.mjs")
@@ -347,14 +356,76 @@ mod tests {
         // Advance only after Chromium has rendered each frame.
         let mut lines = BufReader::new(browser.stdout.take().unwrap()).lines();
         let first = lines.next().transpose()?;
-        append(2, "second-model");
+        {
+            let mut capture = queue.lock().unwrap();
+            capture.debug = true;
+            capture.push(json!({"sequence":2,"stage":"debug.fold","body":{
+                "event":"summary","retained":0,"tail":0,
+                "before":{"total":2,"bytes":300,"rows":[[1,"user",100,0],[2,"reply",200,0]]},
+                "after":{"total":1,"bytes":80,"rows":[[1,"system",80,0]]}
+            }}));
+            capture.push(json!({"sequence":3,"stage":"debug.fold","body":{
+                "event":"edit","retained":4,"tail":2,
+                "before":{"total":8,"bytes":6144,"rows":[
+                    [1,"user",120,1],[2,"reply",60,0],[3,"call",100,0],[4,"tool",3872,0],
+                    [5,"reply",1500,0],[6,"user",212,3],[7,"call",80,4],[8,"tool",200,5]]},
+                "after":{"total":7,"bytes":1024,"rows":[
+                    [1,"user",120,1],[2,"reply",240,0],[3,"user",212,6],[4,"call",80,7],
+                    [5,"tool",200,8],[6,"call",80,0],[7,"tool",92,0]]}
+            }}));
+        }
+        append(2, 4, "second-model");
         let second = lines.next().transpose()?;
         dashboard.sync(String::new(), false, None);
+        let disabled = lines.next().transpose()?;
+        dashboard.sync("reopened".into(), true, Some(Samples::default()));
         let status = browser.wait()?;
         assert_eq!(first.as_deref(), Some("loaded"));
         assert_eq!(second.as_deref(), Some("appended"));
+        assert_eq!(disabled.as_deref(), Some("disabled"));
         assert!(status.success(), "{status}");
         Ok(())
+    }
+
+    #[test]
+    fn fold_deltas_outlive_tool_noise_but_not_debug_or_session() {
+        let dashboard = Dashboard::start().unwrap();
+        let queue = Samples::default();
+        {
+            let mut capture = queue.lock().unwrap();
+            for id in 1..=15 {
+                capture.debug = id > 1;
+                capture.push(json!({"sequence":id,"stage":"debug.fold","body":{
+                    "event":"fold","before":{"total":1,"rows":[[1,"tool",302,0]]},
+                    "after":{"total":0,"rows":[]},"retained":0,"tail":0
+                }}));
+                if id == 1 {
+                    assert!(capture.folds.is_empty());
+                }
+            }
+            assert_eq!(capture.rows.back().unwrap()["body"]["before"], 1);
+            for sequence in 16..=80 {
+                capture.push(json!({"sequence":sequence}));
+            }
+        }
+        dashboard.sync(String::new(), true, Some(queue.clone()));
+        let frame = delta(&dashboard.state, 0);
+        assert_eq!(frame["first"], 33);
+        assert_eq!(frame["folds"].as_array().unwrap().len(), 12);
+        assert_eq!(frame["folds"][0]["sequence"], 4);
+        assert_eq!(frame["folds"][0]["before"]["rows"][0][2], 302);
+        assert_eq!(
+            delta(&dashboard.state, 14)["folds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(delta(&dashboard.state, 15)["folds"], json!([]));
+        dashboard.sync(String::new(), false, Some(queue));
+        assert_eq!(delta(&dashboard.state, 0)["folds"], json!([]));
+        dashboard.sync(String::new(), true, Some(Samples::default()));
+        assert_eq!(delta(&dashboard.state, 0)["folds"], json!([]));
     }
 
     #[test]
@@ -466,7 +537,11 @@ mod tests {
             stream.read_to_string(&mut response).unwrap();
             response
         };
-        assert!(!fetch("/", "", host).contains(token));
+        let page = fetch("/", "", host);
+        assert!(!page.contains(token));
+        assert!(page.contains("function markdown(source)"));
+        assert!(!page.contains("export function markdown"));
+        assert!(!page.contains("@MARKDOWN@"));
         assert!(fetch("/data", "", host).starts_with("HTTP/1.1 404"));
         assert!(fetch("/data", token, "example.invalid").starts_with("HTTP/1.1 404"));
         dashboard.sync("usage fixture".into(), true, None);

@@ -293,6 +293,18 @@ mod tests {
         }
         let error = invoke("console.log('x'.repeat(9000))", startup).unwrap_err();
         assert!(error.to_string().contains("too large"));
+        // EOF and a complete JSON report do not establish successful completion.
+        let failed = invoke(
+            r#"
+                import { writeSync, closeSync } from 'node:fs';
+                writeSync(1, '{"ok":true}');
+                closeSync(1);
+                setTimeout(() => process.exit(7), 150);
+            "#,
+            startup,
+        )
+        .unwrap_err();
+        assert!(failed.to_string().contains("model evaluation failed"));
         let error = invoke("setInterval(()=>{},1000)", Duration::from_millis(150)).unwrap_err();
         assert!(error.to_string().contains("timed out"));
         Ok(())

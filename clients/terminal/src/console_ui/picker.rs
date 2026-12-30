@@ -80,33 +80,47 @@ impl Ui {
     }
 
     pub fn present_question(&mut self, spec: &serde_json::Value, hint: &str) -> io::Result<()> {
-        let mut label = format!("? {}", spec["question"].as_str().unwrap_or_default());
-        let options = spec["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(index, item)| {
-                format!(
-                    "{}. {}",
-                    (b'A' + index as u8) as char,
-                    item.as_str().unwrap_or_default()
-                )
-            })
+        let Some(mut label) = i_session::dialogue::question_prompt(spec) else {
+            return self.note("[invalid question]");
+        };
+        let options = label
+            .lines()
+            .skip(1)
+            .map(|item| item.trim_start().to_owned())
             .collect::<Vec<_>>();
         if self.is_interactive() && !options.is_empty() {
             self.choice_note(&label)?;
             self.open_numbered_picker(PickerKind::Question, options)?;
         } else {
-            for option in options {
-                label.push_str(&format!("\n  {option}"));
-            }
             label.push('\n');
             label.push_str(hint);
             self.choice_note(&label)?;
         }
 
         Ok(())
+    }
+    pub fn open_async_question(
+        &mut self,
+        id: uuid::Uuid,
+        prompt: &str,
+        skip: String,
+    ) -> io::Result<()> {
+        let mut lines = prompt.lines();
+        let heading = lines.next().unwrap_or_default();
+        let kind = PickerKind::AsyncQuestion(id);
+        let mut rows = lines
+            .enumerate()
+            .map(|(i, label)| (label.trim_start().to_owned(), (i + 1).to_string()))
+            .collect::<Vec<_>>();
+        rows.push((crate::labels::PICKER.manual.clone(), String::new()));
+        rows.push((skip, "/skip".into()));
+        self.show_picker(
+            kind,
+            rows,
+            0,
+            None,
+            Some(format!("{heading} · {}", kind.hint())),
+        )
     }
     pub fn dismiss_question(&mut self) -> io::Result<()> {
         if self.picker_kind() == Some(PickerKind::Question) {
@@ -132,15 +146,48 @@ impl Ui {
         }
         self.open_picker(kind, options, 0)
     }
+    pub fn record_command_pick(&mut self, value: &str) {
+        self.editor.usage.record_pick(value);
+    }
+    pub fn open_goal_page(
+        &mut self,
+        options: Vec<(String, String)>,
+        index: usize,
+        pages: u64,
+    ) -> io::Result<()> {
+        let label = tool_layout::page_text(index, pages);
+        self.show_picker(
+            PickerKind::Goal,
+            options,
+            0,
+            Some(label[2..].to_owned()),
+            None,
+        )
+    }
     pub fn open_picker(
         &mut self,
         kind: PickerKind,
         options: Vec<(String, String)>,
         selected: usize,
     ) -> io::Result<()> {
+        self.show_picker(kind, options, selected, None, None)
+    }
+    fn show_picker(
+        &mut self,
+        kind: PickerKind,
+        mut options: Vec<(String, String)>,
+        selected: usize,
+        page_bar: Option<String>,
+        heading: Option<String>,
+    ) -> io::Result<()> {
         if self.mode.is_some() && !options.is_empty() {
+            if kind == PickerKind::Goal && page_bar.is_none() {
+                self.editor.usage.rank_goal(&mut options);
+            }
             self.clear()?;
             self.picker = Some(ChoicePicker {
+                page_bar,
+                heading,
                 protect_draft: kind != PickerKind::Question && !self.editor.text.is_empty(),
                 kind,
                 saved_editor: None,

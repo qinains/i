@@ -1,6 +1,6 @@
 use super::*;
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use futures_util::StreamExt;
+use http_body_util::BodyExt;
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, Request, Response};
 use hyper_util::rt::TokioIo;
 use jsonwebtoken::{encode, EncodingKey, Header};
@@ -21,6 +21,7 @@ struct Exchange {
     requests: Vec<(String, String, String)>,
     affinity: Vec<Option<String>>,
     inference_peers: Vec<std::net::SocketAddr>,
+    inference_versions: Vec<hyper::Version>,
     refreshes: usize,
     reject_refresh: bool,
     refresh_503_body: Option<&'static str>,
@@ -34,6 +35,7 @@ struct Exchange {
     inference_mime: Option<&'static str>,
     omit_inference_content_type: bool,
     inference_body: Option<&'static str>,
+    interrupted_sse: Option<String>,
 }
 struct Fixture {
     http: reqwest::Client,
@@ -161,6 +163,9 @@ fn ephemeral_key_generation_is_native_path_safe_and_verifiable() {
 }
 impl Fixture {
     async fn start() -> Self {
+        Self::transport(false, false).await
+    }
+    async fn transport(h2: bool, proxy: bool) -> Self {
         let keys = tempfile::tempdir().unwrap();
         let (signing, jwks) = ephemeral_signing_keys(keys.path());
         let cert = rcgen::generate_simple_self_signed(vec![
@@ -168,7 +173,7 @@ impl Fixture {
             "api.openai.com".into(),
         ])
         .unwrap();
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
@@ -179,30 +184,53 @@ impl Fixture {
             rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
         )
         .unwrap();
+        if h2 {
+            tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .add_root_certificate(reqwest::Certificate::from_der(cert.cert.der()).unwrap())
-            .resolve("auth.openai.com", address)
-            .resolve("api.openai.com", address)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
+        let builder = Auth::inference_client().no_proxy();
+        let http = if proxy {
+            builder.proxy(reqwest::Proxy::https(format!("http://{address}")).unwrap())
+        } else {
+            builder
+        }
+        .add_root_certificate(reqwest::Certificate::from_der(cert.cert.der()).unwrap())
+        .resolve("auth.openai.com", address)
+        .resolve("api.openai.com", address)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
         let exchange = Arc::new(Mutex::new(Exchange::default()));
         let shared = exchange.clone();
         let task = tokio::spawn(async move {
             let acceptor = TlsAcceptor::from(Arc::new(tls));
             loop {
-                let (socket, peer) = listener.accept().await.unwrap();
+                let (mut socket, peer) = listener.accept().await.unwrap();
                 let acceptor = acceptor.clone();
                 let shared = shared.clone();
                 let signing = signing.clone();
                 let jwks = jwks.clone();
                 tokio::spawn(async move {
+                    if proxy {
+                        // Terminate CONNECT locally; never forward fixture traffic.
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut header = Vec::new();
+                        while !header.ends_with(b"\r\n\r\n") {
+                            assert!(header.len() < 8192);
+                            header.push(socket.read_u8().await.unwrap());
+                        }
+                        assert!(
+                            header.starts_with(b"CONNECT api.openai.com:443 ")
+                                || header.starts_with(b"CONNECT auth.openai.com:443 ")
+                        );
+                        socket
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
                     let Ok(socket) = acceptor.accept(socket).await else {
                         return;
                     };
@@ -213,6 +241,11 @@ impl Fixture {
                         async move {
                             let path = request.uri().path().to_owned();
                             if path == "/v1/responses" {
+                                shared
+                                    .lock()
+                                    .unwrap()
+                                    .inference_versions
+                                    .push(request.version());
                                 shared.lock().unwrap().affinity.push(
                                     request
                                         .headers()
@@ -342,14 +375,35 @@ impl Fixture {
                             if path != "/v1/responses" || !state.omit_inference_content_type {
                                 response = response.header("content-type", content_type);
                             }
-                            Ok::<_, Infallible>(
-                                response.body(Full::new(Bytes::from(output))).unwrap(),
-                            )
+                            let body = match &state.interrupted_sse {
+                                Some(prefix) if path == "/v1/responses" => {
+                                    // Flush the SSE prefix before truncating HTTP/1.1 or resetting h2.
+                                    let first = futures_util::stream::iter([Ok(prefix.clone())]);
+                                    reqwest::Body::wrap_stream(first.chain(
+                                        futures_util::stream::once(async {
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                            Err(std::io::Error::from(
+                                                std::io::ErrorKind::UnexpectedEof,
+                                            ))
+                                        }),
+                                    ))
+                                }
+                                _ => reqwest::Body::from(output),
+                            };
+                            Ok::<_, Infallible>(response.body(body).unwrap())
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if socket.get_ref().1.alpn_protocol() == Some(b"h2") {
+                        let _ = hyper::server::conn::http2::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        )
                         .serve_connection(TokioIo::new(socket), service)
                         .await;
+                    } else {
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(socket), service)
+                            .await;
+                    }
                 });
             }
         });
@@ -486,8 +540,19 @@ async fn inference_http_failure_reaches_worker_diagnostics_without_leaks_replay_
     }
     auth.access_token().await.unwrap();
     let before = fs::read(root.path().join("accounts.json")).unwrap();
-    for status in [400, 403, 429, 503] {
+    for (status, temporary) in [
+        (400, false),
+        (403, false),
+        (429, false),
+        (503, false),
+        (503, true),
+    ] {
         fixture.exchange.lock().unwrap().inference_status = status;
+        if temporary {
+            fixture.exchange.lock().unwrap().inference_body = Some(
+                r#"{"error":{"code":"subscription_sharing_user_unavailable","message":"fixture-private"}}"#,
+            );
+        }
         let error = inference::complete(
             &auth,
             json!({"model":"fixture","input":[{"role":"user","content":"offline test"}]}),
@@ -503,6 +568,17 @@ async fn inference_http_failure_reaches_worker_diagnostics_without_leaks_replay_
             !displayed.contains("fixture-private") && !displayed.contains("prompt"),
             "{displayed}"
         );
+        let reply = crate::cli::error_reply(json!(42), error);
+        assert_eq!(reply["diagnostic_phase"], "http_rejection");
+        assert_eq!(reply["error"], displayed);
+        assert_eq!(reply["id"], 42);
+        if temporary {
+            assert_eq!(reply["error_kind"], "subscription_sharing_user_unavailable");
+            assert_eq!(reply["retry_after_seconds"], 0);
+        } else {
+            assert!(reply.get("error_kind").is_none());
+            assert!(reply.get("retry_after_seconds").is_none());
+        }
         assert_eq!(fs::read(root.path().join("accounts.json")).unwrap(), before);
     }
     assert_eq!(
@@ -514,9 +590,405 @@ async fn inference_http_failure_reaches_worker_diagnostics_without_leaks_replay_
             .iter()
             .filter(|(path, _, _)| path == "/v1/responses")
             .count(),
-        4
+        5
     );
 }
+#[tokio::test]
+async fn persistent_goal_wire_format_and_http_rejection_never_replay() {
+    let fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let auth = fixture.auth(root.path().to_path_buf());
+    fixture.login(&auth).await.unwrap();
+    let mut store = auth.read().unwrap();
+    store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+    auth.write(&store).unwrap();
+    auth.access_token().await.unwrap();
+    let backend = backend::Backend::Chatgpt(auth);
+    let mut prefix = backend::InputPrefix::default();
+    let request = json!({"model":"gpt-6.3-astra","history":[{"role":"user","content":"continue goal"}],
+        "extra_body":{"reasoning":{"effort":"persistent"}},"request_audit":true});
+    let (reply, _) = backend
+        .complete(request.clone(), &mut prefix)
+        .await
+        .unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "offline reply");
+    {
+        let mut state = fixture.exchange.lock().unwrap();
+        state.inference_status = 400;
+        state.inference_body = Some(
+            r#"{"error":{"code":"invalid_value","param":"reasoning.effort","type":"invalid_request_error"}}"#,
+        );
+    }
+    let failure = backend
+        .complete(request.clone(), &mut prefix)
+        .await
+        .err()
+        .unwrap();
+    let frame = crate::cli::error_reply(json!(1), failure);
+    assert_eq!(frame["diagnostic_phase"], "http_rejection");
+    assert!(frame["error"]
+        .as_str()
+        .unwrap()
+        .contains("reasoning.effort"));
+    assert!(frame.get("error_kind").is_none());
+    fixture.exchange.lock().unwrap().inference_body =
+        Some(r#"{"detail":"Unsupported tool type: clock PRIVATE"}"#);
+    let failure = backend
+        .complete(request.clone(), &mut prefix)
+        .await
+        .err()
+        .unwrap();
+    let frame = crate::cli::error_reply(json!(2), failure);
+    let error = frame["error"].as_str().unwrap();
+    assert_eq!(frame["recovery_hint"], "astra_persistent");
+    assert!(error.contains("detail_hint=clock"));
+    assert!(error.contains("request_mode=persistent; hosted_clock=true"));
+    // The host localizes the structured hint. The raw diagnostic is also
+    // printed, so embedding commands in it would show them twice.
+    assert!(!error.contains("/model "));
+    assert!(error.contains("no automatic fallback"));
+    assert!(!frame.to_string().contains("PRIVATE"));
+    assert!(frame.get("history_rejection").is_none());
+    assert!(frame.get("error_kind").is_none());
+    {
+        let mut state = fixture.exchange.lock().unwrap();
+        let requests: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|r| r.0 == "/v1/responses")
+            .collect();
+        assert_eq!(requests.len(), 3);
+        for (_, _, raw) in requests {
+            let body: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                body["reasoning"],
+                json!({"experimental":{"persistent":{"deadline":"24h"}}})
+            );
+            assert_eq!(body["tools"], json!([{"type":"clock"}]));
+            assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        }
+        state.inference_status = 0;
+        state.inference_body = None;
+    }
+
+    // A new, explicit request after /model ... auto, not a retry of the rejection.
+    let mut ordinary = request;
+    ordinary["extra_body"] = json!({});
+    ordinary["history"] = json!([
+        {"role":"assistant","content":"earlier","tool_calls":[],"_responses_output":[
+            {"type":"clock_call","id":"cc","call_id":"t"},
+            {"type":"clock_call_output","id":"co","call_id":"t","output":"2026-12-07T14:20:00Z"},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"earlier"}]}
+        ]},
+        {"role":"user","content":"a different task"}
+    ]);
+    // Filtering time items must not bypass validation of an incomplete message.
+    assert!(backend
+        .complete(ordinary.clone(), &mut prefix)
+        .await
+        .is_err());
+    ordinary["history"][0]["_responses_output"][2]["status"] = json!("completed");
+    let (reply, _) = backend.complete(ordinary, &mut prefix).await.unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "offline reply");
+    let state = fixture.exchange.lock().unwrap();
+    let requests: Vec<_> = state
+        .requests
+        .iter()
+        .filter(|r| r.0 == "/v1/responses")
+        .collect();
+    assert_eq!(requests.len(), 4);
+    let body: Value = serde_json::from_str(&requests[3].2).unwrap();
+    assert!(body.get("reasoning").is_none());
+    assert!(body.get("tools").is_none_or(|tools| tools == &json!([])));
+    let items = body["input"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["content"][0]["text"], "earlier");
+    assert_eq!(items[1]["content"][0]["text"], "a different task");
+}
+
+#[tokio::test]
+async fn clock_detail_without_hosted_clock_never_recommends_a_model_switch() {
+    let fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let auth = fixture.auth(root.path().to_path_buf());
+    fixture.login(&auth).await.unwrap();
+    let mut store = auth.read().unwrap();
+    store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+    auth.write(&store).unwrap();
+    auth.access_token().await.unwrap();
+    let backend = backend::Backend::Chatgpt(auth);
+    let mut prefix = backend::InputPrefix::default();
+    for (status, detail) in [
+        (400, r#"{"detail":"Unsupported tool type: clock PRIVATE"}"#),
+        (
+            422,
+            r#"{"detail":"reasoning.experimental.persistent PRIVATE"}"#,
+        ),
+    ] {
+        {
+            let mut state = fixture.exchange.lock().unwrap();
+            state.inference_status = status;
+            state.inference_body = Some(detail);
+        }
+        let request =
+            json!({"model":"gpt-6.3-astra","history":[{"role":"user","content":"ordinary"}]});
+        let error = backend.complete(request, &mut prefix).await.err().unwrap();
+        let frame = crate::cli::error_reply(json!(1), error);
+        let text = frame["error"].as_str().unwrap();
+        assert_eq!(frame["diagnostic_phase"], "http_rejection");
+        assert!(text.contains("detail_hint="), "{text}");
+        assert!(!text.contains("/model gpt-6.3-astra auto"), "{text}");
+        assert!(!text.contains("hosted_clock=true"));
+        assert!(frame.get("recovery_hint").is_none());
+        assert!(!frame.to_string().contains("PRIVATE"));
+        assert!(frame.get("error_kind").is_none());
+        assert!(frame.get("history_rejection").is_none());
+    }
+    let state = fixture.exchange.lock().unwrap();
+    assert_eq!(state.inference_versions.len(), 2);
+    for (_, _, raw) in state.requests.iter().filter(|r| r.0 == "/v1/responses") {
+        let body: Value = serde_json::from_str(raw).unwrap();
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("tools").is_none_or(|tools| tools == &json!([])));
+    }
+}
+
+#[tokio::test]
+async fn negotiated_transport_never_replays_incomplete_function_arguments() {
+    for (h2, proxy) in [(true, false), (true, true), (false, true)] {
+        let fixture = Fixture::transport(h2, proxy).await;
+        let root = tempfile::tempdir().unwrap();
+        let auth = fixture.auth(root.path().to_path_buf());
+        fixture.login(&auth).await.unwrap();
+        let mut store = auth.read().unwrap();
+        store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+        auth.write(&store).unwrap();
+        auth.access_token().await.unwrap();
+        let before = fs::read(root.path().join("accounts.json")).unwrap();
+        let backend = backend::Backend::Chatgpt(auth);
+        let request = json!({"model":"gpt-6.3-astra","history":[{"role":"user","content":"PRIVATE"}],
+            "extra_body":{"reasoning":{"effort":"persistent"}},
+            "tools":[{"type":"function","name":"read"}]});
+        let mut prefix = backend::InputPrefix::default();
+        let (reply, _) = backend
+            .complete(request.clone(), &mut prefix)
+            .await
+            .unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "offline reply");
+        let expected = if h2 {
+            hyper::Version::HTTP_2
+        } else {
+            hyper::Version::HTTP_11
+        };
+        {
+            let mut state = fixture.exchange.lock().unwrap();
+            assert_eq!(state.inference_versions, [expected], "proxy={proxy}");
+            state.omit_inference_content_type = true;
+        }
+        let mut wire =
+            String::from("data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n");
+        for (event, last) in [
+            (
+                json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item1","call_id":"c","name":"read","status":"in_progress"}}),
+                "function_call_added",
+            ),
+            (
+                json!({"type":"response.function_call_arguments.delta","item_id":"item1","delta":"{\"path\":\"PRIVATE\"}"}),
+                "function_arguments_delta",
+            ),
+            (
+                json!({"type":"response.function_call_arguments.done","item_id":"item1","arguments":"{\"path\":\"PRIVATE\"}"}),
+                "function_arguments_done",
+            ),
+            (
+                json!({"type":"response.output_item.done","item":{"type":"function_call","id":"item1","call_id":"c","name":"read","status":"completed","arguments":"{\"path\":\"PRIVATE\"}"}}),
+                "function_call_done",
+            ),
+        ] {
+            wire.push_str(&format!("data: {event}\n\n"));
+            fixture.exchange.lock().unwrap().interrupted_sse = Some(wire.clone());
+            let err = backend
+                .complete(request.clone(), &mut prefix)
+                .await
+                .err()
+                .unwrap();
+            let frame = crate::cli::error_reply(json!(1), err);
+            let diagnostic = frame["error"].as_str().unwrap();
+            assert!(
+                diagnostic.contains("first_non_text=function_call; completed=false; tail_bytes=0"),
+                "{diagnostic}"
+            );
+            assert_eq!(frame["error_kind"], "function_arguments_interrupted");
+            assert!(frame.get("recovery_hint").is_none());
+            assert!(
+                diagnostic.contains(&format!("last_event={last}")),
+                "{diagnostic}"
+            );
+            assert!(!frame.to_string().contains("PRIVATE"));
+            assert!(frame.get("data").is_none());
+            assert!(frame.get("history_rejection").is_none());
+        }
+        // A complete SSE event is not a clean HTTP body EOF. Even a finished
+        // local call must not be delivered or qualify for a second submission.
+        let completed = json!({"type":"response.completed","response":{
+            "id":"r","object":"response","status":"completed","output":[{
+                "type":"function_call","id":"item1","call_id":"c","name":"read",
+                "status":"completed","arguments":"{\"path\":\"PRIVATE\"}"
+            }],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}
+        }});
+        fixture.exchange.lock().unwrap().interrupted_sse =
+            Some(format!("{wire}data: {completed}\n\n"));
+        let err = backend
+            .complete(request.clone(), &mut prefix)
+            .await
+            .err()
+            .unwrap();
+        let frame = crate::cli::error_reply(json!(2), err);
+        assert_eq!(frame["diagnostic_phase"], "response_body");
+        let diagnostic = frame["error"].as_str().unwrap();
+        for detail in [
+            "content_type=missing",
+            "first_non_text=function_call; completed=true; tail_bytes=0; last_event=completed",
+            "pending tools were not executed",
+            "request may have been billed",
+        ] {
+            assert!(diagnostic.contains(detail), "{diagnostic}");
+        }
+        assert!(!frame.to_string().contains("PRIVATE"));
+        assert_eq!(
+            fixture.exchange.lock().unwrap().inference_versions,
+            [expected; 6]
+        );
+        assert_eq!(frame["recovery_hint"], "tool_stream_after_completion");
+        assert_eq!(frame.as_object().unwrap().len(), 4, "{frame}");
+        // An unfamiliar frame after a local call makes the interrupted stream
+        // ambiguous, even if the item itself was marked completed.
+        wire.push_str("data: {\"type\":\"response.PRIVATE\"}\n\n");
+        fixture.exchange.lock().unwrap().interrupted_sse = Some(wire.clone());
+        let err = backend
+            .complete(request.clone(), &mut prefix)
+            .await
+            .err()
+            .unwrap();
+        let frame = crate::cli::error_reply(json!(3), err);
+        let diagnostic = frame["error"].as_str().unwrap();
+        assert_eq!(frame["diagnostic_phase"], "response_body");
+        assert_eq!(frame["recovery_hint"], "tool_stream_interrupted");
+        for expected_detail in [
+            "content_type=missing",
+            "first_non_text=function_call; completed=false; tail_bytes=0; last_event=unknown_event",
+            "pending tools were not executed",
+            "request may have been billed",
+        ] {
+            assert!(diagnostic.contains(expected_detail), "{diagnostic}");
+        }
+        assert!(!frame.to_string().contains("PRIVATE"));
+        for key in [
+            "data",
+            "error_kind",
+            "history_rejection",
+            "retry_after_seconds",
+        ] {
+            assert!(frame.get(key).is_none(), "{key}");
+        }
+        assert_eq!(
+            fixture.exchange.lock().unwrap().inference_versions,
+            [expected; 7]
+        );
+        // A partial frame can look like a completion. Never parse that tail or
+        // attach a replay capability, even if the tools before it looked complete.
+        let mut tail = format!("data: {completed}");
+        tail.push_str(&" ".repeat(24_628 - tail.len()));
+        wire.push_str(&tail);
+        fixture.exchange.lock().unwrap().interrupted_sse = Some(wire);
+        let err = backend.complete(request, &mut prefix).await.err().unwrap();
+        let frame = crate::cli::error_reply(json!(4), err);
+        let diagnostic = frame["error"].as_str().unwrap();
+        assert!(diagnostic.contains("first_non_text=function_call; completed=false; tail_bytes=24628; last_event=unknown_event"), "{diagnostic}");
+        assert_eq!(frame["diagnostic_phase"], "response_body");
+        assert_eq!(frame["recovery_hint"], "tool_stream_partial_frame");
+        assert_eq!(frame.as_object().unwrap().len(), 4, "{frame}");
+        assert!(!frame.to_string().contains("PRIVATE"));
+        assert_eq!(
+            fixture.exchange.lock().unwrap().inference_versions,
+            [expected; 8]
+        );
+        assert_eq!(fs::read(root.path().join("accounts.json")).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_inference_keeps_only_terminal_text_without_resending_or_changing_login() {
+    let fixture = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let auth = fixture.auth(root.path().to_path_buf());
+    fixture.login(&auth).await.unwrap();
+    let mut store = auth.read().unwrap();
+    store.accounts[0].credentials.as_mut().unwrap().expires_at = 0;
+    auth.write(&store).unwrap();
+    auth.access_token().await.unwrap();
+    let before = fs::read(root.path().join("accounts.json")).unwrap();
+    let backend = backend::Backend::Chatgpt(auth);
+    let mut prefix = backend::InputPrefix::default();
+    let request = json!({"model":"fixture","history":[{"role":"user","content":"PRIVATE"}],
+        "tools":[{"type":"function","name":"read"}],"request_audit":true});
+    let created = json!({"type":"response.created","response":{"id":"r","object":"response","status":"in_progress","output":[]}});
+    let text = json!({"id":"m","type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"offline reply"}]});
+    let tool = json!({"id":"f","type":"function_call","call_id":"c","name":"read",
+        "status":"completed","arguments":"{}"});
+    let completed = |item: &Value| {
+        json!({"type":"response.completed","response":{"id":"r",
+        "object":"response","status":"completed","output":[item],"usage":{"input_tokens":12,
+        "output_tokens":3,"total_tokens":15,"input_tokens_details":{"cached_tokens":4}}}})
+    };
+    for (i, (last, tail, expected)) in [
+        (completed(&text), "", "success"),
+        (completed(&tool), "data: [DONE]\n\n", "response_body"),
+        (completed(&text), "data: [DON", "response_body"),
+        (
+            json!({"type":"response.failed","error":{"code":"server_error","message":"PRIVATE"}}),
+            "data: ",
+            "response_stream_error",
+        ),
+        (
+            json!({"type":"response.output_text.done","text":"PRIVATE"}),
+            "",
+            "response_body_interrupted",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.exchange.lock().unwrap().interrupted_sse =
+            Some(format!("data: {created}\n\ndata: {last}\n\n{tail}"));
+        let result = backend.complete(request.clone(), &mut prefix).await;
+        if expected == "success" {
+            let (reply, audit) = result.unwrap();
+            assert!(audit.is_some());
+            assert_eq!(reply["choices"][0]["message"]["content"], "offline reply");
+            assert_eq!(reply["choices"][0]["message"]["tool_calls"], json!([]));
+            assert_eq!(reply["usage"]["total_tokens"], 15);
+            assert_eq!(backend.status_slots(&reply)[0]["numerator"], 4);
+        } else {
+            let error = crate::cli::error_reply(json!(i), result.err().expect("expected failure"));
+            assert!(!error.to_string().contains("PRIVATE"));
+            assert!(error.get("data").is_none());
+            if expected == "response_body_interrupted" {
+                assert_eq!(error["diagnostic_phase"], "response_body");
+                assert_eq!(error["error_kind"], expected);
+            } else {
+                assert_eq!(error["diagnostic_phase"], expected, "{error}");
+                assert!(error.get("error_kind").is_none());
+            }
+        }
+        let state = fixture.exchange.lock().unwrap();
+        assert_eq!(state.inference_peers.len(), i + 1);
+        assert_eq!(state.refreshes, 1);
+        assert_eq!(fs::read(root.path().join("accounts.json")).unwrap(), before);
+    }
+}
+
 #[tokio::test]
 async fn managed_affinity_reaches_only_selected_http_fields() {
     let fixture = Fixture::start().await;
@@ -924,10 +1396,7 @@ async fn oauth_503_retries_are_only_advertised_for_explicit_temporary_refusals()
             inference::retryable_connection_kind(&error),
             retry.then_some("auth_refresh_not_applied")
         );
-        assert_eq!(
-            inference::refresh_retry_after_seconds(&error),
-            retry.then_some(7)
-        );
+        assert_eq!(inference::retry_after_seconds(&error), retry.then_some(7));
         let diagnostic = inference::worker_diagnostic(&error);
         assert!(
             diagnostic.contains("session refresh failed (HTTP 503)"),

@@ -72,7 +72,7 @@ impl NativeFs {
         temp.write_all(bytes)?;
         temp.as_file().sync_all()?;
         // Replacing the directory entry never writes through an existing hard link.
-        temp.persist(target)?;
+        temp.persist(target).map_err(|e| e.error)?;
         Ok(())
     }
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -290,7 +290,9 @@ impl FileSystem for NativeFs {
             self.mutation_target(path)? == target,
             "rewind target changed"
         );
-        pending.persist_noclobber(target)?;
+        // PersistError owns the staged file. Drop it before returning so a caller
+        // retaining the error cannot keep a failed write in the output directory.
+        pending.persist_noclobber(target).map_err(|e| e.error)?;
         Ok(())
     }
     async fn restore_file(

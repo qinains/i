@@ -15,6 +15,11 @@ fn detached_jobs_keep_host_alive_and_only_owner_can_manage_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut host = Host::open(dir.path().join("journal")).unwrap();
     host.on_wake(true, || {});
+    host.last_contact -= std::time::Duration::from_secs(301);
+    assert!(!host.idle_expired(false, true));
+    assert!(host.idle_expired(false, false));
+    assert!(!host.idle_expired(true, false));
+    assert!(!host.idle_expired(false, false));
     host.install_jobs(Box::new(Alive));
     host.last_contact -= std::time::Duration::from_secs(301);
     assert!(!host.idle_expired(false, false));
@@ -34,6 +39,8 @@ fn detached_jobs_keep_host_alive_and_only_owner_can_manage_them() {
         }
     );
     host.request(Access::Owner, Request::StopHost);
+    assert!(!host.idle_expired(true, false));
+    assert!(!host.idle_expired(false, true));
     assert!(host.idle_expired(false, false));
     assert!(matches!(
         host.request(Access::Owner, request()),
@@ -114,6 +121,183 @@ fn input(text: &str, intent: Intent) -> Input {
     }
 }
 
+#[test]
+fn upgrade_drains_only_finished_receipts_and_reopening_never_claims_queued_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let inbox = dir.path().join("inbox.json");
+    let owner = SessionHost::open(dir.path(), None)?;
+    let first = input("review", Intent::FollowUp);
+    let second = input("hold", Intent::FollowUp);
+    for item in [&first, &second] {
+        let request = Request::Submit {
+            input: item.clone(),
+        };
+        assert!(matches!(
+            owner.dispatch(Access::Owner, request)?,
+            Response::Receipt { .. }
+        ));
+        assert!(!owner.stop_for_upgrade()?);
+    }
+    assert_eq!(owner.claim_followup()?, Some(first.clone()));
+    owner.begin(&first.text, false, Some(first.id))?;
+    let turn = owner.state()?.active_turn().unwrap();
+    assert!(!owner.stop_for_upgrade()?);
+    assert!(matches!(
+        owner.dispatch(Access::Submit, Request::WaitTurn { turn })?,
+        Response::Rejected { .. }
+    ));
+    owner.finish(7, &inbox)?;
+    assert_eq!(
+        owner.dispatch(Access::Owner, Request::WaitTurn { turn })?,
+        Response::Turn { status: Some(7) }
+    );
+    assert!(!owner.stop_for_upgrade()?);
+    let lookup = |host: &SessionHost, id| host.dispatch(Access::Owner, Request::Lookup { id });
+    let finished = lookup(&owner, first.id)?;
+    drop(owner);
+
+    let reopened = SessionHost::open(dir.path(), None)?;
+    assert_eq!(lookup(&reopened, first.id)?, finished);
+    let held = Response::Receipt {
+        receipt: Receipt {
+            sequence: 2,
+            delivery: Delivery::Interrupted,
+        },
+    };
+    assert_eq!(lookup(&reopened, second.id)?, held);
+    assert_eq!(
+        reopened.dispatch(Access::Owner, Request::Submit { input: second })?,
+        held
+    );
+    assert!(reopened.claim_followup()?.is_none());
+    assert!(reopened.deliver_steering(&inbox)?.is_empty());
+    reopened.finish(0, &inbox)?;
+    assert!(reopened.stop_for_upgrade()?);
+    assert!(!reopened.stop_for_upgrade()?);
+    assert!(reopened.begin("late", false, None).is_err());
+    assert!(reopened.dispatch(Access::Owner, Request::Status).is_err());
+    assert!(!inbox.exists());
+    Ok(())
+}
+
+#[test]
+fn shared_catalog_and_context_follow_visibility_without_claiming_control() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let mut owner = SessionHost::open(dir.path(), Some(&path))?;
+    let role = Access::Control;
+    owner.state()?.foreground_share(Some(role));
+    let rejected = |response: Response| {
+        assert!(
+            matches!(response, Response::Rejected { .. }),
+            "{response:?}"
+        )
+    };
+    for request in [Request::Models, Request::GoalStatus, Request::ContextStatus] {
+        rejected(owner.dispatch(role, request)?);
+    }
+    assert!(owner.state()?.models.is_empty());
+    owner.catalog = Some(|source| {
+        let session = source.context("no test session")?;
+        assert_eq!(session.file_name().unwrap(), "session.json");
+        Ok((
+            "local".into(),
+            vec!["local".into()],
+            json!({"local":{"context_window":400},"unknown":{"context_window":0}}),
+        ))
+    });
+    rejected(owner.dispatch(role, Request::Models)?);
+    owner
+        .state()?
+        .attach_history(path.clone(), dir.path().to_owned());
+    rejected(owner.dispatch(role, Request::ContextStatus)?);
+    let mut writer = crate::session_log::Writer::open(&path, dir.path())?;
+    writer.commit(
+        &[json!({"role":"user","content":"history row"})],
+        &serde_json::Value::Null,
+    )?;
+    writer.record_usage(&json!({"resources":{"requests":1,"last_usage":{"input":100}}}))?;
+    drop(writer);
+    let snapshot = crate::session_log::inspect(&path)?;
+    let Response::Models {
+        current,
+        models,
+        caps,
+    } = owner.dispatch(role, Request::Models)?
+    else {
+        anyhow::bail!("no model catalog")
+    };
+    assert_eq!(current, "local");
+    assert_eq!(models, ["local"]);
+    assert_eq!(caps["local"]["prior_input_percent"], 25);
+    assert!(caps["unknown"].get("prior_input_percent").is_none());
+    assert!(matches!(
+        owner.dispatch(role, Request::ContextStatus)?,
+        Response::ContextStatus { .. }
+    ));
+    assert_eq!(
+        owner.dispatch(
+            role,
+            Request::Image {
+                hash: "unlisted".into(),
+                original: false,
+                offset: 0
+            }
+        )?,
+        Response::HistoryExpired
+    );
+    assert!(owner.state()?.controller.is_none());
+    owner.catalog = Some(|_| anyhow::bail!("synthetic catalog unavailable"));
+    rejected(owner.dispatch(role, Request::Models)?);
+    assert_eq!(owner.state()?.models, models);
+    owner.catalog = Some(|_| panic!("must not load a catalog after access ends"));
+    owner.begin("private", true, None)?;
+    let turn = owner.state()?.active_turn().unwrap();
+    rejected(owner.dispatch(Access::Owner, Request::WaitTurn { turn })?);
+    for request in [
+        Request::Models,
+        Request::ContextStatus,
+        Request::History { before: None },
+    ] {
+        rejected(owner.dispatch(role, request)?);
+    }
+    owner.finish(0, &dir.path().join("inbox.json"))?;
+    owner.state()?.foreground_share(None);
+    rejected(owner.dispatch(role, Request::Models)?);
+    assert_eq!(crate::session_log::inspect(&path)?, snapshot);
+    Ok(())
+}
+
+#[test]
+fn changing_the_goal_during_a_read_rejects_the_old_result() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = SessionHost::open(dir.path(), None)?;
+    let weak = std::sync::Arc::downgrade(&owner.state);
+    owner.state()?.goal_reader(move || {
+        weak.upgrade()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .goal_reader(|| anyhow::bail!("fixture read failed"));
+        Ok(None)
+    });
+    for _ in 0..2 {
+        let response = owner.dispatch(Access::Owner, Request::GoalStatus)?;
+        assert_eq!(
+            response,
+            Response::Rejected {
+                reason: "session status unavailable".into()
+            }
+        );
+        assert!(owner.state()?.controller.is_none());
+    }
+    owner.state()?.goal_reader(|| Ok(None));
+    assert_eq!(
+        owner.dispatch(Access::Owner, Request::GoalStatus)?,
+        Response::GoalStatus { goal: None }
+    );
+    Ok(())
+}
 #[test]
 fn finished_goal_sees_shared_followups_without_claiming_or_reordering_them() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -336,12 +520,147 @@ fn wait_turn_is_independent_of_event_retention_and_new_work() {
 }
 
 #[test]
+fn remote_steering_cannot_enter_an_unrelated_harness_turn() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = SessionHost::open(dir.path(), None)?;
+    let inbox = dir.path().join("inbox.json");
+    owner.begin("current", false, None)?;
+    let turn = owner.state()?.active_turn().unwrap();
+    let item = input("remote text", Intent::Steer { turn });
+    let receipt = owner.state()?.submit(item.clone())?;
+    crate::steering::start_turn(&inbox, false)?;
+    let before = std::fs::read(&inbox)?;
+    assert!(owner.deliver_steering(&inbox).is_err());
+    assert_eq!(std::fs::read(&inbox)?, before);
+    owner.finish(0, &inbox)?;
+    assert_eq!(
+        owner.state()?.submit(item)?,
+        Receipt {
+            delivery: Delivery::Interrupted,
+            ..receipt
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_tickets_bind_events_without_granting_steer_or_recovering_guest_text() -> Result<()> {
+    use crate::steering;
+    use i_protocol::harness::{Action, Boundary, HarnessEvent};
+
+    let dir = tempfile::tempdir()?;
+    let session = dir.path().join("session.json");
+    let inbox = steering::session_path(dir.path(), &session)?;
+    let other = steering::session_path(dir.path(), &dir.path().join("other.json"))?;
+    let owner = SessionHost::open(dir.path(), Some(&session))?;
+    owner.state()?.foreground_share(Some(Access::Control));
+    let prompt = input("guest follow-up", Intent::FollowUp);
+    let receipt = |sequence, delivery| Response::Receipt {
+        receipt: Receipt { sequence, delivery },
+    };
+    let submit = |access, item: &Input| {
+        owner.dispatch(
+            access,
+            Request::Submit {
+                input: item.clone(),
+            },
+        )
+    };
+    assert!(matches!(
+        submit(Access::View, &prompt)?,
+        Response::Rejected { .. }
+    ));
+    let queued = submit(Access::Control, &prompt)?;
+    assert_eq!(queued, receipt(1, Delivery::Queued));
+    assert_eq!(submit(Access::Control, &prompt)?, queued);
+    assert_eq!(owner.claim_followup()?, Some(prompt.clone()));
+    let (key, link) = owner
+        .begin_linked(&prompt.text, false, Some(prompt.id))?
+        .unwrap();
+    let turn = owner.state()?.active_turn().unwrap();
+    assert!(steering::begin_shared_task(&other, false, None, None, Some(&link)).is_err());
+    assert!(!other.exists());
+    assert!(
+        steering::begin_shared_task(
+            &inbox,
+            false,
+            None,
+            Some((&session, &prompt.text)),
+            Some(&link)
+        )
+        .is_err()
+    );
+    assert!(!inbox.exists());
+    let task = steering::begin_shared_task(&inbox, false, None, None, Some(&link))?;
+    let steer = input("owner correction", Intent::Steer { turn });
+    assert!(matches!(
+        submit(Access::Control, &steer)?,
+        Response::Rejected { .. }
+    ));
+    assert_eq!(submit(Access::Owner, &steer)?, receipt(2, Delivery::Queued));
+    assert!(owner.deliver_steering(&other).is_err());
+    assert!(!other.exists());
+    assert_eq!(
+        owner.deliver_steering(&inbox)?,
+        std::slice::from_ref(&steer)
+    );
+    assert_eq!(
+        submit(Access::Owner, &steer)?,
+        receipt(2, Delivery::Applied { turn })
+    );
+    assert!(owner.deliver_steering(&inbox)?.is_empty());
+    let events = steering::timeline(&inbox)?;
+    assert_eq!(
+        events.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        [
+            HarnessEvent::UserFollowUp,
+            HarnessEvent::UserMessage,
+            HarnessEvent::UserSteering
+        ]
+    );
+    let session_id = steering::session_id(&session)?;
+    assert!(
+        events
+            .iter()
+            .all(|e| e.turn_id == task && e.session_id == session_id)
+    );
+    assert!(events[0].consumed && !events[2].consumed);
+    for (event, item) in [(&events[0], &prompt), (&events[2], &steer)] {
+        assert_eq!(
+            event.event_id,
+            steering_marker(Some(key), item.id).simple().to_string()
+        );
+    }
+    let raw = std::fs::read_to_string(&inbox)?;
+    assert!(!raw.contains(&prompt.text) && !raw.contains(&key.to_string()));
+    assert_eq!(raw.matches(&steer.text).count(), 1);
+    assert_ne!(
+        steering::scheduler(&inbox)?.decide(Boundary::BeforeRetry),
+        Action::Continue
+    );
+    owner.finish(0, &inbox)?;
+    assert_eq!(
+        submit(Access::Control, &prompt)?,
+        receipt(1, Delivery::Completed { turn, status: 0 })
+    );
+    assert_eq!(
+        submit(Access::Owner, &steer)?,
+        receipt(2, Delivery::Interrupted)
+    );
+    assert!(steering::settle(&inbox, &session, false)?.is_empty());
+    assert!(steering::pending(&inbox)?.is_empty());
+    assert!(!std::fs::read_to_string(&inbox)?.contains(&steer.text));
+    Ok(())
+}
+
+#[test]
 fn steering_batch_commits_one_claim_and_one_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let owner = SessionHost::open(dir.path(), None).unwrap();
     let inbox = dir.path().join("inbox.json");
     let journal = dir.path().join("submissions.json");
-    owner.begin("task", false, None).unwrap();
+    let (_, link) = owner.begin_linked("task", false, None).unwrap().unwrap();
+    crate::steering::begin_shared_task(&inbox, false, None, None, Some(&link)).unwrap();
     let turn = owner.state().unwrap().active_turn().unwrap();
     let inputs = ["first", "second"].map(|text| input(text, Intent::Steer { turn }));
     for item in &inputs {
@@ -378,12 +697,14 @@ fn begin_turn_is_atomic_with_the_claimed_input() {
     host.submit(prompt.clone()).unwrap();
     let before = std::fs::read(&path).unwrap();
     assert!(host.begin_turn(Some(prompt.id), true, "").is_err());
+    assert!(host.can_retry_begin());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(!host.private_turn());
     assert_eq!(host.active_turn(), None);
     host.claim(Intent::FollowUp, 1).unwrap();
     let start = std::fs::metadata(&path).unwrap().len() as usize;
     let (turn, key) = host.begin_turn(Some(prompt.id), false, "").unwrap();
+    assert!(!host.can_retry_begin());
     assert_eq!(turn, 1);
     assert!(key.is_some());
     assert_eq!(
@@ -397,6 +718,63 @@ fn begin_turn_is_atomic_with_the_claimed_input() {
         host.submit(prompt).unwrap().delivery,
         Delivery::Applied { turn }
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_share_paths_are_refused_without_altering_an_existing_queue() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = dir.path().join("original");
+    let entry = input("pending", Intent::FollowUp);
+    let mut host = Host::open(journal.clone())?;
+    host.submit(entry.clone())?;
+    drop(host);
+    let before = std::fs::read(&journal)?;
+    let other = dir.path().join("other");
+    let lock = other.with_extension("share-lock");
+    for link in [&lock, &other] {
+        std::os::unix::fs::symlink(&journal, link)?;
+        let error = Host::open(other.clone())
+            .err()
+            .context("opened redirected path")?;
+        assert_eq!(error.to_string(), "invalid share journal path");
+        assert_eq!(std::fs::read(&journal)?, before);
+        std::fs::remove_file(link)?;
+        assert!(!other.try_exists()?);
+        assert!(!lock.try_exists()?);
+    }
+    let mut original = Host::open(journal)?;
+    assert_eq!(original.submit(entry)?.delivery, Delivery::Queued);
+    assert_eq!(original.claim(Intent::FollowUp, 2)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn uncertain_begin_requires_reopen_and_never_redispatches_the_claim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("journal");
+    let item = input("once", Intent::FollowUp);
+    let mut host = Host::open(path.clone())?;
+    host.submit(item.clone())?;
+    host.claim(Intent::FollowUp, 1)?;
+    let bytes = std::fs::read(&path)?;
+    let cursor = host.cursor();
+    // Simulate a previous append whose durability could not be established.
+    host.store.uncertain = true;
+    assert!(!host.can_retry_begin());
+    let error = host.begin_turn(Some(item.id), false, "").unwrap_err();
+    assert!(error.to_string().contains("reopen host"));
+    assert_eq!(host.active_turn(), None);
+    assert_eq!(host.cursor(), cursor);
+    assert_eq!(std::fs::read(&path)?, bytes);
+    drop(host);
+
+    let mut reopened = Host::open(path)?;
+    assert!(reopened.can_retry_begin());
+    assert_eq!(reopened.submit(item)?.delivery, Delivery::Interrupted);
+    assert!(reopened.claim(Intent::FollowUp, 1)?.is_empty());
+    assert_eq!(reopened.start_turn()?, 1);
+    Ok(())
 }
 
 #[test]
@@ -722,6 +1100,165 @@ fn private_turn_is_absent_from_the_event_buffer() {
 }
 
 #[test]
+fn rejected_submissions_leave_the_next_sequence_and_pending_input_intact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("journal");
+    let mut host = Host::open(path.clone())?;
+    let first = input("first", Intent::FollowUp);
+    assert_eq!(host.submit(first.clone())?.sequence, 1);
+    let turn = host.start_turn()?;
+    let saved = std::fs::read(&path)?;
+    let mut item = input("second\n\tline", Intent::FollowUp);
+    let model = "local-model".to_owned();
+    let png = "iVBORw0KGgo=".to_owned();
+    host.models.push(model.clone());
+    for (model, png) in [(Some(model.clone()), None), (None, Some(png.clone()))] {
+        assert!(
+            host.submit(Input {
+                model,
+                png,
+                ..item.clone()
+            })
+            .is_err()
+        );
+    }
+    host.foreground_share(Some(Access::Control));
+    host.models.push(model.clone());
+    let steer = Intent::Steer { turn };
+    for invalid in [
+        Input {
+            id: uuid::Uuid::nil(),
+            ..item.clone()
+        },
+        Input {
+            text: " \n\t".into(),
+            ..item.clone()
+        },
+        Input {
+            text: "x".repeat(MAX_INPUT_BYTES + 1),
+            ..item.clone()
+        },
+        Input {
+            text: " \t/status".into(),
+            ..item.clone()
+        },
+        Input {
+            text: "line\rbreak".into(),
+            ..item.clone()
+        },
+        Input {
+            model: Some("not-listed".into()),
+            ..item.clone()
+        },
+        Input {
+            model: Some(model.clone()),
+            intent: steer,
+            ..item.clone()
+        },
+        Input {
+            png: Some(png.clone()),
+            intent: steer,
+            ..item.clone()
+        },
+        Input {
+            png: Some("!".into()),
+            ..item.clone()
+        },
+        Input {
+            png: Some("bm90IFBORw==".into()),
+            ..item.clone()
+        },
+        Input {
+            png: Some("x".repeat(360001)),
+            ..item.clone()
+        },
+    ] {
+        assert!(host.submit(invalid).is_err());
+    }
+    assert!(!host.has_queued(steer));
+    assert!(host.claim(Intent::FollowUp, 1).is_err());
+    assert_eq!(std::fs::read(&path)?, saved);
+    host.end_turn(turn)?;
+    item.png = Some(png);
+    item.model = Some(model);
+    let queued = host.submit(item.clone())?;
+    assert_eq!(queued.sequence, 2);
+    assert!(host.claim(Intent::FollowUp, 0)?.is_empty());
+    assert_eq!(
+        host.claim(Intent::FollowUp, 1)?,
+        std::slice::from_ref(&first)
+    );
+    drop(host);
+    let mut host = Host::open(path)?;
+    assert_eq!(host.submit(first)?.delivery, Delivery::Interrupted);
+    assert_eq!(host.submit(item)?.delivery, Delivery::Interrupted);
+    assert!(host.claim(Intent::FollowUp, 1)?.is_empty());
+    assert_eq!(host.submit(input("new", Intent::FollowUp))?.sequence, 3);
+    Ok(())
+}
+
+#[test]
+fn rebind_returns_retired_attachment_receipts_without_restoring_control() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("journal");
+    let mut host = Host::open(path.clone())?;
+    let mut item = input("preview", Intent::FollowUp);
+    item.png = Some("iVBORw0KGgo=".into());
+    item.model = Some("local-model".into());
+    let submit = |host: &mut Host| {
+        host.request(
+            Access::Control,
+            Request::Submit {
+                input: item.clone(),
+            },
+        )
+    };
+    host.foreground_share(Some(Access::Control));
+    host.models.push("local-model".into());
+    assert!(matches!(submit(&mut host), Response::Receipt { .. }));
+    host.foreground_share(None);
+    assert!(matches!(submit(&mut host), Response::Rejected { .. }));
+    host.foreground_share(Some(Access::Control));
+    assert!(matches!(submit(&mut host), Response::Receipt { .. }));
+    assert!(!host.take_control_task(item.id));
+    assert_eq!(host.claim(Intent::FollowUp, 1)?, [item.clone()]);
+    let (turn, _) = host.begin_turn(Some(item.id), false, "")?;
+    host.finish_turn(turn, 7, &[])?;
+    let next = input("next", Intent::FollowUp);
+    assert_eq!(host.submit(next)?.sequence, 2);
+    assert_eq!(host.journal.recent.len(), 1);
+    drop(host);
+    let mut host = Host::open(path.clone())?;
+    host.foreground_share(Some(Access::Control));
+    let saved = std::fs::read(&path)?;
+    let receipt = Receipt {
+        sequence: 1,
+        delivery: Delivery::Completed { turn, status: 7 },
+    };
+    assert_eq!(submit(&mut host), Response::Receipt { receipt });
+    assert!(!host.take_control_task(item.id));
+    assert!(
+        host.submit(Input {
+            png: None,
+            ..item.clone()
+        })
+        .is_err()
+    );
+    let lookup = || Request::Lookup { id: item.id };
+    assert_eq!(
+        host.request(Access::Submit, lookup()),
+        Response::Receipt { receipt }
+    );
+    assert!(matches!(
+        host.request(Access::View, lookup()),
+        Response::Rejected { .. }
+    ));
+    assert!(host.claim(Intent::FollowUp, 1)?.is_empty());
+    assert_eq!(std::fs::read(path)?, saved);
+    Ok(())
+}
+
+#[test]
 fn detached_queue_cannot_cross_into_an_interactive_host() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("submissions.json");
@@ -1006,12 +1543,15 @@ fn foreground_grant_limits_queue_and_preserves_local_approval() {
         json!({"text":"home"})
     );
     assert!(host.question.is_none());
+    assert!(!host.can_offer_approval());
     host.foreground_share(Some(Access::Control));
+    assert!(!host.can_offer_approval());
     assert_eq!(host.approval(Some("offline".into())), None);
     assert!(matches!(
         host.request(Access::Control, Request::Control),
         Response::Control { .. }
     ));
+    assert!(host.can_offer_approval());
     assert_eq!(host.approval(Some("operation".into())), None);
     let id = host.gate.as_ref().unwrap().0;
     assert!(!host.local_approval(false));

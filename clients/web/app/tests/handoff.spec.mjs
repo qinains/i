@@ -29,7 +29,8 @@ test('workspaces exchange both receipts across tabs and retain the result after 
     await expect(recipient.locator('#input')).toBeEmpty();
     await incoming.getByRole('button',{name:'载入输入框'}).click();
     await expect(recipient.locator('#handoff-modal')).toBeHidden();
-    await expect(recipient.locator('#input')).toHaveValue(/^\[Pasted Content/u);
+    // Short handoffs stay visible for review; only drafts over 512 characters fold.
+    await expect(recipient.locator('#input')).toHaveValue(`[任务交接]\n${text}`);
     expect(await recipient.locator('#output').textContent()).not.toContain('Build the test artifact');
     await open(recipient);
     await incoming.locator('textarea').fill('Tests passed; artifact is available.');

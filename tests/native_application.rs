@@ -52,6 +52,148 @@ fn history() -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn default_host_runs_each_read_through_its_own_gate_in_order() -> Result<()> {
+    struct SerialHost(Vec<String>);
+    impl ApplicationHost<Provider, Workspace> for SerialHost {
+        async fn complete(
+            &mut self,
+            _: &Services<Provider, Workspace>,
+            history: &[Value],
+        ) -> Result<Value> {
+            if self.0.is_empty() {
+                let calls = ["a", "b"].map(|id| {
+                    json!({"id":id,"type":"function",
+                    "function":{"name":"read","arguments":"{}"}})
+                });
+                return Ok(
+                    json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":calls}}]}),
+                );
+            }
+            assert_eq!(history[3]["tool_call_id"], "a");
+            assert_eq!(history[3]["content"], "first");
+            assert_eq!(history[4]["tool_call_id"], "b");
+            assert_eq!(history[4]["content"], "ERROR: denied");
+            Ok(json!({"choices":[{"finish_reason":"stop","message":{"content":"partial"}}]}))
+        }
+        async fn before_dispatch(
+            &mut self,
+            _: &Services<Provider, Workspace>,
+            _: &[Value],
+            call: &Value,
+        ) -> Result<()> {
+            self.0
+                .push(format!("gate {}", call["id"].as_str().unwrap()));
+            Ok(())
+        }
+        async fn dispatch(
+            &mut self,
+            _: &Services<Provider, Workspace>,
+            call: &Value,
+            _: usize,
+        ) -> Result<Value> {
+            self.0
+                .push(format!("dispatch {}", call["id"].as_str().unwrap()));
+            Ok(json!({"output":if call["id"]=="a" {"first"} else {"ERROR: denied"}}))
+        }
+    }
+
+    let app = AgentApplication::new(Arc::new(Provider("default")), Arc::new(Workspace))?;
+    let mut conversation = app.attach_conversation(history())?;
+    let mut host = SerialHost(Vec::new());
+    app.run(&mut host, &mut conversation, 2).await?;
+    assert_eq!(host.0, ["gate a", "dispatch a", "gate b", "dispatch b"]);
+    assert_eq!(conversation.history().last().unwrap()["content"], "partial");
+    assert!(app.shutdown().await.closed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn seeded_read_admission_faults_keep_receipts_and_never_reach_the_write() -> Result<()> {
+    struct Faults {
+        seed: u32,
+        batches: usize,
+        admitted: usize,
+        seen: u8,
+    }
+    impl ApplicationHost<Provider, Workspace> for Faults {
+        async fn complete(
+            &mut self,
+            _: &Services<Provider, Workspace>,
+            rows: &[Value],
+        ) -> Result<Value> {
+            if self.batches > 0 {
+                for (i, row) in rows[rows.len() - 5..].iter().enumerate() {
+                    let id = format!("{}-{i}", self.batches - 1);
+                    assert_eq!(row["tool_call_id"], id);
+                    if i < self.admitted {
+                        assert_eq!(row["content"], id);
+                    } else {
+                        assert_eq!(row["_i_tool_outcome"], "superseded_by_user");
+                    }
+                }
+            }
+            if self.batches == 100 {
+                return Ok(
+                    json!({"choices":[{"finish_reason":"stop","message":{"content":"finished"}}]}),
+                );
+            }
+            let calls: Vec<_> = (0..5)
+                .map(|i| {
+                    json!({
+                        "id":format!("{}-{i}", self.batches),"type":"function",
+                        "function":{"name":if i==4 {"write"} else {"read"},"arguments":"{}"}
+                    })
+                })
+                .collect();
+            Ok(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":calls}}]}))
+        }
+        async fn dispatch_reads(
+            &mut self,
+            _: &Services<Provider, Workspace>,
+            calls: &[Value],
+        ) -> Result<Vec<Result<Value>>> {
+            // Repeatable injection at every possible start fence in a group.
+            self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            self.admitted = (self.seed >> 30) as usize;
+            self.seen |= 1 << self.admitted;
+            self.batches += 1;
+            Ok(calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i < self.admitted {
+                        Ok(json!({"output":c["id"]}))
+                    } else {
+                        Err(anyhow::Error::new(i::agent::RefreshInput))
+                    }
+                })
+                .collect())
+        }
+        async fn dispatch(
+            &mut self,
+            _: &Services<Provider, Workspace>,
+            _: &Value,
+            _: usize,
+        ) -> Result<Value> {
+            panic!("dispatched after an interrupted read group")
+        }
+    }
+    let app = AgentApplication::new(Arc::new(Provider("offline")), Arc::new(Workspace))?;
+    let mut conversation = app.attach_conversation(history())?;
+    let mut host = Faults {
+        seed: 42,
+        batches: 0,
+        admitted: 0,
+        seen: 0,
+    };
+    app.run(&mut host, &mut conversation, 101).await?;
+    assert_eq!((host.batches, host.seen), (100, 0b1111));
+    i::agent::history::validate_history(conversation.history())?;
+    assert!(app.shutdown().await.closed);
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_replacement_waits_for_checkpoint_and_preserves_its_old_binding_view() {
     struct CheckpointHost {
         entered: Arc<Semaphore>,

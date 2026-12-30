@@ -178,3 +178,168 @@ impl Usage {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn windows() -> Vec<codex_usage::Window> {
+        serde_json::from_value(json!([{"usedPercent":25,"windowDurationMins":60}])).unwrap()
+    }
+
+    fn finish(usage: &mut Usage, ui: &mut Ui, session: &Path, quota: &Windows) -> Result<bool> {
+        let start = std::time::Instant::now();
+        let job = usage.job.as_ref().expect("expected a scheduled lookup");
+        while !job.handle.is_finished() {
+            assert!(start.elapsed().as_secs() < 5, "quota lookup timed out");
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let changed = usage.poll(ui, session, quota)?;
+        assert!(!usage.working());
+        Ok(changed)
+    }
+
+    #[test]
+    fn finishing_a_turn_during_refresh_keeps_one_pending_lookup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = crate::console::storage::fixture_paths(dir.path());
+        let session = dir.path().join("session.json");
+        let mut ui = crate::console_ui::tests::decoder();
+        let quota = Windows::default();
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut usage = Usage {
+            job: Some(QuotaJob {
+                handle: thread::spawn(move || Ok(receive.recv()?)),
+                manual: false,
+                stale: false,
+            }),
+            ..Usage::default()
+        };
+        usage.tools(10);
+        assert!(!usage.due);
+        usage.turn_finished();
+        usage.schedule(&paths, &[], false, true);
+        assert!(usage.due);
+        assert!(!usage.poll(&mut ui, &session, &quota)?);
+        assert!(quota.borrow().is_empty());
+        send.send(windows()).unwrap();
+        assert!(finish(&mut usage, &mut ui, &session, &quota)?);
+        assert_eq!(quota.borrow().len(), 1);
+        assert!(usage.due);
+        usage.schedule(&paths, &[], false, true);
+        assert!(!usage.due);
+        assert!(finish(&mut usage, &mut ui, &session, &quota)?);
+        assert!(quota.borrow().is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manual_results_refresh_the_usage_view_but_never_replace_a_question() -> Result<()> {
+        crate::console::flow_tests::isolated(
+            None,
+            || {
+                let mut ui = Ui::new(crate::statusline::ScreenMode::Fullscreen)?;
+                let quota = Windows::default();
+                let session = Path::new("fixture.json");
+                let id = uuid::Uuid::new_v4();
+                for question in [false, true] {
+                    ui.inspect_usage("pending allowance")?;
+                    let expected = if question {
+                        ui.close_picker()?;
+                        ui.open_async_question(id, "Choose a route\nA\nB", "Skip".into())?;
+                        PickerKind::AsyncQuestion(id)
+                    } else {
+                        PickerKind::Usage
+                    };
+                    for success in [true, false] {
+                        let mut usage = Usage {
+                            job: Some(QuotaJob {
+                                handle: thread::spawn(move || {
+                                    ensure!(success, "fixture offline");
+                                    Ok(windows())
+                                }),
+                                manual: true,
+                                stale: false,
+                            }),
+                            ..Usage::default()
+                        };
+                        assert!(finish(&mut usage, &mut ui, session, &quota)?);
+                        assert_eq!(quota.borrow().len(), usize::from(success));
+                        assert!(ui.picker_kind() == Some(expected));
+                    }
+                    ui.close_picker()?;
+                }
+                Ok(())
+            },
+            |output| assert!(output.contains("fixture offline"), "{output}"),
+        )
+    }
+
+    #[test]
+    fn manual_lookup_joins_refresh_but_reset_discards_late_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = crate::console::storage::fixture_paths(dir.path());
+        let session = dir.path().join("session.json");
+        let mut ui = crate::console_ui::tests::decoder();
+        let quota = Windows::default();
+        let mut usage = Usage::default();
+        for reset in [false, true] {
+            usage.job = Some(QuotaJob {
+                handle: thread::spawn(|| Ok(windows())),
+                manual: false,
+                stale: false,
+            });
+            usage.show(&mut ui, &session, &quota, &paths, &[], false)?;
+            assert!(usage.job.as_ref().unwrap().manual);
+            if reset {
+                usage.reset(&quota);
+                assert!(quota.borrow().is_empty());
+            }
+            assert_eq!(finish(&mut usage, &mut ui, &session, &quota)?, !reset);
+            assert_eq!(quota.borrow().is_empty(), reset);
+            assert!(!usage.poll(&mut ui, &session, &quota)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_allowance_does_not_hide_recorded_session_usage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = crate::console::storage::fixture_paths(dir.path());
+        let session = dir.path().join("session.json");
+        assert_eq!(usage_details(&session, "offline"), "offline");
+        i_session::session_log::Writer::open(&session, dir.path())?
+            .record_usage(&json!({"resources":{"requests":2}}))?;
+        let mut ui = crate::console_ui::tests::decoder();
+        let quota = Windows::new(windows());
+        let mut usage = Usage::default();
+        usage.turn_finished();
+        usage.schedule(&paths, &[], true, true);
+        usage.show(&mut ui, &session, &quota, &paths, &[], true)?;
+        assert!(usage.due);
+        assert!(!usage.working());
+        assert!(!quota.borrow().is_empty());
+        usage.schedule(&paths, &[], false, false);
+        assert!(!usage.due);
+        assert!(!usage.working());
+
+        // The isolated config directory is absent, so no account helper can run.
+        usage.turn_finished();
+        usage.schedule(&paths, &[], false, true);
+        assert!(usage.working());
+        assert!(!usage.due);
+        assert!(finish(&mut usage, &mut ui, &session, &quota)?);
+        assert!(quota.borrow().is_empty());
+        quota.replace(windows());
+        usage.show(&mut ui, &session, &quota, &paths, &[], false)?;
+        assert!(usage.working());
+        assert!(quota.borrow().is_empty());
+        assert!(finish(&mut usage, &mut ui, &session, &quota)?);
+        let detail = usage_details(&session, "offline");
+        assert!(detail.contains("2 requests"));
+        assert!(detail.ends_with("\noffline"));
+        Ok(())
+    }
+}

@@ -18,6 +18,24 @@ import time
 import unicodedata
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/i').resolve()
+
+# Fake workers that model a committed turn must persist the actual admission ID.
+# Printing a reply alone intentionally leaves a draft and blocks session handoff.
+SAVE_ADMISSION = """
+def session_path():
+    from pathlib import Path
+    return Path(sys.argv[sys.argv.index('--session')+1] if '--session' in sys.argv else
+                next(a.split('=',1)[1] for a in sys.argv if a.startswith('--session=')))
+def save_admission():
+    from pathlib import Path
+    receipt=json.loads(Path(os.environ['I_CONSOLE_STEERING_INBOX']).read_text())['admission']
+    assert receipt['text']==sys.argv[-1]
+    path=session_path()
+    rows=json.loads(path.read_text())['messages'] if receipt['start'] else []
+    rows.append(dict(role='user',content=sys.argv[-1],_i_local_input=True,_i_admission_id=receipt['id']))
+    path.write_text(json.dumps(dict(version=1,workspace=str(root.resolve()),messages=rows)))
+"""
+
 class Screen:
     def __init__(self, columns=32, rows=10):
         self.columns, self.rows = columns, rows
@@ -94,10 +112,10 @@ class Screen:
         self.x, self.y = x, max(0, y - removed)
 
 class Console:
-    def __init__(self, root, backend, session='pty', extra=(), share_fixture=False, quota_fixture=False, auto_screen=False, terminal=None):
-        self.root = root; self.screen = Screen(); self.data = bytearray()
+    def __init__(self, root, backend, session='pty', extra=(), share_fixture=False, quota_fixture=False, auto_screen=False, terminal=None, logo=False, rows=10):
+        self.root = root; self.screen = Screen(rows=rows); self.data = bytearray()
         self.master,self.slave = os.openpty()
-        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH',10,32,0,0))
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH',rows,32,0,0))
         self.original = termios.tcgetattr(self.slave)
         env = os.environ.copy()
         env["I_LANG"] = "zh-CN"
@@ -126,7 +144,7 @@ class Console:
             self.screen = Screen(112)
             env['PATH']=str(root)+os.pathsep+env['PATH']
             fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH',10,112,0,0))
-        self.child = subprocess.Popen([str(BINARY),'--runtime','console','--no-logo',*(() if quota_fixture else ('--no-statusline',)),
+        self.child = subprocess.Popen([str(BINARY),'--runtime','console',*(() if logo else ('--no-logo',)),*(() if quota_fixture else ('--no-statusline',)),
             '--allow-all' if share_fixture else '--ask',f'--bin={backend}',
             f'--dir={root}',f'--session-name={session}',*extra], stdin=self.slave,stdout=self.slave,stderr=self.slave,
             env=env,start_new_session=True)
@@ -164,6 +182,1722 @@ class Console:
         if self.child.poll() is None: self.child.kill(); self.child.wait()
         termios.tcsetattr(self.slave,termios.TCSANOW,self.original)
         os.close(self.master);os.close(self.slave)
+
+def check_followup_recovery():
+    import http.server
+    import threading
+    requests = []
+    release = threading.Event()
+    class Model(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            if len(requests)==1:
+                # The first console is interrupted before receiving a response.
+                release.wait(25)
+                return
+            message = dict(role='assistant', content='done')
+            body = json.dumps(dict(choices=[dict(message=message,finish_reason='stop')])).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.HTTPServer(('127.0.0.1',0),Model) as server, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        def reopen(backend=BINARY):
+            return Console(root,backend,session='followup',
+                extra=('--model','fixture','--base-url',f'http://127.0.0.1:{server.server_port}/v1'),
+                terminal={'HOME':str(root),'I_LANG':'en'})
+        console = reopen()
+        try:
+            console.send('first-task\r')
+            console.wait(lambda: len(requests)==1,15)
+            console.send('/queue review-me\r')
+            console.send('/queue second\r')
+            drafts = ['review-me', 'second']
+            path = next(root.glob('data/workspaces/*/steering/*.json'))
+            def saved(key):
+                return [item['text'] for item in json.loads(path.read_text()).get(key, [])]
+            console.wait(lambda: saved('followups')==drafts)
+            ids = [row['id'] for row in json.loads(path.read_text())['followups']]
+            console.send(b'\x03')
+            console.finish(130, 'interrupt with durable follow-up')
+            release.set()
+            paused = root/'paused-worker'
+            paused.write_text('#!/bin/sh\necho "$$" > "$UI_TEST_ROOT/worker-pid"\nexec sleep 25\n')
+            paused.chmod(0o700)
+            for attempt in range(2):
+                console.close()
+                console = reopen(paused if attempt else BINARY)
+                console.wait(lambda: saved('held')==drafts)
+                assert not saved('followups')
+                console.send('/restore\r')
+                console.wait(lambda: console.screen.line().endswith('second'))
+                assert len(requests)==1 and saved('held')==drafts
+                if attempt==0:
+                    # SIGKILL after /restore but before Enter must not lose the draft.
+                    console.child.kill()
+                    console.child.wait()
+            # Kill both processes after admission but before the first checkpoint.
+            console.send('-edited\r')
+            pid = root/'worker-pid'
+            console.wait(lambda: pid.exists() and pid.read_text().strip())
+            merged = 'review-me\n\nsecond-edited'
+            try:
+                journal = json.loads(path.read_text())
+                assert journal['admission']['sources']==ids
+                assert journal['admission']['text']==merged and not saved('held')
+            finally:
+                console.child.kill()
+                console.child.wait()
+                try: os.kill(int(pid.read_text()),signal.SIGKILL)
+                except ProcessLookupError: pass
+            console.close()
+            console = reopen()
+            console.wait(lambda: saved('held')==[merged])
+            assert len(requests)==1
+            console.send('/restore\r')
+            console.wait(lambda: console.screen.line().endswith('second-edited'))
+            console.send('\r')
+            console.wait(lambda: len(requests)==2 and console.finished(1),15)
+            assert requests[1]['messages'][-1]['content']==merged
+            assert all('_i_admission_id' not in row and '_i_reviewed_inputs' not in row
+                       for row in requests[1]['messages'])
+            assert not saved('held')
+            console.send('/exit\r')
+            console.finish(0, 'commit reviewed follow-up')
+            console.close()
+            console = reopen()
+            console.wait(lambda: b'Last recorded turn' in console.data, 2)
+            assert b'fixture' in console.data and b'cost unknown' in console.data
+            console.send('/exit\r')
+            console.finish(0, 'reopen delivery without model or tools')
+            assert len(requests)==2
+        finally:
+            release.set()
+            console.close()
+            server.shutdown()
+
+if sys.argv[2:]==['--followup-recovery-only']:
+    check_followup_recovery()
+    print('PASS: merged follow-ups survive crashes before Enter and before checkpoint, without duplicates')
+    sys.exit(0)
+
+def host_command(root,method):
+    inbox, = root.glob('data/workspaces/*/steering/*.json')
+    stream = json.loads(inbox.read_text())['host']['stream']
+    grant = root/'grant.json'
+    access = dict(origin_id='mock', actor='operator', grant_id='one', stream_id=stream,
+                  workspace_id='temporary', session_id=inbox.stem, inbox=str(inbox),
+                  capabilities=['state.read','events.read','request.lookup'], expires_at=int(time.time())+60)
+    hello = dict(type='hello', versions=['0.1'], want_role='worker', max_frame_bytes=262144,
+                 capabilities=access['capabilities']+[method,'approval.decide'])
+    launch = dict(args=[BINARY,'--runtime','host-protocol',grant],cwd=root,
+                  env={'HOME':str(root),'PATH':'/usr/bin:/bin'})
+    def exchange(*commands):
+        body = ''.join(json.dumps(frame)+'\n' for frame in (hello,*commands))
+        proc = subprocess.run(**launch,capture_output=True,text=True,input=body,timeout=5,check=True)
+        assert not proc.stderr and 'Select database' not in proc.stdout
+        welcome,*results=map(json.loads,proc.stdout.splitlines())
+        assert welcome['type']=='welcome' and 'approval.decide' not in welcome['capabilities']
+        assert len(results)==len(commands)
+        return results
+    grant.write_text(json.dumps(access))
+    snapshot, = exchange(dict(type='command',method='state.read',request_id='view'))
+    pull=dict(type='command',method='events.read',request_id='page',
+              params=dict(origin_id='mock',stream_id=stream,after=0))
+    page,again = exchange(pull,pull)
+    assert page==again and page['next']==snapshot['high_water']
+    assert [row['seq'] for row in page['events']]==list(range(1,page['next']+1))
+    assert 'independent evidence' not in str(page)
+    wrong=dict(pull,params=dict(pull['params'],stream_id='another'))
+    assert exchange(wrong)[0]['code']=='snapshot_required'
+    if method=='work.cancel':
+        access.update(fence=snapshot['scope'],capabilities=hello['capabilities'][:-1])
+        grant.write_text(json.dumps(access))
+        cancel=dict(type='command',method=method,request_id='stop',scope=snapshot['scope'],params={})
+        # A non-draining observer must not own the writer lock or the control pipe.
+        with tempfile.TemporaryFile() as batch:
+            batch.write((json.dumps(hello)+'\n').encode())
+            batch.write((json.dumps(pull)+'\n').encode()*4096)
+            end=batch.tell()
+            batch.seek(0)
+            observer=subprocess.Popen(**launch,stdin=batch,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                assert select.select([observer.stdout],[],[],5)[0]
+                first,second=exchange(cancel,cancel)
+                assert observer.poll() is None and batch.tell()<end
+            finally:
+                if observer.poll() is None: observer.kill()
+                observer.communicate(timeout=5)
+        assert first==second and first['state']=='accepted'
+        return
+    if method=='work.start':
+        import hashlib
+        assert snapshot['state']=='idle'
+        file=root/'fact.txt'
+        job=dict(attempt_id='a',run_id='r',task_id='t',plan_rev=1,coordinator_id='host',
+                 coordinator_epoch=1,binding_rev=4,sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
+                 max_bytes=1024,expected_lines=1)
+        access.update(job=dict(**job,input=str(file)),fence=snapshot['scope'],
+                      capabilities=hello['capabilities'][:-1]+['artifact.read'])
+        hello['capabilities'].append('artifact.read')
+        grant.write_text(json.dumps(access))
+        start=dict(type='command',method=method,request_id='start',scope=snapshot['scope'],
+                   params=dict(**job,action='count_lines',max_model_requests=0))
+        exchange(start)
+        assert file.read_text()=='independent evidence'
+        file.unlink()
+        receipt,evidence=exchange(start,dict(type='command',method='artifact.read',request_id='get',
+                                             params=dict(request_id='start')))
+        assert receipt['state']=='verified' and evidence['evidence']['lines']==1
+        assert evidence['evidence']['model_requests']==0
+        return
+    pending, = snapshot['pending_questions']
+    assert pending.pop('options')==2
+    answer=dict(type='command',method='question.answer',request_id='answer',scope=snapshot['scope'],
+                params=dict(**pending,option_id=1))
+    assert exchange(answer)[0]['code']=='unsupported_capability'
+    access.update(fence=snapshot['scope'],capabilities=hello['capabilities'][:-1])
+    grant.write_text(json.dumps(access))
+    first, = exchange(answer)
+    assert first.get('state')=='accepted', (snapshot,first)
+    assert exchange(answer)[0]==first
+
+def check_async_questions(restart=False, synchronous=False, kind=None, host=False):
+    import http.server
+    import threading
+    requests = []
+    class Model(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            step = len(requests)
+            message = dict(role='assistant', content='done')
+            if step <= (1 if synchronous else 2):
+                name, args = (('ask_user' if synchronous else 'ask_user_async', dict(question='Select database?', options=['SQLite','Other']))
+                              if step == 1 else ('read', dict(files=[dict(path='fact.txt')])))
+                if step == 1 and kind:
+                    args['kind'] = kind
+                message = dict(role='assistant',content=None,tool_calls=[dict(id=f'q{step}',type='function',
+                    function=dict(name=name,arguments=json.dumps(args)))])
+                if step == 1 and kind == 'decision':
+                    for tool, args in [('read',dict(files=[dict(path='fact.txt')])),('write',dict(path='stale',content='stale'))]:
+                        message['tool_calls'].append(dict(id=tool,type='function',function=dict(name=tool,arguments=json.dumps(args))))
+            body = json.dumps(dict(choices=[dict(message=message,
+                finish_reason='tool_calls' if 'tool_calls' in message else 'stop')])).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.HTTPServer(('127.0.0.1',0),Model) as server, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        (root/'fact.txt').write_text('independent evidence')
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        def reopen():
+            return Console(root,BINARY,extra=('--model','fixture','--base-url',f'http://127.0.0.1:{server.server_port}/v1'),
+                           terminal={'HOME':str(root),'I_LANG':'en'})
+        def verify_dialogue(data):
+            visible = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', data.decode('utf8', errors='replace'))
+            prompt = visible.index('? Select database?')
+            first = visible.index('A. SQLite', prompt)
+            second = visible.index('B. Other', first)
+            reply = visible.index('↪ Re: Select database?', second)
+            assert 'SQLite' in visible[reply:] and 'question_answered' not in visible
+        console = reopen()
+        try:
+            console.send('inspect\r')
+            if kind:
+                console.wait(lambda: b'/reply' in console.data or len(requests)>1, 15)
+                console.pump(.4)
+                assert b'/reply' in console.data, (kind, 'question was not registered')
+                if kind != 'optional':
+                    assert len(requests)==1, (kind, 'unexpected model step while waiting')
+                    if host:
+                        host_command(root,'question.answer')
+                    else:
+                        console.send(b'\x1b[13;2u')
+                        console.send(b'\r')
+                console.wait(lambda: len(requests)==3 and console.finished(1),15)
+                history = requests[1]['messages']
+                if host:
+                    verify_dialogue(console.data)
+                if kind == 'optional':
+                    assert not any('question_answered' in str(m) for m in history)
+                else:
+                    assert json.loads(history[-1]['content'])['choice']==1
+                if kind == 'decision':
+                    outputs = {m['tool_call_id']:m['content'] for m in history if m['role']=='tool'}
+                    assert 'independent evidence' in outputs['read']
+                    assert outputs['write'].startswith('SKIPPED:') and not (root/'stale').exists()
+                    start = len(console.data)
+                    console.send('/events\r')
+                    console.wait(lambda: b'Harness events' in console.data[start:] and b'ToolFinished' in console.data[start:])
+                    assert b'independent evidence' not in console.data[start:] and len(requests)==3
+                    console.send(b'\x1b')
+                    console.pump(.25)
+                console.send('/exit\r')
+                console.finish(0,kind)
+                if host:
+                    host_command(root,'work.start')
+                    assert len(requests)==3
+                state = json.loads(next(root.glob('data/workspaces/*/steering/*.json')).read_text())
+                rows = state['events']['rows']
+                assert rows[0]['kind']=='user_message' and all(e['consumed'] for e in rows)
+                assert len({e['session_id'] for e in rows})==len({e['turn_id'] for e in rows})==1
+                assert [e['sequence'] for e in rows]==list(range(1, len(rows)+1))
+                assert len({e['event_id'] for e in rows})==len(rows)
+                created, = [e for e in rows if e['kind']=='question_created']
+                assert created['question_kind']==kind
+                if kind != 'optional':
+                    answered, = [e for e in rows if e['kind']=='question_answered']
+                    assert answered['question_id']==created['question_id'] and answered['interrupts']
+                if kind == 'decision':
+                    tools = [e['kind'] for e in rows if e['call_id']=='write']
+                    assert tools==['tool_skipped'], tools
+                return
+            if synchronous:
+                console.wait(lambda: b'B. Other' in console.data,15)
+                console.send('\r')
+                console.wait(lambda: len(requests)==2 and console.finished(1),15)
+                verify_dialogue(console.data)
+                console.send('/exit\r')
+                console.finish(0,'synchronous question and reply')
+                return
+            console.wait(lambda: len(requests) >= 3 and b'/reply' in console.data, 20)
+            console.pump(.4)
+            assert len(requests)==3 and 'independent evidence' in str(requests[2]['messages'])
+            ack = json.loads(requests[1]['messages'][-1]['content'])
+            if restart:
+                console.send(b'\x03')
+                console.finish(130,'interrupt with unanswered question')
+                console.close()
+                console = reopen()
+                console.send('/questions\r')
+                console.wait(lambda: b'Unanswered questions' in console.data and b'Select database?' in console.data)
+                console.send(f"/reply {ack['question_id'][:8]} 1\r")
+                console.wait(lambda: b'Response held locally' in console.data)
+                console.send('/exit\r')
+                console.finish(0,'restart with saved answer')
+                console.close()
+                console = reopen()
+                console.send('/restore\r')
+                console.wait(lambda: b'question_answered' in console.data)
+                assert len(requests)==3 and b'Unanswered questions' not in console.data
+                console.send('\r')
+                console.wait(lambda: len(requests)==4 and console.finished(1),15)
+                console.send('/exit\r')
+                console.finish(0,'send reviewed answer')
+                answer = json.loads(requests[3]['messages'][-1]['content'])
+                assert answer == dict(type='question_answered',choice=1,question_id=ack['question_id'])
+                console.close()
+                console = reopen()
+                verify_dialogue(console.data)
+                console.send('/exit\r')
+                console.finish(0,'restored reply history')
+                return
+            console.send('kept draft')
+            console.send(b'\x1b[13;2u')
+            console.send(b'\r')
+            console.wait(lambda: len(requests)==4 and console.finished(1),15)
+            answer = json.loads(requests[3]['messages'][-1]['content'])
+            assert answer == dict(type='question_answered',choice=1,question_id=ack['question_id'])
+            assert console.screen.line()=='> kept draft'
+            verify_dialogue(console.data)
+            console.send(b'\x15/exit\r')
+            console.finish(0,'async answer')
+        finally:
+            console.close()
+            server.shutdown()
+
+if sys.argv[2:]==['--question-gates-only']:
+    for kind in ('blocking','decision','optional'):
+        check_async_questions(kind=kind)
+    print('PASS: blocking, decision, optional question gates')
+    sys.exit(0)
+
+if sys.argv[2:]==['--questions-only']:
+    check_async_questions()
+    check_async_questions(restart=True)
+    check_async_questions(synchronous=True)
+    print('PASS: asynchronous question, independent tools, draft preservation, restart and reviewed reply')
+    sys.exit(0)
+
+def check_read_group(mode):
+    import http.server
+    import threading
+    requests = []
+    files = {'parallel':'abcd', 'duplicate':'aa', 'gated':'ab'}[mode]
+    def call(key, name, **args):
+        return dict(id=key, type='function', function=dict(name=name, arguments=json.dumps(args)))
+    calls = [call(f'r{i}', 'read', files=[dict(path=f'{name}.txt')]) for i,name in enumerate(files)]
+    if mode=='parallel':
+        calls.append(call('save','write',path='summary.txt',content='checked'))
+    class Model(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            first = len(requests)==1
+            message = dict(role='assistant', content=None, tool_calls=calls) if first else dict(role='assistant',content='done')
+            body = json.dumps(dict(choices=[dict(message=message,finish_reason='tool_calls' if first else 'stop')])).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.HTTPServer(('127.0.0.1',0),Model) as server, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        for name in set(files):
+            (root/f'{name}.txt').write_text(f'evidence-{name}')
+        extra = ['--model','fixture','--base-url',f'http://127.0.0.1:{server.server_port}/v1']
+        if mode=='gated':
+            config = root/'policy.json'
+            config.write_text(json.dumps({'tool_policy':{'require_confirmation':[{'tool':'read'}]}}))
+            extra.extend(['--config',str(config)])
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        console = Console(root,BINARY,session='reads',extra=extra,terminal={'HOME':str(root),'I_LANG':'en'})
+        def events():
+            return json.loads(next(root.glob('data/workspaces/*/steering/*.json')).read_text())['events']['rows']
+        def lifecycle():
+            return [(e['kind'],e['call_id']) for e in events() if e['kind'].startswith('tool_')]
+        try:
+            console.send('inspect files\r')
+            if mode=='parallel':
+                console.wait(lambda: b'[y/N]' in console.data,15)
+                assert len(requests)==1 and not (root/'summary.txt').exists()
+                # Durable starts precede all finishes; no timing threshold or dependency on file size.
+                assert lifecycle()==[(kind,f'r{i}') for kind in ('tool_started','tool_finished') for i in range(4)], lifecycle()
+                console.send('/approve\r')
+            elif mode=='gated':
+                console.wait(lambda: b'[y/N]' in console.data,15)
+                assert not lifecycle()
+                offset = len(console.data)
+                console.send('/deny\r')
+                console.wait(lambda: b'[y/N]' in console.data[offset:])
+                assert not any(kind=='tool_started' for kind,_ in lifecycle())
+                console.send('/approve\r')
+            console.wait(lambda: len(requests)==2 and console.finished(1),15)
+            outputs = [m for m in requests[1]['messages'] if m['role']=='tool']
+            assert [m['tool_call_id'] for m in outputs]==[c['id'] for c in calls], outputs
+            if mode=='gated':
+                assert 'evidence-a' not in outputs[0]['content'] and 'evidence-b' in outputs[1]['content']
+                assert [key for kind,key in lifecycle() if kind=='tool_started']==['r1']
+                assert [e['kind'] for e in events() if e['kind'].startswith('approval_')]==[
+                    'approval_requested','approval_denied','approval_requested','approval_granted']
+            elif mode=='duplicate':
+                assert lifecycle()==[(kind,key) for key in ('r0','r1') for kind in ('tool_started','tool_finished')], lifecycle()
+            else:
+                assert all(f'evidence-{name}' in row['content'] for name,row in zip(files,outputs))
+                assert lifecycle()[-2:]==[('tool_started','save'),('tool_finished','save')]
+                assert (root/'summary.txt').read_text()=='checked'
+            console.send('/exit\r')
+            console.finish(0,mode)
+        finally:
+            console.close()
+            server.shutdown()
+
+if sys.argv[2:]==['--read-group-only']:
+    for mode in ('duplicate','gated','parallel'):
+        check_read_group(mode)
+    print('PASS: ordered independent reads, serial duplicate paths and approval boundaries')
+    sys.exit(0)
+
+def check_goal_revision(wait_approval=False, steer=False, deny=False, host_cancel=False):
+    import http.server
+    import threading
+    requests = []
+    release = threading.Event()
+    class Model(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            message = dict(role='assistant', content='done')
+            if len(requests) == 1:
+                release.wait(15)
+                args = json.dumps(dict(path='stale.txt', content='wrong version'))
+                message = dict(role='assistant',content=None,tool_calls=[dict(id='old',type='function',
+                    function=dict(name='write',arguments=args))])
+            elif steer and len(requests) == 2:
+                args = json.dumps(dict(path='fresh.txt', content='new version'))
+                message = dict(role='assistant',content=None,tool_calls=[dict(id='fresh',type='function',
+                    function=dict(name='write',arguments=args))])
+            body = json.dumps(dict(choices=[dict(message=message,
+                finish_reason='tool_calls' if 'tool_calls' in message else 'stop')])).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.HTTPServer(('127.0.0.1',0),Model) as server, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        console = Console(root,BINARY,session='revision',
+                          extra=('--model','fixture','--base-url',f'http://127.0.0.1:{server.server_port}/v1'),
+                          terminal={'HOME':str(root),'I_LANG':'en'})
+        def verify_approvals(decisions):
+            inbox = next(root.glob('data/workspaces/*/steering/*.json'))
+            events = json.loads(inbox.read_text())['events']['rows']
+            approvals = [event for event in events if event['kind'].startswith('approval_')]
+            expected = [kind for decision in decisions for kind in ('approval_requested',decision)]
+            assert [event['kind'] for event in approvals]==expected, approvals
+            assert 'stale.txt' not in str(approvals) and 'fresh.txt' not in str(approvals)
+            for idx in range(0,len(approvals),2):
+                requested, resolved = approvals[idx:idx+2]
+                assert requested['turn_id']==resolved['turn_id']
+                assert requested['call_id'] and requested['call_id']==resolved['call_id']
+            assert len({event['call_id'] for event in approvals})==len(decisions)
+            assert [e['kind'] for e in events if e['call_id']=='old']==['tool_skipped']
+            started = [e for e in events if e['kind']=='tool_started']
+            if decisions[-1]=='approval_granted':
+                assert len(started)==1 and started[0]['call_id']=='fresh'
+                assert started[0]['tool_name']=='write' and started[0]['consumed']
+                assert approvals[-1]['sequence'] < started[0]['sequence']
+            else:
+                assert not started
+        try:
+            console.send('original-task\r' if steer else '/goal original-task\r')
+            console.wait(lambda: len(requests)==1,15)
+            if wait_approval:
+                release.set()
+                console.wait(lambda: b'[y/N]' in console.data)
+                if host_cancel:
+                    host_command(root,'work.cancel')
+                    inbox, = root.glob('data/workspaces/*/steering/*.json')
+                    console.wait(lambda: not json.loads(inbox.read_text()).get('turn'),15)
+                    events=json.loads(inbox.read_text())['events']['rows']
+                    kinds=[e['kind'] for e in events]
+                    assert kinds.count('cancellation_requested')==1 and 'approval_superseded' in kinds, kinds
+                    assert 'tool_started' not in kinds and 'approval_granted' not in kinds
+                    assert not (root/'stale.txt').exists() and len(requests)==1
+                    console.send('/exit\r')
+                    console.finish(1,'host cancellation')
+                    return
+                if steer:
+                    console.send('/supplement more-info\r')
+                    console.pump(.3)
+                    assert len(requests)==1 and not (root/'stale.txt').exists()
+            if steer:
+                console.send('/steer use fresh.txt\r')
+            else:
+                console.send('/goal append-doc new-rule\r')
+                console.wait(lambda: b'Appended v1' in console.data)
+            release.set()
+            console.wait(lambda: len(requests)>=2,20)
+            history = requests[1]['messages']
+            results = [m['content'] for m in history if m.get('tool_call_id')=='old']
+            assert len(results)==1 and results[0].startswith('SKIPPED:')
+            assert not (root/'stale.txt').exists()
+            if wait_approval:
+                assert b'Approval superseded' in console.data
+            if steer:
+                assert [row['content'] for row in history[-2:]] == ['more-info','use fresh.txt']
+                console.wait(lambda: b'[y/N]' in console.data.split(b'Approval superseded')[-1])
+                assert len(requests)==2 and not (root/'fresh.txt').exists()
+                console.send('/deny\r' if deny else '/approve\r')
+                console.wait(lambda: len(requests)==3 and console.finished(1),15)
+                assert not (root/'stale.txt').exists()
+                if deny:
+                    assert not (root/'fresh.txt').exists()
+                else:
+                    assert (root/'fresh.txt').read_text()=='new version'
+                verify_approvals(['approval_superseded','approval_denied' if deny else 'approval_granted'])
+                console.send('/exit\r')
+                console.finish(0,'superseded local approval')
+                return
+            assert 'through v1' in history[-1]['content'] and 'turn 2.' in history[-1]['content']
+            goal = next(root.glob('data/workspaces/*/goals/revision.json'))
+            assert json.loads(goal.read_text())['document_version']==1
+            console.wait(lambda: b'missing committed update_goal' in console.data,15)
+            assert len(requests)==2
+            if wait_approval:
+                verify_approvals(['approval_superseded'])
+            console.send('/exit\r')
+            console.finish(0,'revised goal')
+            events = json.loads(next(root.glob('data/workspaces/*/steering/*.json')).read_text())['events']['rows']
+            amendment, = [e for e in events if e['kind']=='goal_amended']
+            assert amendment['goal_revision']==1 and amendment['goal_id']
+            assert any(e['kind']=='goal_resumed' and e['turn_id']!=amendment['turn_id']
+                       and e['goal_id']==amendment['goal_id'] and e['goal_revision']==1 for e in events)
+        finally:
+            release.set()
+            console.close()
+            server.shutdown()
+
+def check_agent_controls(root, store, backend):
+    env = dict(HOME=str(root), I_LANG='en')
+    for kind in ('CONFIG','DATA','CACHE','RUNTIME'):
+        env[f'I_{kind}_DIR'] = str(root/kind.lower())
+    if 'LLVM_PROFILE_FILE' in os.environ:
+        env['LLVM_PROFILE_FILE'] = os.environ['LLVM_PROFILE_FILE']
+    def cli(*args, body=None):
+        result = subprocess.run([BINARY,'--fleet',*args], cwd=root, env=env,
+            input=json.dumps(body), text=True, capture_output=True, timeout=15)
+        assert result.returncode==0, (args,result.stderr)
+        return json.loads(result.stdout)
+    cfg = root/'config'/'fleet.json'
+    cfg.parent.mkdir(exist_ok=True)
+    policy = dict(models={},min_quality=0,min_reliability=0,context_tokens=4096)
+    policy['global'] = dict(collaboration=True,requests=12,concurrency=3)
+    cfg.write_text(json.dumps(policy))
+    sessions = store/'sessions'
+    sessions.mkdir(exist_ok=True)
+    (sessions/'crew.json').write_text(json.dumps(dict(version=1,workspace=str(root),
+        message_runs=[[0,'60000000-0000-4000-8000-000000000001']],
+        messages=[dict(role='user',content='private-parent-sentinel')],approval='untrusted')))
+    tasks = [dict(id=i,op='agent',instruction=f'check-{i}') for i in range(1,5)]
+    tasks[1]['depends_on'] = [1]
+    plan = root/'work.json'
+    plan.write_text(json.dumps(dict(version=1,parent='crew',budget=6,concurrency=3,tasks=tasks)))
+    cli('init','team',plan)
+    # Keep one real worker pipe open while the terminal edits only its branch.
+    worker = subprocess.Popen([BINARY,'--fleet','stream','team','active'],cwd=root,env=env,
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    def frame():
+        assert select.select([worker.stdout],[],[],10)[0], 'no worker frame'
+        return json.loads(worker.stdout.readline())
+    def start(session):
+        console = Console(root,backend,session=session,terminal={'HOME':str(root), 'I_LANG':'en'},rows=44)
+        console.screen.resize(150)
+        fcntl.ioctl(console.slave,termios.TIOCSWINSZ,struct.pack('HHHH',44,150,0,0))
+        return console
+    def action(command, needle):
+        pos = len(c.data)
+        c.send('/agents '+command+'\r')
+        c.wait(lambda: needle in c.data[pos:])
+        if b'Enter / Esc close' in c.data[pos:]:
+            c.send('\r')
+    c = None
+    try:
+        dispatched = frame()
+        assert dispatched['ticket']['id']==1
+        c = start('outsider')
+        action('inspect team 1',b'Agent unavailable')
+        action('pause team 1 1',b'Agent unavailable')
+        assert b'check-1' not in c.data and cli('status','team')['paused']==0
+        c.send('/exit\r')
+        c.finish(0)
+        c.close()
+        c = start('crew')
+        action('inspect team',b'Fleet team')
+        action('inspect team 1',b'check-1')
+        action('pause team 1 1',b'"paused":true')
+        action('steer team 1 1 preserve this amendment',b'"awaiting_receipt":true')
+        action('cancel team 4 0',b'"action":"cancel"')
+        other = cli('pull','team','independent')['ticket']
+        assert other['id']==3
+        cli('submit','team',body=dict(ticket=other,answer='independent-evidence'))
+        action('fork team 3 1',b'/resume console-')
+        fork, = sessions.glob('console-*.json')
+        content = json.loads(fork.read_text())
+        assert 'approval' not in content and 'private-parent-sentinel' not in fork.read_text()
+        assert 'independent-evidence' in fork.read_text() and content['fork_origin']['agent']==3
+        worker.stdin.write(json.dumps(dict(ticket=dispatched['ticket'],answer='obsolete'))+'\n')
+        worker.stdin.flush()
+        assert frame()['received']==1 and worker.wait(timeout=10)==0
+        c.send('/exit\r')
+        c.finish(0)
+        c.close()
+        c = start('crew')
+        action('resume team 1 1',b'"paused":false')
+        current = cli('pull','team','new')
+        assert current['instruction'].count('preserve this amendment')==1
+        assert current['ticket']['epoch']==2 and current['previous_answer'] is None
+        action('cancel team 1 1',b'Agent unavailable')
+        assert not cli('pull','team','unexpected')
+        cli('submit','team',body=dict(ticket=current['ticket'],answer='new answer'))
+        action('inspect team 1',b'new answer')
+        assert b'obsolete' not in c.data
+        c.send('/exit\r')
+        c.finish(0)
+        assert not (root/'dispatched').exists()
+    finally:
+        if c: c.close()
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait()
+
+if sys.argv[2:]==['--fleet-goal-only']:
+    import hashlib
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        scripts = Path(__file__).resolve().parent
+        docs = scripts.parent / 'docs'
+        if not docs.is_dir():
+            docs = Path.cwd() / 'docs'
+        plan = 'docs/fleet-autonomy.verify.json'
+        (root/'docs').mkdir()
+        shutil.copyfile(docs/Path(plan).name, root/plan)
+        (root/'scripts').mkdir()
+        for name in json.loads((root/plan).read_text())['pinned_files']:
+            if name != 'scripts/' + Path(name).name or Path(name).name in ('', '.', '..'):
+                raise ValueError('invalid Fleet fixture path')
+            shutil.copyfile(scripts/Path(name).name, root/name)
+        line, = [s for s in (docs/'fleet-autonomy.goal.md').read_text().splitlines()
+                 if s.startswith('/goal verify ')]
+        assert line.startswith(f'/goal verify {plan} ')
+        backend = root/'unexpected-worker'
+        backend.write_text('#!/bin/sh\ntouch "$UI_TEST_ROOT/dispatched"\nexit 1\n')
+        backend.chmod(0o700)
+        console = Console(root, backend, session='fleet', terminal={'HOME':str(root), 'I_LANG':'en'})
+        try:
+            console.send(line.replace('/goal verify ', '/goal --paused verify ', 1)+'\r')
+            console.wait(lambda: any(root.glob('data/workspaces/*/goals/fleet.json')))
+            path, = root.glob('data/workspaces/*/goals/fleet.json')
+            saved = json.loads(path.read_text())
+            assert saved['objective']==line.split(' ',3)[3]
+            assert saved['verification']['digest']==hashlib.sha256((root/plan).read_bytes()).hexdigest()
+            assert saved.get('instance_id'), 'a recreated goal needs an independent identity'
+            sidecar = path.parent.parent/'sessions'/'fleet.json.agent-mode'
+            console.send('/agent\r')
+            console.wait(lambda: b'Session agent mode: auto' in console.data)
+            console.send('/agent solo\r')
+            console.wait(lambda: b'Session agent mode: solo' in console.data)
+            assert json.loads(sidecar.read_text()) == {'agent_mode':'solo'}
+            console.send('/agent auto\r')
+            console.wait(lambda: not sidecar.exists())
+            console.send('/agents\r')
+            console.wait(lambda: b'No matching recent agents' in console.data)
+            console.send('/events fleet\r')
+            console.wait(lambda: b'No recent events' in console.data)
+            (root/'scripts/verify_fleet.mjs').write_text('process.exit(0)')
+            console.send('/goal resume\r')
+            console.wait(lambda: b'pinned verifier changed' in console.data)
+            console.send('/exit\r')
+            console.finish(0, 'isolated Fleet goal')
+            assert json.loads(path.read_text())==saved and not (root/'dispatched').exists()
+        finally:
+            console.close()
+        check_agent_controls(root, path.parent.parent, backend)
+    print('PASS: paused Fleet goal pins the unified plan; local inspection does not dispatch')
+    sys.exit(0)
+
+if sys.argv[2:]==['--goal-revision-only']:
+    check_goal_revision()
+    print('PASS: goal revision preempts stale tools and replans')
+    sys.exit(0)
+
+if sys.argv[2:]==['--host-protocol-only']:
+    check_async_questions(kind='decision',host=True)
+    check_goal_revision(wait_approval=True,host_cancel=True)
+    print('PASS: host answer reaches worker once, cancellation fences write, verified read survives restart')
+    sys.exit(0)
+
+if sys.argv[2:]==['--approval-revision-only']:
+    check_goal_revision(wait_approval=True, steer=True)
+    check_goal_revision(wait_approval=True, steer=True, deny=True)
+    check_goal_revision(wait_approval=True)
+    print('PASS: steering and goal amendments supersede stale local approvals')
+    sys.exit(0)
+
+def check_running_clock():
+    with tempfile.TemporaryDirectory(prefix='i-clock-') as tmp:
+        root=Path(tmp).resolve()
+        backend=root/'backend'
+        backend.write_text(r"""#!/usr/bin/env python3
+import json,os,sys,time,pathlib
+root=pathlib.Path(os.environ['UI_TEST_ROOT'])
+def emit(event):
+    sys.stderr.write('\x1e'+os.environ['I_APPROVAL_TOKEN']+':'+event+'\x1e');sys.stderr.flush()
+for item in [dict(type='step',step=23),dict(type='tool',id='one',name='shell',arguments='{}')]:
+    emit('tool-view:'+json.dumps(item))
+emit('shell:540');emit('shell-quiet')
+for i in range(250):
+    if (root/'resume').exists():break
+    time.sleep(.05)
+print('offline reply')
+""")
+        backend.chmod(0o700)
+        c=Console(root,backend,quota_fixture=True)
+        try:
+            c.send('clock\r')
+            c.wait(lambda:re.search(r'\[⏳ \d+:\d+/09:00 · #1 shell · Esc ×2\]',c.data.decode(errors='ignore')))
+            assert '· 步骤 23'.encode() not in c.data
+            (root/'resume').touch();c.wait(lambda:c.finished(1))
+            c.send('/exit\r');c.finish(0)
+        finally:c.close()
+
+check_running_clock()
+
+def check_notebook():
+    with tempfile.TemporaryDirectory(prefix='i-notes-') as tmp:
+        root=Path(tmp).resolve()
+        backend=root/'backend'
+        backend.write_text('''#!/usr/bin/env python3
+import json,os,sys,time,pathlib
+root=pathlib.Path(os.environ['UI_TEST_ROOT'])
+'''+SAVE_ADMISSION+'''
+save_admission()
+with (root/'calls.jsonl').open('a') as out: print(json.dumps(sys.argv[-1]),file=out)
+if sys.argv[-1]=='focus':
+    for i in range(300):
+        if (root/'resume').exists():break
+        time.sleep(.05)
+print('offline reply')
+''')
+        backend.chmod(0o700)
+        c=Console(root,backend,session='focus',quota_fixture=True)
+        try:
+            c.wait(lambda:'Ctrl+P 打开笔记'.encode() in c.data,2)
+            c.send('空闲草稿');c.send(b'\x10');c.wait(lambda:'加入笔记（仅文字）'.encode() in c.data,2)
+            c.send(b'\x1b[6~\r');c.wait(lambda:'Enter 保存'.encode() in c.data,2)
+            c.send('\r');c.send(b'\x1b');assert c.screen.line().endswith('空闲草稿')
+            c.send(b'\x15');c.send(b'\x10');c.send(b'\x04\x04');c.send(b'\x1b')
+            c.send('focus');c.wait(lambda:'Ctrl+P 完善提示词'.encode() in c.data,2)
+            start=len(c.data);c.send('\r');c.wait(lambda:c.records()==['focus'])
+            c.wait(lambda:'Ctrl+P 打开笔记'.encode() in c.data[start:],2)
+            start=len(c.data);c.send('临时想法');c.wait(lambda:'Ctrl+P 完善提示词'.encode() in c.data[start:],2)
+            c.send(b'\x10');c.wait(lambda:'加入笔记（仅文字）'.encode() in c.data[start:],2)
+            assert c.records()==['focus'] and 'Enter 保存'.encode() not in c.data[start:]
+            c.send(b'\x1b[6~\r');c.wait(lambda:'Enter 保存'.encode() in c.data[start:],2)
+            c.send('！\r');c.send(b'\x1b');assert c.screen.line().endswith('临时想法')
+            c.send(b'\x15');c.send(b'\x10');c.send(b'\x04\x04')
+            c.send('灵感一\r');c.send('第二条\r');c.send(b'\t')
+            c.wait(lambda:c.screen.line().endswith('第二条'))
+            assert not c.finished(1) and c.records()==['focus']
+            c.send(b'\x15');c.wait(lambda:c.screen.line()=='>');c.send(b'\x10')
+            path=next(root.glob('data/workspaces/*/notes.json'))
+            assert json.loads(path.read_text())==['第二条','灵感一'] and c.records()==['focus']
+            assert path.stat().st_mode & 0o077==0
+            c.send(b'\x1b[C');c.send('跨项目\r')
+            c.wait(lambda:'全局笔记'.encode() in c.data)
+            assert json.loads((root/'data/notes.json').read_text())==['跨项目']
+            (root/'resume').touch();c.wait(lambda:c.finished(1))
+            c.send(b'\x1b');c.send('/exit\r');c.finish(0)
+        finally:c.close()
+        c=Console(root,backend,session='later',auto_screen=True)
+        try:
+            c.send(b'\x10');c.wait(lambda:'灵感一'.encode() in c.data)
+            c.send(b'\x1b[D');c.wait(lambda:'跨项目'.encode() in c.data)
+            c.send(b'\x04\x04');assert json.loads((root/'data/notes.json').read_text())==[]
+            c.send(b'\x1b[C');c.send(b'\x1b[B\r');c.send('！\r');c.send(b'\t')
+            c.wait(lambda:c.screen.line().endswith('灵感一！'))
+            assert c.records()==['focus']
+            c.send('\r');c.wait(lambda:c.finished(1))
+            assert c.records()==['focus','灵感一！'],c.records()
+            exported=root/'ideas.json'
+            c.send(b'\x10');c.send(b'\x10');c.send('e');c.send(str(exported)+'\r')
+            c.wait(exported.exists,2);assert json.loads(exported.read_text())==['灵感一！','第二条']
+            c.send(b'\x1b[C');c.send(b'\x10');c.send('i');c.send(str(exported)+'\r')
+            c.wait(lambda:json.loads((root/'data/notes.json').read_text())==['灵感一！','第二条'])
+            c.send(b'\x10m');c.send(b'\x1b[B');c.send(b'\x10m');c.send(b'\x10g')
+            c.wait(lambda:b'/goal --paused' in c.data)
+            assert not list(root.glob('data/workspaces/*/goals/later.json'))
+            c.send('\r');c.wait(lambda:bool(list(root.glob('data/workspaces/*/goals/later.json'))))
+            goal=json.loads(next(root.glob('data/workspaces/*/goals/later.json')).read_text())
+            assert [t.get('depends_on',[]) for t in goal['checklist']]==[[],[1]] and goal['latest']['status']=='paused'
+            c.send('/goal test-for 1 cargo test\r');c.wait(lambda:b'Test pinned' in c.data)
+            persisted=json.loads(next(root.glob('data/workspaces/*/goals/later.json')).read_text())
+            assert persisted['continuous']['task_tests']=={'1':'cargo test'}
+            assert goal['objective'].endswith('["灵感一！","第二条"]'),goal
+            assert c.records()==['focus','灵感一！']
+            c.send('/goal append-doc \x1b[200~'+'\n'.join('item-%02d'%i for i in range(22))+'\x1b[201~\r')
+            c.wait(lambda:b'Appended v' in c.data,2)
+            snapshot=next(root.glob('data/workspaces/*/goals/later.json')).read_bytes()
+            c.send('/goal requirements\r')
+            for page,col,item in [(1,15,'item-19'),(2,7,'item-09')]:
+                label=f'< 上页 | 下页 >  {page}/3'
+                c.wait(lambda:any(label in ''.join(line) for line in c.screen.lines),2)
+                row=next(i for i,line in enumerate(c.screen.lines,1) if label in ''.join(line))
+                start=len(c.data);c.send(f'\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m')
+                if b'\x1b[6n' in c.data[start:]:c.send(f'\x1b[{c.screen.y+1};{col}R')
+                c.wait(lambda:item.encode() in c.data[start:],2)
+            for key,page in [('C',2),('C',3),('D',2)]:
+                start=len(c.data);c.send(f'\x1b[{key}')
+                c.wait(lambda:f'< 上页 | 下页 >  {page}/3'.encode() in c.data[start:],2)
+            assert snapshot==next(root.glob('data/workspaces/*/goals/later.json')).read_bytes()
+            assert c.records()==['focus','灵感一！']
+            c.send(b'\x1b')
+            # The normal session picker must still map clicks by row, not page half.
+            c.send('/resume\r')
+            c.wait(lambda:any('2. focus' in ''.join(line) for line in c.screen.lines),2)
+            row=next(i for i,line in enumerate(c.screen.lines,1) if '2. focus' in ''.join(line))
+            start=len(c.data);c.send(f'\x1b[<0;4;{row}M\x1b[<0;4;{row}m')
+            if b'\x1b[6n' in c.data[start:]:c.send(f'\x1b[{c.screen.y+1};4R')
+            c.wait(lambda:b'focus' in c.data[start:],2)
+            assert c.records()==['focus','灵感一！']
+            c.send('/exit\r');c.finish(0)
+        finally:c.close()
+
+def check_goal_history_bar():
+    with tempfile.TemporaryDirectory(prefix='i-history-bar-') as tmp:
+        root=Path(tmp).resolve()
+        c=Console(root,'/usr/bin/false',session='pages',terminal={'I_FIXED_COMPOSER':'1'})
+        try:
+            c.send('/goal --paused sample\r')
+            c.send('/goal append short\r')
+            for i in range(1,12):
+                start=len(c.data);c.send(f'/goal append-doc change-{i}\r')
+                c.wait(lambda:f'Appended v{i}'.encode() in c.data[start:],2)
+            path=next(root.glob('data/workspaces/*/goals/pages.json'));saved=path.read_bytes()
+            start=len(c.data);c.send('/goal history\r')
+            c.wait(lambda:'< 上页 | 下页 >  1/2'.encode() in c.data[start:],2)
+            # Narrow fixed composers paint only the last few wrapped rows.
+            assert 'v9 ·'.encode() in c.data[start:] and 'v10 ·'.encode() not in c.data[start:]
+            c.send(b'\x1b[D');start=len(c.data);c.send(b'\x1b[C')
+            c.wait(lambda:'< 上页 | 下页 >  2/2'.encode() in c.data[start:],2)
+            assert 'v11 ·'.encode() in c.data[start:]
+            c.send(b'\x1b[C');start=len(c.data);c.send(b'\x1b[D')
+            c.wait(lambda:'< 上页 | 下页 >  1/2'.encode() in c.data[start:],2)
+            c.send(b'\x1b');start=len(c.data);c.send('/goal history --json\r')
+            c.wait(lambda:b'"next": 9' in c.data[start:],2)
+            assert path.read_bytes()==saved and not c.records()
+            c.send('/exit\r');c.finish(0)
+        finally:c.close()
+
+def check_goal_steering_restart(fixed=False, narrow=False):
+    # Only the offline worker fabricates committed input. All goal checkpoints,
+    # document versions and resume decisions come from the actual console.
+    with tempfile.TemporaryDirectory(prefix='i-steering-') as tmp:
+        root=Path(tmp).resolve()
+        backend=root/'backend'
+        backend.write_text(r'''#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+root=Path(os.environ['UI_TEST_ROOT'])
+calls=root/'calls.jsonl'
+task=sys.argv[-1]
+with calls.open('a') as f: print(json.dumps(task),file=f)
+n=len(calls.read_text().splitlines())
+path=next(root.glob('data/workspaces/*/sessions/steer.json'))
+rows=[dict(role='user',content=task)]
+items=([f'inline-{i}' for i in range(128)] if n==1 else
+       [f'document-{i}' for i in range(20)]+['末尾禁止外发'] if n==2 else [])
+for i,item in enumerate(items):
+    rows.append(dict(role='user',content=item,_steering_id=f'{n}-{i}',_i_local_input=True))
+rows.append(dict(role='assistant',content='offline stop'))
+previous=json.loads(path.read_text()).get('messages',[])
+path.write_text(json.dumps(dict(version=1,workspace=str(root),messages=previous+rows)))
+print('STEER_STOP',n,flush=True)
+''')
+        backend.chmod(0o700)
+        def start():
+            c=Console(root,backend,session='steer',terminal={'HOME':str(root),'I_FIXED_COMPOSER':str(int(fixed))})
+            if fixed and not narrow:
+                c.screen=Screen(112,32)
+                fcntl.ioctl(c.slave,termios.TIOCSWINSZ,struct.pack('HHHH',32,112,0,0))
+                os.kill(c.child.pid,signal.SIGWINCH)
+                c.pump(.2)
+            if c.records(): c.send(b'\x1b')  # dismiss the automatic resume menu
+            return c
+        c=start()
+        try:
+            c.send('/goal --paused original\r')
+            c.wait(lambda:'目标已保存，尚未启动'.encode() in c.data)
+            c.send('/goal append-doc baseline\r')
+            c.wait(lambda:b'Appended v1' in c.data)
+            path=next(root.glob('data/workspaces/*/goals/steer.json'))
+            def goal(): return json.loads(path.read_text())
+            c.send('/goal resume\r')
+            c.wait(lambda:len(goal().get('constraints',[]))==128)
+            db=path.with_suffix('.requirements-'+goal()['documents']+'.sqlite')
+            baseline=db.read_bytes()
+            c.send('/goal resume\r')
+            c.wait(lambda:goal().get('document_version')==2)
+            assert goal()['continuous']['instruction_anchor'][0]==2
+            assert len(c.records())==2 and 'inline-127' in c.records()[1]
+            c.send('/exit\r');c.finish(0)
+        finally:c.close()
+        checkpoint=path.read_bytes()
+        current=db.read_bytes()
+        db.write_bytes(baseline)
+        c=start()
+        try:
+            c.send('/goal resume\r')
+            c.wait(lambda:b'saved local instructions' in c.data and b'missing or changed' in c.data)
+            c.send('/exit\r');c.finish(0)
+            assert path.read_bytes()==checkpoint and len(c.records())==2
+        finally:c.close()
+        db.write_bytes(current)
+        c=start()
+        try:
+            c.send('/goal review instructions 120\r')
+            if narrow:
+                for _ in range(6): c.send(b'\x1b[<64;2;1M')
+                for _ in range(6): c.send(b'\x1b[<65;2;1M')
+            c.wait(lambda:b'inline-127' in c.data and b'also_review_documents' in c.data)
+            offset=len(c.data)
+            c.send('/goal requirements --json 20\r')
+            if narrow:
+                for _ in range(10): c.send(b'\x1b[<64;2;1M')
+                for _ in range(10): c.send(b'\x1b[<65;2;1M')
+            c.wait(lambda:'末尾禁止外发'.encode() in c.data[offset:])
+            assert path.read_bytes()==checkpoint and len(c.records())==2
+            c.send('/goal resume\r')
+            c.wait(lambda:b'STEER_STOP 3' in c.data)
+            c.send('/exit\r');c.finish(0)
+            assert len(c.records())==3 and 'through v2' in c.records()[2]
+            assert 'Local instructions continue' in c.records()[2]
+            assert goal()['document_version']==2 and len(goal()['constraints'])==128
+        finally:c.close()
+
+if sys.argv[2:]==['--goal-scale-only']:
+    import hashlib, sqlite3
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp).resolve()
+        backend=root/'offline'
+        backend.write_text('#!/bin/sh\necho called >>"$UI_TEST_ROOT/count"\necho OFFLINE_ONLY\n')
+        backend.chmod(0o700)
+        c=Console(root,backend,session='scale')
+        try:
+            c.send('/goal --paused original\r')
+            c.send('/goal append-doc first\r')
+            c.wait(lambda:b'Appended v1' in c.data)
+            c.send('/goal evidence 1 done first-checked\r')
+            c.wait(lambda:b'recorded #1 done' in c.data)
+            c.send('/goal append-doc second\r')
+            c.wait(lambda:b'Appended v2' in c.data)
+            path=next(root.glob('data/workspaces/*/goals/scale.json'))
+            checkpoint=path.read_bytes()
+            db=sqlite3.connect(next(path.parent.glob('scale.requirements-*.sqlite')))
+            swap="UPDATE requirements SET version=3-version, body=CASE version WHEN 1 THEN 'second' ELSE 'first' END WHERE version<=2"
+            with db: db.execute(swap)
+            start=len(c.data);c.send('/goal resume\r')
+            c.wait(lambda:b'numbering damaged' in c.data[start:])
+            assert path.read_bytes()==checkpoint and not (root/'count').exists()
+            with db:
+                db.execute(swap)
+                text='row\n'*99998
+                layout=hashlib.sha256(struct.pack('>q',3))
+                for entry in range(3,100001): layout.update(struct.pack('>qQ',entry,4))
+                db.execute('INSERT INTO versions(digest,body,layout) VALUES(?,?,?)',(hashlib.sha256(text.encode()).hexdigest(),text,layout.hexdigest()))
+                db.executemany('INSERT INTO requirements(version,body) VALUES(3,?)',(('row\n',) for _ in range(99998)))
+                db.execute("UPDATE requirements SET body=CASE id WHEN 99999 THEN 'row' ELSE char(10)||'row'||char(10) END WHERE id>=99999")
+            start=len(c.data);c.send('/goal resume\r')
+            c.wait(lambda:b'boundaries damaged' in c.data[start:])
+            assert path.read_bytes()==checkpoint and not (root/'count').exists()
+            with db: db.execute("UPDATE requirements SET body='row'||char(10) WHERE id>=99999")
+            db.close()
+            t=time.monotonic();c.send('/goal resume\r');c.wait(lambda:b'OFFLINE_ONLY' in c.data)
+            elapsed=time.monotonic()-t
+            c.send('/exit\r');c.finish(0)
+            assert json.loads(path.read_text())['document_version']==3
+            assert (root/'count').read_text()=='called\n'
+            print('PASS: rejected swap and boundary shift, unchanged checkpoint, 0 calls; repaired 100000 rows, v3, 1 mock call, observed %.3fs'%elapsed)
+        finally:c.close()
+    sys.exit(0)
+
+if sys.argv[2:]==['--steering-only']:
+    check_goal_steering_restart()
+    check_goal_steering_restart(fixed=True)
+    check_goal_steering_restart(fixed=True,narrow=True)
+    print('PASS: offline steering restart (scrolling and fixed)');sys.exit(0)
+
+if sys.argv[2:]==['--history-bar-only']:
+    check_goal_history_bar();print('PASS: offline history bar');sys.exit(0)
+
+if sys.argv[2:]==['--notebook-only']:
+    check_notebook();print('PASS: offline notebook');sys.exit(0)
+
+def check_long_promoted_goal():
+    with tempfile.TemporaryDirectory(prefix='i-long-promote-') as tmp:
+        root=Path(tmp).resolve()
+        backend=root/'backend'
+        backend.write_text("""#!/usr/bin/env python3
+import json,os,sys
+with open(os.path.join(os.environ['UI_TEST_ROOT'],'calls.jsonl'),'a') as out:
+    print(json.dumps(sys.argv[-1]),file=out)
+print('offline reply')
+""")
+        backend.chmod(0o700)
+        c=Console(root,backend,session='promoted')
+        try:
+            text='verify missing.json '+'检查原始目标。'*500+'last-promoted-condition'
+            c.send('\x1b[200~把'+text+'转为 /goal\x1b[201~\r')
+            # The fake backend deliberately exits without committing a checkpoint.
+            c.wait(lambda:b'goal paused: no checkpoint' in c.data and b'state=idle:app=i' in c.data)
+            calls=c.records()
+            assert len(calls)==1 and 'through v1' in calls[0] and 'last-promoted-condition' not in calls[0]
+            path=next(root.glob('data/workspaces/*/goals/promoted.json'))
+            saved=path.read_bytes()
+            assert json.loads(saved)['document_version']==1
+            c.data.clear()
+            c.send('/goal requirements\r')
+            c.wait(lambda:b'last-promoted-condition' in c.data)
+            assert path.read_bytes()==saved and c.records()==calls
+            c.send('/exit\r')
+            c.finish(0,'promoted document')
+        finally: c.close()
+
+def check_long_initial_goal():
+    with tempfile.TemporaryDirectory(prefix='i-long-initial-') as tmp:
+        root=Path(tmp).resolve()
+        backend=root/'backend'
+        backend.write_text('#!/bin/sh\necho 1 >> "$UI_TEST_ROOT/calls.jsonl"\nexit 1\n')
+        backend.chmod(0o700)
+        text='检查原始目标。'*500+'last-condition'
+        for restart in (False,True):
+            c=Console(root,backend,session='initial')
+            try:
+                if not restart:
+                    c.send('\x1b[200~/goal --paused budget 3 12000 - '+text+'\x1b[201~\r')
+                    c.wait(lambda:'目标已保存，尚未启动'.encode() in c.data)
+                    path=next(root.glob('data/workspaces/*/goals/initial.json'))
+                    saved=path.read_bytes()
+                    goal=json.loads(saved)
+                    assert goal['document_version']==1 and goal['budget']['requests']==3
+                    assert len(saved)<8192 and b'last-condition' not in saved
+                c.send('/goal requirements\r')
+                c.wait(lambda:b'last-condition' in c.data)
+                assert path.read_bytes()==saved and not c.records()
+                c.send('/exit\r')
+                c.finish(0,'initial document')
+            finally: c.close()
+
+def check_plan_split():
+    with tempfile.TemporaryDirectory(prefix='i-split-') as tmp:
+        root=Path(tmp).resolve()
+        backend=root/'backend'
+        backend.write_text('#!/bin/sh\necho 1 >> "$UI_TEST_ROOT/calls.jsonl"\nexit 1\n')
+        backend.chmod(0o700)
+        console=Console(root,backend,session='split')
+        try:
+            console.send('/model fleet\r')
+            console.wait(lambda:b'fleet.json not configured' in console.data)
+            cfg=root/'config'/'fleet.json'
+            assert not cfg.exists() and not console.records()
+            cfg.parent.mkdir(exist_ok=True)
+            cfg.write_text(json.dumps(dict(global_placeholder={}, models={'a'*64:'private-model'})))
+            console.send('/model fleet\r')
+            console.wait(lambda:b'fleet configuration unavailable' in console.data)
+            cfg.write_text(json.dumps({'global':dict(routing=True,evaluation=True,collaboration=False,
+                requests=12,concurrency=2,micros=6000,eval_requests=7,strategy='quality'),
+                'workspaces':{str(root):dict(evaluation=False,requests=4,min_quality=60)},
+                'models':{'a'*64:'private-model'},'min_quality':40,'min_reliability':30,'context_tokens':1500}))
+            console.data.clear()
+            console.send('/model fleet\r')
+            console.wait(lambda:b'eval requests 7' in console.data)
+            assert b'routing on' in console.data and b'evaluation off' in console.data and b'collaboration off' in console.data
+            assert b'Quality' in console.data and b'quality >= 60' in console.data and b'requests 4 ' in console.data
+            assert b'private-model' not in console.data and b'a'*64 not in console.data and not console.records()
+            policy=json.loads(cfg.read_text())
+            policy['global']['strategy']='manual'
+            policy['workspaces'][str(root)]['strategy']='local'
+            cfg.write_text(json.dumps(policy))
+            console.data.clear()
+            console.send('/model fleet\r')
+            console.wait(lambda:b'eval requests 7' in console.data)
+            assert b'Manual' in console.data and b'local only on' in console.data and not console.records()
+            console.send('/goal --paused local-only\r')
+            console.wait(lambda:bool(list(root.glob('data/workspaces/*/goals/split.json'))))
+            path=next(root.glob('data/workspaces/*/goals/split.json'))
+            old=path.read_bytes()
+            console.send('/goal append-doc local-plan\r')
+            console.wait(lambda:b'Appended v1' in console.data)
+            console.send('/goal plan 1 2 0 offline-check\r')
+            console.wait(lambda:b'planned #1' in console.data)
+            console.send('/goal plan split 0\r')
+            token=lambda:re.search(rb'"confirm":"([0-9a-f]{64})"',console.data)
+            console.wait(token)
+            confirm=token()[1].decode()
+            assert path.read_bytes()==old
+            console.send('/goal plan split 0 '+confirm+'\r')
+            console.wait(lambda:b'"added":2' in console.data)
+            tasks=json.loads(path.read_bytes())['checklist']
+            assert [t['requirement_id'] for t in tasks]==[1,1]
+            assert tasks[1]['depends_on']==[1] and all(t['status']=='todo' for t in tasks)
+            # A later high-priority amendment outranks an older runnable task.
+            console.data.clear()
+            console.send('/goal append-doc urgent\r')
+            console.wait(lambda:b'Appended v2' in console.data)
+            console.send('/goal plan 2 0 0 urgent-check\r')
+            console.wait(lambda:b'planned #2' in console.data)
+            console.send('/goal plan split 0\r')
+            console.wait(token)
+            console.send('/goal plan split 0 '+token()[1].decode()+'\r')
+            console.wait(lambda:b'"added":2' in console.data)
+            saved=path.read_bytes()
+            def check_queue(pattern):
+                console.data.clear()
+                console.send('/goal progress\r')
+                console.wait(lambda:re.search(rb'"ready_task_ids":\s*\[\s*'+pattern+rb'\s*\]',console.data))
+                assert path.read_bytes()==saved
+            check_queue(rb'3,\s*1')
+            console.send('/goal evidence 2 blocked unavailable\r')
+            console.wait(lambda:b'recorded #2 blocked' in console.data)
+            check_queue(rb'1')
+            # A reported failure is data, never a request to execute its text.
+            console.send('/goal append-doc repair\r')
+            console.wait(lambda:b'Appended v3' in console.data)
+            console.send('/goal plan 3 0 0 offline-check\r')
+            console.wait(lambda:b'planned #3' in console.data)
+            report=dict(test='not-an-executable',result='fail',location='fixture',note='failed')
+            console.send('/goal evidence report 3 in_progress '+json.dumps(report)+'\r')
+            console.wait(lambda:b'recorded #3 in_progress' in console.data)
+            console.data.clear()
+            console.send('/goal review 2\r')
+            console.wait(lambda:b'"page_ready_ids"' in console.data)
+            assert re.search(rb'"failure_report":\s*\{[^}]*"source":\s*"manual"',console.data)
+            console.data.clear()
+            console.send('/goal plan split 0\r')
+            console.wait(token)
+            assert path.read_bytes()==saved and b'not-an-executable' not in console.data
+            console.send('/goal plan split 0 '+token()[1].decode()+'\r')
+            console.wait(lambda:b'"added":2' in console.data)
+            saved=path.read_bytes()
+            tasks=json.loads(saved)['checklist']
+            assert [t['failure_seq'] for t in tasks[4:]]==[2,2]
+            assert tasks[5]['depends_on']==[5]
+            check_queue(rb'5,\s*1')
+            console.data.clear()
+            console.send('/goal append-doc 共用。按以下阶段：①注册；②评估。③路由\r')
+            console.wait(lambda:b'Appended v4' in console.data and b'3 entries' in console.data)
+            console.send('/goal plan 6 0 4,5 offline-routing\r')
+            console.wait(lambda:b'planned #6' in console.data)
+            console.send('/goal evidence 6 done premature\r')
+            console.wait(lambda:b'finish prerequisite first' in console.data)
+            assert path.read_bytes()==saved
+            console.data.clear()
+            console.send('/goal append-doc ①a；②b；③urgent-late\r')
+            console.wait(lambda:b'Appended v5' in console.data)
+            console.send('/goal plan 9 0 0 late-check\r')
+            console.wait(lambda:b'planned #9' in console.data)
+            console.data.clear()
+            console.send('/goal review p0 8\r')
+            console.wait(lambda:b'"page_ready_ids"' in console.data and b'late-check' in console.data)
+            assert re.search(rb'"page_ready_ids":\s*\[\s*9\s*\]',console.data)
+            assert b'urgent-late' in console.data and path.read_bytes()==saved
+            console.data.clear()
+            console.send('/goal plan split seek 0\r')
+            console.wait(token)
+            assert b'"scanned_pages":2' in console.data and b'"split_after":8' in console.data
+            assert b'"requirements":[9]' in console.data and path.read_bytes()==saved
+            console.data.clear()
+            console.send('/goal plan split p0 0\r')
+            console.wait(token)
+            assert b'"requirements":[9]' in console.data and path.read_bytes()==saved
+            console.send('/goal plan split p0 0 '+token()[1].decode()+'\r')
+            console.wait(lambda:b'"added":2' in console.data)
+            tasks=json.loads(path.read_bytes())['checklist']
+            assert [t['requirement_id'] for t in tasks[-2:]]==[9,9]
+            saved=path.read_bytes()
+            console.data.clear()
+            console.send('/goal plan chain 7 8 1 0\r')
+            console.wait(token)
+            assert path.read_bytes()==saved
+            console.send('/goal plan chain 7 8 1 0 '+token()[1].decode()+'\r')
+            console.wait(lambda:b'planned #7..#8' in console.data)
+            console.data.clear()
+            console.send('/goal plan split p1 0\r')
+            console.wait(token)
+            assert b'"requirements":[7]' in console.data and path.read_bytes()==saved
+            assert b'"8":[7]' in console.data and b'"skipped":' in console.data
+            console.data.clear()
+            console.send('/goal append-doc ①left；②right；③merge\r')
+            console.wait(lambda:b'Appended v6' in console.data)
+            console.send('/goal plan parallel 10 11 2 0\r')
+            console.wait(token)
+            console.send('/goal plan parallel 10 11 2 0 '+token()[1].decode()+'\r')
+            console.wait(lambda:b'planned #10..#11' in console.data)
+            console.send('/goal plan 12 2 10,11 merged\r')
+            console.wait(lambda:b'planned #12' in console.data)
+            console.data.clear()
+            console.send('/goal plan split p2 0\r')
+            console.wait(token)
+            assert b'"requirements":[10,11]' in console.data and path.read_bytes()==saved
+            # A second batch requires both parallel results, as shown on the review page.
+            console.data.clear()
+            console.send('/goal append-doc ①audit；②publish\r')
+            console.wait(lambda:b'Appended v7' in console.data)
+            console.send('/goal plan chain 13 14 3 10,11\r')
+            console.wait(token)
+            confirmation=token()[1].decode()
+            assert b'"extra_dependencies":[11]' in console.data
+            console.send('/goal plan chain 13 14 3 10 '+confirmation+'\r')
+            console.wait(lambda:b'plan changed; preview again' in console.data)
+            console.send('/goal plan chain 13 14 3 10,11 '+confirmation+'\r')
+            console.wait(lambda:b'planned #13..#14' in console.data)
+            console.send('/goal evidence 10 done verified\r')
+            console.wait(lambda:b'recorded #10 done' in console.data)
+            console.data.clear()
+            console.send('/goal review 12\r')
+            console.wait(lambda:re.search(rb'"waiting_on_requirements":\s*\[\s*11\s*\]',console.data))
+            console.send('/goal evidence 13 done premature\r')
+            console.wait(lambda:b'finish prerequisite first' in console.data)
+            console.send('/goal evidence 11 done verified\r')
+            console.wait(lambda:b'recorded #11 done' in console.data)
+            console.data.clear()
+            console.send('/goal plan split p3 12\r')
+            console.wait(token)
+            assert b'"requirements":[13]' in console.data and path.read_bytes()==saved
+            console.data.clear()
+            console.send('/goal append-doc ①left；②right；③merge\r')
+            console.wait(lambda:b'Already appended v6' in console.data)
+            console.send('/goal append-doc ①design；②audit；③combine\r')
+            console.wait(lambda:b'Appended v8' in console.data)
+            console.send('/goal plan join 15 17 2 0\r')
+            console.wait(token)
+            assert b'"extra_dependencies":[16]' in console.data
+            console.send('/goal plan join 15 17 2 0 '+token()[1].decode()+'\r')
+            console.wait(lambda:b'planned #15..#17' in console.data)
+            console.data.clear()
+            console.send('/goal plan split p2 14\r')
+            console.wait(token)
+            assert b'"requirements":[15,16]' in console.data and b'"17":[15,16]' in console.data
+            console.data.clear()
+            console.send('/goal append-doc After 15,16: verify both\r')
+            console.wait(lambda:b'Appended v9' in console.data)
+            console.send('/goal plan graph 18 18 0\r')
+            console.wait(token)
+            assert b'"extra_dependencies":[16]' in console.data
+            console.send('/goal plan graph 18 18 0 '+token()[1].decode()+'\r')
+            console.wait(lambda:b'planned #18..#18' in console.data)
+            console.data.clear()
+            console.send('/goal plan split p0 17\r')
+            console.wait(lambda:b'"18":[15,16]' in console.data)
+            import sqlite3
+            from contextlib import closing
+            console.send('/goal plan priority 18 0 2\r')
+            console.wait(lambda:b'priority #18: 0 -> 2' in console.data)
+            with closing(sqlite3.connect(next(path.parent.glob('*.requirements-*.sqlite')))) as db:
+                db.execute('CREATE TRIGGER skip_log BEFORE INSERT ON priority_log BEGIN SELECT RAISE(IGNORE); END')
+                console.send('/goal plan priority 18 2 3\r')
+                console.wait(lambda:b'priority log not written' in console.data)
+                assert db.execute('SELECT priority FROM plans WHERE entry=18').fetchone()==(2,)
+                assert db.execute('SELECT entry,prior,priority FROM priority_log').fetchall()==[(18,0,2)]
+            console.data.clear()
+            console.send('/goal plan changes 0\r')
+            console.wait(lambda:b'"entry":18' in console.data and b'"to":2' in console.data)
+            console.send('/goal plan split p2 17\r')
+            console.wait(lambda:b'"18":[15,16]' in console.data)
+            console.data.clear()
+            console.send('/goal plan require 18 12,13\r')
+            console.wait(lambda:b'added prerequisites #18: 12,13' in console.data)
+            with closing(sqlite3.connect(next(path.parent.glob('*.requirements-*.sqlite')))) as db:
+                db.execute('CREATE TRIGGER skip_edge BEFORE INSERT ON dependency_log BEGIN SELECT RAISE(IGNORE); END')
+                console.send('/goal plan require 18 14\r')
+                console.wait(lambda:b'dependency log not written' in console.data)
+                assert db.execute('SELECT dep FROM extra_dependencies WHERE entry=18 ORDER BY dep').fetchall()==[(12,),(13,),(16,)]
+                assert db.execute('SELECT entry,added FROM dependency_log').fetchall()==[(18,'[12,13]')]
+            console.data.clear()
+            console.send('/goal plan dependencies 0\r')
+            console.wait(lambda:b'"added":[12,13]' in console.data and b'"entry":18' in console.data)
+            console.data.clear()
+            console.send('/goal plan downstream 16 17\r')
+            console.wait(lambda:b'"downstream_of":16' in console.data and b'"id":18' in console.data)
+            assert b'"depends_on":[15,12,13,16]' in console.data
+            console.data.clear()
+            console.send('/goal plan upstream 18 12\r')
+            console.wait(lambda:b'"upstream_of":18' in console.data and b'"id":16' in console.data)
+            assert b'"id":13' in console.data and b'"id":15' in console.data and b'"id":12' not in console.data
+            with closing(sqlite3.connect(next(path.parent.glob('*.requirements-*.sqlite')))) as db:
+                db.execute('CREATE TRIGGER skip_row BEFORE INSERT ON requirements BEGIN SELECT RAISE(IGNORE); END')
+                console.data.clear()
+                console.send('/goal append-doc missing row\r')
+                console.wait(lambda:b'incomplete requirement text' in console.data)
+                assert db.execute('SELECT max(id) FROM versions').fetchone()==(9,)
+                assert db.execute('SELECT max(id) FROM requirements').fetchone()==(18,)
+                db.execute('CREATE TRIGGER skip_report BEFORE INSERT ON test_reports BEGIN SELECT RAISE(IGNORE); END')
+                before=db.execute('SELECT count(*) FROM evidence').fetchone()
+                console.send('/goal evidence report 15 done {"location":"local","test":"sample","result":"fail","note":"failed"}\r')
+                console.wait(lambda:b'test report not written' in console.data)
+                assert db.execute('SELECT count(*) FROM evidence').fetchone()==before
+            assert path.read_bytes()==saved
+            console.send('/exit\r')
+            console.finish(0,'offline split')
+            assert not console.records()
+        finally: console.close()
+
+def check_live_amendment(restart=False):
+    # Standalone offline regression; no network fixtures or external model calls.
+    with tempfile.TemporaryDirectory(prefix='i-amend-check-') as temporary:
+        root=Path(temporary).resolve()
+        backend=root/'backend'
+        backend.write_text(r'''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+root=Path(os.environ['UI_TEST_ROOT'])
+task=sys.argv[-1]
+with (root/'calls.jsonl').open('a') as f: print(json.dumps(task),file=f)
+if 'turn 1. No fixed' in task:
+    print('AMEND_WAIT',flush=True)
+    for _ in range(400):
+        if (root/'release').exists(): break
+        time.sleep(.05)
+    path=next(root.glob('data/workspaces/*/sessions/amend.json'))
+    def call(id,name,args):
+        return dict(role='assistant',tool_calls=[dict(id=id,type='function',function=dict(name=name,arguments=json.dumps(args)))])
+    rows=[dict(role='user',content=task), call('one','read',{}),
+          dict(role='tool',tool_call_id='one',content='checked file'),
+          call('two','update_goal',dict(status='active',evidence='inspected file',tasks=[dict(task='test',status='todo',note='')])),
+          dict(role='tool',tool_call_id='two',content='Goal update staged for this checkpoint.'),
+          dict(role='assistant',content='Inspected file.')]
+    path.write_text(json.dumps(dict(version=1,workspace=str(root),messages=rows)))
+else:
+    print('AMEND_NEXT',flush=True)
+''')
+        backend.chmod(0o700)
+        if restart:
+            first_console=Console(root,backend,session='amend')
+            try:
+                first_console.send('/goal --paused original-task\r')
+                first_console.wait(lambda:bool(list(root.glob('data/workspaces/*/goals/amend.json'))))
+                first_console.send('/goal append-doc prior-condition\r')
+                first_console.wait(lambda:b'Appended v1' in first_console.data)
+                first_console.send('/exit\r')
+                first_console.finish(0,'pause before restart')
+                assert not first_console.records()
+            finally: first_console.close()
+        console=Console(root,backend,session='amend')
+        try:
+            if restart:
+                console.send('/goal requirements\r')
+                console.wait(lambda:b'prior-condition' in console.data)
+                assert not console.records()
+            console.send(('/goal resume' if restart else '/goal original-task')+'\r')
+            console.wait(lambda:b'AMEND_WAIT' in console.data)
+            path=next(root.glob('data/workspaces/*/goals/amend.json'))
+            original=path.read_bytes()
+            if not restart:
+                console.send('现在进度如何？\r')
+                console.wait(lambda:b'Goal (open): original-task' in console.data,2)
+                console.send('其他terminal都类似\r')
+                console.wait(lambda:b'/goal append-doc' in console.data and '待确认'.encode() in console.data,2)
+                assert path.read_bytes()==original and len(console.records())==1
+                console.send(b'\x03')
+                console.send('顺便问一下：另一个问题\r')
+                console.wait(lambda:b'/queue ' in console.data,2)
+                console.send(b'\x03')
+                console.send('另外也要支持 iTerm2\r')
+                console.wait(lambda:b'iTerm2' in console.data,2)
+                assert b'Appended' not in console.data
+                console.send('\r')
+            else:
+                console.send('/goal append extra-condition\r')
+            console.wait(lambda:b'Appended' in console.data)
+            assert path.read_bytes()==original and len(console.records())==1
+            (root/'release').touch()
+            console.wait(lambda:b'AMEND_NEXT' in console.data)
+            # The second backend call deliberately returns without a checkpoint.
+            # The console must pause rather than reapply the first staged update.
+            console.wait(lambda:b'no matching goal request' in console.data)
+            first,second=console.records()
+            if restart:
+                assert 'through v1' in first and 'original-task' in first
+                assert 'through v2' in second and 'turn 2. No fixed' in second
+                assert 'Saved milestones:' in second and 'review_after=0' in second
+                assert json.loads(path.read_text())['document_version']==2
+                console.send('/exit\r')
+                console.finish(0,'resume after restart')
+                assert len(console.records())==2
+                return
+            assert 'through v1' not in first and 'turn 2. No fixed' in second
+            assert 'through v1' in second and 'review_after=0' in second
+            assert 'Saved milestones:' in second and 'original-task' in second
+            assert json.loads(path.read_text())['document_version']==1
+            # Click the visible goal counter with an unsent draft, not a command.
+            console.send('keep-draft')
+            row,col=next((i,cells.index(')')) for i,cells in enumerate(console.screen.lines,1)
+                         if re.search(r'\(0/1 [^()]+\)', ''.join(cells)))
+            start=len(console.data)
+            console.send(f'\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m')
+            console.wait(lambda:b'\x1b[6n' in console.data[start:])
+            console.send(f'\x1b[{console.screen.y+1};3R')
+            console.wait(lambda:b'#1 test' in console.data[start:])
+            assert b'0/1' in console.data[start:] and len(console.records())==2
+            console.send('\x1b')
+            console.wait(lambda:console.screen.line()=='> keep-draft')
+            console.send('\x03')
+            console.send('/goal review\r')
+            console.wait(lambda:'另外也要支持 iTerm2'.encode() in console.data.split(b'AMEND_NEXT')[-1])
+            # Reports are data only. Neither commands nor evidence start another task.
+            before=path.read_bytes()
+            report=dict(location='src/main.rs:7',test='smoke',result='fail',note='fixture')
+            console.send('/goal evidence report 1 in_progress '+json.dumps(report)+'\r')
+            console.wait(lambda:b'recorded #1 in_progress' in console.data)
+            console.send('/goal evidence 1 done bypass\r')
+            console.wait(lambda:b'unresolved failed test: smoke' in console.data)
+            report['result']='pass'
+            console.send('/goal evidence report 1 done '+json.dumps(report)+'\r')
+            console.wait(lambda:b'recorded #1 done' in console.data)
+            console.send('/goal evidence list 1\r')
+            console.wait(lambda:b'completed_turns' in console.data.split(b'recorded #1 done')[-1])
+            assert path.read_bytes()==before
+            # Seed a synthetic immutable page in this paused, disposable goal.
+            import hashlib
+            checkpoint=json.loads(before)
+            raw=json.dumps(dict(items=[dict(id=2,task='offline',status='done',note='')],previous=None),
+                           sort_keys=True,separators=(',',':')).encode()
+            digest=hashlib.sha256(raw).hexdigest()
+            page=path.with_suffix('.milestones-'+digest+'.page')
+            page.write_bytes(raw)
+            checkpoint['checklist']=dict(active=checkpoint['checklist'],archive=dict(head=digest,high=2))
+            path.write_text(json.dumps(checkpoint))
+            snapshot=path.read_bytes()
+            for action in ('backup','restore'):
+                if action=='restore': page.unlink()
+                start=len(console.data)
+                console.send('/goal archive '+action+'\r')
+                console.wait(lambda:b'"copied_pages":1' in console.data[start:])
+                assert page.read_bytes()==raw and path.read_bytes()==snapshot
+            console.send('/exit\r')
+            console.finish(0,'live amendment')
+            assert len(console.records())==2
+        finally: console.close()
+
+def check_amendment_preview(second=None):
+    with tempfile.TemporaryDirectory(prefix='i-amend-preview-') as temporary:
+        root=Path(temporary).resolve()
+        backend=root/'backend'
+        backend.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root=Path(os.environ['UI_TEST_ROOT'])
+with (root/'calls.jsonl').open('a') as f: print(json.dumps(sys.argv[-1]),file=f)
+assert os.environ['I_CONSOLE_GOAL_PROPOSAL']=='1'
+"""+SAVE_ADMISSION+"""
+save_admission()
+sys.stderr.write('\\x1e'+os.environ['I_APPROVAL_TOKEN']+':goal-draft:'+json.dumps('new-check')+'\\x1e')
+""")
+        backend.chmod(0o700)
+        console=Console(root,backend,session='preview')
+        try:
+            request='Add to my goal and start it now'
+            console.send(request+'\r')
+            console.wait(lambda:b'No editable goal' in console.data)
+            assert not list(root.glob('data/workspaces/*/goals/preview.json'))
+            console.send('/goal --paused initial\r')
+            console.wait(lambda:bool(list(root.glob('data/workspaces/*/goals/preview.json'))))
+            path=next(root.glob('data/workspaces/*/goals/preview.json'))
+            before=path.read_bytes()
+            console.send((second or request)+'\r')
+            console.wait(lambda:b'Amendment draft' in console.data)
+            assert not list(path.parent.glob('*.sqlite')) and path.read_bytes()==before
+            console.send('/goal\r')
+            for _ in range(4): console.send('\x1b[B')
+            console.send('\r')
+            console.wait(lambda:'new-check' in console.screen.line())
+            assert not list(path.parent.glob('*.sqlite')) and path.read_bytes()==before
+            console.send('-edited\r')
+            console.wait(lambda:b'Appended v1' in console.data)
+            console.send('/goal requirements\r')
+            console.wait(lambda:b'new-check-edited' in console.data.split(b'Appended v1')[-1])
+            assert path.read_bytes()==before
+            console.send('/exit\r')
+            console.finish(0,'preview amendment')
+            assert len(console.records())==2
+        finally: console.close()
+
+def check_cache_footer():
+    with tempfile.TemporaryDirectory(prefix='i-cache-footer-') as tmp:
+        root=Path(tmp).resolve()
+        (root/'config').mkdir()
+        backend=root/'backend'
+        backend.write_text("""#!/usr/bin/env python3
+import os,sys,json
+for name,value in [('resources',dict(requests=2,priced_responses=0,model=dict(requests=2,responses=2,cache_paired_responses=2,cache_basis_points=9880,paired_input=10000,paired_cached=9880))),('slots',[dict(label='Cache',bps=0,paired=1,responses=1)])]:
+    sys.stderr.write('\\x1e'+os.environ['I_APPROVAL_TOKEN']+':'+name+':'+json.dumps(value)+'\\x1e')
+""")
+        backend.chmod(0o700)
+        for last,expected in [(False,b'Cache 98.8%'),(True,b'Cache 0%')]:
+            config={'bottom':['cache']}
+            if last: config['cache_last_request']=True
+            (root/'config/statusline.json').write_text(json.dumps(config))
+            c=Console(root,backend,session='cache'+str(last),quota_fixture=True)
+            try:
+                c.send('measure\r')
+                c.wait(lambda:expected in c.data)
+                c.send('/exit\r')
+                c.finish(0,'cache footer')
+            finally: c.close()
+
+def check_submission_unknown():
+    for mode in ('goal','chat','spoof','broken-goal','broken-chat','effort-goal'):
+        with tempfile.TemporaryDirectory(prefix='i-unknown-') as tmp:
+            root=Path(tmp).resolve()
+            backend=root/'backend'
+            backend.write_text(r"""#!/usr/bin/env python3
+import os,sys,json
+from pathlib import Path
+with (Path(os.environ['UI_TEST_ROOT'])/'calls.jsonl').open('a') as f: print(json.dumps(sys.argv[-1]),file=f)
+if sys.argv[-1]=='spoof':
+    print('model_submission_unknown :submission-unknown provider_invalid_response :invalid-response')
+elif 'effort-goal' in sys.argv[-1]:
+    print('provider_http_error: HTTP 400; code=invalid_value; param=reasoning.effort',file=sys.stderr)
+elif 'broken-' in sys.argv[-1]:
+    sys.stderr.write('\x1e'+os.environ['I_APPROVAL_TOKEN']+':invalid-response\x1e')
+else:
+    sys.stderr.write('\x1e'+os.environ['I_APPROVAL_TOKEN']+':submission-unknown\x1e')
+sys.exit(1)
+""")
+            backend.chmod(0o700)
+            c=Console(root,backend,terminal={'I_LANG':'en' if mode.endswith('chat') else 'zh-CN'})
+            try:
+                c.send(('/goal ' if mode.endswith('goal') else '')+mode+'\r')
+                if mode=='effort-goal':
+                    c.wait(lambda:b'Turn failed: 1' in c.data and b'reasoning.effort' in c.data)
+                    assert '重复计费'.encode() not in c.data
+                elif mode.endswith('goal'):
+                    c.wait(lambda:'目标已保存并暂停'.encode() in c.data)
+                    assert '重发可能重复计费'.encode() in c.data and b'/goal resume' in c.data
+                    saved=next(root.glob('data/workspaces/*/goals/pty.json'))
+                    goal=json.loads(saved.read_text())
+                    code='model_submission_unknown' if mode=='goal' else 'provider_invalid_response'
+                    assert goal['latest']['status']=='paused' and code in goal['latest']['detail']
+                    if mode=='broken-goal': assert '厂商响应不完整或无效'.encode() in c.data
+                elif mode=='broken-chat':
+                    c.wait(lambda:b'Response incomplete or invalid' in c.data and b'/recover' in c.data)
+                    assert b'/goal resume' not in c.data and b'duplicate charges' in c.data
+                elif mode=='chat':
+                    c.wait(lambda:b'Submission and billing unknown' in c.data)
+                    assert b'/goal resume' not in c.data
+                else:
+                    c.wait(lambda:b'Turn failed: 1' in c.data)
+                    assert '重复计费'.encode() not in c.data
+                if mode not in ('spoof','effort-goal'):
+                    assert b'Turn failed:' not in c.data and b'/recover' in c.data
+                    c.send('/recover\r')
+                c.send('/exit\r')
+                c.finish(1,'unknown submission')
+                assert len(c.records())==1
+                if mode=='effort-goal':
+                    saved=next(root.glob('data/workspaces/*/goals/pty.json'))
+                    latest=json.loads(saved.read_text())['latest']
+                    assert latest['status']=='paused' and 'task failed' in latest['detail']
+            finally: c.close()
+
+if sys.argv[2:]==['--recovery-only']:
+    check_submission_unknown()
+    print('submission recovery: PASS')
+    sys.exit(0)
+
+def check_image_paste_status():
+    if sys.platform != 'darwin':
+        raise SystemExit('requires macOS Universal Clipboard paths')
+    import struct, zlib
+    def chunk(tag, data):
+        return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
+    with tempfile.TemporaryDirectory(prefix='i-paste-') as tmp:
+        root=Path(tmp).resolve()
+        backend=root/'backend'
+        backend.write_text('#!/bin/sh\necho 1 >> "$UI_TEST_ROOT/calls.jsonl"\nexit 1\n')
+        backend.chmod(0o700)
+        item=root/'test-home/Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items/3293A804-15E3-4256-9CC3-9E6516741579/large.png'
+        item.parent.mkdir(parents=True)
+        header=struct.pack('>IIBBBBB',2400,1600,8,2,0,0,0)
+        item.write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(bytes(7201*1600)))+chunk(b'IEND',b''))
+        # No fallback to system osascript. Hold the fake read until the hint is visible.
+        stub=root/'osascript'
+        stub.write_text('#!/bin/sh\nwhile [ ! -f "$UI_TEST_ROOT/release" ]; do /bin/sleep 0.02; done\n/bin/cp "$UI_TEST_ROOT/mock.png" "$3"\n')
+        stub.chmod(0o700)
+        (root/'mock.png').write_bytes(item.read_bytes())
+        c=Console(root,backend,session='apple-paste',terminal={'PATH':str(root)})
+        try:
+            hint='正在粘贴图片…'
+            paste=f"\x1b[200~'{item}' \x1b[201~"
+            c.send('\x1b[200~draft\x1b[201~')
+            assert hint.encode() not in c.data
+            c.send(paste)
+            c.wait(lambda:b'[Image #1]' in c.data,30)
+            assert 0<=c.data.find(hint.encode())<c.data.find(b'[Image #1]')
+            assert hint not in ''.join(map(''.join,c.screen.lines))
+            c.data.clear()
+            item.write_bytes(b'bad')
+            c.send(paste)
+            c.wait(lambda:b'image paste failed' in c.data)
+            assert 0<=c.data.find(hint.encode())<c.data.find(b'image paste failed')
+            screen=''.join(map(''.join,c.screen.lines))
+            assert hint not in screen and 'draft' in screen and '[Image #1]' in screen
+            c.data.clear()
+            c.send(b'\x16')
+            c.wait(lambda:hint in ''.join(map(''.join,c.screen.lines)))
+            assert b'[Image #2]' not in c.data
+            (root/'release').touch()
+            c.wait(lambda:b'[Image #2]' in c.data,30)
+            assert hint not in ''.join(map(''.join,c.screen.lines))
+            assert not c.records()
+            # A staging failure must return the caption and both images to the editor.
+            blocked=root/'.i/attachments'
+            blocked.parent.mkdir(exist_ok=True)
+            blocked.touch(exist_ok=False)
+            c.data.clear()
+            c.send('\r')
+            c.wait(lambda:b'image message rejected' in c.data)
+            assert 'draft[Image #1][Image #2]' in c.screen.line(),c.screen.line()
+            assert blocked.is_file() and not c.records()
+            c.send(b'\x03'); c.send('/exit\r'); c.finish(0,'paste status')
+        finally: c.close()
+
+def check_resume_logo():
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp).resolve()
+        c=Console(root,'/usr/bin/false')
+        try:
+            c.send('/exit\r');c.finish(0)
+        finally: c.close()
+        folder=next((root/'data/workspaces').iterdir())/'sessions'
+        folder.mkdir(exist_ok=True)
+        path=folder/'restore.json'
+        raw=json.dumps(dict(version=1,workspace=str(root),messages=[dict(role='user',content='saved question')])).encode()
+        path.write_bytes(raw)
+        for fixed in ('0','1'):
+            for logo in (True,False):
+                c=Console(root,'/usr/bin/false',session='restore',terminal={'I_FIXED_COMPOSER':fixed},logo=logo)
+                try:
+                    c.wait(lambda:b'saved question' in c.data)
+                    mark='▗▄█▄▖'.encode()
+                    assert (mark in c.data)==logo,(fixed,logo)
+                    if logo: assert c.data.index(mark)<c.data.index(b'saved question')
+                    c.send('/exit\r');c.finish(0,'resume logo')
+                    assert path.read_bytes()==raw
+                finally: c.close()
+
+def check_session_titles():
+    for program in ('zed', 'iTerm.app', 'Apple_Terminal', 'vscode', 'ghostty', 'WezTerm', ''):
+        with tempfile.TemporaryDirectory(prefix='i-title-') as tmp:
+            root=Path(tmp).resolve()
+            c=Console(root,Path('/usr/bin/false'),session='agent-fleet',terminal={'TERM_PROGRAM':program})
+            try:
+                assert '\x1b]0;i · agent-fleet\x07'.encode() in c.data, program
+                c.send('/rename 打包验证\r')
+                c.wait(lambda:'\x1b]0;打包验证\x07'.encode() in c.data)
+                c.send('/new\r')
+                c.wait(lambda:re.search(rb'\x1b\]0;i #[0-9a-f]{8}\x07',c.data))
+                c.send('/exit\r');c.finish(0,program)
+            finally:
+                c.close()
+            print('OSC 0:',program or 'generic','PASS')
+
+if sys.argv[2:]==['--live-only']:
+    check_live_amendment()
+    check_live_amendment(restart=True)
+    print('live input: PASS')
+    sys.exit(0)
+
+if sys.argv[2:]==['--titles-only']:
+    check_session_titles()
+    sys.exit(0)
+
+if sys.argv[2:]==['--resume-logo-only']:
+    check_resume_logo()
+    print('resume logo: PASS')
+    sys.exit(0)
+
+if sys.argv[2:]==['--paste-only']:
+    check_image_paste_status()
+    print('image paste status: PASS')
+    sys.exit(0)
+
+if sys.argv[2:]==['--amend-only']:
+    check_goal_steering_restart()
+    check_long_promoted_goal()
+    check_long_initial_goal()
+    check_plan_split()
+    check_cache_footer()
+    check_amendment_preview()
+    check_amendment_preview('把验收条件补充到当前 /goal，并自动启动')
+    check_amendment_preview('把回归测试纳入现有长期目标，并自动启动')
+    check_amendment_preview('Include tests in my long-term goal and start it now')
+    check_live_amendment(restart=True)
+    check_live_amendment()
+    print('live amendment: PASS')
+    sys.exit(0)
 
 def check_terminal_tool():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -650,6 +2384,7 @@ for line in sys.stdin:
         console.finish(0, 'quota refresh')
     finally: console.close()
 
+check_resume_logo()
 with tempfile.TemporaryDirectory(prefix='i-console-check-') as temporary:
     root=Path(temporary)
     backend=root/'backend'
@@ -663,20 +2398,32 @@ def publish(name, text):
     pending.write_text(text)
     pending.replace(root/name)
 with (root/'calls.jsonl').open('a') as file: file.write(json.dumps(task,ensure_ascii=False)+'\\n')
+'''+SAVE_ADMISSION+'''
+if not task.startswith('Session goal:') and session_path().stem in ('upgrade','repeat-turns'):
+    save_admission()
 if task.startswith('Session goal: switch-test'):
-    if 'turn 1/2' in task:
+    first='turn 1. No fixed' in task
+    if first:
         print('UPGRADE_WAIT',flush=True)
         for _ in range(400):
             if (root/'release-goal').exists(): break
             time.sleep(.05)
-        path=next(root.glob('data/workspaces/*/sessions/upgrade.json'))
-        rows=[dict(role='user',content=task),
-              dict(role='assistant',tool_calls=[dict(id='one',type='function',function=dict(name='read',arguments='{}'))]),
-              dict(role='tool',tool_call_id='one',content='checked file'),
-              dict(role='assistant',content='GOAL_PROGRESS: inspected file')]
-        path.write_text(json.dumps(dict(version=1,workspace=str(root.resolve()),messages=rows)))
     else:
         print('UPGRADE_NEXT',flush=True)
+    path=next(root.glob('data/workspaces/*/sessions/upgrade.json'))
+    rows=json.loads(path.read_text())['messages']
+    evidence='inspected file' if first else 'confirmed file after upgrade'
+    update=dict(status='active' if first else 'complete',evidence=evidence,
+                review=[] if first else [evidence],
+                tasks=[dict(id=0 if first else 1,task='test',depends_on=[],
+                            status='todo' if first else 'done',note=evidence)])
+    rows.extend([dict(role='user',content=task),
+          dict(role='assistant',tool_calls=[dict(id='one',type='function',function=dict(name='read',arguments='{}'))]),
+          dict(role='tool',tool_call_id='one',content=evidence),
+          dict(role='assistant',tool_calls=[dict(id='two',type='function',function=dict(name='update_goal',arguments=json.dumps(update)))]),
+          dict(role='tool',tool_call_id='two',content='Goal update staged for this checkpoint.'),
+          dict(role='assistant',content=evidence)])
+    path.write_text(json.dumps(dict(version=1,workspace=str(root.resolve()),messages=rows)))
 elif task=='upgrade-work':
     print('WORK_WAIT',flush=True)
     for _ in range(400):
@@ -778,6 +2525,36 @@ elif task=='等待':
 else: print('任务完成',flush=True)
 ''')
     backend.chmod(0o755)
+    if sys.argv[2:] == ['--check-goal']:
+        console=Console(root,backend,session='menu',terminal={'I_LANG':'en'})
+        try:
+            def choose(index,label):
+                console.data.clear()
+                console.send('/goal\r')
+                console.wait(lambda:label in console.data,3)
+                console.send(b'\x1b[B'*index+b'\r')
+            choose(0,b'New goal')
+            console.send('slow\r')
+            console.wait(lambda:b'GOAL_WAITING' in console.data,3)
+            choose(1,b'Pause')
+            console.wait(lambda:b'goal paused' in console.data,3)
+            choose(2,b'Edit')
+            console.send(' review\r')
+            console.wait(lambda:b'Goal updated' in console.data,3)
+            choose(1,b'Resume')
+            console.wait(lambda:b'GOAL_WAITING' in console.data,3)
+            assert console.records()[-1].startswith('Session goal: slow review')
+            console.send('/goal pause\r')
+            console.wait(lambda:b'goal paused' in console.data,3)
+            choose(3,b'Clear')
+            console.wait(lambda:b'Clear goal?' in console.data,3)
+            console.send(b'\x1b[B\r')
+            console.wait(lambda:b'Goal cleared' in console.data,3)
+            console.send('/exit\r');console.finish(130, 'goal menu')
+        finally: console.close()
+        print('Goal menu: new, pause, edit, resume, confirm clear passed')
+        sys.exit(0)
+
     import shutil
     if shutil.which('ffmpeg'):
         work=root/'video'
@@ -962,7 +2739,7 @@ else: print('任务完成',flush=True)
         console.send('second\r')
         console.wait(lambda:console.finished(1))
         assert console.records()==['first','second']
-        console.send('/goal auto 2 switch-test\r')
+        console.send('/goal switch-test\r')
         console.wait(lambda:b'UPGRADE_WAIT' in console.data)
         console.data.clear()
         shutil.copyfile(original,replacement)
@@ -976,8 +2753,11 @@ else: print('任务完成',flush=True)
         console.wait(lambda:b'UPGRADE_NEXT' in console.data)
         assert b'\x1b[?2004h' in console.data and b'continuing goal' in console.data
         assert len(console.records())==4
-        assert 'turn 1/2' in console.records()[2] and 'turn 2/2' in console.records()[3]
-        console.wait(lambda:console.finished(2))
+        assert 'turn 1. No fixed' in console.records()[2] and 'turn 2. No fixed' in console.records()[3]
+        # A continuous goal signals done once, not once per internal worker.
+        console.wait(lambda:console.finished(1))
+        goal=json.loads(next(upgrade.glob('data/workspaces/*/goals/upgrade.json')).read_text())
+        assert goal['done'] and goal['continuous']['usage']['turns']==2
         console.data.clear()
         console.send('upgrade-work\r')
         console.wait(lambda:b'WORK_WAIT' in console.data)
@@ -1012,7 +2792,13 @@ else: print('任务完成',flush=True)
         console.send('甲丙');console.send(b'\x1b[D');console.send('乙');console.send(b'\x1b[3~\x1b[H\x1b[3~\x1b[F')
         console.send('好\r');console.wait(lambda:console.records()==['乙好'])
         console.wait(lambda:console.finished(1))
-        pasted = '中文\n/exit\n代码'
+        direct = '中'*503+'\n/exit\n代码'
+        assert len(direct)==512
+        console.send(f'\x1b[200~{direct}\x1b[201~')
+        assert '代码' in console.screen.line(),console.screen.line()
+        assert console.records()==['乙好'] and console.child.poll() is None
+        console.send(b'\x03')
+        pasted = '文'+direct
         def paste_hint():
             return any('Enter 展开编辑，不发送' in ''.join(row) for row in console.screen.lines)
         console.send(f'\x1b[200~{pasted}\x1b[201~')
@@ -1045,7 +2831,7 @@ else: print('任务完成',flush=True)
         console.wait(lambda:console.finished(4))
         console.send(b'\x1b[O')
         console.send('审批\r');console.wait(lambda:b'[y/N]' in console.data)
-        console.wait(lambda:'\x1b]0;🔐 i\x07'.encode() in console.data)
+        console.wait(lambda:'\x1b]0;🔐 i · pty\x07'.encode() in console.data)
         assert console.data.count(b'\x07\x1b]7501;state=blocked:kind=permission')==1
         console.send('/approval auto\r');assert not (root/'approval.txt').exists(), 'mode bypassed a pending ask decision'
         console.send('/approval ask\r');assert not (root/'approval.txt').exists()
@@ -1084,7 +2870,8 @@ else: print('任务完成',flush=True)
         console.send(b'\x15')
         console.send('/exit\r');console.finish(1, 'context-limited draft')
     finally: console.close()
-    console=Console(root,backend)
+    # Do not inherit the previous session's uncommitted drafts across /new.
+    console=Console(root,backend,session='background')
     try:
         console.send('/bg run printf "bg-%s" ok; sleep 60\r')
         console.wait(lambda:'后台终端: 1 · /bg'.encode() in console.data)
@@ -1102,7 +2889,7 @@ else: print('任务完成',flush=True)
         console.send('/goal slow\r')
         console.wait(lambda:b'GOAL_WAITING' in console.data)
         console.send('/goal pause\r')
-        console.wait(lambda:b'goal paused' in console.data)
+        console.wait(lambda:'目标已暂停'.encode() in console.data)
         console.send('/bg stop 1\r')
         console.wait(lambda:b'#1 stopped' in console.data)
         console.send('/exit\r');console.finish(130, 'goal pause')
@@ -1113,8 +2900,8 @@ else: print('任务完成',flush=True)
         console.send('/resume\r')
         console.wait(lambda:b'1. slow' in console.data)
         console.send('\r')
-        console.wait(lambda:b'open goal:' in console.data)
-        console.send('/goal\r')
+        console.wait(lambda:b'View status' in console.data and b'Resume goal' in console.data)
+        console.send('\r')  # The interactive resume menu defaults to /goal status.
         console.wait(lambda:b'Goal (open): slow' in console.data)
         assert console.records()==before, 'restoring an open goal replayed work'
         console.send('/goal resume\r')
@@ -1124,8 +2911,6 @@ else: print('任务完成',flush=True)
         assert b'goal paused' not in console.data
         console.send(b'\x1b')
         console.wait(lambda:b'goal paused' in console.data)
-        console.send('/goal done\r')
-        console.wait(lambda:b'Goal marked done' in console.data)
         console.send('/goal clear\r')
         console.wait(lambda:b'Goal cleared' in console.data)
         console.send('/exit\r');console.finish(130, 'goal restart')
@@ -1185,6 +2970,8 @@ else: print('任务完成',flush=True)
             console.wait(lambda:b'[Image #1]' in console.data)
             assert b'IMG_5241' not in console.data
             console.send(b'\x03')
+            console.wait(lambda:console.screen.line()=='>')
+            console.send(b'\x03')
             console.finish(130,'Universal Clipboard')
         finally: console.close()
     console=Console(root,backend,session='theme',auto_screen=True,terminal={'TERM_PROGRAM':'zed','I_LANG':'en'})
@@ -1222,7 +3009,7 @@ else: print('任务完成',flush=True)
     console=Console(root,backend,session='retry',quota_fixture=True,terminal={'I_FIXED_COMPOSER':'1','I_LANG':'en'})
     try:
         def visible_retry():
-            return [''.join(row) for row in console.screen.lines if 'Retrying #' in ''.join(row)]
+            return [''.join(row) for row in console.screen.lines if 'Reconnecting #' in ''.join(row)]
         console.send('retry-check\r')
         for stage,label in [('connection_setup','Connecting'),('connect_interrupted','TLS/proxy interrupted')]:
             console.wait(lambda:any(label in row for row in visible_retry()))
@@ -1249,7 +3036,7 @@ else: print('任务完成',flush=True)
         console.send('/exit\r');console.finish(0,'finite and continuous replies')
         assert console.records()[len(before)+4:]==sent
     finally: console.close()
-    console=Console(root,backend,session='split-tools',terminal={'I_FIXED_COMPOSER':'1','I_LANG':'en'})
+    console=Console(root,backend,session='split-tools',terminal={'I_FIXED_COMPOSER':'1','I_LANG':'en'},rows=20)
     try:
         console.send('focus-check\r')
         console.wait(lambda:b'FOCUS_READY' in console.data and b'1 tool call' in console.data)
@@ -1342,7 +3129,7 @@ else: print('任务完成',flush=True)
     try:
         console.send('manual-reply\r')
         console.wait(lambda:b'A. a' in console.data)
-        console.wait(lambda:'\x1b]0;❓ i\x07'.encode() in console.data)
+        console.wait(lambda:'\x1b]0;❓ i · manual\x07'.encode() in console.data)
         console.send(b'\x1b[B'*6+b'\r')
         console.wait(lambda:'提交原文'.encode() in console.data)
         console.send(b'!pwd\x1b')

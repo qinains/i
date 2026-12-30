@@ -6,9 +6,10 @@ const blocks=record=>record.composerBlocks??=[];
 export function stageText(record,text){
     text=text.replace(/\r\n?/gu,'\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/gu,'');
     if(byteLength(text)>TEXT_LIMIT)throw new Error('Pasted text exceeds 64 KiB.');
-    if([...text].length<1000&&!text.includes('\n'))return text;
+    const count=[...text].length;
+    if(count<=512)return text;
     const index=Math.max(0,...blocks(record).filter(b=>b.kind==='text').map(b=>Number(b.token.match(/#(\d+)/u)?.[1]??0)))+1;
-    const token=`[Pasted Content #${index} ${[...text].length} chars]`;
+    const token=`[Pasted Content #${index} ${count} chars]`;
     blocks(record).push({kind:'text',token,text});return token;
 }
 async function shrinkPaste(blob){

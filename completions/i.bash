@@ -89,12 +89,36 @@ _i() {
 
     case "${cmd}" in
         i)
-            opts="-m -C -h -V --build-version --config --provider-action --analyze --analysis-role --api-key --api-key-env --protocol --plugins --max-tokens --model --base-url --session --session-name --sessions --session-bundle --clean-disk --orphan-images --apply-cleanup --cleanup-age-hours --cleanup-keep-mib --task-card --task-card-file --fork-session --fork-at --fork-worktree --session-export --export-to --export-evidence --session-context --file-rewind --rewind-id --verify --handoff-dir --handoff-file --handoff-card --handoff-allow-private-card --handoff-check --no-project-instructions --task-report --report-blockers --memory --memory-id --memory-title --memory-file --use-memory --private-turn --dangerously-skip-permissions --yolo --allow-unsandboxed-shell --allow-all --max-steps --timeout --dir --effort --image --help --version start resume plugins login doctor install setup handoff host share join"
+            opts="-m -C -h -V --build-version --fleet --fleet-simulate --fleet-simulate-evaluated --fleet-simulate-priced --fleet-simulate-limited --goal-append-document --config --provider-action --analyze --analysis-role --api-key --api-key-env --protocol --plugins --max-tokens --model --fleet-task --agent-mode --base-url --session --session-name --sessions --history-start --history-query --session-bundle --clean-disk --orphan-images --apply-cleanup --cleanup-age-hours --cleanup-keep-mib --task-card --task-card-file --fork-session --fork-at --fork-worktree --session-export --export-to --export-evidence --session-context --file-rewind --rewind-id --verify --handoff-dir --handoff-file --handoff-card --handoff-allow-private-card --handoff-check --no-project-instructions --task-report --report-blockers --memory --memory-id --memory-title --memory-file --use-memory --private-turn --dangerously-skip-permissions --yolo --allow-unsandboxed-shell --allow-all --max-steps --timeout --dir --effort --image --help --version start resume plugins login doctor install setup handoff host share join"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --fleet)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fleet-simulate)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fleet-simulate-evaluated)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fleet-simulate-priced)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fleet-simulate-limited)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --goal-append-document)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --config)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -139,6 +163,14 @@ _i() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --fleet-task)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --agent-mode)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --base-url)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -152,7 +184,15 @@ _i() {
                     return 0
                     ;;
                 --sessions)
-                    COMPREPLY=($(compgen -W "list show delete backup restore" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "list show delete backup restore page search verify-history reindex-history" -- "${cur}"))
+                    return 0
+                    ;;
+                --history-start)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --history-query)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 --session-bundle)
@@ -339,7 +379,7 @@ _i() {
             return 0
             ;;
         i__subcmd__host)
-            opts="-h --help status wait stop"
+            opts="-h --help run status wait stop"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -693,12 +733,36 @@ _i() {
             return 0
             ;;
         i__subcmd__start)
-            opts="-m -C -h -V --build-version --config --provider-action --analyze --analysis-role --api-key --api-key-env --protocol --plugins --max-tokens --model --base-url --session --session-name --sessions --session-bundle --clean-disk --orphan-images --apply-cleanup --cleanup-age-hours --cleanup-keep-mib --task-card --task-card-file --fork-session --fork-at --fork-worktree --session-export --export-to --export-evidence --session-context --file-rewind --rewind-id --verify --handoff-dir --handoff-file --handoff-card --handoff-allow-private-card --handoff-check --no-project-instructions --task-report --report-blockers --memory --memory-id --memory-title --memory-file --use-memory --private-turn --dangerously-skip-permissions --yolo --allow-unsandboxed-shell --allow-all --max-steps --timeout --dir --effort --image --ask --no-logo --no-statusline --bin --task --help --version"
+            opts="-m -C -h -V --build-version --fleet --fleet-simulate --fleet-simulate-evaluated --fleet-simulate-priced --fleet-simulate-limited --goal-append-document --config --provider-action --analyze --analysis-role --api-key --api-key-env --protocol --plugins --max-tokens --model --fleet-task --agent-mode --base-url --session --session-name --sessions --history-start --history-query --session-bundle --clean-disk --orphan-images --apply-cleanup --cleanup-age-hours --cleanup-keep-mib --task-card --task-card-file --fork-session --fork-at --fork-worktree --session-export --export-to --export-evidence --session-context --file-rewind --rewind-id --verify --handoff-dir --handoff-file --handoff-card --handoff-allow-private-card --handoff-check --no-project-instructions --task-report --report-blockers --memory --memory-id --memory-title --memory-file --use-memory --private-turn --dangerously-skip-permissions --yolo --allow-unsandboxed-shell --allow-all --max-steps --timeout --dir --effort --image --ask --no-logo --no-statusline --bin --task --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --fleet)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fleet-simulate)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fleet-simulate-evaluated)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fleet-simulate-priced)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fleet-simulate-limited)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --goal-append-document)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --config)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -743,6 +807,14 @@ _i() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --fleet-task)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --agent-mode)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --base-url)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -756,7 +828,15 @@ _i() {
                     return 0
                     ;;
                 --sessions)
-                    COMPREPLY=($(compgen -W "list show delete backup restore" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "list show delete backup restore page search verify-history reindex-history" -- "${cur}"))
+                    return 0
+                    ;;
+                --history-start)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --history-query)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 --session-bundle)

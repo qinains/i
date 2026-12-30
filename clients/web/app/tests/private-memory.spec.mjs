@@ -1,5 +1,73 @@
 import {test,expect} from './fixtures.mjs';
 
+test('WASM enforces privacy and goal origin checks without UI filtering',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const results=await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        const evidence=JSON.stringify([['receipt','SYNTHETIC_PROOF']]);
+        const task={role:'user',content:'Review pending changes'};
+        return [undefined,false,true,null,0,'false',{}].map(flag=>{
+            const user={...task,_i_private_context_used:flag};
+            const shared={...task,_i_shared_input:flag};
+            const dialogue=[user,{role:'assistant',content:'SYNTHETIC_REPLY'}];
+            return {
+                text:BrowserAgent.session_export(JSON.stringify(dialogue),evidence),
+                goal:BrowserAgent.goal_from_message(JSON.stringify(user))??null,
+                shared:BrowserAgent.goal_from_message(JSON.stringify(shared))??null,
+            };
+        });
+    });
+    for(const {text,goal,shared} of results.slice(0,2)){
+        expect(text).toContain('Review pending changes');
+        expect(text).toContain('SYNTHETIC_REPLY');
+        expect(text).toContain('SYNTHETIC_PROOF');
+        expect(goal).toBe('Review pending changes');
+        expect(shared).toBe(goal);
+    }
+    for(const {text,goal,shared} of results.slice(2)){
+        expect(text).toContain('withheld');
+        expect(text).not.toMatch(/SYNTHETIC_|Review pending changes/);
+        expect(goal).toBeNull();
+        expect(shared).toBeNull();
+    }
+});
+
+test('restored ambiguous privacy withholds exports and requires review before handoff',async({page})=>{
+    await page.goto('/commands.json');
+    await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js');
+        const store=await openStateStore(),id='privacy-fixture';
+        try{
+            const history=[{role:'system',content:'fixture'},
+                {role:'user',content:'SYNTHETIC_QUESTION',_i_private_context_used:null},
+                {role:'assistant',content:'SYNTHETIC_REPLY'}];
+            await store.commitSession({id,workspaceId:'default',name:id,titleSource:'manual',
+                connectionId:'',connectionIdentity:'',draft:'',revision:0,history,transcript:[],status:'idle'},0);
+            await store.commitSession({id:'recipient',workspaceId:'default',name:'Recipient',titleSource:'manual',
+                connectionId:'',connectionIdentity:'',draft:'',revision:0,history:[],transcript:[],status:'idle'},0);
+            await store.commitUi({openedSessionIds:[id,'recipient'],activeSessionId:id,activeWorkspaceId:'default'});
+        }finally{store.close();}
+    });
+    await page.goto('/');
+    await expect(page.locator('[role=tab][aria-selected=true]')).toHaveAttribute('data-session-id','privacy-fixture');
+    await page.locator('#input').fill('/export preview');
+    await page.locator('#input').press('Enter');
+    await expect(page.locator('#session-export')).toBeVisible();
+    const text=await page.locator('#session-export-text').textContent();
+    expect.soft(text).toContain('withheld');
+    expect.soft(text).not.toContain('SYNTHETIC_');
+    await page.locator('#session-export').getByRole('button',{name:'Close'}).click();
+    await page.locator('#btn-history').click();
+    await page.locator('#history-handoffs').click();
+    await page.locator('#handoff-message').fill('Review this handoff');
+    await page.evaluate(()=>{window.confirm=message=>{window.reviewRequest=message;return false;};});
+    await page.locator('#handoff-send').click();
+    expect(await page.evaluate(()=>window.reviewRequest)).toContain('private memory');
+    await expect(page.locator('#handoff-list li')).toHaveCount(0);
+    await expect(page.locator('#handoff-message')).toHaveValue('Review this handoff');
+});
+
 test('composer attaches notes once, keeps raw notes out of saved history, and cancels safely',async({page})=>{
     const secret='SYNTHETIC_PRIVATE_PROOF_308';
     await page.goto('/');

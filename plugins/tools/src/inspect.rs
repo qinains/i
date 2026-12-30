@@ -61,6 +61,16 @@ struct Version {
 }
 
 impl ReadVersions {
+    /// Full-file freshness proof only; this does not authorize disclosing any lines.
+    pub fn observed_digest(&self, path: &std::path::Path) -> Option<[u8; 32]> {
+        self.1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expected(path)
+            .ok()
+            .flatten()
+    }
+
     // Opaque per-session baseline: no paths, text or line-delta data.
     pub fn checkpoint(&self, root: &std::path::Path) -> Vec<u8> {
         use sha2::{Digest, Sha256};

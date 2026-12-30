@@ -660,23 +660,38 @@ fn read_window(
     let offset = offset.unwrap_or_else(|| entry.bytes.saturating_sub(limit));
     ensure!(offset <= entry.bytes, "invalid output offset");
     let base = header_bytes + entries[..index].iter().map(Entry::stored).sum::<usize>();
-    let mut raw = vec![0; limit.min(entry.bytes - offset)];
+    // A tail can start inside a four-byte character. Keep enough preceding
+    // bytes to distinguish that case from orphaned continuation bytes.
+    let prefix = if tail { offset.min(3) } else { 0 };
+    let start = offset - prefix;
+    let mut raw = vec![0; prefix + limit.min(entry.bytes - offset)];
     if entry.zstd_bytes.is_some() {
         reader.seek(SeekFrom::Start(base as u64))?;
         let decoded = entry.decode(&mut reader)?;
-        let end = offset + raw.len();
-        raw.copy_from_slice(&decoded[offset..end]);
+        let end = start + raw.len();
+        raw.copy_from_slice(&decoded[start..end]);
     } else {
-        reader.seek(SeekFrom::Start((base + offset) as u64))?;
+        reader.seek(SeekFrom::Start((base + start) as u64))?;
         reader.read_exact(&mut raw)?;
     }
-    if tail {
-        let skip = raw.iter().take_while(|b| **b & 0xc0 == 0x80).count();
-        raw.drain(..skip);
+    // Only a page boundary can split a code point. An incomplete final
+    // character is corruption; truncating it can return the same cursor forever.
+    let more = raw.len() < entry.bytes - start;
+    if prefix != 0 {
+        let skip = raw[prefix..]
+            .iter()
+            .take(3)
+            .take_while(|b| **b & 0xc0 == 0x80)
+            .count();
+        ensure!(
+            skip == 0 || (0..prefix).any(|i| std::str::from_utf8(&raw[i..prefix + skip]).is_ok()),
+            "invalid UTF-8 in archived output"
+        );
+        raw.drain(..prefix + skip);
     }
     let text = match String::from_utf8(raw) {
         Ok(text) => text,
-        Err(error) if !complete && error.utf8_error().error_len().is_none() => {
+        Err(error) if more && !complete && error.utf8_error().error_len().is_none() => {
             let end = error.utf8_error().valid_up_to();
             let mut raw = error.into_bytes();
             raw.truncate(end);
@@ -729,6 +744,165 @@ mod tests {
         copy_referenced(&session, &fork, &[json!(id)]).unwrap();
         assert_eq!(complete(&fork, &id, text.len()).unwrap().unwrap(), text);
         assert!(page(&fork, &other, 0, 6).unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_pack_blocks_commit_and_cleanup_without_touching_existing_outputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let mut saved = Batch::new();
+        let (id, _) = saved.push("read", "keep me").unwrap();
+        saved.commit(&path)?;
+        let dir = directory(&path, false)?.unwrap();
+        let invalid = dir.join(format!("{}.out", Batch::new().key));
+        fs::create_dir(&invalid)?;
+        fs::write(invalid.join("unrelated"), b"preserve")?;
+        let mut batch = Batch::new();
+        let (missing, _) = batch.push("read", "not stored").unwrap();
+        for err in [batch.commit(&path).unwrap_err(), remove(&path).unwrap_err()] {
+            assert!(
+                err.to_string()
+                    .contains("invalid tool output archive entry")
+            );
+        }
+        assert_eq!(fs::read(invalid.join("unrelated"))?, b"preserve");
+        assert!(complete(&path, &missing, 20)?.is_none());
+        assert_eq!(complete(&path, &id, 20)?.as_deref(), Some("keep me"));
+        Ok(())
+    }
+
+    #[test]
+    fn compression_skips_incompressible_data_and_keeps_mixed_pack_readable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let dir = directory(&path, true)?.unwrap();
+        // High-entropy ASCII at the 512-byte threshold cannot save the required
+        // 64 bytes. Only the repeated entry should be rewritten as zstd.
+        let mut batch = Batch::new();
+        let key = batch.key.clone();
+        let text = (0u64..16)
+            .flat_map(|n| Sha256::digest(n.to_le_bytes()))
+            .map(|byte| char::from(byte & 0x7f))
+            .collect::<String>();
+        let (first, _) = batch.push("read", &text).unwrap();
+        let repeated = "abc".repeat(4096);
+        let (second, _) = batch.push("read", &repeated).unwrap();
+        batch.commit(&path)?;
+        let file = dir.join(format!("{key}.out"));
+        let old_size = file.metadata()?.len();
+        let saved = compress_pack(&dir, &key, old_size)?;
+        assert!(saved > 0);
+        let bytes = fs::read(&file)?;
+        assert_eq!(bytes.len() as u64 + saved, old_size);
+        let (_, entries, _) = open_pack(&dir, &key)?;
+        assert!(entries[0].zstd_bytes.is_none());
+        assert!(entries[1].zstd_bytes.is_some());
+        assert_eq!(compress_pack(&dir, &key, old_size - saved)?, 0);
+        assert_eq!(fs::read(&file)?, bytes);
+        assert_eq!(complete(&path, &first, text.len())?, Some(text));
+        assert_eq!(complete(&path, &second, repeated.len())?, Some(repeated));
+        Ok(())
+    }
+
+    #[test]
+    fn quota_counts_unreadable_packs_and_rejects_new_ids_without_losing_old_ones() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let dir = directory(&path, true)?.unwrap();
+        // Sparse, invalid pack: maintenance cannot reclaim it by decoding it.
+        let filler = File::create_new(dir.join(format!("{}.out", Batch::new().key)))?;
+        filler.set_len(SESSION_BYTES * 4 / 5 - 1)?;
+        let mut batch = Batch::for_calls(1);
+        let (id, _) = batch.store(&path, "read", "keep me").unwrap();
+        assert!(batch.commit(&path)?, "notify when crossing the threshold");
+        let mut second = Batch::new();
+        let (other, _) = second.push("read", "newer").unwrap();
+        assert!(!second.commit(&path)?, "do not notify twice");
+        filler.set_len(SESSION_BYTES)?;
+        let before = packs(&dir)?;
+        let mut rejected = Batch::new();
+        let (missing, _) = rejected.push("read", "no space").unwrap();
+        let error = rejected.commit(&path).unwrap_err();
+        assert!(error.to_string().contains("archive full"));
+        assert_eq!(packs(&dir)?, before);
+        assert!(complete(&path, &missing, 20)?.is_none());
+        assert_eq!(complete(&path, &id, 20)?.as_deref(), Some("keep me"));
+        assert_eq!(complete(&path, &other, 20)?.as_deref(), Some("newer"));
+        Ok(())
+    }
+
+    #[test]
+    fn normal_maintenance_bounds_work_and_avoids_rewriting_cold_or_tiny_packs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("cold.json");
+        let dir = directory(&path, true)?.unwrap();
+        let mut records = Vec::new();
+        for n in 0..8 {
+            let mut batch = Batch::new();
+            batch.key = format!("{n:032x}-{n:032x}");
+            let text = format!("{n}{}", "界".repeat(1024));
+            let (id, _) = batch.push("read", &text).unwrap();
+            records.push((id, text));
+            batch.commit(&path)?;
+        }
+        let before = packs(&dir)?;
+        let saved = compact_cold(&dir, &before, SESSION_BYTES);
+        let middle = packs(&dir)?;
+        assert_eq!(before[..2], middle[..2]);
+        assert_eq!(
+            middle
+                .iter()
+                .zip(&before)
+                .filter(|(a, b)| a.1 < b.1)
+                .count(),
+            4
+        );
+        assert!(saved > 0);
+        // Under pressure, visit the entire cold set, including already compressed packs.
+        assert!(compact_cold(&dir, &middle, SESSION_BYTES * 2) > 0);
+        let after = packs(&dir)?;
+        assert_eq!(before[..2], after[..2]);
+        for (key, size) in &after[2..] {
+            assert_eq!(compress_pack(&dir, key, *size)?, 0);
+        }
+        for (id, text) in records {
+            assert_eq!(complete(&path, &id, text.len())?, Some(text));
+        }
+        let mut small = Batch::new();
+        let key = small.key.clone();
+        small.push("read", "short").unwrap();
+        small.commit(&path)?;
+        let file = dir.join(format!("{key}.out"));
+        let bytes = fs::read(&file)?;
+        assert_eq!(compress_pack(&dir, &key, bytes.len() as u64)?, 0);
+        assert_eq!(fs::read(file)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_batches_do_not_split_utf8_or_claim_a_truncated_result_is_complete() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("full.json");
+        let mut batch = Batch::new();
+        assert!(batch.store(&path, "read", "").is_none());
+        let long = format!("{}界", "a".repeat(BATCH_BYTES - 1));
+        let (id, n) = batch.store(&path, "read", &long).unwrap();
+        assert_eq!(n, BATCH_BYTES - 1);
+        assert!(batch.push("read", "界").is_none());
+        let last = batch.push("read", "!").unwrap();
+        assert!(batch.push("read", "?").is_none());
+        assert_eq!(batch.push("read", "!").unwrap(), last);
+        batch.commit(&path)?;
+        assert!(complete(&path, &id, long.len()).is_err());
+        assert_eq!(tail(&path, &id, 4)?.unwrap()["text"], "aaaa");
+        assert_eq!(complete(&path, &last.0, 1)?.as_deref(), Some("!"));
+        let mut many = Batch::new();
+        for i in 0..MAX_ITEMS {
+            assert!(many.push("read", &i.to_string()).is_some());
+        }
+        assert!(many.push("read", "overflow").is_none());
+        assert!(many.push("read", "0").is_some());
+        Ok(())
     }
 
     #[test]
@@ -928,6 +1102,206 @@ mod tests {
         assert!(page(&first, "../escape-0", 0, 4).unwrap().is_none());
         remove(&first).unwrap();
         assert!(page(&first, &id, 0, 4).unwrap().is_none());
+    }
+
+    #[test]
+    fn damaged_headers_cannot_publish_a_fork_or_change_the_source() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let fork = root.path().join("fork.json");
+        let key = Batch::new().key;
+        let id = format!("{key}-0");
+        let pack = directory(&path, true)?.unwrap().join(format!("{key}.out"));
+        let row = |n| json!({"tool":"read","bytes":n,"original_bytes":n});
+        let compressed =
+            json!({"tool":"read","bytes":BATCH_BYTES,"original_bytes":BATCH_BYTES,"zstd_bytes":1});
+        for header in [
+            json!(vec![row(0); MAX_ITEMS + 1]),
+            json!([row(BATCH_BYTES + 1)]),
+            json!([{"tool":"read","bytes":2,"original_bytes":2,"zstd_bytes":0}]),
+            json!([{"tool":"read","bytes":2,"original_bytes":2,"zstd_bytes":2}]),
+            json!([{"tool":"read","bytes":2,"original_bytes":1}]),
+            json!([{"tool":"x".repeat(65),"bytes":2,"original_bytes":2}]),
+            json!([{"tool":"x\n","bytes":2,"original_bytes":2}]),
+            json!([compressed, compressed]),
+            json!([row(3)]),
+        ] {
+            let contents = format!("{header}\nxx");
+            fs::write(&pack, &contents)?;
+            assert!(complete(&path, &id, BATCH_BYTES).is_err());
+            assert!(copy_referenced(&path, &fork, &[json!(id)]).is_err());
+            assert!(pack_files(&fork)?.is_empty());
+            assert_eq!(fs::read_to_string(&pack)?, contents);
+        }
+        fs::write(&pack, b"[]")?;
+        assert!(list(&path, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn warm_fingerprint_never_substitutes_for_checking_the_stored_result() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let mut batch = Batch::new();
+        let saved = batch.push("read", "alpha").unwrap();
+        batch.commit(&path)?;
+        let pack = &pack_files(&path)?[0];
+        let original = fs::read_to_string(pack)?;
+        let recent_read = || recent(&path, "read", "alpha");
+        assert_eq!(recent_read()?.as_ref(), Some(&saved));
+        for changed in [
+            "[]\n".into(),
+            original.replace("read", "shell"),
+            "[{\"tool\":\"read\",\"bytes\":4,\"original_bytes\":4}]\nbeta".into(),
+            original.replace("\"original_bytes\":5", "\"original_bytes\":6"),
+            original.replace("alpha", "bravo"),
+        ] {
+            fs::write(pack, changed)?;
+            assert!(recent_read()?.is_none());
+        }
+        assert!(
+            complete(&path, &saved.0, 5)
+                .unwrap_err()
+                .to_string()
+                .contains("fingerprint")
+        );
+        fs::write(pack, original)?;
+        assert_eq!(recent_read()?, Some(saved));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_or_cross_session_tail_cannot_overwrite_a_committed_append() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let fork = root.path().join("fork.json");
+        let mut initial = Batch::for_calls(1);
+        initial.key = format!("{:032x}-{:032x}", 0, 0);
+        let old = initial.store(&path, "read", "first").unwrap().0;
+        initial.commit(&path)?;
+        let append = |text: &str| {
+            let mut batch = Batch::for_calls(1);
+            let id = batch.store(&path, "read", text).unwrap().0;
+            assert!(batch.prefix.is_some());
+            (batch, id)
+        };
+        let (winner, id) = append("second");
+        let (stale, _) = append("late");
+        let (wrong_session, _) = append("other");
+        assert!(wrong_session.commit(&fork).is_err());
+        assert!(pack_files(&fork)?.is_empty());
+        winner.commit(&path)?;
+        assert!(stale.commit(&path).is_err());
+        assert_eq!(complete(&path, &old, 8)?.as_deref(), Some("first"));
+        assert_eq!(complete(&path, &id, 8)?.as_deref(), Some("second"));
+        assert_eq!(list(&path, 0)?["outputs"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_fork_paginates_only_live_entries_and_cleanup_ignores_unrelated_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let fork = root.path().join("fork.json");
+        let mut batch = Batch::for_calls(1);
+        assert!(batch.store(&path, "read", "").is_none());
+        assert!(!Batch::default().commit(&path)?);
+        copy_referenced(&path, &fork, &[])?;
+        remove(&path)?;
+        let key = batch.key.clone();
+        let mut keep = Vec::new();
+        for i in 0..MAX_ITEMS {
+            let (id, _) = batch.store(&path, "read", &format!("abc你-{i}")).unwrap();
+            if i % 2 == 0 {
+                keep.push(json!(id));
+            }
+        }
+        assert!(batch.push("shell", "overflow").is_none());
+        batch.commit(&path)?;
+        let aliases = [
+            Value::Null,
+            json!("invalid-0"),
+            json!(format!("{key}-00")),
+            json!(format!("{key}-{MAX_ITEMS}")),
+        ];
+        copy_referenced(&path, &fork, &aliases)?;
+        assert!(directory(&fork, false)?.is_none());
+        copy_referenced(&path, &fork, &keep)?;
+        let rows = list(&fork, 0)?;
+        assert_eq!(rows["next_start"], 16);
+        let rest = list(&fork, 16)?;
+        assert_eq!(rest["next_start"], Value::Null);
+        let live = [&rows, &rest]
+            .into_iter()
+            .flat_map(|page| page["outputs"].as_array().unwrap());
+        assert!(live.map(|row| &row["id"]).eq(keep.iter().rev()));
+        let id = keep[0].as_str().unwrap();
+        assert!(search(&fork, id, "", 0).is_err());
+        assert!(search(&fork, id, &"x".repeat(257), 0).is_err());
+        let dir = directory(&fork, false)?.unwrap();
+        fs::write(dir.join("not-a-pack.out"), "keep")?;
+        remove(&fork)?;
+        assert!(search(&fork, id, "abc", 0)?.is_none());
+        assert_eq!(fs::read_to_string(dir.join("not-a-pack.out"))?, "keep");
+        assert!(complete(&path, id, 8)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn tail_skips_only_a_split_utf8_prefix_not_corrupt_input() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let mut batch = Batch::new();
+        let (id, _) = batch.push("read", "𐍈!").unwrap();
+        batch.commit(&path)?;
+        assert_eq!(
+            tail(&path, &id, 4)?,
+            Some(json!({"text":"!", "offset":4, "next_offset":null}))
+        );
+        let pack = &pack_files(&path)?[0];
+        let mut bytes = fs::read(pack)?;
+        let start = bytes.len() - 5;
+        bytes[start] = 0x80;
+        fs::write(pack, &bytes)?;
+        assert!(tail(&path, &id, 5).is_err());
+        bytes[start] = b'a';
+        fs::write(pack, &bytes)?;
+        assert!(tail(&path, &id, 4).is_err());
+        bytes[start..].fill(0x80);
+        fs::write(pack, &bytes)?;
+        assert!(tail(&path, &id, 4).is_err());
+        assert_eq!(fs::read(pack)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_utf8_at_entry_end_cannot_return_a_stalled_page() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("s.json");
+        let mut batch = Batch::new();
+        let (id, _) = batch.push("read", "abc你").unwrap();
+        let (damaged, _) = batch.push("read", "abc!").unwrap();
+        batch.commit(&path)?;
+        let pack = &pack_files(&path)?[0];
+        let mut bytes = fs::read(pack)?;
+        *bytes.last_mut().unwrap() = 0xe4;
+        fs::write(pack, &bytes)?;
+        assert_eq!(
+            page(&path, &id, 0, 4)?,
+            Some(json!({"text":"abc","next_offset":3}))
+        );
+        assert_eq!(
+            page(&path, &id, 3, 4)?,
+            Some(json!({"text":"你","next_offset":null}))
+        );
+        assert_eq!(complete(&path, &id, 6)?.as_deref(), Some("abc你"));
+        assert!(complete(&path, &damaged, 4).is_err());
+        assert!(page(&path, &damaged, 3, 4).is_err());
+        assert!(page(&path, &damaged, 0, 4).is_err());
+        assert!(search(&path, &damaged, "abc", 0).is_err());
+        assert!(tail(&path, &damaged, 4).is_err());
+        assert_eq!(fs::read(pack)?, bytes);
+        Ok(())
     }
 
     #[cfg(unix)]

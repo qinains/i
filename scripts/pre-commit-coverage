@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ -x /opt/homebrew/opt/llvm@22/bin/llvm-cov ] && rustup toolchain list | grep -q '^1\.97\.1-'; then
+    export PATH="/opt/homebrew/opt/llvm@22/bin:$PATH" RUSTUP_TOOLCHAIN=1.97.1
+fi
+exec python3 -I scripts/coverage_gate.py

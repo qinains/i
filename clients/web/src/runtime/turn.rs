@@ -7,8 +7,16 @@ impl BrowserAgent {
         images_json: &str,
         notes_json: &str,
         plan_json: &str,
+        admission: Option<String>,
     ) -> Result<JsValue> {
         self.goal_notice.take();
+        let goal_snapshot = self.goal_snapshot.take();
+        if let Some(snapshot) = &goal_snapshot {
+            ensure!(
+                snapshot["prompt"] == task && notes_json == "[]",
+                "goal snapshot does not match local task"
+            );
+        }
         let (requests, usd) = self.goal_allowance.take();
         let verifier = Verification::parse(plan_json, &self.workspace.fs)?;
         ensure!(notes_json.len() <= 8192, "selected memories exceed 8 KiB");
@@ -83,6 +91,9 @@ impl BrowserAgent {
         let mut input = json!({"role":"user","content":content});
         if private_context.is_some() {
             input["_i_private_context_used"] = json!(true);
+        } else if let Some(id) = admission {
+            ensure!(!id.is_empty() && id.len() <= 64, "invalid admission ID");
+            input["_i_admission_id"] = json!(id);
         }
         history.push(input);
         self.cancelled.set(false);
@@ -100,7 +111,20 @@ impl BrowserAgent {
         } else {
             None
         };
+        {
+            let mut input = self.input.borrow_mut();
+            input.turn = input
+                .turn
+                .checked_add(1)
+                .context("live input id exhausted")?;
+        }
         let mut host = BrowserHost {
+            input: self.input.clone(),
+            async_question: self
+                .async_question
+                .take()
+                .filter(|_| private_context.is_none()),
+            goal_snapshot,
             files_loaded: files_loaded(&history),
             repairs: Default::default(),
             goal_notice: self.goal_notice.clone(),
@@ -117,6 +141,7 @@ impl BrowserAgent {
             history_reader: self.state.borrow().history_reader.clone(),
             saved: history.clone(),
             journal: None,
+            tool_succeeded: false,
             run,
             usage,
             private_context,
@@ -140,6 +165,13 @@ impl BrowserAgent {
             last_wire_image: None,
         };
         let result = agent::run(&mut host, &mut history, max_steps).await;
+        {
+            let mut input = self.input.borrow_mut();
+            *input = LiveInput {
+                turn: input.turn,
+                ..Default::default()
+            };
+        }
         host.sync_expanded(&mut history)?;
         if host.unsent_context {
             history.pop();

@@ -72,7 +72,9 @@ fn store(session: &Path, url: &str) -> Result<String> {
     match fs::symlink_metadata(&file) {
         Ok(meta) => {
             ensure!(
-                meta.is_file() && meta.len() == url.len() as u64,
+                meta.is_file()
+                    && meta.len() == url.len() as u64
+                    && super::session_log::bytes(&file, url.len())? == url.as_bytes(),
                 "damaged session image blob"
             );
             return Ok(hash);
@@ -355,6 +357,100 @@ fn original_chunks_verify_only_the_requested_range_after_first_read() {
         ("end!".to_owned(), false)
     );
     assert!(image.read(&path, &hash, 0, true).is_err());
+}
+
+#[test]
+fn image_read_rejects_bad_offsets_and_rechecks_full_previews() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("session.json");
+    let mut image = VerifiedImage::default();
+    let id = store(&path, "data:image/png;base64,AA==")?;
+    for (offset, original) in [(1, true), (PART, false), (PART, true)] {
+        assert!(image.read(&path, &id, offset, original).is_err());
+    }
+    for data in [
+        "data:image/png;base64,",
+        "data:image/png;base64,图",
+        "data:image/png,AA==",
+    ] {
+        let invalid = store(&path, data)?;
+        assert!(image.read(&path, &invalid, 0, true).is_err());
+    }
+    assert_eq!(image.read(&path, &id, 0, true)?, ("AA==".into(), false));
+    let file = blob_path(&path, &id)?;
+    fs::write(&file, "short")?;
+    assert!(image.read(&path, &id, 0, true).is_err());
+    assert!(image.read(&path, &id, 0, false).is_err());
+    fs::write(&file, "data:image/png;base64,AA==")?;
+    assert_eq!(image.read(&path, &id, 0, false)?, ("AA==".into(), false));
+    Ok(())
+}
+
+#[test]
+fn blob_collection_skips_unrecognized_and_oversized_files_and_respects_quota() -> Result<()> {
+    use super::session_log::{Writer, read};
+    use std::time::Duration;
+    let root = tempfile::tempdir()?;
+    let session = root.path().join("session.json");
+    let mut writer = Writer::open(&session, root.path())?;
+    writer.commit(&[json!({"role":"user","content":"original"})], &Value::Null)?;
+    let before = read(&session)?;
+    let scan = || unreferenced(&session, root.path(), Duration::ZERO);
+    assert!(scan()?.is_empty());
+    let dir = directory(&session)?;
+    assert!(!dir.exists());
+    let url = "data:image/png;base64,AA==";
+    let id = store(&session, url)?;
+    let file = blob_path(&session, &id)?;
+    let unrelated = dir.join(format!("{}.img", "A".repeat(64)));
+    fs::write(&unrelated, b"foreign")?;
+    let other = store(&session, "not an image")?;
+    let mismatched = dir.join(format!("{}.img", "b".repeat(64)));
+    fs::write(&mismatched, url)?;
+    let large = dir.join(format!("{}.img", "c".repeat(64)));
+    let sparse = fs::File::create(&large)?;
+    sparse.set_len(ITEM_MAX as u64 + 1)?;
+    assert_eq!(scan()?, vec![(file.clone(), url.len() as u64)]);
+    assert_eq!(pool(&session)?.len(), 4);
+    sparse.set_len(POOL_MAX)?;
+    assert!(scan().is_err());
+    let new = "data:image/png;base64,AQ==";
+    assert!(store(&session, new).is_err());
+    assert!(!blob_path(&session, &i_protocol::image_blob_id(new))?.exists());
+    assert_eq!(store(&session, url)?, id);
+    assert_eq!(resolve(&session, &other)?, "not an image");
+    assert_eq!(fs::read_to_string(unrelated)?, "foreign");
+    assert_eq!(fs::read_to_string(mismatched)?, url);
+    assert_eq!(fs::read_to_string(&file)?, url);
+    assert_eq!(read(&session)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_orphan_cannot_be_published_as_a_new_message() -> Result<()> {
+    use super::session_log::{Writer, read};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("session.json");
+    let mut writer = Writer::open(&path, root.path())?;
+    let mut history = vec![json!({"role":"user","content":"original"})];
+    writer.commit(&history, &Value::Null)?;
+    let before = read(&path)?;
+    let url = "data:image/png;base64,AA==";
+    let id = store(&path, url)?;
+    let blob = blob_path(&path, &id)?;
+    history.push(json!({"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]}));
+    for damaged in ["data:image/png;base64,AQ==", "short"] {
+        fs::write(&blob, damaged)?;
+        let error = writer.commit(&history, &Value::Null).unwrap_err();
+        assert!(error.to_string().contains("damaged session image blob"));
+        assert_eq!(fs::read_to_string(&blob)?, damaged);
+        assert_eq!(read(&path)?, before);
+    }
+    fs::write(&blob, url)?;
+    writer.commit(&history, &Value::Null)?;
+    assert_eq!(read(&path)?["messages"], json!(history));
+    assert_eq!(pool(&path)?.len(), 1);
+    Ok(())
 }
 
 #[test]

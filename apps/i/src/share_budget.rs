@@ -54,6 +54,31 @@ fn update(path: &Path, change: impl FnOnce(&mut Ledger) -> Result<()>) -> Result
 }
 
 impl Budget {
+    pub(super) fn metered_goal(&self) -> bool {
+        self.goal.is_some()
+    }
+
+    pub(super) fn reserve_quoted(
+        &self,
+        micros: u64,
+        tokens: u64,
+        review: Option<&i_services::fleet::ledger::Config>,
+    ) -> Result<Ticket> {
+        let Some(meter) = &self.goal else {
+            return self.reserve();
+        };
+        let spare = review
+            .map(|config| i_services::goal_budget::Headroom {
+                requests: config.reserve_requests,
+                micros: config.reserve_micros,
+                tokens: config.reserve_tokens,
+            })
+            .unwrap_or_default();
+        meter
+            .reserve_quoted(micros, tokens, spare)
+            .map(Ticket::Goal)
+    }
+
     pub(super) fn goal(
         session: Option<&Path>,
         id: &str,
@@ -203,5 +228,45 @@ mod tests {
         std::fs::write(&file, b"{").unwrap();
         assert!(open().reserve().is_err());
         assert_eq!(std::fs::read(file).unwrap(), b"{");
+    }
+
+    #[test]
+    fn invalid_or_duplicate_settlement_cannot_change_the_share_ledger() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("demo.json");
+        let file = dir.path().join("demo.json.share-budget");
+        let open = |cap| {
+            Budget::new(
+                Some(&path),
+                &ShareLimits {
+                    session_max_estimated_usd: Some(cap),
+                    ..Default::default()
+                },
+            )
+        };
+        for invalid in [0., f64::INFINITY] {
+            assert!(open(invalid).is_err());
+        }
+        let b = open(1.)?;
+        let t = b.reserve()?;
+        let held = std::fs::read(&file)?;
+        assert!(t.settle(Some(-1.), None).is_err());
+        assert!(
+            Ticket::Share(Some((file.clone(), 2)))
+                .settle(Some(0.1), None)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&file)?, held);
+        for (total, priced) in [(-1., 0), (0., 2)] {
+            let invalid = serde_json::to_vec(&Ledger {
+                requests: 1,
+                priced,
+                estimated_usd: total,
+            })?;
+            std::fs::write(&file, &invalid)?;
+            assert!(b.reserve().is_err());
+            assert_eq!(std::fs::read(&file)?, invalid);
+        }
+        Ok(())
     }
 }

@@ -26,3 +26,15 @@ pub fn cache_weight(value: &Value) -> usize {
         _ => 0,
     }
 }
+
+#[test]
+fn cache_identity_preserves_nested_order_and_number_representation() {
+    use serde_json::json;
+    let saved = json!({"values":["界",-0.0]});
+    let roundtrip = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(same_json(&saved, &roundtrip));
+    assert!(!same_json(&saved, &json!({"values":["界",0.0]})));
+    assert!(!same_json(&saved, &json!({"values":[-0.0,"界"]})));
+    assert!(!same_json(&saved, &json!({"values":["界"]})));
+    assert_eq!(cache_weight(&saved), 4 * 128 + "values".len() + "界".len());
+}

@@ -34,6 +34,7 @@ fn session_console(root: &Path, input: &[u8], name: Option<&str>) -> Output {
     let mut cmd = plugin_command();
     support::isolate(&mut cmd, root);
     let mut child = cmd
+        .env("I_OFFLINE_RATES", "1")
         .args([
             "console",
             "--bin",
@@ -95,6 +96,36 @@ fn session_console(root: &Path, input: &[u8], name: Option<&str>) -> Output {
     output.stderr = reader.join().unwrap();
     output
 }
+#[test]
+fn offline_model_picker_distinguishes_cached_builtin_and_missing_rates() {
+    let root = tempfile::tempdir().unwrap();
+    let config = setup(root.path(), false);
+    let login = console(root.path(), b"/login chatgpt\n1\n/exit\n");
+    assert!(login.status.success());
+    let before = fs::read(&config).unwrap();
+    let cache = root.path().join(".app/cache");
+    fs::create_dir_all(&cache).unwrap();
+    let file = cache.join("chatgpt-standard-rates.json");
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    for (checked, label) in [(now, "checked 0h ago"), (1, "stale · checked ")] {
+        let snapshot = json!({"checked":checked,"prices":{"fixture-model":[7,1,21]}}).to_string();
+        fs::write(&file, &snapshot).unwrap();
+        let output = console(root.path(), b"/model\n/cancel\n/exit\n");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1  fixture-model  [$7/21]"), "{text}");
+        assert!(
+            text.contains("2  gpt-6.2-sol  [$2/10 · built-in]"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("Rate snapshot ({label}")), "{text}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), snapshot);
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert!(!cache.join("chatgpt-rates.attempt").exists());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture connection reply"));
+    }
+}
+
 #[test]
 fn unified_login_selects_model_and_executes_next_task_without_manual_config() {
     let root = tempfile::tempdir().unwrap();
@@ -260,7 +291,7 @@ fn meter(output: &Output) -> Value {
 
 #[cfg(feature = "bundled")]
 #[test]
-fn local_retry_confirmation_resumes_only_the_interrupted_request() {
+fn local_uncertain_retry_needs_separate_consent_and_stops_at_limits() {
     let root = tempfile::tempdir().unwrap();
     let config = setup(root.path(), false);
     assert!(
@@ -273,8 +304,177 @@ fn local_retry_confirmation_resumes_only_the_interrupted_request() {
     settings["managed_attempt_limit"] = json!(4);
     fs::write(&config, settings.to_string()).unwrap();
     let path = root.path().join(".app/data/connect-failure-once");
-    for (answer, success) in [(0, false), (1, true)] {
-        fs::write(&path, "response_transport_uncertain").unwrap();
+    let transport = [
+        (None, None, 4, 4, false, 0),
+        (Some(2), None, 4, 4, false, 0),
+        (None, Some(json!(0)), 4, 4, false, 0),
+        (Some(0), Some(json!(2)), 4, 4, false, 0),
+        (None, Some(json!(2)), 4, 4, true, 0),
+        (None, Some(json!(2)), 1, 4, false, 0),
+        (None, Some(json!(2)), 4, 1, false, 0),
+        (Some(1), Some(json!(2)), 4, 4, false, 1),
+        (None, Some(json!(1)), 4, 4, false, 1),
+        (None, Some(json!(2)), 2, 4, false, 1),
+        (None, Some(json!(2)), 4, 4, false, 2),
+        (None, Some(json!("unlimited")), 6, 6, false, 4),
+        (None, Some(json!("unlimited")), 2, 6, false, 1),
+    ];
+    let body = [
+        (Some(2), None, 4, 4, false, 0),
+        (Some(2), Some(json!(1)), 4, 4, false, 1),
+        (Some(2), Some(json!(2)), 4, 4, false, 2),
+    ];
+    let arguments = [
+        (true, 4, (None, Some(json!("unlimited")), 6, 6, false, 4)),
+        (false, 2, (None, Some(json!("unlimited")), 4, 4, false, 0)),
+        (true, 2, (None, Some(json!(1)), 6, 6, false, 1)),
+        (true, 2, (None, Some(json!("unlimited")), 4, 4, true, 0)),
+        (true, 2, (None, Some(json!("unlimited")), 1, 4, false, 0)),
+        (true, 2, (None, Some(json!("unlimited")), 4, 1, false, 0)),
+        (true, 2, (Some(0), Some(json!(1)), 4, 4, false, 0)),
+        (true, 2, (None, None, 4, 4, false, 0)),
+        (true, 1, (None, Some(json!(1)), 4, 4, false, 1)),
+    ];
+    let cases = transport
+        .into_iter()
+        .map(|case| ("response_transport_uncertain", case))
+        .chain(
+            body.into_iter()
+                .map(|case| ("response_body_interrupted", case)),
+        )
+        .map(|(kind, case)| (kind, false, if case.5 == 4 { 4 } else { 2 }, case))
+        .chain(arguments.into_iter().map(|(enabled, faults, case)| {
+            ("function_arguments_interrupted", enabled, faults, case)
+        }));
+    for (kind, enabled, faults, (limit, replay_limit, request_limit, attempts, shared, expected)) in
+        cases
+    {
+        let tool_stream = kind == "function_arguments_interrupted";
+        settings["retry_interrupted_tools"] = json!(enabled);
+        settings["network_retries"] = json!(limit);
+        settings["managed_attempt_limit"] = json!(attempts);
+        settings["resources"]["max_requests"] = json!(request_limit);
+        if let Some(cap) = replay_limit {
+            settings["uncertain_retries"] = cap;
+        } else {
+            settings
+                .as_object_mut()
+                .unwrap()
+                .remove("uncertain_retries");
+        }
+        fs::write(&config, settings.to_string()).unwrap();
+        fs::write(&path, vec![kind; faults].join("\n")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, root.path());
+        let inbox = root.path().join("transport-events.json");
+        let turn = i_session::steering::begin_turn(&inbox, false, None).unwrap();
+        if shared {
+            command.env("I_CONSOLE_SHARED_TASK", "fixture");
+        } else {
+            command
+                .env(i_session::steering::INBOX_ENV, &inbox)
+                .env(i_session::steering::TURN_ENV, &turn);
+        }
+        let output = command
+            .arg("-C")
+            .arg(root.path())
+            .arg("--config")
+            .arg(&config)
+            .arg("one request")
+            .env("I_APPROVAL_TOKEN", "fixture")
+            .env("I_CONSOLE_QUESTIONS", "1")
+            .env("I_CONSOLE_TOOL_DETAILS", "1")
+            .env("I_CONSOLE_LIVE_RETRY", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!err.contains(":question:"), "{err}");
+        assert_eq!(err.matches(":retry:").count(), expected, "{err}");
+        assert_eq!(output.status.success(), expected == faults, "{err}");
+        if expected == faults {
+            if tool_stream {
+                assert!(
+                    err.contains(":retry:2:response_transport_uncertain:1"),
+                    "{err}"
+                );
+            } else {
+                assert!(
+                    err.contains(":retry:1:") && err.contains(":retry:2:"),
+                    "{err}"
+                );
+            }
+            assert!(!path.exists());
+        } else {
+            assert!(err.contains(":submission-unknown"), "{err}");
+            if expected == 0 {
+                assert_eq!(fs::read_to_string(&path).unwrap(), kind);
+            } else {
+                assert!(!path.exists());
+            }
+        }
+        let last = err
+            .split('\x1e')
+            .filter_map(|s| s.strip_prefix("fixture:resources:"))
+            .next_back()
+            .unwrap();
+        let usage: Value = serde_json::from_str(last).unwrap();
+        assert_eq!(usage["requests"], expected + 1);
+        if tool_stream {
+            let network = err
+                .split('\x1e')
+                .find_map(|s| s.strip_prefix("fixture:network:"))
+                .unwrap();
+            let summary: i_protocol::NetworkSummary = serde_json::from_str(network).unwrap();
+            assert_eq!(summary.tool_retries, expected as u64);
+            assert_eq!(
+                summary.tool_interruptions,
+                (expected + 1).min(faults) as u64
+            );
+            assert_eq!(summary.attempts, expected as u64 + 1);
+        }
+        use i_protocol::harness::HarnessEvent::{NetworkLost, NetworkRestored};
+        let events: Vec<_> = i_session::steering::timeline(&inbox)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.turn_id == turn && matches!(row.kind, NetworkLost | NetworkRestored))
+            .map(|row| row.kind)
+            .collect();
+        if shared {
+            assert!(events.is_empty());
+        } else if expected == faults {
+            assert_eq!(events, [NetworkLost, NetworkRestored]);
+        } else {
+            assert_eq!(events, [NetworkLost]);
+        }
+        let _ = fs::remove_file(root.path().join(".app/data/replayed-history.json"));
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn steering_during_uncertain_reconnect_does_not_send_another_request() {
+    use std::io::{BufRead, BufReader};
+    let root = tempfile::tempdir().unwrap();
+    let config = setup(root.path(), false);
+    assert!(
+        console(root.path(), b"/login chatgpt\n1\n/exit\n")
+            .status
+            .success()
+    );
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["network_retries"] = json!(3);
+    settings["uncertain_retries"] = json!("unlimited");
+    fs::write(&config, settings.to_string()).unwrap();
+    let fault = root.path().join(".app/data/connect-failure-once");
+    // A later failure before submission cannot resolve the first uncertain POST.
+    for (attempt, failure) in [
+        (1, "response_transport_uncertain"),
+        (2, "response_transport_uncertain\nconnect_interrupted"),
+    ] {
+        let inbox = root.path().join(format!("inbox-{attempt}.json"));
+        let turn = i_session::steering::begin_turn(&inbox, false, None).unwrap();
+        fs::write(&fault, format!("{failure}\nnot_expected")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
         support::isolate(&mut command, root.path());
         let mut child = command
@@ -287,17 +487,71 @@ fn local_retry_confirmation_resumes_only_the_interrupted_request() {
             .env("I_CONSOLE_QUESTIONS", "1")
             .env("I_CONSOLE_TOOL_DETAILS", "1")
             .env("I_CONSOLE_LIVE_RETRY", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .env(i_session::steering::INBOX_ENV, &inbox)
+            .env(i_session::steering::TURN_ENV, turn)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{}", json!({"choice":answer})).unwrap();
-        let output = child.wait_with_output().unwrap();
-        let err = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(err.matches(":question:").count(), 1, "{err}");
-        assert_eq!(output.status.success(), success, "{err}");
+        let mut frames = BufReader::new(child.stderr.take().unwrap());
+        let mut stderr = Vec::new();
+        let mut retries = 0;
+        loop {
+            let start = stderr.len();
+            if frames.read_until(0x1e, &mut stderr).unwrap() == 0 {
+                break;
+            }
+            if stderr[start..].starts_with(b"fixture:retry:") {
+                retries += 1;
+                if retries == attempt {
+                    i_session::steering::enqueue_local(&inbox, "inspect only").unwrap();
+                }
+            }
+        }
+        let err = String::from_utf8_lossy(&stderr);
+        assert!(!child.wait().unwrap().success(), "{err}");
+        assert!(err.contains(":submission-unknown"), "{err}");
+        assert_eq!(retries, attempt, "{err}");
+        assert_eq!(err.matches("fixture:retry-done").count(), retries, "{err}");
+        assert_eq!(fs::read_to_string(&fault).unwrap(), "not_expected");
+        assert!(i_session::steering::has_pending(&inbox).unwrap());
     }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn temporary_refusals_recover_after_four_retries_without_user_input() {
+    let root = tempfile::tempdir().unwrap();
+    let config = setup(root.path(), false);
+    assert!(
+        console(root.path(), b"/login chatgpt\n1\n/exit\n")
+            .status
+            .success()
+    );
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings.as_object_mut().unwrap().remove("network_retries");
+    settings["managed_attempt_limit"] = json!(6);
+    fs::write(config, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let data = root.path().join(".app/data");
+    let fault = data.join("connect-failure-once");
+    let refusal = "subscription_sharing_user_unavailable:0";
+    fs::write(
+        &fault,
+        format!("{refusal}\n{refusal}\nrate_limit_exceeded:0\n{refusal}"),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let output = console(root.path(), b"wait for provider\n/exit\n");
+    let resources = meter(&output);
+    let net = &resources["network"];
+    assert_eq!(net["managed_worker_attempts"], 5);
+    assert!(output.status.success());
+    assert!(started.elapsed().as_secs() >= 14);
+    assert_eq!(net["safe_retries"], 4);
+    assert_eq!(net["uncertain_retries"], 0);
+    assert_eq!(resources["requests"], 1);
+    assert!(!fault.exists() && !data.join("replayed-history.json").exists());
 }
 
 #[cfg(feature = "bundled")]
@@ -367,7 +621,7 @@ fn bounded_managed_attempts_retry_safe_errors_only_and_record_each_attempt() {
 
     fs::write(
         data.join("connect-failure-once"),
-        "response_transport_uncertain",
+        "subscription_sharing_user_unavailable:1",
     )
     .unwrap();
     let output = console(root.path(), b"recover after network switch\n/exit\n");
@@ -378,9 +632,10 @@ fn bounded_managed_attempts_retry_safe_errors_only_and_record_each_attempt() {
     );
     let network = &meter(&output)["network"];
     assert_eq!(network["managed_worker_attempts"], 2);
-    assert_eq!(network["safe_retries"], 0);
-    assert_eq!(network["uncertain_retries"], 1);
-    assert_eq!(network["attempts"][0]["stage"], "submission_unknown");
+    assert_eq!(network["safe_retries"], 1);
+    assert_eq!(network["uncertain_retries"], 0);
+    assert_eq!(network["attempts"][0]["stage"], "provider_rejected");
+    assert_eq!(network["attempts"][0]["diagnostic_phase"], "http_rejection");
     assert!(!data.join("replayed-history.json").exists());
 
     let failures = data.join("refresh-failures");
@@ -404,6 +659,14 @@ fn bounded_managed_attempts_retry_safe_errors_only_and_record_each_attempt() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("provider_invalid_response"));
     let unknown = meter(&output);
     assert_eq!(unknown["diagnostic_phase"], "response_body");
+    let notice = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        (notice.contains("Response incomplete or invalid")
+            || notice.contains("厂商响应不完整或无效"))
+            && notice.contains("/recover"),
+        "{notice}"
+    );
+    assert!(!notice.contains("Turn failed:"));
     assert_eq!(unknown["failure_stage"], "response_incomplete_or_invalid");
     let network = &unknown["network"];
     assert_eq!(network["managed_worker_attempts"], 1);
@@ -411,6 +674,512 @@ fn bounded_managed_attempts_retry_safe_errors_only_and_record_each_attempt() {
     assert_eq!(network["attempts"][0]["stage"], unknown["failure_stage"]);
     assert_eq!(network["attempts"][0]["diagnostic_phase"], "response_body");
     assert!(data.join("replayed-history.json").is_file());
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn bounded_managed_attempts_hold_on_limit_and_invalid_refusal() {
+    for (failure, limit, retries, expected) in [
+        ("rate_limit_exceeded:2", 2, 4, 2),
+        ("rate_limit_exceeded:2", 6, 1, 2),
+        ("subscription_sharing_user_unavailable:301", 2, 4, 1),
+        ("subscription_sharing_user_unavailable:0", 1, 4, 1),
+        ("subscription_sharing_user_unavailable:0", 2, 0, 1),
+        ("unknown:1", 2, 4, 1),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = setup(root.path(), false);
+        assert!(
+            console(root.path(), b"/login chatgpt\n1\n/exit\n")
+                .status
+                .success()
+        );
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["managed_attempt_limit"] = json!(limit);
+        settings["network_retries"] = json!(retries);
+        fs::write(config, settings.to_string()).unwrap();
+        let file = root.path().join(".app/data/connect-failure-once");
+        fs::write(&file, format!("{failure}\n{failure}\nnever")).unwrap();
+        let start = std::time::Instant::now();
+        let output = console(root.path(), b"refused\n/exit\n");
+        assert!(!output.status.success());
+        let resources = meter(&output);
+        assert_eq!(resources["failure_stage"], "provider_rejected");
+        assert_eq!(resources["network"]["managed_worker_attempts"], expected);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("inference was not submitted"));
+        if expected == 2 {
+            assert!(start.elapsed().as_secs() >= 2);
+        }
+        assert_eq!(
+            fs::read_to_string(file).unwrap(),
+            if expected == 2 {
+                "never".to_owned()
+            } else {
+                format!("{failure}\nnever")
+            }
+        );
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn recovery_hints_require_the_matching_phase_and_never_grant_a_retry() {
+    for (phase, hint, language, expected) in [
+        (
+            "http_rejection",
+            "astra_persistent",
+            "zh-CN",
+            "退出持续推理",
+        ),
+        (
+            "http_rejection",
+            "astra_persistent",
+            "en",
+            "exit persistent mode",
+        ),
+        (
+            "response_body",
+            "tool_stream_interrupted",
+            "zh-CN",
+            "本次待处理的工具未执行",
+        ),
+        (
+            "response_body",
+            "tool_stream_interrupted",
+            "en",
+            "Pending tools were not executed",
+        ),
+        (
+            "response_body",
+            "tool_stream_after_completion",
+            "zh-CN",
+            "已收到完成事件",
+        ),
+        (
+            "response_body",
+            "tool_stream_after_completion",
+            "en",
+            "A completion event was received",
+        ),
+        (
+            "response_body",
+            "tool_stream_partial_frame",
+            "en",
+            "an incomplete trailing event",
+        ),
+        (
+            "response_body",
+            "tool_stream_partial_frame",
+            "zh-CN",
+            "末尾有未收完整的事件",
+        ),
+        ("http_rejection", "tool_stream_partial_frame", "en", ""),
+        ("http_rejection", "tool_stream_after_completion", "en", ""),
+        ("response_body", "astra_persistent", "en", ""),
+        ("http_rejection", "tool_stream_interrupted", "en", ""),
+        ("http_rejection", "PRIVATE_UNKNOWN", "en", ""),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = setup(root.path(), false);
+        assert!(
+            console(root.path(), b"/login chatgpt\n1\n/exit\n")
+                .status
+                .success()
+        );
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["managed_attempt_limit"] = json!(3);
+        settings["network_retries"] = json!(2);
+        settings["uncertain_retries"] = json!(1);
+        settings["retry_interrupted_tools"] = json!(true);
+        fs::write(config, settings.to_string()).unwrap();
+        fs::write(
+            root.path().join(".app/config/language.json"),
+            json!(language).to_string(),
+        )
+        .unwrap();
+        let sequence = root.path().join(".app/data/connect-failure-once");
+        fs::write(&sequence, format!("{phase}/{hint}\nnever")).unwrap();
+        let output = console(root.path(), b"read a fixture\n/exit\n");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(!text.contains("PRIVATE_UNKNOWN"));
+        assert!(text.contains(expected), "{phase} {hint}: {text}");
+        let switch = !expected.is_empty() && phase == "http_rejection";
+        for command in ["/model gpt-6.3-astra auto", "/model status"] {
+            assert_eq!(text.matches(command).count(), usize::from(switch), "{text}");
+        }
+        if !expected.is_empty() && phase == "response_body" {
+            if hint == "tool_stream_after_completion" {
+                assert!(
+                    !text.contains("未收到完成事件")
+                        && !text.contains("without a completion event")
+                );
+                assert!(text.contains(if language == "zh-CN" {
+                    "本次待处理的工具未执行"
+                } else {
+                    "Pending tools were not executed"
+                }));
+            }
+            for command in ["/events network", "/history", "/recover"] {
+                assert_eq!(text.matches(command).count(), 1, "{text}");
+            }
+            assert!(
+                text.contains(if language == "zh-CN" {
+                    "重发可能重复计费"
+                } else {
+                    "Resending may incur duplicate charges"
+                }),
+                "{text}"
+            );
+        } else {
+            assert!(!text.contains("Pending tools were not executed"));
+        }
+        let resources = meter(&output);
+        let network = &resources["network"];
+        assert_eq!(resources["requests"], 1);
+        assert_eq!(network["managed_worker_attempts"], 1);
+        assert_eq!(network["safe_retries"], 0);
+        assert_eq!(network["uncertain_retries"], 0);
+        assert_eq!(network["attempts"][0]["diagnostic_phase"], phase);
+        assert_eq!(fs::read_to_string(sequence).unwrap(), "never");
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn standalone_stream_interruption_keeps_billing_and_recovery_advice() {
+    for (hint, language, warning, event) in [
+        (
+            "tool_stream_interrupted",
+            "zh-CN",
+            "请求可能已计费",
+            "未收到完成事件",
+        ),
+        (
+            "tool_stream_interrupted",
+            "en",
+            "may have been billed",
+            "without a completion event",
+        ),
+        (
+            "tool_stream_partial_frame",
+            "zh-CN",
+            "请求可能已计费",
+            "末尾有未收完整的事件",
+        ),
+        (
+            "tool_stream_partial_frame",
+            "en",
+            "may have been billed",
+            "an incomplete trailing event",
+        ),
+        (
+            "tool_stream_after_completion",
+            "zh-CN",
+            "请求可能已计费",
+            "已收到完成事件",
+        ),
+        (
+            "tool_stream_after_completion",
+            "en",
+            "may have been billed",
+            "A completion event was received",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = setup(root.path(), false);
+        assert!(
+            console(root.path(), b"/login chatgpt\n1\n/exit\n")
+                .status
+                .success()
+        );
+        fs::write(
+            root.path().join(".app/config/language.json"),
+            json!(language).to_string(),
+        )
+        .unwrap();
+        let sequence = root.path().join(".app/data/connect-failure-once");
+        fs::write(&sequence, format!("response_body/{hint}\nnever")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, root.path());
+        let output = command
+            .arg("-C")
+            .arg(root.path())
+            .arg("--config")
+            .arg(config)
+            .arg("one request")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr);
+        for expected in [warning, event, "/events network", "/history", "/recover"] {
+            assert_eq!(text.matches(expected).count(), 1, "{text}");
+        }
+        assert_eq!(fs::read_to_string(sequence).unwrap(), "never");
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn conflicting_retry_code_cannot_override_provider_rejection() {
+    // A suffixed fixture code sends http_rejection and Retry-After. Neither
+    // a pre-submit code nor an uncertain retry allowance can authorize replay.
+    for code in [
+        "connect_timeout",
+        "connect_interrupted",
+        "connect_unreachable",
+        "auth_signing_keys_unavailable",
+        "auth_refresh_not_applied",
+        "response_transport_uncertain",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = setup(root.path(), false);
+        assert!(
+            console(root.path(), b"/login chatgpt\n1\n/exit\n")
+                .status
+                .success()
+        );
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["managed_attempt_limit"] = json!(3);
+        settings["network_retries"] = json!(2);
+        settings["uncertain_retries"] = json!(1);
+        fs::write(config, settings.to_string()).unwrap();
+        let data = root.path().join(".app/data");
+        let sequence = data.join("connect-failure-once");
+        fs::write(&sequence, format!("{code}:0\nnever")).unwrap();
+        let output = console(root.path(), b"conflicting failure\n/exit\n");
+        assert!(!output.status.success(), "{code}");
+        let resources = meter(&output);
+        let network = &resources["network"];
+        assert_eq!(network["managed_worker_attempts"], 1, "{code}: {network}");
+        assert_eq!(network["safe_retries"], 0);
+        assert_eq!(network["uncertain_retries"], 0);
+        assert_eq!(resources["requests"], 1);
+        assert_eq!(
+            resources["failure_stage"], "provider_rejected",
+            "{code}: {network}"
+        );
+        assert_eq!(network["attempts"][0]["stage"], "provider_rejected");
+        assert_eq!(network["attempts"][0]["diagnostic_phase"], "http_rejection");
+        assert!(network["last_safe_failure_kind"].is_null());
+        assert_eq!(fs::read_to_string(sequence).unwrap(), "never");
+        assert!(data.join("replayed-history.json").is_file());
+    }
+}
+
+// Drive the same task channel as an interactive console. Piped console input
+// intentionally leaves tool details off and prints the full error chain.
+#[cfg(feature = "bundled")]
+fn interrupted_console_task(root: &Path, config: &Path) -> Output {
+    let inbox = root.join("transport-events.json");
+    let turn = i_session::steering::begin_turn(&inbox, false, None).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+    support::isolate(&mut command, root);
+    command
+        .arg("-C")
+        .arg(root)
+        .arg("--config")
+        .arg(config)
+        .arg("one request")
+        .env("I_APPROVAL_TOKEN", "fixture")
+        .env("I_CONSOLE_QUESTIONS", "1")
+        .env("I_CONSOLE_TOOL_DETAILS", "1")
+        .env("I_CONSOLE_LIVE_RETRY", "1")
+        .env("I_CONSOLE_CANCEL_FILE", root.join("cancel"))
+        .env(i_session::steering::INBOX_ENV, &inbox)
+        .env(i_session::steering::TURN_ENV, turn)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn uncertain_console_diagnostics_distinguish_transport_body_and_tool_arguments() {
+    for (kind, phase, en, zh) in [
+        (
+            "response_transport_uncertain",
+            "response_transport",
+            "Interrupted while waiting for the model response",
+            "等待模型响应时连接中断",
+        ),
+        (
+            "response_body_interrupted",
+            "response_body",
+            "Interrupted while reading the model response",
+            "读取模型回复时连接中断",
+        ),
+        (
+            "function_arguments_interrupted",
+            "response_body",
+            "Interrupted while receiving tool arguments; incomplete call discarded",
+            "接收工具参数时连接中断，已丢弃不完整的调用",
+        ),
+    ] {
+        // The noninteractive report includes the per-attempt trace; an
+        // interactive task streams the budget and network summary separately.
+        for (language, expected) in [("en", None), ("en", Some(en)), ("zh-CN", Some(zh))] {
+            let root = tempfile::tempdir().unwrap();
+            let config = setup(root.path(), false);
+            assert!(
+                console(root.path(), b"/login chatgpt\n1\n/exit\n")
+                    .status
+                    .success()
+            );
+            let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            settings["managed_attempt_limit"] = json!(2);
+            settings["uncertain_retries"] = json!(0);
+            settings["resources"]["max_requests"] = json!(2);
+            fs::write(&config, settings.to_string()).unwrap();
+            fs::write(
+                root.path().join(".app/config/language.json"),
+                json!(language).to_string(),
+            )
+            .unwrap();
+            let sequence = root.path().join(".app/data/connect-failure-once");
+            fs::write(&sequence, format!("{kind}\nnever")).unwrap();
+            let Some(expected) = expected else {
+                let output = console(root.path(), b"check local changes\n/exit\n");
+                assert!(!output.status.success());
+                let resources = meter(&output);
+                let network = &resources["network"];
+                assert_eq!(resources["requests"], 1);
+                assert_eq!(network["managed_worker_attempts"], 1);
+                assert_eq!(network["safe_retries"], 0);
+                assert_eq!(network["uncertain_retries"], 0);
+                assert_eq!(network["attempts"][0]["stage"], "submission_unknown");
+                assert_eq!(network["attempts"][0]["diagnostic_phase"], phase);
+                assert_eq!(fs::read_to_string(sequence).unwrap(), "never");
+                continue;
+            };
+            let output = interrupted_console_task(root.path(), &config);
+            let text = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            let resources: Value = serde_json::from_str(
+                text.split('\x1e')
+                    .filter_map(|s| s.strip_prefix("fixture:resources:"))
+                    .next_back()
+                    .unwrap(),
+            )
+            .unwrap();
+            let summary: i_protocol::NetworkSummary = serde_json::from_str(
+                text.split('\x1e')
+                    .find_map(|s| s.strip_prefix("fixture:network:"))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(resources["requests"], 1);
+            assert_eq!((summary.attempts, summary.failed), (1, 1));
+            assert_eq!(
+                (
+                    summary.safe_retries,
+                    summary.uncertain_retries,
+                    summary.tool_retries
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(
+                summary.tool_interruptions,
+                u64::from(kind == "function_arguments_interrupted")
+            );
+            assert_eq!(fs::read_to_string(sequence).unwrap(), "never");
+            assert!(text.contains(expected), "{kind} {language}: {text}");
+            assert!(!text.contains("fixture connect failure") && !text.contains("Caused by:"));
+            assert_eq!(text.matches("fixture:submission-unknown").count(), 1);
+            for frame in [
+                ":invalid-response",
+                ":tool-approval:",
+                ":question:",
+                ":retry:",
+            ] {
+                assert!(!text.contains(frame), "{text}");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn interrupted_tool_tail_preserves_the_logical_stage_and_never_retries_that_tail() {
+    for replay in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let config = setup(root.path(), false);
+        assert!(
+            console(root.path(), b"/login chatgpt\n1\n/exit\n")
+                .status
+                .success()
+        );
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["managed_attempt_limit"] = json!(4);
+        settings["network_retries"] = json!(3);
+        settings["uncertain_retries"] = json!(2);
+        settings["retry_interrupted_tools"] = json!(true);
+        fs::write(&config, settings.to_string()).unwrap();
+        fs::write(root.path().join(".app/config/language.json"), r#""zh-CN""#).unwrap();
+        let sequence = root.path().join(".app/data/connect-failure-once");
+        let first = if replay {
+            "response_transport_uncertain\n"
+        } else {
+            ""
+        };
+        fs::write(
+            &sequence,
+            format!("{first}response_body/tool_stream_partial_frame\nnever"),
+        )
+        .unwrap();
+        let output = interrupted_console_task(root.path(), &config);
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr);
+        let summary: i_protocol::NetworkSummary = serde_json::from_str(
+            text.split('\x1e')
+                .find_map(|s| s.strip_prefix("fixture:network:"))
+                .unwrap(),
+        )
+        .unwrap();
+        let count = u64::from(replay);
+        assert_eq!(summary.attempts, 1 + count);
+        assert_eq!(summary.failed, summary.attempts);
+        assert_eq!(summary.uncertain_retries, count);
+        assert_eq!((summary.safe_retries, summary.tool_retries), (0, 0));
+        let usage: Value = serde_json::from_str(
+            text.split('\x1e')
+                .filter_map(|s| s.strip_prefix("fixture:resources:"))
+                .next_back()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(usage["requests"], 1 + count);
+        assert_eq!(fs::read_to_string(sequence).unwrap(), "never");
+        assert_eq!(text.matches(":retry:").count(), usize::from(replay));
+        assert!(!text.contains(":tool-approval:") && !text.contains(":question:"));
+        assert_eq!(
+            text.matches(":submission-unknown").count(),
+            usize::from(replay)
+        );
+        assert_eq!(
+            text.matches(":invalid-response").count(),
+            usize::from(!replay)
+        );
+        assert_eq!(
+            text.matches("model_submission_unknown").count(),
+            usize::from(replay),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("provider_invalid_response").count(),
+            usize::from(!replay)
+        );
+        assert!(text.contains("worker diagnostic phase: response_body"));
+        for message in [
+            "末尾有未收完整的事件",
+            "本次待处理的工具未执行",
+            "/events network",
+            "/history",
+        ] {
+            assert_eq!(text.matches(message).count(), 1, "{text}");
+        }
+    }
 }
 
 #[cfg(feature = "bundled")]
@@ -435,14 +1204,13 @@ fn bounded_managed_attempts_preserve_earlier_submission_uncertainty() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let resources = meter(&output);
-    assert_eq!(resources["network"]["managed_worker_attempts"], 2);
-    assert_eq!(
-        resources["network"]["attempts"][1]["stage"],
-        "before_model_submission"
-    );
+    assert_eq!(resources["network"]["managed_worker_attempts"], 1);
     assert_eq!(resources["failure_stage"], "submission_unknown");
     assert!(!stderr.contains("inference was not submitted"));
-    assert_eq!(fs::read_to_string(&sequence).unwrap(), "not_expected");
+    assert_eq!(
+        fs::read_to_string(&sequence).unwrap(),
+        "connect_interrupted\nnot_expected"
+    );
 }
 
 #[cfg(feature = "bundled")]
@@ -668,6 +1436,7 @@ fn managed_meter_reuses_a_saved_prefix_only_for_the_same_connection_identity() {
     fs::write(&config_path, config.to_string()).unwrap();
     let account = Path::new(config["provider"]["exec"][2].as_str().unwrap()).join("accounts.json");
     let session = root.path().join("session.json");
+    let mut previous_key = None;
     for (turn, identity, source) in [
         (1, "first", "estimate"),
         (2, "first", "usage+estimate"),
@@ -702,6 +1471,14 @@ fn managed_meter_reuses_a_saved_prefix_only_for_the_same_connection_identity() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let saved = i_session::session_meter::Totals::read(&session).unwrap();
+        let meter = serde_json::to_value(&saved).unwrap();
+        let key = meter["last_main"][0].as_str().unwrap();
+        assert_eq!(key.len(), 64);
+        assert_eq!(saved.main_input(key), Some(120));
+        if let Some(old) = previous_key.replace(key.to_owned()) {
+            assert_eq!(saved.main_input(&old).is_some(), turn == 2);
+        }
         let report: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
         assert_eq!(
             report["context_estimate"]["source"], source,
@@ -973,6 +1750,67 @@ fn model_menu_uses_existing_login_and_effort_reaches_the_connection_worker() {
     assert!(after["extra_body"].get("reasoning").is_none());
     assert_eq!(after["provider"], before["provider"]);
 }
+#[cfg(feature = "bundled")]
+#[test]
+fn model_menu_round_trips_provider_defined_efforts_without_changing_the_connection() {
+    let root = tempfile::tempdir().unwrap();
+    let file = setup(root.path(), false);
+    let data = root.path().join(".app/data");
+    let model = "next-model";
+    let future = format!("fixture-{}", std::process::id());
+    fs::write(
+        data.join("model-catalog.json"),
+        json!({"models":[
+            {"slug":"fixture-model","visibility":"list"},
+            {"slug":model,"visibility":"list","context_window":131072,
+             "supported_reasoning_levels":[{"effort":"ultra"},{"effort":"persistent"},{"effort":future}]}
+        ]}).to_string(),
+    ).unwrap();
+    assert!(
+        console(root.path(), b"/login chatgpt\n1\n/exit\n")
+            .status
+            .success()
+    );
+    let before = fs::read(&file).unwrap();
+    let config: Value = serde_json::from_slice(&before).unwrap();
+    // The catalog cache is scoped to the active identity, even for a mock connection.
+    let account = Path::new(config["provider"]["exec"][2].as_str().unwrap()).join("accounts.json");
+    assert!(account.starts_with(data.canonicalize().unwrap()));
+    let identity = json!({"host":"mock.invalid","active":"fixture","accounts":[{
+        "id":"fixture","issuer":"mock.invalid","subject":"fixture","client_id":"fixture",
+        "credentials":{"scopes":[]}
+    }]})
+    .to_string();
+    fs::write(&account, &identity).unwrap();
+    for effort in ["ultra", "persistent", future.as_str()] {
+        let selection = format!("/model\n2\n{effort}\n/exit\n");
+        let chosen = session_console(root.path(), selection.as_bytes(), Some(effort));
+        let menu = String::from_utf8_lossy(&chosen.stderr);
+        assert!(
+            chosen.status.success() && menu.contains(&format!("auto, ultra, persistent, {future}")),
+            "{menu}"
+        );
+        assert!(!menu.contains("plugin operation failed"), "{menu}");
+        fs::write(
+            data.join("expected-model.json"),
+            json!({"model":model,"effort":effort}).to_string(),
+        )
+        .unwrap();
+        let resumed = session_console(root.path(), b"/model status\nhello\n/exit\n", Some(effort));
+        let status = String::from_utf8_lossy(&resumed.stderr);
+        assert!(
+            resumed.status.success() && status.contains(&format!("Thinking effort: {effort}")),
+            "{status}"
+        );
+        assert!(
+            String::from_utf8_lossy(&resumed.stdout).contains("fixture connection reply"),
+            "{status}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(fs::read_to_string(&account).unwrap(), identity);
+    }
+}
+
 #[test]
 fn rejected_catalog_refresh_preserves_connection_and_allows_explicit_model_selection() {
     let root = tempfile::tempdir().unwrap();

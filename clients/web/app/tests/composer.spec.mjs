@@ -76,6 +76,74 @@ async function paste(page,{image=false,text=''}={}){
         input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
     },{image,text,png});
 }
+for(const boundary of ['draft','queue','checkpoint','failed-save'])test(`message handoff survives reload at ${boundary} without replay`,async({page})=>{
+    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');
+    await page.locator('#settings-btn').click();
+    await page.locator('#base-url').fill(new URL('/mock/v1',page.url()).href);
+    await page.locator('#model').fill('fixture');await page.locator('#stream').uncheck();
+    await page.locator('#save-config').click();await page.locator('#close-settings').click();
+    const release=Promise.withResolvers(),bodies=[];
+    await page.route('**/mock/v1/**',async route=>{
+        bodies.push(route.request().postDataJSON());
+        await release.promise;
+        await route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.'}}]}});
+    });
+    await page.evaluate(async boundary=>{
+        const {SessionController}=await import('/sessions.js'),save=SessionController.prototype.save;
+        let id;
+        SessionController.prototype.save=async function(record,options){
+            if(boundary==='failed-save'&&id&&record.history.some(row=>row._i_admission_id===id)){
+                id=null;throw new Error('injected checkpoint failure');
+            }
+            await save.call(this,record,options);
+            if(record.admission?.message.visible==='[Image #1]')id=record.admission.eventId;
+            if(!id||boundary==='failed-save'||boundary==='checkpoint'&&!record.history.some(row=>row._i_admission_id===id))return;
+            window.frozenAdmission=id;
+            await new Promise(()=>{});
+        };
+    },boundary);
+    if(boundary==='queue'){
+        await page.locator('#input').fill('first');
+        await page.locator('#btn-send').click();
+        await expect.poll(()=>bodies.length).toBe(1);
+    }
+    await paste(page,{image:true});await expect(page.locator('#input')).toHaveValue('[Image #1]');
+    await page.locator('#btn-send').click();
+    if(boundary==='queue')await expect(page.locator('.pending-message')).toContainText('[Image #1]');
+    release.resolve();
+    if(boundary==='failed-save'){
+        await expect(page.locator('#output')).toContainText('injected checkpoint failure');
+        await expect(page.locator('#status')).toHaveText('Ready');
+        await expect(page.locator('#input')).toHaveValue('[Image #1]');
+    }else await expect.poll(()=>page.evaluate(()=>window.frozenAdmission)).toBeTruthy();
+    await page.reload();await expect(page.locator('#status')).toHaveText('Ready');
+    if(boundary==='draft'||boundary==='failed-save'){
+        await expect(page.locator('#input')).toHaveValue('[Image #1]');
+        await expect(page.locator('#composer-attachments img')).toHaveCount(1);
+    }else if(boundary==='queue'){
+        await expect(page.locator('.pending-message')).toContainText('[Image #1]');
+        await expect(page.locator('#queue-resume')).toBeVisible();
+    }else{
+        await expect(page.locator('#input')).toHaveValue('');
+        await expect(page.locator('.pending-message')).toHaveCount(0);
+    }
+    const restored=await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js'),store=await openStateStore();
+        try{
+            const record=(await store.load()).sessions.find(row=>row.eventInbox?.length);
+            const blocks=record.pendingMessages?.[0]?.blocks??record.composerBlocks;
+            return {admission:record.admission,id:record.eventInbox.at(-1).event_id,status:record.eventInbox.at(-1).status,
+                marker:record.history.at(-1)?._i_admission_id,
+                data:blocks?.length?btoa(String.fromCharCode(...new Uint8Array(await blocks[0].blob.arrayBuffer()))):null};
+        }finally{store.close();}
+    });
+    expect(restored.admission).toBeUndefined();
+    expect(restored.status).toBe(boundary==='checkpoint'?'applied':'review');
+    expect(restored.data).toBe(boundary==='checkpoint'?null:png);
+    if(boundary==='checkpoint')expect(restored.marker).toBe(restored.id);
+    else expect(restored.marker).not.toBe(restored.id);
+    expect(bodies).toHaveLength(boundary==='queue'?1:0);
+});
 for(const protocol of ['openai','anthropic'])for(const caption of ['', 'Describe this image'])test(`composer ${protocol} pasted image waits and sends with ${caption?'caption':'no caption'}`,async({page})=>{
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await page.locator('#settings-btn').click();
     await page.locator('#protocol').selectOption(protocol);await page.locator('#base-url').fill('http://127.0.0.1:4173/mock/v1');await page.locator('#model').fill('fixture');

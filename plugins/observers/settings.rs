@@ -50,6 +50,8 @@ pub struct Layout {
     pub top: Vec<Top>,
     pub bottom: Vec<Bottom>,
     pub emoji: bool,
+    pub commands_by_name: bool,
+    pub cache_last_request: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -88,6 +90,8 @@ impl Default for Layout {
                 Model, Quota, Project, Git, Context, Cache, Cost, Session, Approval,
             ],
             emoji: true,
+            commands_by_name: false,
+            cache_last_request: false,
         }
     }
 }
@@ -114,16 +118,22 @@ impl Layout {
             layout.top = Self::default().top;
         } else if choice == "reset_bottom" {
             layout.bottom = Self::default().bottom;
+            layout.cache_last_request = false;
+        } else if choice == "cache_last_request" {
+            layout.cache_last_request = !layout.cache_last_request;
         } else if choice == "reset_appearance" {
             let defaults = Self::default();
             layout.screen = defaults.screen;
             layout.emoji = defaults.emoji;
+            layout.commands_by_name = defaults.commands_by_name;
             layout.title_status = defaults.title_status;
             layout.title_animation = defaults.title_animation;
         } else if choice == "reset_notifications" {
             let defaults = Self::default();
             layout.notifications = defaults.notifications;
             layout.background_bell = defaults.background_bell;
+        } else if choice == "command_sort" {
+            layout.commands_by_name = !layout.commands_by_name;
         } else if choice == "emoji" {
             layout.emoji = !layout.emoji;
         } else if choice == "background_bell" {
@@ -182,8 +192,22 @@ impl Layout {
                 format!("Screen mode: {:?} (next launch)", self.screen),
                 "screen".into(),
             ),
+            (
+                if self.commands_by_name {
+                    "Command sort: Name (A-Z)"
+                } else {
+                    "Command sort: Frequency"
+                }
+                .into(),
+                "command_sort".into(),
+            ),
         ];
         for (key, label, on) in [
+            (
+                "cache_last_request",
+                "Cache: last request only (off: task total)",
+                self.cache_last_request,
+            ),
             ("title_status", "Title status", self.title_status),
             ("title_animation", "Title animation", self.title_animation),
             (

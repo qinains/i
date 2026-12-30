@@ -254,12 +254,14 @@ impl ClaudeAuth {
             json!({"signed_out":true,"remote_revocation_confirmed":false,"official_cli_logout_completed":confirmed}),
         )
     }
-    fn client(&self) -> Result<reqwest::Client> {
+    fn client_builder() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
+            .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|_| anyhow!(FAILURE))
+    }
+    fn client(&self) -> Result<reqwest::Client> {
+        Self::client_builder().build().map_err(|_| anyhow!(FAILURE))
     }
     pub async fn models(&self) -> Result<Value> {
         let token = self.token().await?;
@@ -698,6 +700,33 @@ fn parse_sse(bytes: &[u8], request: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn enabling_chatgpt_h2_does_not_change_claude_alpn() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ClaudeAuth::at(dir.path().canonicalize().unwrap().join("claude")).unwrap();
+        auth.client().unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = ClaudeAuth::client_builder().no_proxy().build().unwrap();
+        let offer = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let handshake = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream)
+                .await
+                .unwrap();
+            let hello = handshake.client_hello();
+            assert!(!hello.alpn().into_iter().flatten().any(|p| p == b"h2"));
+        };
+        let request = client.get(format!("https://{address}/")).send();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_, result) = tokio::join!(offer, request);
+            assert!(result.is_err());
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn concurrent_instances_wait_for_the_profile_lock() {

@@ -503,6 +503,122 @@ pub(crate) fn handle(event: &str, mut data: Value) -> Result<Value> {
 
 #[cfg(test)]
 #[test]
+fn connection_budget_never_borrows_another_models_window() {
+    let mut data = json!({
+        "policy":{"context_window":9999,"models":{"same":{"context_window":8888}},
+            "connections":{"local":{"same":{"context_window":2048,"fold_old_outputs":false,
+                "fold_old_replies":false,"fold_old_inputs":true}}}},
+        "model":"same","budget_connection":"local","max_tokens":256,"history":[]
+    });
+    let chosen = handle("context_budget", data.clone()).unwrap();
+    assert_eq!(chosen["context_window"], 2048);
+    assert_eq!(chosen["fold_old_outputs"], false);
+    assert_eq!(chosen["fold_old_replies"], false);
+    assert_eq!(chosen["fold_old_inputs"], true);
+    for key in ["budget_connection", "model"] {
+        let mut unknown = data.clone();
+        unknown[key] = json!("other");
+        let result = budget(unknown).unwrap();
+        assert_eq!(result["source"], "unknown_context_window");
+        assert_eq!(result["compact"], false);
+        assert!(result.get("context_window").is_none());
+    }
+    assert_eq!(handle("other", data.clone()).unwrap(), data);
+    data["policy"] = json!({"context_window":2048});
+    for key in [
+        "fold_old_outputs",
+        "fold_old_replies",
+        "fold_old_inputs",
+        "auto_summary",
+        "compact_ratio",
+        "tool_output_ratio",
+    ] {
+        let mut bad = data.clone();
+        bad["policy"][key] = json!(0);
+        assert!(budget(bad).is_err(), "{key}");
+    }
+    data["policy"]["safety_ratio"] = json!(0);
+    assert_eq!(budget(data).unwrap()["safety_tokens"], 0);
+}
+
+#[cfg(test)]
+#[test]
+fn reusing_history_rechecks_output_reservations_before_allocating_parallel_tool_bytes() {
+    let mut request = json!({
+        "history":[{"role":"user","content":"保留原始输入".repeat(10)}],
+        "policy":{"context_window":4096,"safety_ratio":0,"tool_output_ratio":0.5},
+        "pending_tools":3,"max_tokens":256,"reuse_budget_prefix":true
+    });
+    let initial = budget(request.clone()).unwrap();
+    let used = initial["estimated_input_tokens"].as_u64().unwrap();
+    assert!(used > 0 && used < 1000);
+    for (spare, per_call) in [(7, 2), (6, 1), (1, 0), (0, 0)] {
+        request["max_tokens"] = json!(4096 - used - spare);
+        let result = handle("context_budget", request.clone()).unwrap();
+        assert_eq!(result["estimated_input_tokens"], used);
+        assert_eq!(result["capacity"], used + spare);
+        assert_eq!(result["tool_output_bytes"], per_call);
+        assert_eq!(result["fits"], spare != 0);
+        assert_eq!(result["history"], request["history"]);
+        if spare == 0 {
+            assert_eq!(result["state"], "hard_limit");
+            assert_eq!(result["compact"], true);
+        }
+    }
+    request["max_tokens"] = json!(4096);
+    assert!(
+        budget(request.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("exhaust")
+    );
+    request["max_tokens"] = json!(256);
+    for (key, value) in [
+        ("safety_ratio", -0.01),
+        ("compact_ratio", 1.0),
+        ("tool_output_ratio", 1.1),
+    ] {
+        let mut bad = request.clone();
+        bad["policy"][key] = json!(value);
+        assert!(budget(bad).unwrap_err().to_string().contains(key));
+    }
+    assert_eq!(budget(request).unwrap(), initial);
+}
+
+#[cfg(test)]
+#[test]
+fn cached_suffix_after_stale_anchor_matches_cold_budget() {
+    let scope = json!({"workspace":"fixture"});
+    let prefix = json!([{"role":"user","content":"first"}]);
+    let earlier = managed_anchor(&prefix, "test", &scope);
+    let stale = managed_anchor(
+        &json!([{"role":"user","content":"unrelated"}]),
+        "test",
+        &scope,
+    );
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,fixture"}});
+    let mut data = json!({"policy":{"context_window":10000,"image_tokens":256},
+    "provider_scope":scope,"model":"test","max_tokens":500,"history":[
+        prefix[0],
+        {"role":"assistant","_usage":{"anchor":earlier,"tokens":{"prompt_tokens":200,"completion_tokens":2}}},
+        {"role":"user","content":[image]},
+        {"role":"assistant","_usage":{"anchor":stale,"tokens":{"prompt_tokens":1,"completion_tokens":1}}}
+    ]});
+    let cold = budget(data.clone()).unwrap();
+    assert_eq!(cold["usage_prefix_messages"], 1);
+    assert_eq!(cold["image_count_estimated"], 1);
+    data["reuse_budget_prefix"] = json!(true);
+    for _ in 0..2 {
+        let mut next = budget(data.clone()).unwrap();
+        next.as_object_mut().unwrap().remove("reuse_budget_prefix");
+        assert_eq!(next, cold);
+    }
+    data["history"][0]["content"] = json!("revised");
+    assert_eq!(budget(data).unwrap()["source"], "estimate");
+}
+
+#[cfg(test)]
+#[test]
 fn only_an_isolated_explicit_image_measurement_calibrates_the_same_image() {
     let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,fixture","detail":"high"}});
     let prefix = json!([{"role":"user","content":[image]}]);
@@ -515,6 +631,12 @@ fn only_an_isolated_explicit_image_measurement_calibrates_the_same_image() {
         "model":"fixture","provider_scope":scope,"history":history});
     let matched = budget(data.clone()).unwrap();
     assert_eq!(matched["measured_image_tokens"], 52);
+    for invalid in [0, 121] {
+        let mut bad = data.clone();
+        bad["history"][1]["_usage"]["tokens"]["prompt_tokens_details"]["image_tokens"] =
+            json!(invalid);
+        assert!(budget(bad).unwrap()["measured_image_tokens"].is_null());
+    }
     let mut changed = data.clone();
     changed["history"][2]["content"][0]["image_url"]["detail"] = json!("low");
     let different = budget(changed).unwrap();

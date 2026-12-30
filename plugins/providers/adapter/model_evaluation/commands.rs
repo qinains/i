@@ -60,6 +60,7 @@ pub(super) struct Target {
     pub(super) model: String,
     pub(super) effort: String,
     scope: String,
+    provider: String,
     file: PathBuf,
     catalog: Value,
 }
@@ -73,10 +74,7 @@ impl Target {
         } else {
             selected
         };
-        ensure!(
-            effort.len() <= 16 && effort.bytes().all(|c| c.is_ascii_lowercase()),
-            "invalid model effort"
-        );
+        ensure!(model_caps::valid_effort(&effort), "invalid model effort");
         ensure!(
             !model.is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
             "select a model first"
@@ -84,12 +82,24 @@ impl Target {
         let scope = model_caps::config_scope(&config, backend).context(
             "no supported model profile; use a signed-in managed provider, OpenRouter or official DeepSeek Chat API",
         )?;
+        // config_scope already checked the exact managed or official endpoint.
+        let provider = config["provider"]["managed_connection"]
+            .as_str()
+            .unwrap_or_else(|| {
+                if model_caps::direct_chat(&config, backend) {
+                    "deepseek"
+                } else {
+                    "openrouter"
+                }
+            })
+            .to_owned();
         let file = path(paths, &scope, &model)?;
         let catalog = model_caps::report(paths, &scope, &model);
         Ok(Self {
             model,
             effort,
             scope,
+            provider,
             file,
             catalog,
         })
@@ -129,6 +139,34 @@ impl Target {
                 "off"
             }
         )];
+        if history {
+            let profile = crate::fleet::policy::Model::catalog(
+                &self.provider,
+                &self.scope,
+                &self.model,
+                &self.effort,
+                &self.catalog,
+            );
+            let turns = data.routing_turns(&profile, now(), None);
+            let evidence = activity::Evidence::from_rows(turns.clone());
+            lines.push(format!("Fleet · {} · generation {} · checked tasks {}/{} (60d, all work, duplicate turn IDs excluded) · no automatic grants from catalog", profile.provider, profile.generation.get(..8).unwrap_or("unknown"),evidence.passed,evidence.checked));
+            if profile.fresh {
+                lines.push(format!("Fleet profile key: {}", profile.key));
+                let mut groups = BTreeMap::new();
+                for row in turns.filter(|a| a.work != Work::Unknown) {
+                    groups.entry(row.work).or_insert_with(Vec::new).push(row);
+                }
+                for (work, rows) in groups {
+                    let checks = activity::Evidence::from_rows(rows.iter().copied());
+                    let ratings = Ratings::from_rows(rows.into_iter());
+                    let cap = ratings.cap().map_or_else(
+                        || format!("pending (need {} more)", Ratings::MIN - ratings.total),
+                        |v| format!("{:.1}%", 100. * v),
+                    );
+                    lines.push(format!("Routing {work:?} · checks {}/{} · negative {}/{} · feedback cap {cap} (model only; all candidates required)",checks.passed,checks.checked,ratings.negative,ratings.total));
+                }
+            }
+        }
         if data.enabled(&self.effort) {
             let remaining = data.next_test.saturating_sub(now());
             lines.push(if remaining == 0 {
@@ -237,6 +275,23 @@ impl Target {
             lines.extend(activity::shifts(&rows));
             if history {
                 lines.extend(activity::breakdown(&rows));
+                for row in rows.iter().rev() {
+                    if let Some(id) = row.turn {
+                        let feedback = row
+                            .feedback
+                            .map_or_else(|| "-".into(), |f| format!("{f:?}"));
+                        lines.push(format!(
+                            "  turn {id} · {} · {:?} · host {} · feedback {feedback}",
+                            age(row.at),
+                            row.work,
+                            match row.checked {
+                                Some(true) => "passed",
+                                Some(false) => "failed",
+                                None => "unchecked",
+                            }
+                        ));
+                    }
+                }
             }
         }
         Ok(lines.join("\n"))
@@ -565,7 +620,8 @@ fn probes_respect_configured_caps_before_reserving_the_interval() {
         )
         .is_err()
     );
-    assert!(check_probe_policy(&normal, &normal, "invalid", true, false).is_err());
+    assert!(check_probe_policy(&normal, &normal, "invalid effort", true, false).is_err());
+    assert!(check_probe_policy(&normal, &normal, "persistent-v2", true, false).is_ok());
 }
 
 // Called at interactive boundaries only. No timer, no model request by default.
@@ -608,6 +664,10 @@ pub(crate) fn command(
     let target = Target::new(paths, backend)?;
     let action = match args {
         ["capabilities"] | ["history"] => return target.describe(args[0] == "history").map(Some),
+        ["feedback", id, label] => return activity::feedback(&target.file, id, label).map(Some),
+        ["feedback", ..] => {
+            anyhow::bail!("/model feedback TURN_ID good|bad|wrong|incomplete|slow|expensive|clear")
+        }
         ["check"] => Action::Check,
         ["test"] | ["test", "tools"] | ["test", "auto", "on" | "off"] => {
             let config = model_settings::current(paths, backend)?;
@@ -654,4 +714,197 @@ pub(crate) fn command(
         }
         .into(),
     ))
+}
+
+#[test]
+fn probe_policy_requires_the_full_suite_budget_and_rejects_malformed_limits() {
+    for (roundtrip, images, needed) in [(true, false, 2), (false, false, 3), (false, true, 4)] {
+        let allowed = |resources| {
+            check_probe_policy(
+                &json!({"protocol":"deepseek","resources":resources}),
+                &json!({}),
+                "auto",
+                roundtrip,
+                images,
+            )
+            .is_ok()
+        };
+        assert!(allowed(json!({"max_requests":needed})));
+        for invalid in [
+            json!(false),
+            json!({"max_requests":needed-1}),
+            json!({"max_requests":"4"}),
+            json!({"max_requests":needed,"max_estimated_usd":0}),
+        ] {
+            assert!(!allowed(invalid));
+        }
+    }
+}
+
+#[test]
+fn cancelled_catalog_checks_and_denied_probes_never_charge_the_paid_interval() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths {
+        config_dir: tmp.path().join("config"),
+        cache_dir: tmp.path().join("cache"),
+        data_dir: tmp.path().join("data"),
+        runtime_dir: tmp.path().join("runtime"),
+    };
+    // Public catalog identity, unsupported by the paid probe transport.
+    let backend = [
+        "--model",
+        "fixture",
+        "--protocol",
+        "openrouter",
+        "--base-url",
+        "https://openrouter.ai/api/v1",
+        "--effort",
+        "default",
+    ]
+    .map(str::to_owned);
+    let target = || Target::new(&paths, &backend);
+    let file = target()?.file;
+    let cancel = AtomicBool::new(true);
+    let probing = AtomicBool::new(false);
+    let run = |action, t| execute(&paths, &backend, action, t, &cancel, &probing);
+    assert!(run(Action::Check, target()?)?.is_none());
+    assert!(!file.exists());
+    assert!(run(Action::Maintain, target()?)?.is_none());
+    let reserved = load(&file)?.next_check;
+    assert!(reserved > now());
+    assert!(run(Action::Maintain, target()?)?.is_none());
+    assert_eq!(load(&file)?.next_check, reserved);
+    let fresh = |changed: bool| -> Result<Target> {
+        let mut t = target()?;
+        t.catalog = json!({"fresh":true,"history":[],"changed":changed});
+        Ok(t)
+    };
+    assert!(run(Action::Test, fresh(false)?)?.is_none());
+    cancel.store(false, Ordering::SeqCst);
+    assert!(run(Action::Maintain, fresh(false)?)?.is_none());
+    assert!(
+        run(Action::Maintain, fresh(true)?)?
+            .unwrap()
+            .contains("fixture")
+    );
+    assert!(
+        run(Action::Test, fresh(false)?)
+            .unwrap_err()
+            .to_string()
+            .contains("no fresh catalog")
+    );
+    let before = fs::read(&file)?;
+    let mut slot = None;
+    for args in [
+        &["test", "auto", "on"][..],
+        &["test", "tools"],
+        &["feedback", "id"],
+    ] {
+        assert!(command(&mut slot, &paths, &backend, args).is_err());
+        assert!(slot.is_none());
+    }
+    assert!(!probing.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&file)?, before);
+    let ledger = load(&file)?;
+    assert!(!ledger.automatic && ledger.tests.is_empty());
+    assert_eq!(ledger.next_test, 0);
+    Ok(())
+}
+
+#[test]
+fn history_separates_other_efforts_and_expired_catalog_evidence() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let facts = json!({"name":"fixture","supports_vision":true,"supports_tools":false,
+        "supported_reasoning_efforts":["low","high"],"default_reasoning_effort":"low",
+        "usd_per_million":{"prompt":0.25},"api_capabilities":{"anthropic_messages":{
+            "tool_update":"addition-only","system_prompt_update":"in-history"}}});
+    let mut t = Target {
+        model: "fixture".into(),
+        provider: "openrouter".into(),
+        scope: "local".into(),
+        effort: "low".into(),
+        file: tmp.path().join("ledger"),
+        catalog: json!({"generation":"a".repeat(64),"fresh":true,"facts":facts,"changed":true,
+            "history":[{"checked_at":now()-7200,"facts":facts}]}),
+    };
+    update(&t.file, |ledger| {
+        ledger.automatic = true;
+        ledger.automatic_effort = Some("low".into());
+        for (effort, result) in [
+            ("low", "pass"),
+            ("low", "pass"),
+            ("low", "fail"),
+            ("low", "fail"),
+            ("high", "pass"),
+        ] {
+            ledger.tests.push(Sample {
+                at: now() - 120,
+                effort: effort.into(),
+                fingerprint: signature(&t.evidence()),
+                requests: 1,
+                failures: 0,
+                input: Some(12),
+                cached: None,
+                output: Some(4),
+                outcomes: BTreeMap::from([("tools".into(), result.into())]),
+            });
+        }
+        Ok(())
+    })?;
+    let before = fs::read(&t.file)?;
+    let latest = t.describe(false)?;
+    for field in [
+        "Next test: due",
+        "tools: pass -> fail",
+        "12/?/4",
+        "prompt $0.25/1M",
+        "effort low/high",
+        "default low",
+        "addition-only",
+        "in-history",
+    ] {
+        assert!(latest.contains(field), "{field}");
+    }
+    assert!(!latest.contains("(historical)"));
+    assert_eq!(t.describe(true)?.matches("(historical)").count(), 1);
+    t.catalog["generation"] = json!("b".repeat(64));
+    let changed = t.describe(true)?;
+    assert_eq!(changed.matches("(historical)").count(), 5);
+    assert!(!changed.contains("tools: pass -> fail"));
+    t.effort = "high".into();
+    assert!(t.describe(false)?.contains("paused (different effort)"));
+    assert_eq!(fs::read(&t.file)?, before);
+    Ok(())
+}
+
+#[test]
+fn polling_a_failed_background_probe_reports_once_without_replaying() -> Result<()> {
+    for (automatic, paid) in [(true, false), (true, true), (false, true)] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut slot = Some(Job {
+            task: Some(thread::spawn(|| anyhow::bail!("fixture failure"))),
+            automatic,
+            cancel: cancel.clone(),
+            probing: Arc::new(AtomicBool::new(paid)),
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let result = loop {
+            let result = Job::poll(&mut slot);
+            if slot.is_none() {
+                break result;
+            }
+            assert!(result?.is_none() && std::time::Instant::now() < deadline);
+            thread::yield_now();
+        };
+        if !automatic {
+            assert_eq!(result.unwrap_err().to_string(), "fixture failure");
+        } else if paid {
+            assert!(result?.unwrap().contains("no automatic replay"));
+        } else {
+            assert!(result?.is_none());
+        }
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(Job::poll(&mut slot)?.is_none());
+    }
+    Ok(())
 }

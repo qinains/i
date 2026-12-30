@@ -1,6 +1,7 @@
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+mod delegates;
 mod folds;
 
 fn token_total(sum: u128) -> Value {
@@ -16,6 +17,32 @@ pub struct ResourcePolicy {
     max_requests: Option<u64>,
     max_estimated_usd: Option<f64>,
     rates: BTreeMap<String, Rates>,
+}
+
+impl ResourcePolicy {
+    /// A routing preference can only tighten the task's existing backstops.
+    pub fn constrain_fleet(&mut self, requests: u64, micros: u64) -> Result<()> {
+        ensure!(
+            (1..=1_000_000).contains(&requests) && (1..=9_000_000_000_000_000).contains(&micros),
+            "invalid fleet budget"
+        );
+        self.max_requests = Some(requests.min(self.max_requests.unwrap_or(requests)));
+        let usd = micros as f64 / 1e6;
+        self.max_estimated_usd = Some(usd.min(self.max_estimated_usd.unwrap_or(usd)));
+        Ok(())
+    }
+
+    pub fn fleet_quote(&self, model: &str, input: u64, output: u64) -> Option<u64> {
+        TaskUsage::with_policy(self, model).ok()?;
+        let rate = self.rates.get(model)?;
+        let prompt = rate
+            .input
+            .max(rate.cached)
+            .max(rate.cache_write.unwrap_or(0.));
+        let quote = (prompt * input as f64 + rate.output * output as f64).ceil();
+        (quote <= 9e15 && self.max_estimated_usd.is_none_or(|cap| quote <= cap * 1e6))
+            .then_some(quote as u64)
+    }
 }
 
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -59,6 +86,14 @@ impl Tokens {
 }
 
 #[derive(Default)]
+enum DelegateOverlap {
+    #[default]
+    Disabled,
+    Ready(u64),
+    Used,
+}
+
+#[derive(Default)]
 pub struct TaskUsage {
     refreshing: bool,
     refresh_lane: Lane,
@@ -82,6 +117,9 @@ pub struct TaskUsage {
     summary_request: bool,
     model_lane: Lane,
     summary_lane: Lane,
+    delegate_lane: Lane,
+    delegate_quotes: Vec<u64>,
+    delegate_overlap: DelegateOverlap,
     prefix_stats: PrefixStats,
     folds: folds::Stats,
     prefix: Option<Value>,
@@ -95,6 +133,8 @@ pub struct TaskUsage {
 #[derive(Default)]
 struct PrefixStats {
     http_body_samples: u64,
+    body_bytes: u64,
+    section_json_bytes: std::collections::BTreeMap<&'static str, u64>,
     stable: u64,
     system: u64,
     tools: u64,
@@ -106,7 +146,26 @@ struct PrefixStats {
 
 impl PrefixStats {
     fn observe(&mut self, prefix: &Value, input: Option<u64>, cached: Option<u64>) {
-        self.http_body_samples += u64::from(prefix["body_bytes"].as_u64().is_some_and(|n| n > 0));
+        if let Some(size) = prefix["body_bytes"].as_u64().filter(|n| *n > 0) {
+            self.http_body_samples += 1;
+            self.body_bytes = self.body_bytes.saturating_add(size);
+            for key in [
+                "system",
+                "tool_schema",
+                "current_input",
+                "history",
+                "tool_output",
+                "image",
+            ] {
+                if let Some(n) = prefix["section_json_bytes"][key]
+                    .as_u64()
+                    .filter(|n| *n <= size)
+                {
+                    let total = self.section_json_bytes.entry(key).or_default();
+                    *total = total.saturating_add(n);
+                }
+            }
+        }
         if prefix["compared_prefix_items"].as_u64().is_none() {
             return;
         }
@@ -135,6 +194,7 @@ impl PrefixStats {
 
     fn snapshot(&self) -> Value {
         json!({"http_body_samples":self.http_body_samples,"stable":self.stable,"system":self.system,"tools":self.tools,"history":self.history,
+            "body_bytes":self.body_bytes,"section_json_bytes":self.section_json_bytes,
             "images":self.images,"unknown":self.unknown,"paired":self.reuse.paired,
             "basis_points":self.reuse.basis_points()})
     }
@@ -468,18 +528,22 @@ impl TaskUsage {
     }
 
     fn begin_kind(&mut self, summary: bool) -> Result<()> {
-        self.refreshing = false;
         ensure!(
             self.max_requests.is_none_or(|max| self.requests < max),
             super::blockers::Kind::RequestLimit
         );
-        if let Some(limit) = self.max_estimated_usd {
+        if !summary && let DelegateOverlap::Ready(quote) = self.delegate_overlap {
+            // A sibling may have settled above its quote since admission.
+            self.delegate_capacity(&[], Some(quote))?;
+            self.delegate_overlap = DelegateOverlap::Used;
+        } else if let Some(limit) = self.max_estimated_usd {
             ensure!(
                 self.priced_responses == self.requests,
                 super::blockers::Kind::CostIncomplete
             );
             ensure!(self.estimated_usd < limit, super::blockers::Kind::CostLimit);
         }
+        self.refreshing = false;
         self.requests = self.requests.saturating_add(1);
         self.summary_request = summary;
         self.request_rates = self.rates;
@@ -525,6 +589,9 @@ impl TaskUsage {
     }
 
     pub fn resources(&self) -> Value {
+        let mut delegate = self.delegate_lane.snapshot();
+        delegate["pending"] = json!(self.delegate_quotes.len());
+        delegate["reserved_micros"] = json!(self.delegate_quotes.iter().sum::<u64>());
         json!({"requests": self.requests,"request_limit":self.max_requests,"cache_refresh":self.refresh_lane.snapshot(),
             "remaining_requests":self.max_requests.map(|max| max.saturating_sub(self.requests)),
             "estimated_usd":(self.priced_responses > 0).then_some(self.estimated_usd),
@@ -537,7 +604,7 @@ impl TaskUsage {
             "last_usage":self.last.map(|[input,cached,output]| json!({"input":input,"cached":cached,"output":output})),
             "last_main_usage":(self.model_lane.responses > 0).then(||json!({"input":self.last_model_input,"cached":self.last_model_cached})),
             "unpriced_requests":self.requests.saturating_sub(self.priced_responses),
-            "model":self.model_lane.snapshot(),"summary":self.summary_lane.snapshot(),
+            "model":self.model_lane.snapshot(),"summary":self.summary_lane.snapshot(),"delegate":delegate,
             "model_input_span":{"first":self.first_model_input,"last":self.last_model_input},
             "prefix":self.prefix,"prefix_stats":self.prefix_stats.snapshot(),"fold_stats":self.folds.snapshot(),"reported_image_input":self.image_input.snapshot()})
     }
@@ -582,8 +649,18 @@ impl TaskUsage {
 
     /// Return only this response's estimate; a missing price is not zero.
     pub fn record_cost(&mut self, usage: &Value, protocol: &str) -> Option<f64> {
-        let prior_cost = self.estimated_usd;
-        let prior_priced = self.priced_responses;
+        self.record_response(usage, protocol, false, self.request_rates)
+            .0
+    }
+
+    fn record_response(
+        &mut self,
+        usage: &Value,
+        protocol: &str,
+        delegate: bool,
+        rates: Option<Rates>,
+    ) -> (Option<f64>, Option<u64>) {
+        let main = !delegate && !self.summary_request && !self.refreshing;
         let counts = i_context_budget::accounting::cache_usage(usage);
         let cached = counts.map(|c| c.read);
         let creation = counts.map(|c| c.write);
@@ -612,7 +689,7 @@ impl TaskUsage {
             }
             Some(raw)
         });
-        if !self.summary_request && !self.refreshing {
+        if main {
             self.folds.response(input, cached, self.prefix.as_ref());
             if self.model_lane.responses == 0 {
                 self.first_model_input = input;
@@ -628,38 +705,39 @@ impl TaskUsage {
                 .or_else(|| usage["prompt_tokens_details"]["image_tokens"].as_u64())
                 .filter(|value| input.is_none_or(|total| *value <= total)),
         );
-        if !self.refreshing {
+        if !delegate && !self.refreshing {
             self.last = Some([input, cached, output]);
         }
         self.cached.add(cached);
         self.output.add(output);
+        let mut cost = None;
         if let (Some(rate), Some(input), Some(cached), Some(output), Some(written)) =
-            (self.request_rates, input, cached, output, creation)
+            (rates, input, cached, output, creation)
             && let Some(normal) = input
                 .checked_sub(cached)
                 .and_then(|n| n.checked_sub(written))
             && (written == 0 || rate.cache_write.is_some())
         {
             self.cache_read_discount_usd += cached as f64 * (rate.input - rate.cached) / 1e6;
-            for (total, cost) in self.cost_components.iter_mut().zip([
+            let mut amount = 0.;
+            for (total, component) in self.cost_components.iter_mut().zip([
                 normal as f64 * rate.input,
                 cached as f64 * rate.cached,
                 output as f64 * rate.output,
                 written as f64 * rate.cache_write.unwrap_or(0.0),
             ]) {
-                let cost = cost / 1e6;
-                *total += cost;
-                self.estimated_usd += cost;
+                let usd = component / 1e6;
+                *total += usd;
+                amount += usd;
             }
+            cost = Some(amount);
+            self.estimated_usd += amount;
             self.priced_responses += 1;
         }
         if let (Some(input), Some(cached)) = (input.filter(|value| *value > 0), cached) {
             self.cache_pairs.add(cached, input);
         }
-        let cost = self.estimated_usd - prior_cost;
-        let priced = self.priced_responses - prior_priced;
-        let appended = !self.refreshing
-            && !self.summary_request
+        let appended = main
             && self.prefix.as_ref().is_some_and(|p| {
                 p["first_change"] == "append_only"
                     && p["prefix_scan_capped"] == false
@@ -667,19 +745,22 @@ impl TaskUsage {
                         .as_u64()
                         .is_some_and(|items| items > 0)
             });
-        if !self.refreshing
-            && !self.summary_request
-            && let Some(prefix) = &self.prefix
-        {
+        if main && let Some(prefix) = &self.prefix {
             self.prefix_stats.observe(prefix, input, cached);
         }
-        let lane = self.lane();
+        let lane = if delegate {
+            &mut self.delegate_lane
+        } else {
+            self.lane()
+        };
         lane.responses += 1;
         lane.input.add(input);
         lane.cached.add(cached);
         lane.output.add(output);
-        lane.estimated_usd += cost;
-        lane.priced_responses += priced;
+        if let Some(cost) = cost {
+            lane.estimated_usd += cost;
+            lane.priced_responses += 1;
+        }
         if let (Some(input), Some(cached)) = (input.filter(|value| *value > 0), cached) {
             lane.ratio.add(cached, input);
             if cached == 0 {
@@ -687,7 +768,7 @@ impl TaskUsage {
                 lane.zero_reads_after_append += u64::from(appended);
             }
         }
-        (priced != 0).then_some(cost)
+        (cost, input.zip(output).and_then(|(i, o)| i.checked_add(o)))
     }
 
     pub fn slot_frame(&mut self, samples: &Value) -> Option<String> {
@@ -750,6 +831,116 @@ impl TaskUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_can_only_tighten_the_host_limits_and_quotes_include_cache_writes() -> Result<()> {
+        let mut policy: ResourcePolicy = serde_json::from_value(json!({
+            "max_requests":4,"max_estimated_usd":1.0,
+            "rates":{"m":{"input":2,"cached":1,"output":3,"cache_write":4}}
+        }))?;
+        policy.constrain_fleet(2, 2_000_000)?;
+        policy.constrain_fleet(3, 500_000)?;
+        for (requests, micros) in [(1, 0), (0, 1), (1_000_001, 1), (1, u64::MAX)] {
+            assert!(policy.constrain_fleet(requests, micros).is_err());
+        }
+        assert_eq!(policy.fleet_quote("m", 125_000, 0), Some(500_000));
+        assert_eq!(policy.fleet_quote("m", 125_000, 1), None);
+        assert_eq!(policy.fleet_quote("missing", 1, 1), None);
+
+        let mut usage = TaskUsage::with_policy(&policy, "m")?;
+        assert_eq!(usage.resources()["request_limit"], 2);
+        assert_eq!(usage.resources()["price_limit_usd"], 0.5);
+        let initial = usage.snapshot();
+        assert!(usage.restrict(1, Some(f64::NAN)).is_err());
+        usage.restrict(3, Some(1.0))?;
+        assert_eq!(usage.snapshot(), initial);
+        usage.restrict(1, Some(0.25))?;
+        assert!(usage.limit_hint(5).unwrap().contains("$0.25"));
+        assert!(usage.reference_cost_summary().is_none());
+        usage.begin_request()?;
+        usage.record(
+            &json!({"prompt_tokens":125000,"cached_tokens":0,"completion_tokens":0}),
+            "chat",
+        );
+        assert_eq!(usage.last_total_tokens(), Some(125_000));
+        let cost = usage.reference_cost_summary().unwrap();
+        assert!(cost.contains("$0.250000 (priced 1/1)"));
+        let frame = usage.resource_frame();
+        let live: Value = serde_json::from_str(frame.strip_prefix(":resources:").unwrap())?;
+        assert_eq!(live["remaining_requests"], 0);
+        assert_eq!(live["estimated_usd"], 0.25);
+        assert!(usage.begin_request().is_err());
+        assert_eq!(usage.resources(), live);
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_in_provider_components_blocks_unpriced_continuation() -> Result<()> {
+        let policy: ResourcePolicy = serde_json::from_value(json!({
+            "max_requests":3,"max_estimated_usd":1.0,
+            "rates":{"m":{"input":2,"cached":1,"output":3,"cache_write":4}}
+        }))?;
+        let mut usage = TaskUsage::with_policy(&policy, "m")?;
+        let mut pressure = Pressure::default();
+        usage.begin_request()?;
+        let first = json!({"prompt_tokens":500000,"cached_tokens":100000,"completion_tokens":0});
+        usage.record(&first, "chat");
+        let priced = usage.resources();
+        let note = usage.feedback(&Value::Null, 1, &mut pressure).unwrap();
+        assert!(note.contains("limit $1.0000"));
+        assert!(note.contains("est $0.9000"));
+
+        usage.begin_request()?;
+        let invalid =
+            json!({"input_tokens":u64::MAX,"cache_read_input_tokens":1,"output_tokens":4});
+        assert_eq!(usage.record_cost(&invalid, "anthropic"), None);
+        assert_eq!(usage.last_provider_input(), None);
+        let note = usage.feedback(&Value::Null, 2, &mut pressure).unwrap();
+        assert!(note.contains("cache 20.0% partial"));
+        assert!(!note.contains("est $"));
+        assert!(usage.feedback(&Value::Null, 3, &mut pressure).is_none());
+        let before = usage.snapshot();
+        let totals = &before["resources"];
+        assert_eq!(totals["requests"], 2);
+        assert_eq!(totals["unpriced_requests"], 1);
+        for key in [
+            "estimated_usd",
+            "estimated_usd_breakdown",
+            "cache_read_discount_usd",
+        ] {
+            assert_eq!(totals[key], priced[key]);
+        }
+        assert!(usage.begin_summary().is_err());
+        assert!(usage.begin_request().is_err());
+        assert_eq!(usage.snapshot(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_quotes_and_invalid_rates_do_not_create_a_billable_request() -> Result<()> {
+        let mut policy: ResourcePolicy = serde_json::from_value(json!({
+            "rates":{"m":{"input":2,"cached":0,"output":3,"cache_write":4}}
+        }))?;
+        assert_eq!(policy.fleet_quote("m", u64::MAX, 1), None);
+        let mut usage = TaskUsage::with_policy(&policy, "m")?;
+        assert!(usage.begin_refresh(4096, 0).is_err());
+        policy.max_estimated_usd = Some(f64::INFINITY);
+        assert!(usage.begin_summary_for(&policy, "m").is_err());
+        policy.max_estimated_usd = None;
+        policy.rates.get_mut("m").unwrap().cache_write = Some(f64::NAN);
+        assert!(usage.begin_summary_for(&policy, "m").is_err());
+        assert_eq!(usage.resources()["requests"], 0);
+        for n in [u64::MAX, 1] {
+            usage.begin_request()?;
+            let full = json!({"prompt_tokens":n,"cached_tokens":n,"completion_tokens":0});
+            assert_eq!(usage.record_cost(&full, "chat"), Some(0.0));
+        }
+        let report = usage.snapshot();
+        assert_eq!(report["input"]["tokens"], "18446744073709551616");
+        assert_eq!(report["cache_hit"]["basis_points"], 10000);
+        assert_eq!(report["resources"]["priced_responses"], 2);
+        Ok(())
+    }
 
     #[test]
     fn hybrid_uses_discount_not_just_hit_rate() {
@@ -1021,6 +1212,35 @@ mod tests {
     }
 
     #[test]
+    fn prefix_totals_only_count_measured_sections() {
+        let mut stats = PrefixStats::default();
+        for sample in [
+            json!({"section_json_bytes":{"system":100}}),
+            json!({"body_bytes":100,"section_json_bytes":{"system":30,"private":50,"image":101}}),
+            json!({"body_bytes":110,"section_json_bytes":{"system":30,"history":60}}),
+        ] {
+            stats.observe(&sample, None, None);
+        }
+        let report = stats.snapshot();
+        assert_eq!(report["http_body_samples"], 2);
+        assert_eq!(report["body_bytes"], 210);
+        assert_eq!(
+            report["section_json_bytes"],
+            json!({"system":60,"history":60})
+        );
+        assert_eq!(stats.snapshot(), report);
+        for (items, input, hit) in [(0, 100, 100), (1, 0, 0), (1, 100, 101)] {
+            stats.observe(
+                &json!({"compared_prefix_items":items,"prefix_scan_capped":false}),
+                Some(input),
+                Some(hit),
+            );
+        }
+        assert_eq!(stats.snapshot()["paired"], 0);
+        assert_eq!(stats.snapshot()["body_bytes"], 210);
+    }
+
+    #[test]
     fn prefix_stats_track_tool_and_image_changes_across_a_turn() {
         use i_context_budget::request_audit::Shape;
         let mut stats = PrefixStats::default();
@@ -1053,6 +1273,8 @@ mod tests {
         assert_eq!(
             stats.snapshot(),
             json!({"http_body_samples":7,"stable":2,"paired":2,"basis_points":8000,
+            "body_bytes":2022,"section_json_bytes":{"current_input":210,"history":715,
+            "image":264,"system":63,"tool_output":318,"tool_schema":155},
             "history":1,"tools":1,"images":1,"system":1,"unknown":0})
         );
     }
@@ -1069,6 +1291,7 @@ mod tests {
         usage.record(&Value::Null, "responses");
         let resources = usage.resources();
         assert_eq!(resources["prefix_stats"]["http_body_samples"], 1);
+        assert_eq!(resources["prefix_stats"]["body_bytes"], 123);
         assert_eq!(resources["model"]["responses"], 2);
         assert_eq!(resources["prefix_stats"]["stable"], 0);
         assert!(resources["prefix_stats"]["basis_points"].is_null());
@@ -1180,6 +1403,33 @@ mod tests {
         assert!(report(&mut usage).is_null());
         usage.record(&json!({"input_tokens":10,"cache_read_input_tokens":80,"cache_creation_input_tokens":10}), "anthropic");
         assert_eq!(report(&mut usage), 8000);
+    }
+
+    #[test]
+    fn invalid_or_duplicate_metric_samples_cannot_replace_slots_or_affect_billing() {
+        let mut usage = TaskUsage::default();
+        let before = usage.snapshot();
+        let sample =
+            |id: &str, label: &str| json!({"id":id,"label":label,"numerator":1,"denominator":2});
+        for invalid in [
+            Value::Null,
+            sample("", "Empty"),
+            sample(&"a".repeat(25), "Long"),
+            sample("A", "Case"),
+            sample("ok", " "),
+            sample("ok", &"x".repeat(21)),
+            sample("ok", "embedded\nnewline"),
+        ] {
+            assert!(usage.slot_frame(&json!([invalid])).is_none());
+        }
+        let samples = ["a", "a", "b1", "c_d"].map(|id| sample(id, id));
+        usage.slot_frame(&json!(samples)).unwrap();
+        assert_eq!(usage.slots["a"].paired, 1);
+        let last = usage.slot_frame(&json!([sample("d", "D")])).unwrap();
+        assert_eq!(usage.slots.len(), 4);
+        let ignored = json!([sample("fifth","Extra"),{"id":"a","label":"Other","numerator":0,"denominator":0}]);
+        assert_eq!(usage.slot_frame(&ignored).unwrap(), last);
+        assert_eq!(usage.snapshot(), before);
     }
 
     #[test]

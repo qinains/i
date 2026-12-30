@@ -443,6 +443,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_index_missing_the_changed_item_cannot_confirm_image_identity() {
+        let short = Shape::from_body(&json!({"messages":[{"role":"user","content":"row"}]}));
+        let mut long = Shape::from_body(&json!({"messages":[{"role":"user","content":"row"},
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":"fixture"}}]}]}));
+        assert_eq!(long.compare(Some(&short))["image_changed"], true);
+        long.items.truncate(1);
+        let legacy = Shape::from_worker(serde_json::to_value(&long).unwrap()).unwrap();
+        assert_eq!(legacy.complete_prefix(), None);
+        assert_eq!(legacy.prefix_key(1), short.prefix_key(1));
+        for (audit, change) in [
+            (legacy.compare(Some(&short)), "append_only"),
+            (short.compare(Some(&legacy)), "history_shortened"),
+        ] {
+            assert_eq!(audit["first_change"], change);
+            assert_eq!(audit["first_changed_item"], 1);
+            assert_eq!(audit["prefix_scan_capped"], true);
+            assert_eq!(audit.get("image_changed"), Some(&Value::Null));
+        }
+    }
+
+    #[test]
     fn distinguishes_text_and_pixel_changes() {
         let shape = |text: &str, img: &str| {
             Shape::from_body(
@@ -493,5 +514,57 @@ mod tests {
             json!({"index":1,"kind":"added"})
         );
         assert!(!report.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn writing_skips_tool_payloads_invalid_data_and_oversized_lines_then_resumes() {
+        let mut signal = WritingSignal::default();
+        let mut body = br#": keepalive
+data: {"choices":[{"delta":{"tool_calls":[{"arguments":"private"}]}}]}
+data: {"type":"response.function_call_arguments.delta","delta":"private"}
+data: {"type":"content_block_delta","delta":{"type":"input_json_delta","text":"private"}}
+data: {"type":"response.output_text.delta","delta":42}
+data: {"choices":[{"delta":{"content":null}}]}
+data: not-json
+"#
+        .to_vec();
+        let large = json!({"type":"response.output_text.delta","delta":"x".repeat(64 * 1024)});
+        writeln!(body, "data: {large}").unwrap();
+        assert_eq!(signal.observe(&body), None);
+        body.extend_from_slice(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n",
+        );
+        assert_eq!(signal.observe(&body), Some(2));
+    }
+
+    #[test]
+    fn provider_deltas_count_split_utf8_once_and_retain_throttled_progress() {
+        use std::time::{Duration, Instant};
+        let text = "\u{4e2d}\u{1f680}";
+        for event in [
+            json!({"choices":[{"delta":{"content":text}}]}),
+            json!({"type":"response.output_text.delta","delta":text}),
+            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":text}}),
+        ] {
+            let mut signal = WritingSignal::default();
+            let mut body = Vec::new();
+            let line = format!("data: {event}\r");
+            for byte in line.bytes() {
+                body.push(byte);
+                assert_eq!(signal.observe(&body), None);
+            }
+            body.push(b'\n');
+            assert_eq!(signal.observe(&body), Some(2));
+
+            // Pin elapsed time to zero even if the test thread is descheduled.
+            signal.last = Some(Instant::now() + Duration::from_secs(60));
+            writeln!(body, "{line}").unwrap();
+            assert_eq!(signal.observe(&body), None);
+            signal.last = Instant::now().checked_sub(Duration::from_secs(1));
+            body.push(b'\n');
+            assert_eq!(signal.observe(&body), None);
+            writeln!(body, "{line}").unwrap();
+            assert_eq!(signal.observe(&body), Some(6));
+        }
     }
 }

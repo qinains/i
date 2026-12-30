@@ -22,11 +22,16 @@ test('tool batches have nested previews with arguments, results and a real edit 
     await page.locator('#input').fill('Update the notes.');
     await page.locator('#input').press('Enter');
     await expect(page.locator('#approval-description')).toContainText('TOOL write');
+    const oldButtons=await page.locator('#approval-panel button').elementHandles();
     await page.locator('#approve').click();
     await expect(page.locator('#approval-description')).toContainText('TOOL edit');
+    for(const button of oldButtons)await button.evaluate(node=>node.click());
+    await expect(page.locator('#approval-panel')).toBeVisible();
+    expect(bodies).toHaveLength(1);
     await expect(page.locator('.tool-diff').filter({hasText:'[preview]'}).locator('.diff-add')).toContainText('AFTER');
     await page.locator('#approve').click();
     await expect(page.locator('#output')).toContainText('Finished edits.');
+    expect(JSON.stringify(bodies)).not.toContain('_i_admission_id');
     const group=page.locator('.tool-group');
     await expect(group.locator(':scope > summary')).toContainText('2 tool calls');
     await expect(group.locator(':scope > summary')).toContainText('Step 1');
@@ -47,7 +52,7 @@ test('tool batches have nested previews with arguments, results and a real edit 
     expect(wire[1].content).not.toContain('BEFORE');
     await expect(page.locator('#status')).toHaveText('Ready');
     const summary=page.locator('#output .turn-changes');
-    await summary.getByRole('button',{name:'Δ 1'}).click();
+    await summary.getByRole('button',{name:'Changes · 1'}).click();
     const preview=page.locator('dialog.rewind-review');
     await expect(preview.locator('h1')).toHaveText(/^\/rewind turn-[a-f0-9]{32}-2$/u);
     await expect(preview.locator('pre')).toContainText('+++ /dev/null');
@@ -57,6 +62,15 @@ test('tool batches have nested previews with arguments, results and a real edit 
     await expect(preview.locator('pre')).toContainText('+BEFORE');
     await preview.getByRole('button',{name:'Close'}).click();
     await expect(page.locator('#output')).not.toContainText('+++ /dev/null');
+    await page.locator('#input').fill('/events approval');
+    await page.locator('#input').press('Enter');
+    await expect(page.locator('#output')).toContainText('approval_granted');
+    const meter=page.locator('#resource-meter');
+    await expect(meter).toContainText('fixture · unverified · 2 tools finished · cost unknown');
+    await page.reload();
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(meter).toContainText('fixture · unverified · 2 tools finished · cost unknown');
+    expect(bodies).toHaveLength(2);
     await page.locator('#input').fill('/fork');
     await page.locator('#input').press('Enter');
     await expect(page.locator('#output')).toContainText('Session forked.');
@@ -125,6 +139,10 @@ test('a model question waits independently of approval; jobs and export are loca
     await expect(page.locator('#status')).toHaveText('Ready');
     expect(JSON.parse(requests[3].messages.at(-1).content)).toEqual({choice:2,answer:'Scenic',supplement:'avoid traffic'});
     await expect(page.locator('#output')).toContainText('Scenic · avoid traffic');
+    await expect(page.locator('#output .dialogue.question').last()).toContainText('A. Short');
+    await expect(page.locator('#output .dialogue.question').last()).toContainText('B. Scenic');
+    await expect(page.locator('#output .dialogue.answer').last()).toContainText('↪ Re: Which route?');
+    await expect(page.locator('#output')).not.toContainText('"choice":2');
     await submit('Ask for the city.');
     await expect(page.locator('#question-text')).toHaveText('Which city?');
     await expect(page.locator('#question-options button')).toHaveCount(0);
@@ -153,8 +171,87 @@ test('a model question waits independently of approval; jobs and export are loca
     await expect(page.locator('#question-panel')).toBeHidden();
     await expect(page.locator('#output')).toContainText('B. Scenic');
     await expect(page.locator('#output')).toContainText('No answer saved');
+    await expect(page.locator('#output .dialogue.answer')).toHaveCount(3);
+    await expect(page.locator('#output .dialogue.answer').nth(1)).toContainText('Scenic · avoid traffic');
+    await expect(page.locator('#output .dialogue.answer').last()).toContainText('上海');
     await expect(page.locator('#output')).not.toContainText('unsent private draft');
     expect(requests).toHaveLength(9);
+});
+
+test('decision questions preserve the original choices and quote replies separately across reload',async({page})=>{
+    await page.goto('/');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    const requests=[];
+    await page.route('**/async-question-model/**',async route=>{
+        requests.push(route.request().postDataJSON());
+        const call=(id,name,args)=>({id,type:'function',function:{name,arguments:JSON.stringify(args)}});
+        const response=requests.length===1?
+            {finish_reason:'tool_calls',message:{role:'assistant',content:null,tool_calls:[
+                call('route','ask_user_async',{question:'Which route?',options:['Short','Scenic <b>view</b>']}),
+                call('city','ask_user_async',{question:'Which city?'}),
+                call('work','list',{}),
+            ]}}:
+            {finish_reason:'stop',message:{role:'assistant',content:requests.length<4?'Premature final':'Finished.'}};
+        await route.fulfill({json:{choices:[response]}});
+    });
+    await page.locator('#settings-btn').click();
+    await page.locator('#base-url').fill(new URL('/async-question-model/v1',page.url()).href);
+    await page.locator('#model').fill('fixture');
+    await page.locator('#stream').uncheck();
+    await page.locator('#save-config').click();
+    await page.locator('#close-settings').click();
+    await page.locator('#btn-new-session').click();
+    await expect(page.getByRole('tab')).toHaveCount(2);
+    const draft=page.locator('#input'),output=page.locator('#output');
+    await draft.fill('Choose the route.');await draft.press('Enter');
+    await expect(page.locator('#async-title')).toContainText('Waiting for your answer');
+    expect(requests).toHaveLength(2);
+    expect(requests[0].tools.map(tool=>tool.function.name)).toContain('ask_user_async');
+    expect(requests[1].messages.at(-1).tool_call_id).toBe('work');
+    const question=output.locator('.dialogue.question'),reply=output.locator('.dialogue.answer');
+    await expect(question).toHaveCount(2);
+    await expect(question.first()).toContainText('B. Scenic <b>view</b>');
+    await expect(question.locator('b')).toHaveCount(0);
+    page.once('dialog',dialog=>dialog.accept());
+    await draft.press('Shift+Tab');
+    await expect(page.locator('#execution-mode')).toHaveValue('auto');
+    await draft.fill('/questions');await draft.press('Enter');
+    await expect(output).toContainText('[Pending] Which city?');
+    await draft.fill('Unsent next task');
+    const cards=page.locator('#async-cards form');
+    await cards.first().locator('input').fill('avoid traffic');
+    await page.getByRole('tab').first().click();
+    await expect(page.locator('#async-panel')).toBeHidden();
+    await page.getByRole('tab').filter({has:page.locator('.question-alert')}).click();
+    await expect(cards.first().locator('input')).toHaveValue('avoid traffic');
+    await cards.first().getByRole('button',{name:/Scenic/}).click();
+    await expect(reply.first()).toContainText('↪ Re: Which route?');
+    await expect(reply.first()).toContainText('Scenic <b>view</b> · avoid traffic');
+    await expect(page.locator('#async-title')).toContainText('Waiting for your answer');
+    expect(requests).toHaveLength(3);
+    const answer=JSON.parse(requests[2].messages.at(-1).content);
+    expect(answer).toEqual({type:'question_answered',choice:2,question_id:expect.any(String),text:'avoid traffic'});
+    await cards.first().getByRole('button',{name:'Skip'}).click();
+    await expect(output).toContainText('Finished.');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(draft).toHaveValue('Unsent next task');
+    await expect(output).not.toContainText('Premature final');
+    expect(JSON.parse(requests[3].messages.at(-1).content).type).toBe('question_skipped');
+    await page.reload();
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(question).toHaveCount(2);
+    await expect(reply).toHaveCount(2);
+    await expect(reply.last()).toContainText('↪ Re: Which city?');
+    await expect(reply.last()).toContainText('Skipped');
+    await draft.fill('/questions');await draft.press('Enter');
+    await expect(output).toContainText('[Skipped] Which city?');
+    await expect(output).toContainText('[Answered] Which route?');
+    await draft.fill('/events question');await draft.press('Enter');
+    await expect(output).toContainText('question_skipped');
+    await expect(output).not.toContainText('question_id');
+    await expect(output).toContainText('Model responded after 1 live message');
+    await expect(cards).toHaveCount(0);
+    expect(requests).toHaveLength(4);
 });
 
 test('turn rewind after reload pages lazily and refuses all files when one has changed',async({page})=>{
@@ -180,7 +277,7 @@ test('turn rewind after reload pages lazily and refuses all files when one has c
     await expect(page.locator('#output .turn-changes')).toBeVisible();
     await expect(page.locator('#status')).toHaveText('Ready');
     await page.reload();await expect(page.locator('#status')).toHaveText('Ready');
-    await page.locator('#output .turn-changes').getByRole('button',{name:'Δ 2'}).click();
+    await page.locator('#output .turn-changes').getByRole('button',{name:'Changes · 2'}).click();
     const dialog=page.locator('dialog.rewind-review');
     await expect(dialog.locator('pre')).toContainText('-a.txt line 0');
     await expect(dialog.locator('pre')).not.toContainText('line 16');

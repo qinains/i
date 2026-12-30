@@ -40,9 +40,9 @@ struct Paste {
 impl Paste {
     fn rows(&self, summary: &str, columns: usize) -> Vec<Row> {
         let label = if self.open {
-            format!("▼ {}", crate::labels::UI.collapse)
+            format!("▾ {}", crate::labels::UI.collapse)
         } else {
-            format!("▶ {}", crate::labels::UI.expand)
+            format!("▸ {}", crate::labels::UI.expand)
         };
         let mut rows = Vec::new();
         for line in format!("> {label} · {summary}").split('\n') {
@@ -527,8 +527,13 @@ impl History {
     pub fn new_group(&mut self) -> usize {
         let id = self.next_group;
         self.next_group -= 1;
-        self.push(String::new());
+        // Keep spacing outside the clickable marker and its inline replacement.
+        if self.lines.back().is_some_and(|line| !line.text.is_empty()) {
+            self.push(String::new());
+        }
+        self.push_text_line(String::new());
         self.lines.back_mut().unwrap().group = Some(id);
+        self.push_text_line(String::new());
         id
     }
 
@@ -548,6 +553,7 @@ impl History {
     }
 
     pub fn remember_group(&mut self, group: usize, log: ToolLog) {
+        self.live_logs.retain(|(id, _)| *id != group);
         self.live_logs.push_back((group, log));
         if self.live_logs.len() > 48 {
             self.live_logs.pop_front();
@@ -649,6 +655,25 @@ impl History {
     }
 
     pub fn push(&mut self, text: String) {
+        // Reuse the gap below a group when the following message starts with a newline.
+        if text.is_empty()
+            && self
+                .lines
+                .back()
+                .is_some_and(|line| line.group.is_none() && line.text.is_empty())
+            && self
+                .lines
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|line| line.group.is_some())
+        {
+            return;
+        }
+        self.push_text_line(text);
+    }
+
+    fn push_text_line(&mut self, text: String) {
         let rows = links::rows(&text, wrap_live(&text, self.columns));
         self.push_line(Line {
             progress_call: None,
@@ -1089,6 +1114,208 @@ fn wrap_indented(text: &str, columns: usize, indent: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_restore_releases_rows_without_reassigning_tool_ids_on_archive_damage()
+    -> anyhow::Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut messages = Vec::new();
+        for n in 0..12 {
+            messages.extend([
+                json!({"role":"user","content":format!("question {n}\nsecond line")}),
+                json!({"role":"assistant","tool_calls":[{"id":format!("call-{n}"),"function":{"name":"read","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":format!("call-{n}"),"content":format!("answer {n}")}),
+            ]);
+        }
+        let snapshot = json!({"workspace":dir.path(),"version":1,"messages":messages}).to_string();
+        std::fs::write(&path, &snapshot)?;
+        let saved = crate::console_sessions::saved_dialogue(&path, dir.path())?;
+        let mut archive = Archive::inline(saved, true);
+        let first = archive.inline_page(100, Some("panel:")).unwrap();
+        assert!(first.contains("panel:") && !first.contains(USER_PANEL));
+        assert!(first.contains("/tools saved 1") && first.contains("/tools saved 4"));
+        assert!(archive.pages.is_empty() && archive.cached.is_empty());
+        let second = archive.inline_page(80, None).unwrap();
+        assert!(second.contains(USER_PANEL) && second.contains("/tools saved 5"));
+        assert!(
+            archive
+                .group_log(4)
+                .unwrap()?
+                .details(1, false)
+                .unwrap()
+                .contains("answer 7")
+        );
+        std::fs::write(&path, snapshot.replace("question 3", "question x"))?;
+        let damaged = archive.inline_page(80, None).unwrap();
+        assert!(damaged.contains(UNAVAILABLE) && !damaged.contains("/tools saved"));
+        assert!(archive.group_log(8).is_none());
+        assert!(archive.inline_page(80, None).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn inline_panel_targets_survive_reflow_but_expire_with_their_group() -> io::Result<()> {
+        let mut history = History::new(80);
+        history.push("before".into());
+        let group = history.new_group();
+        history.update_group(group, "calls".into());
+        history.remember_group(group, ToolLog::default());
+        history.paint(&mut Vec::new(), 80, 6)?;
+        history.focus_group(group);
+        let panel = vec![
+            ToolRow {
+                text: "calls".into(),
+                hit: Some(ToolHit::Group),
+                color: "",
+            },
+            ToolRow {
+                text: "check".into(),
+                hit: Some(ToolHit::Item(3)),
+                color: "",
+            },
+            ToolRow {
+                text: "echo test".into(),
+                hit: None,
+                color: crate::console_ui::SHELL_STYLE,
+            },
+            ToolRow {
+                text: "+ diff".into(),
+                hit: None,
+                color: "\x1b[32m",
+            },
+        ];
+        history.set_inline(Some((group, panel)), true);
+        for columns in [80, 38] {
+            history.paint(&mut Vec::new(), columns, 8)?;
+            let row = history
+                .screen
+                .iter()
+                .position(|s| s.starts_with("check"))
+                .unwrap()
+                + 1;
+            assert!(history.tool_group_at(row, 1) == Some((group, ToolHit::Item(3))));
+            assert!(history.tool_group_at(row, 20).is_none());
+            assert!(history.tool_group_at(row + 1, 1).is_none());
+            history.pin_visible_group(group);
+        }
+        history.set_inline(None, false);
+        history.paint(&mut Vec::new(), 38, 8)?;
+        assert!(!history.screen.iter().any(|s| s.contains("diff")));
+        assert_eq!(history.hits.len(), 1);
+        history.set_inline(
+            Some((
+                group,
+                vec![
+                    ToolRow {
+                        text: "old".into(),
+                        hit: Some(ToolHit::Group),
+                        color: "",
+                    },
+                    ToolRow {
+                        text: "detail".into(),
+                        hit: None,
+                        color: "",
+                    },
+                ],
+            )),
+            false,
+        );
+        history.push_paste("large", &"x".repeat(MAX_BYTES), false);
+        history.paint(&mut Vec::new(), 38, 8)?;
+        assert!(history.group_log(group).is_none() && history.inline.is_none());
+        assert!(history.hits.is_empty());
+        assert_eq!((history.bytes, history.total_rows), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn progress_folding_preserves_interactive_entries_copy_targets_and_scroll_position()
+    -> io::Result<()> {
+        let mut history = History::new(80);
+        history.assistant_output = true;
+        history.push("preparing".into());
+        assert!(history.mark_progress(1).is_some());
+        history.push_paste("first", "first body", false);
+        let target = history
+            .lines
+            .back()
+            .unwrap()
+            .paste
+            .as_ref()
+            .unwrap()
+            .target
+            .clone();
+        history.push_paste("second", "second body", false);
+        assert!(history.mark_progress(2).is_none());
+        history.push("[Copy]".into());
+        history.mark_copy("literal code".into());
+        history.toggle_paste(&target);
+        history.follow();
+        history.paint(&mut Vec::new(), 80, 8)?;
+        let screen = history.screen.join("\n");
+        assert!(screen.contains("first body") && !screen.contains("second body"));
+        assert_eq!(history.code_at(8, 4).as_deref(), Some("literal code"));
+        history.paint(&mut Vec::new(), 80, 2)?;
+        history.scroll(1);
+        history.fold_progress(1, 2);
+        assert_eq!(history.lines.front().unwrap().text, "preparing");
+        history.follow();
+        history.fold_progress(1, 2);
+        assert!(history.lines.front().unwrap().paste.is_some());
+        history.set_panel("custom:".into());
+        history.push(format!("{USER_PANEL}\x1b[2Kuser{RESET}"));
+        let mut replay = Vec::new();
+        history.replay(&mut replay)?;
+        let replay = String::from_utf8(replay).unwrap();
+        assert!(replay.contains("custom:") && !replay.contains(USER_PANEL));
+        assert!(!replay.contains("first body"));
+        Ok(())
+    }
+
+    #[test]
+    fn tool_summary_has_one_clear_row_on_each_side() {
+        for existing_gap in [false, true] {
+            let mut history = History::new(80);
+            history.push("> hello".into());
+            if existing_gap {
+                history.push(String::new());
+            }
+            let id = history.new_group();
+            history.update_group(id, "  ▸ 2 calls".into());
+            history.paint(&mut Vec::new(), 80, 4).unwrap();
+            let plain = |h: &History| {
+                h.screen
+                    .iter()
+                    .map(|s| s.trim_end_matches(RESET).to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(plain(&history), ["> hello", "", "  ▸ 2 calls", ""]);
+            assert_eq!(history.hits.len(), 1);
+            assert_eq!(history.hits[0].0, 3);
+            if existing_gap {
+                history.push(String::new());
+            }
+            history.push("reply".into());
+            history.paint(&mut Vec::new(), 40, 5).unwrap();
+            assert_eq!(plain(&history), ["> hello", "", "  ▸ 2 calls", "", "reply"]);
+            assert_eq!(history.marker_offset(id), Some(2));
+        }
+    }
+
+    #[test]
+    fn consecutive_groups_share_a_gap_but_keep_distinct_targets() {
+        let mut history = History::new(80);
+        let a = history.new_group();
+        history.update_group(a, "  ▸ first".into());
+        let b = history.new_group();
+        history.update_group(b, "  ▸ second".into());
+        history.paint(&mut Vec::new(), 80, 5).unwrap();
+        assert_eq!(history.marker_offset(a), Some(3));
+        assert_eq!(history.marker_offset(b), Some(1));
+        assert_eq!(history.hits.len(), 2);
+    }
 
     #[test]
     fn restored_markdown_matches_live_rendering_without_touching_user_text() {

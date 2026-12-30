@@ -10,14 +10,16 @@ import {setTimeout as delay} from 'node:timers/promises';
 
 test('active goal notification waits for a safe boundary, preserves the HTTP prefix and is consumed once', async t=>{
     const root=await mkdtemp(join(tmpdir(),'i-goal-notice-'));
-    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    const env={...process.env,I_LANG:'en',NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
     for (const key of ['CONFIG','DATA','CACHE','RUNTIME']) env['I_'+key+'_DIR']=join(root,key);
     const requests=[];
     let child, release;
     const server=createServer(async(req,res)=>{
         let body='';
         for await(const chunk of req)body+=chunk;
-        requests.push(JSON.parse(body).messages);
+        const payload=JSON.parse(body);
+        requests.push(payload.messages);
+        assert.ok(!payload.tools?.some(t=>['get_goal','update_goal'].includes(t.function?.name)));
         const n=requests.length;
         const message=n<=2?{role:'assistant',tool_calls:[{id:'ls-'+n,type:'function',
             function:{name:'list',arguments:'{"path":"."}'}}]}:{role:'assistant',content:'GOAL_BLOCKED: need user decision'};
@@ -53,10 +55,16 @@ test('active goal notification waits for a safe boundary, preserves the HTTP pre
         if(index)assert.deepEqual(rows.slice(0,requests[index-1].length),requests[index-1]);
         const goals=rows.filter(m=>m.role==='user'&&m.content.startsWith('Session goal:'));
         assert.equal(goals.length,index===0?0:1);
-        if(index)assert.match(goals[0].content,/Bounded goal turn 1\/4/);
+        if(index){
+            assert.match(goals[0].content,/^Session goal: Inspect this folder\n/);
+            assert.match(goals[0].content,/ordinary task/);
+            assert.doesNotMatch(goals[0].content,/get_goal|update_goal|Continuous goal turn/);
+        }
     }
     assert.equal(requests[1].at(-2).role,'tool');
-    assert.match(text,/blocked: need user decision/);
+    assert.equal(requests[2].at(-1).tool_call_id,'ls-2');
+    assert.match(text,/paused: saved during an ordinary task/);
+    assert.doesNotMatch(text,/blocked: need user decision|missing committed update_goal/);
 });
 
 test('startup checks external manifests without invoking the task runner', async t => {

@@ -243,6 +243,8 @@ mod tests {
                 },
             )
         };
+        owner.state()?.set_goal_running(true);
+        assert!(!inspect(&owner)?.running);
         let stale = inspect(&owner)?.ticket.unwrap();
         owner.begin("current", false, None)?;
         assert!(inspect(&owner)?.ticket.is_none());
@@ -254,12 +256,16 @@ mod tests {
         let info = inspect(&owner)?;
         assert!(info.running);
         let ticket = info.ticket.unwrap();
+        // Refreshing the same running state must not invalidate an outstanding ticket.
+        owner.state()?.set_goal_running(true);
         for role in [Access::Owner, Access::Submit, Access::View] {
             assert!(matches!(pause(role, ticket)?, Response::Rejected { .. }));
         }
         assert!(!owner.state()?.interrupt);
         assert_eq!(pause(Access::Control, ticket)?, Response::Accepted);
         assert!(owner.state()?.interrupt);
+        assert!(inspect(&owner)?.ticket.is_none());
+        assert!(owner.state()?.goal_notice().is_none());
         owner.finish(130, &dir.path().join("inbox"))?;
         owner.begin("new", false, None)?;
         owner.state()?.set_goal_running(true);
@@ -274,6 +280,111 @@ mod tests {
             Response::Rejected { .. }
         ));
         assert!(!owner.state()?.interrupt);
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_the_share_or_session_retires_even_an_identical_goal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = SessionHost::open(dir.path(), None)?;
+        owner.state()?.foreground_share(Some(Access::Control));
+        owner.state()?.goal_reader(|| Ok(Some(status(""))));
+        assert!(inspect(&owner)?.ticket.is_none());
+        let resume = |ticket| {
+            owner.dispatch(
+                Access::Control,
+                Request::GoalAction {
+                    ticket,
+                    action: GoalAction::Resume,
+                },
+            )
+        };
+        owner.state()?.goal_reader(|| Ok(Some(status("same"))));
+        for replace_session in [false, true] {
+            let ticket = inspect(&owner)?.ticket.unwrap();
+            assert_eq!(resume(ticket)?, Response::Accepted);
+            let second = inspect(&owner)?.ticket.unwrap();
+            let id = {
+                let mut host = owner.state()?;
+                assert!(host.goal_notice().is_some());
+                let id = host.goals.proposals[0].id;
+                if replace_session {
+                    host.goal_reader(|| Ok(Some(status("same"))));
+                } else {
+                    host.foreground_share(None);
+                    host.foreground_share(Some(Access::Control));
+                }
+                id
+            };
+            assert!(matches!(resume(second)?, Response::Rejected { .. }));
+            let mut host = owner.state()?;
+            assert!(host.resolve_goal_proposal(id, true).is_err());
+            assert!(host.goal_notice().is_none());
+            assert!(host.journal.entries.is_empty());
+            assert!(!host.interrupt);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopping_host_does_not_apply_an_in_flight_pause() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let dir = tempfile::tempdir()?;
+        let owner = Arc::new(SessionHost::open(dir.path(), None)?);
+        owner.state()?.on_wake(true, || {});
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let weak = Arc::downgrade(&owner);
+        owner.state()?.goal_reader(move || {
+            if flag.swap(false, Ordering::SeqCst) {
+                let host = weak.upgrade().unwrap();
+                assert!(matches!(
+                    host.dispatch(Access::Owner, Request::StopHost)?,
+                    Response::HostInfo {
+                        stopping: true,
+                        background: true
+                    }
+                ));
+            }
+            Ok(Some(status("running")))
+        });
+        owner.begin("work", false, None)?;
+        owner.state()?.set_goal_running(true);
+        let ticket = inspect(&owner)?.ticket.unwrap();
+        let action =
+            |action| owner.dispatch(Access::Control, Request::GoalAction { ticket, action });
+        assert!(matches!(
+            action(GoalAction::Resume)?,
+            Response::Rejected { .. }
+        ));
+        assert!(matches!(
+            action(GoalAction::Pause)?,
+            Response::Rejected { .. }
+        ));
+        let ticket = inspect(&owner)?.ticket.unwrap();
+        stop.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            owner.dispatch(
+                Access::Control,
+                Request::GoalAction {
+                    ticket,
+                    action: GoalAction::Pause,
+                }
+            )?,
+            Response::Rejected { .. }
+        ));
+        assert!(matches!(
+            owner.dispatch(Access::Owner, Request::GoalStatus)?,
+            Response::Rejected { .. }
+        ));
+        let host = owner.state()?;
+        assert!(host.stopping());
+        assert!(!host.interrupt);
+        assert!(host.active_turn().is_some());
+        assert!(host.goals.proposals.is_empty());
         Ok(())
     }
 
@@ -331,6 +442,53 @@ mod tests {
         updated.store(true, Ordering::Relaxed);
         assert!(matches!(resume(ticket)?, Response::Rejected { .. }));
         assert!(owner.state()?.goal_notice().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_accepted_proposals_wake_the_owner_and_overflow_never_replaces_the_head() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = SessionHost::open(dir.path(), None)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        owner.state()?.on_wake(false, move || tx.send(()).unwrap());
+        owner.state()?.foreground_share(Some(Access::Control));
+        owner.state()?.goal_reader(|| Ok(Some(status("stable"))));
+        let submit = |ticket| {
+            owner.dispatch(
+                Access::Control,
+                Request::GoalAction {
+                    ticket,
+                    action: GoalAction::Resume,
+                },
+            )
+        };
+        let oldest = inspect(&owner)?.ticket.unwrap();
+        let mut tickets = VecDeque::new();
+        for _ in 0..32 {
+            tickets.push_back(inspect(&owner)?.ticket.unwrap());
+        }
+        assert!(matches!(submit(oldest)?, Response::Rejected { .. }));
+        for _ in 0..MAX_PROPOSALS {
+            assert_eq!(submit(tickets.pop_front().unwrap())?, Response::Accepted);
+        }
+        let id = {
+            let mut host = owner.state()?;
+            assert!(host.goal_notice().is_some());
+            host.goals.proposals[0].id
+        };
+        let overflow = tickets.pop_front().unwrap();
+        assert!(matches!(submit(overflow)?, Response::Rejected { .. }));
+        assert_eq!(rx.try_iter().count(), MAX_PROPOSALS);
+        assert!(owner.state()?.resolve_goal_proposal(id, false)?.is_none());
+        assert!(matches!(submit(overflow)?, Response::Rejected { .. }));
+        assert_eq!(submit(tickets.pop_front().unwrap())?, Response::Accepted);
+        assert_eq!(rx.try_iter().count(), 1);
+        assert!(owner.stop_for_upgrade()?);
+        let mut host = owner.state()?;
+        assert!(host.goal_notice().is_none());
+        let next = host.goals.proposals[0].id;
+        assert!(host.resolve_goal_proposal(next, true).is_err());
+        assert!(host.journal.entries.is_empty());
         Ok(())
     }
 

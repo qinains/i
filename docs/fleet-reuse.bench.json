@@ -1,0 +1,42 @@
+{
+  "date": "2026-12-26",
+  "toolchain": "macOS, Rust 1.97.1 dev bundled, debug info and incremental off, Node 26.13.1",
+  "command": "node scripts/check_fleet_reuse.mjs BEFORE AFTER 4",
+  "sha256": {
+    "before": "bb7da1e3d2bb51cd1cc82c7815712364169c3592a444f9c7855f8601b93bec15",
+    "after": "2a0e551b6214dee46815c7473abb8b856dfe82a8b5213426ca713af6d1c7bdc6"
+  },
+  "pairs": 4,
+  "baseline": {"attempts":12,"accepted":4,"requests":84,"children":12,"reads":24,"perAccepted":{"input":38770,"output":730,"micros":84840,"ms":1165.4811652499993}},
+  "candidate": {"attempts":12,"accepted":4,"requests":72,"children":12,"reads":12,"perAccepted":{"input":29547,"output":616,"micros":65254,"ms":960.4534162500006}},
+  "rows": [
+    [
+      {"kind":"unchanged","accepted":1,"reads":2,"children":1,"requests":7,"input":12946,"output":242,"micros":28312,"ms":1165.3903319999997},
+      {"kind":"changed","accepted":0,"reads":2,"children":1,"requests":7,"input":12917,"output":244,"micros":28274,"ms":296.6462489999999},
+      {"kind":"pending","accepted":0,"reads":2,"children":1,"requests":7,"input":12907,"output":244,"micros":28254,"ms":322.4003329999998},
+      {"kind":"unchanged","accepted":1,"reads":2,"children":1,"requests":7,"input":12946,"output":242,"micros":28312,"ms":296.1537079999998},
+      {"kind":"changed","accepted":0,"reads":2,"children":1,"requests":7,"input":12917,"output":244,"micros":28274,"ms":342.5010830000001},
+      {"kind":"pending","accepted":0,"reads":2,"children":1,"requests":7,"input":12907,"output":244,"micros":28254,"ms":359.7561249999999},
+      {"kind":"unchanged","accepted":1,"reads":2,"children":1,"requests":7,"input":12946,"output":242,"micros":28312,"ms":338.3679580000007},
+      {"kind":"changed","accepted":0,"reads":2,"children":1,"requests":7,"input":12917,"output":244,"micros":28274,"ms":314.93716699999914},
+      {"kind":"pending","accepted":0,"reads":2,"children":1,"requests":7,"input":12907,"output":244,"micros":28254,"ms":296.4714160000003},
+      {"kind":"unchanged","accepted":1,"reads":2,"children":1,"requests":7,"input":12946,"output":242,"micros":28312,"ms":292.7496659999988},
+      {"kind":"changed","accepted":0,"reads":2,"children":1,"requests":7,"input":12917,"output":244,"micros":28274,"ms":333.2286239999994},
+      {"kind":"pending","accepted":0,"reads":2,"children":1,"requests":7,"input":12907,"output":244,"micros":28254,"ms":303.3220000000001}
+    ],
+    [
+      {"kind":"unchanged","accepted":1,"reads":1,"children":1,"requests":6,"input":9871,"output":204,"micros":21782,"ms":1080.5824160000002},
+      {"kind":"changed","accepted":0,"reads":1,"children":1,"requests":6,"input":9844,"output":206,"micros":21748,"ms":264.1063330000002},
+      {"kind":"pending","accepted":0,"reads":1,"children":1,"requests":6,"input":9832,"output":206,"micros":21724,"ms":263.5788339999999},
+      {"kind":"unchanged","accepted":1,"reads":1,"children":1,"requests":6,"input":9871,"output":204,"micros":21782,"ms":250.37141599999995},
+      {"kind":"changed","accepted":0,"reads":1,"children":1,"requests":6,"input":9844,"output":206,"micros":21748,"ms":242.32562499999995},
+      {"kind":"pending","accepted":0,"reads":1,"children":1,"requests":6,"input":9832,"output":206,"micros":21724,"ms":246.44362399999955},
+      {"kind":"unchanged","accepted":1,"reads":1,"children":1,"requests":6,"input":9871,"output":204,"micros":21782,"ms":246.03241700000126},
+      {"kind":"changed","accepted":0,"reads":1,"children":1,"requests":6,"input":9844,"output":206,"micros":21748,"ms":246.24766700000146},
+      {"kind":"pending","accepted":0,"reads":1,"children":1,"requests":6,"input":9832,"output":206,"micros":21724,"ms":259.10137399999985},
+      {"kind":"unchanged","accepted":1,"reads":1,"children":1,"requests":6,"input":9871,"output":204,"micros":21782,"ms":256.78070899999966},
+      {"kind":"changed","accepted":0,"reads":1,"children":1,"requests":6,"input":9844,"output":206,"micros":21748,"ms":251.26237500000025},
+      {"kind":"pending","accepted":0,"reads":1,"children":1,"requests":6,"input":9832,"output":206,"micros":21724,"ms":234.9808750000002}
+    ]
+  ]
+}

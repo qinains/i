@@ -178,9 +178,65 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 pub fn responses_input(history: &Value) -> Result<Value> {
-    Ok(Value::Array(responses(
-        history.as_array().context("missing history")?,
-    )?))
+    let rows = history.as_array().context("missing history")?;
+    validate_tool_pairs(rows)?;
+    Ok(Value::Array(responses(rows)?))
+}
+
+/// Check the actual projection, not the durable transcript. Budget estimates
+/// and editable partial views are not requests and may contain open batches.
+pub fn validate_tool_pairs(rows: &[Value]) -> Result<()> {
+    let mut pending = Vec::new();
+    for row in rows {
+        let assistant = row["role"] == "assistant";
+        if row["role"] == "tool" {
+            let id = text(row, "tool_call_id")?;
+            let index = pending
+                .iter()
+                .position(|p| *p == id)
+                .context("orphan tool result")?;
+            pending.swap_remove(index);
+        } else {
+            ensure!(pending.is_empty(), "incomplete tool batch");
+        }
+        if !row["tool_calls"].is_null() {
+            ensure!(assistant, "invalid tool_calls role");
+            let calls = row["tool_calls"].as_array().context("invalid tool_calls")?;
+            ensure!(calls.len() <= 128, "too many tool calls");
+            for call in calls {
+                let id = text(call, "id")?;
+                ensure!(
+                    !id.is_empty() && !pending.contains(&id),
+                    "duplicate/empty tool id"
+                );
+                pending.push(id);
+            }
+        }
+        for (key, kind, id) in [
+            ("_responses_output", "function_call", "call_id"),
+            ("_anthropic_content", "tool_use", "id"),
+        ] {
+            if let Some(replay) = row.get(key) {
+                ensure!(assistant, "unexpected tool replay");
+                let mut expected = pending.iter();
+                for block in replay.as_array().context("invalid replay")? {
+                    if block["type"] == kind {
+                        ensure!(
+                            Some(text(block, id)?) == expected.next().copied(),
+                            "tool replay mismatch"
+                        );
+                    }
+                    ensure!(
+                        block["type"] != "function_call_output" && block["type"] != "tool_result",
+                        "unexpected replay result"
+                    );
+                }
+                ensure!(expected.next().is_none(), "missing tool replay");
+            }
+        }
+    }
+    ensure!(pending.is_empty(), "incomplete tool batch");
+    Ok(())
 }
 
 fn responses(history: &[Value]) -> Result<Vec<Value>> {

@@ -1,5 +1,91 @@
 use super::*;
 
+#[cfg(unix)]
+mod console;
+mod console_channels;
+
+#[test]
+fn retained_output_ranges_and_search_check_every_source_before_returning_text() {
+    use i_session::output_archive::{Batch, complete};
+
+    for search in [false, true] {
+        for deny in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let session = root.join("session.json");
+            let mut batch = Batch::new();
+            let first = batch.push("shell", "FIRST_PAGE").unwrap().0;
+            let second = batch.push("read", "abc needle SECOND_PAGE").unwrap().0;
+            batch.commit(&session).unwrap();
+            let (tool, args, condition) = if search {
+                (
+                    "context_history",
+                    json!({"action":"search_outputs","id":second,"query":"needle","offset":4}),
+                    json!({"id":second,"offset":4,"destination":"context_history"}),
+                )
+            } else {
+                (
+                    "read_tool_output",
+                    json!({"ranges":[{"id":first},{"id":second,"offset":4}]}),
+                    json!({"id":second,"offset":4}),
+                )
+            };
+            let config = root.join("config.json");
+            let policy = if deny {
+                json!({"deny":[{"tool":"read_tool_output","when":condition}]})
+            } else {
+                json!({})
+            };
+            fs::write(&config, json!({"tool_policy":policy}).to_string()).unwrap();
+            let (base, worker) = server(vec![(200, tool_reply(tool, args)), (200, final_reply())]);
+            let out = run(
+                root,
+                &base,
+                &[
+                    "--config",
+                    config.to_str().unwrap(),
+                    "--session",
+                    session.to_str().unwrap(),
+                    "--allow-all",
+                    "inspect",
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let requests = worker.join().unwrap();
+            assert_eq!(requests.len(), 2);
+            let message = requests[1]["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(message["role"], "tool");
+            let text = message["content"].as_str().unwrap();
+            if deny {
+                assert!(text.contains("tool denied by host policy"), "{text}");
+                let sent = requests[1].to_string();
+                assert!(!sent.contains("FIRST_PAGE") && !sent.contains("SECOND_PAGE"));
+            } else {
+                let page: Value = serde_json::from_str(text).unwrap();
+                if search {
+                    assert_eq!(
+                        page["matches"],
+                        json!([{"offset":4,"preview":"needle SECOND_PAGE"}])
+                    );
+                } else {
+                    assert_eq!(page[0]["text"], "FIRST_PAGE");
+                    assert_eq!(page[1]["text"], "needle SECOND_PAGE");
+                }
+            }
+            for (id, original) in [(&first, "FIRST_PAGE"), (&second, "abc needle SECOND_PAGE")] {
+                assert_eq!(
+                    complete(&session, id, 64).unwrap().as_deref(),
+                    Some(original)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn external_mutation_cannot_bypass_absolute_rules_with_relative_path() {
     let temp = tempfile::tempdir().unwrap();
@@ -745,4 +831,155 @@ fn host_requires_confirmation_for_structured_mutations_even_when_hook_and_auto_a
             .contains("user denied action")
     );
     assert!(!dir.path().join("external-ran").exists());
+}
+
+#[test]
+fn scoped_writes_reject_a_previous_grant_and_recheck_new_input_before_effect() -> anyhow::Result<()>
+{
+    use i_protocol::{approval, harness::HarnessEvent as E};
+    use i_session::steering;
+
+    for steer in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let inbox = root.join("inbox.json");
+        let session = root.join("session.json");
+        let events = root.join("events");
+        let turn = steering::begin_turn(&inbox, false, None)?;
+        let plugins = root.join("plugins.json");
+        fs::write(
+            &plugins,
+            json!({"tools":[],"hooks":[{
+                "module":"steering","events":["before_turn","after_save"],
+                "exec":[env!("CARGO_BIN_EXE_i"),"--runtime","steering","--queue",inbox]
+            }]})
+            .to_string(),
+        )?;
+        let write = |id: &str, path: &str| {
+            let mut reply = tool_reply("write", json!({"path":path,"content":"saved"}));
+            reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!(id);
+            (200, reply)
+        };
+        let (base, fixture) = server(vec![
+            write("first", "one.txt"),
+            write("second", "two.txt"),
+            (200, final_reply()),
+        ]);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_i"));
+        support::isolate(&mut command, root);
+        let mut child = command
+            .arg("-C")
+            .arg(root)
+            .arg("--session")
+            .arg(&session)
+            .arg("--plugins")
+            .arg(&plugins)
+            .args([
+                "--base-url",
+                &base,
+                "--model",
+                "fixture",
+                "update two files",
+            ])
+            .env(steering::INBOX_ENV, &inbox)
+            .env(steering::TURN_ENV, &turn)
+            .env("I_APPROVAL_TOKEN", "fixture")
+            .env("I_CONSOLE_TOOL_DETAILS", "1")
+            .env("I_CONSOLE_QUESTIONS", "1")
+            .env(approval::CHANNEL, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&events)?)
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut ids = Vec::new();
+        let prefix = format!("fixture{}", approval::FRAME);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait()?;
+                anyhow::bail!("approval timeout: {}", fs::read_to_string(&events)?);
+            }
+            let bytes = fs::read(&events)?;
+            let log = String::from_utf8_lossy(&bytes);
+            if let Some(id) = log
+                .split_terminator('\x1e')
+                .filter_map(|frame| frame.strip_prefix(&prefix))
+                .nth(ids.len())
+                && log.matches("Allow?").count() > ids.len()
+            {
+                let id = id.parse::<u64>()?;
+                ids.push(id);
+                if steer && ids.len() == 2 {
+                    steering::enqueue_local(&inbox, "do not write the second file")?;
+                }
+                let reply = approval::Reply {
+                    id: if steer { id } else { ids[0] },
+                    decision: approval::Decision::Allow,
+                };
+                writeln!(
+                    child.stdin.as_mut().unwrap(),
+                    "{}",
+                    serde_json::to_string(&reply)?
+                )?;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "{}", fs::read_to_string(&events)?);
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        let requests = fixture.join().unwrap();
+        let rows = requests[2]["messages"].as_array().unwrap();
+        let results = rows
+            .iter()
+            .filter(|r| r["role"] == "tool")
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["tool_call_id"], "first");
+        assert_eq!(results[1]["tool_call_id"], "second");
+        let outcome = results[1]["content"].as_str().unwrap();
+        if steer {
+            assert!(outcome.starts_with("SKIPPED:"), "{outcome}");
+            assert_eq!(
+                rows.last().unwrap()["content"],
+                "do not write the second file"
+            );
+            assert!(!steering::has_pending(&inbox)?);
+        } else {
+            assert!(outcome.contains("user denied action"), "{outcome}");
+        }
+        let timeline = steering::timeline(&inbox)?;
+        let started: Vec<_> = timeline
+            .iter()
+            .filter(|e| e.kind == E::ToolStarted)
+            .map(|e| e.call_id.as_deref())
+            .collect();
+        assert_eq!(started, [Some("first")]);
+        let decisions: Vec<_> = timeline
+            .iter()
+            .filter(|e| matches!(e.kind, E::ApprovalGranted | E::ApprovalDenied))
+            .map(|e| (e.call_id.clone().unwrap(), e.kind))
+            .collect();
+        assert_eq!(
+            decisions,
+            [
+                (format!("approval-{}", ids[0]), E::ApprovalGranted),
+                (
+                    format!("approval-{}", ids[1]),
+                    if steer {
+                        E::ApprovalGranted
+                    } else {
+                        E::ApprovalDenied
+                    }
+                ),
+            ]
+        );
+        assert_eq!(fs::read_to_string(root.join("one.txt"))?, "saved");
+        assert!(!root.join("two.txt").try_exists()?);
+        assert!(i_session::session_log::inspect(&session)?["journal"].is_null());
+    }
+    Ok(())
 }

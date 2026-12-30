@@ -294,6 +294,7 @@ impl InputPrefix {
                             "reasoning" => {
                                 if item.get("encrypted_content").is_some_and(|v| !v.is_null() && !v.is_string()) || item.get("status").is_some_and(|s| !s.is_null() && s != "completed") { bail!("Invalid saved reasoning"); }
                             },
+                            kind if inference::time_item(kind) => {}
                             _ => bail!("Unsupported saved response history"),
                         }
                     }
@@ -337,6 +338,24 @@ impl InputPrefix {
             object.remove("tools");
             object.remove("tool_choice");
             object.remove("parallel_tool_calls");
+            // A summary is a separate, tool-free request, not a continuation.
+            if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
+                if reasoning.get("effort").is_some_and(|e| e == "persistent") {
+                    reasoning.remove("effort");
+                }
+                if let Some(settings) = reasoning
+                    .get_mut("experimental")
+                    .and_then(Value::as_object_mut)
+                {
+                    settings.remove("persistent");
+                    if settings.is_empty() {
+                        reasoning.remove("experimental");
+                    }
+                }
+                if reasoning.is_empty() {
+                    object.remove("reasoning");
+                }
+            }
         }
         // Validate the entire assembled request even when some rows were reused.
         inference::prepare(body)
@@ -459,6 +478,61 @@ mod tests {
         cache.body(data).unwrap();
         assert!(cache.rows.is_empty());
     }
+    #[test]
+    fn persistent_goal_uses_hosted_clock_and_replays_tool_results_once() {
+        let mut data = json!({"model":"gpt-6.3-astra","history":[{"role":"user","content":"continue goal"}],
+            "extra_body":{"reasoning":{"effort":"persistent","summary":"auto"}},
+            "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]});
+        let first = responses_body(data.clone()).unwrap();
+        assert_eq!(
+            first["reasoning"],
+            json!({"experimental":{"persistent":{"deadline":"24h"}},"summary":"auto"})
+        );
+        assert_eq!(first["tools"][0]["tools"][0]["name"], "read");
+        assert_eq!(first["tools"][1], json!({"type":"clock"}));
+        assert_eq!(inference::prepare(first.clone()).unwrap(), first);
+        let output = json!([
+            {"type":"reasoning_deadline","id":"rd","reason":"activated","deadline":"2026-12-08T14:00:00Z"},
+            {"type":"current_time_reminder","id":"ctr","current_time":"2026-12-07T14:00:00Z"},
+            {"type":"clock_call","id":"cc","call_id":"clock1"},
+            {"type":"clock_call_output","id":"co","call_id":"clock1","output":"2026-12-07T14:20:00Z"},
+            {"type":"function_call","id":"fc","call_id":"c","name":"read","status":"completed","arguments":"{}"}
+        ]);
+        let history = data["history"].as_array_mut().unwrap();
+        history.push(json!({"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"read","arguments":"{}"}}],"_responses_output":output}));
+        history.push(json!({"role":"tool","tool_call_id":"c","content":"result"}));
+        let next = responses_body(data.clone()).unwrap();
+        assert_eq!(next["reasoning"], first["reasoning"]);
+        assert_eq!(next["tools"], first["tools"]);
+        let items = next["input"].as_array().unwrap();
+        assert_eq!(&items[1..5], &output.as_array().unwrap()[..4]);
+        assert_eq!(items.len(), 7);
+        assert_eq!(items[6]["call_id"], "c");
+        // Reuse the same projected prefix across a model setting change. The
+        // old deadline and hosted results belong only to persistent requests.
+        let mut cache = InputPrefix::default();
+        data["reuse_input_prefix"] = json!(true);
+        assert_eq!(cache.body(data.clone()).unwrap(), next);
+        let mut ordinary = data.clone();
+        ordinary["extra_body"] = json!({});
+        let switched = cache.body(ordinary.clone()).unwrap();
+        assert_eq!(cache.reused, 3);
+        assert_eq!(switched, responses_body(ordinary).unwrap());
+        assert!(switched.get("reasoning").is_none());
+        assert_eq!(switched["tools"], json!([first["tools"][0]]));
+        assert_eq!(switched["input"], json!([items[0], items[5], items[6]]));
+        assert_eq!(cache.body(data.clone()).unwrap(), next);
+        data["compact"] = json!(true);
+        let compact = responses_body(data.clone()).unwrap();
+        assert_eq!(compact["input"], switched["input"]);
+        assert!(compact.get("tools").is_none());
+        assert_eq!(compact["reasoning"], json!({"summary":"auto"}));
+        data["extra_body"]["reasoning"] = json!({"experimental":{"persistent":{"deadline":"24h"}}});
+        let compact = responses_body(data).unwrap();
+        assert!(compact.get("tools").is_none());
+        assert!(compact.get("reasoning").is_none());
+    }
+
     #[test]
     fn responses_history_keeps_namespace_tools_and_images() {
         let body = responses_body(json!({"model":"test","history":[{"role":"system","content":"rules"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aA=="}}]},{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"result"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],"plugin_tools":[]})).unwrap();

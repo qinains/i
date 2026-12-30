@@ -145,6 +145,11 @@ impl<T: Send + Sync + 'static> ServiceAccess<T> {
             .map_err(|_| anyhow!("service type mismatch"))
     }
     pub fn call<R>(&self, callback: impl FnOnce(&T, ServiceCall) -> R) -> Result<R> {
+        let _lease = self
+            .binding
+            .calls
+            .try_read()
+            .map_err(|_| anyhow!("service is draining"))?;
         let service = self.value()?;
         Ok(callback(&service, self.scope()))
     }
@@ -153,6 +158,11 @@ impl<T: Send + Sync + 'static> ServiceAccess<T> {
         F: FnOnce(ServiceBorrow<'scope, T>, ServiceCall) -> Fut,
         Fut: Future<Output = Result<R>> + 'scope,
     {
+        let _lease = self
+            .binding
+            .calls
+            .try_read()
+            .map_err(|_| anyhow!("service is draining"))?;
         let service = ServiceBorrow {
             value: self.value()?,
             scope: PhantomData,

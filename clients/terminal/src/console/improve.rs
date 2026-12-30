@@ -171,6 +171,15 @@ impl Editor {
         {
             rows.push((L["undo"].clone(), "undo".into()));
         }
+        rows.push((
+            (if crate::labels::UI.timing.goal.starts_with('目') {
+                "加入笔记（仅文字）"
+            } else {
+                "Add to notes (text only)"
+            })
+            .into(),
+            "note-draft".into(),
+        ));
         ui.open_picker(PickerKind::Improve, rows, 0)?;
         Ok(())
     }
@@ -190,6 +199,11 @@ impl Editor {
         };
         let current = || super::super::model_settings::selection(paths, args).map(|p| p.0);
         match key {
+            "note-draft" => {
+                self.cancel();
+                ui.note_from_draft();
+                ui.draw()?;
+            }
             "open" => {
                 self.scope = Scope::Session;
                 let saved = match prefs.read(self.scope)? {
@@ -460,6 +474,166 @@ impl Editor {
             "invalid response"
         );
         ui.preview_draft(&self.result)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn finish(editor: &mut Editor, ui: &mut Ui) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while editor.working() {
+            ensure!(Instant::now() < deadline, "fixture did not finish");
+            editor.poll(ui)?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_live_rewrite_stops_the_worker_and_discards_the_preview() -> Result<()> {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+        // Keep stdin open outside the job: the child cannot finish by racing
+        // the cancellation or simply because the job dropped its handles.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .group_spawn()?;
+        let mut input = child.inner().stdin.take().unwrap();
+        let mut output = child.inner().stdout.take().unwrap();
+        input.write_all(b"ready")?;
+        let mut ready = [0; 5];
+        output.read_exact(&mut ready)?;
+        assert_eq!(&ready, b"ready");
+        fcntl(&output, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+        let mut editor = Editor {
+            job: Some(Job {
+                child,
+                output: mpsc::channel().1,
+                started: Instant::now(),
+            }),
+            original: "draft".into(),
+            result: "stale".into(),
+            ..Editor::default()
+        };
+        editor.cancel();
+        assert!(!editor.working());
+        assert!(editor.original.is_empty() && editor.result.is_empty());
+        assert_eq!(output.read(&mut ready)?, 0, "worker still owns stdout");
+        drop(input);
+        Ok(())
+    }
+
+    #[test]
+    fn rewrites_require_a_current_preview_and_never_replace_edits_on_failure() -> Result<()> {
+        super::super::flow_tests::isolated(None, rewrite_flow, |_| {})
+    }
+
+    fn rewrite_flow() -> Result<()> {
+        fs::write(
+            "fixture.json",
+            r#"{"model":"chat","provider":{"managed_connection":"chatgpt"}}"#,
+        )?;
+        fs::write(
+            "rewrite",
+            r#"#!/bin/sh
+printf '%s\n' "$@" > args
+IFS= read -r draft || :
+case "$draft" in
+  fail) exit 7 ;;
+  command) printf '  /exit' ;;
+  swap*) printf 'swap [Image #2] [Image #1]' ;;
+  *) printf 'Revised: %s' "$draft" ;;
+esac
+"#,
+        )?;
+        fs::set_permissions("rewrite", fs::Permissions::from_mode(0o700))?;
+        let paths = AppPaths::desktop()?;
+        let session = Path::new("session.json");
+        let args = ["--config=fixture.json", "--allow-all", "--model=chat"].map(String::from);
+        let mut editor = Editor::new(&env::current_dir()?);
+        let mut ui = Ui::new(statusline::ScreenMode::Fullscreen)?;
+        let act = |editor: &mut Editor, ui: &mut Ui, key: &str| {
+            ui.close_picker()?;
+            editor.action(ui, &paths, &args, session, "./rewrite", key)
+        };
+        act(&mut editor, &mut ui, "open")?;
+        act(&mut editor, &mut ui, "prompt:copy-project:offline")?;
+        act(&mut editor, &mut ui, "prompt:save:other")?;
+        assert!(ui.picker_kind() == Some(PickerKind::Config));
+        let original = "Describe [Image #1]";
+        ui.apply_draft(original)?;
+        act(&mut editor, &mut ui, "open")?;
+        assert_eq!(editor.model, "other");
+        act(&mut editor, &mut ui, "models")?;
+        act(&mut editor, &mut ui, "pick-inherit")?;
+        assert_eq!(editor.model, "offline");
+        for key in ["polish", "retry"] {
+            act(&mut editor, &mut ui, key)?;
+            finish(&mut editor, &mut ui)?;
+            assert!(ui.picker_kind() == Some(PickerKind::Preview));
+            assert_eq!(ui.draft_text(), original);
+            assert_eq!(
+                fs::read_to_string("args")?,
+                "--config=fixture.json\n--improve-draft\npolish\n--model=offline\n"
+            );
+        }
+        act(&mut editor, &mut ui, "apply")?;
+        assert_eq!(ui.draft_text(), "Revised: Describe [Image #1]");
+        act(&mut editor, &mut ui, "open")?;
+        act(&mut editor, &mut ui, "undo")?;
+        assert_eq!(ui.draft_text(), original);
+
+        for (draft, error) in [
+            ("fail", "draft failed"),
+            ("command", "invalid response"),
+            ("swap [Image #1] [Image #2]", "invalid response"),
+        ] {
+            ui.apply_draft(draft)?;
+            act(&mut editor, &mut ui, "open")?;
+            act(&mut editor, &mut ui, "structure")?;
+            assert_eq!(finish(&mut editor, &mut ui).unwrap_err().to_string(), error);
+            assert!(ui.picker_kind() != Some(PickerKind::Preview));
+            editor.cancel(); // Same cleanup as the console's poll error path.
+            assert!(act(&mut editor, &mut ui, "apply").is_err());
+            assert_eq!(ui.draft_text(), draft);
+        }
+        for state in ["closed", "edited", "previewed"] {
+            ui.apply_draft(original)?;
+            act(&mut editor, &mut ui, "open")?;
+            act(&mut editor, &mut ui, "improve")?;
+            match state {
+                "closed" => ui.close_picker()?,
+                "edited" => ui.apply_draft("manual")?,
+                _ => {
+                    finish(&mut editor, &mut ui)?;
+                    ui.apply_draft("manual")?;
+                }
+            }
+            editor.poll(&mut ui)?;
+            assert!(!editor.working());
+            assert!(act(&mut editor, &mut ui, "apply").is_err());
+            assert_eq!(
+                ui.draft_text(),
+                if state == "closed" {
+                    original
+                } else {
+                    "manual"
+                }
+            );
+        }
+        fs::remove_file("args")?;
+        for draft in ["  /exit", "!echo test", " "] {
+            ui.apply_draft(draft)?;
+            assert!(act(&mut editor, &mut ui, "open").is_err());
+            assert!(act(&mut editor, &mut ui, "improve").is_err());
+            assert_eq!(ui.draft_text(), draft);
+        }
+        assert!(!Path::new("args").exists() && !session.exists());
         Ok(())
     }
 }

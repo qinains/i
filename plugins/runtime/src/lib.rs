@@ -95,6 +95,14 @@ fn run(args: Vec<String>) -> Result<i32> {
         }
         return deployment::run("start", &console::resume_args(&args[1..])?);
     }
+    if command == "host-protocol" {
+        let [_, grant] = args.as_slice() else {
+            bail!("expected a local host grant")
+        };
+        i_session::steering::host::serve(Path::new(grant), io::stdin().lock(), io::stdout().lock())
+            .map_err(|_| anyhow::anyhow!("host protocol unavailable"))?;
+        return Ok(0);
+    }
     if command == "handoff" {
         return handoff::cli(&args[1..]);
     }
@@ -199,7 +207,11 @@ pub fn main(args: Vec<String>) -> ! {
     match run(args) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("plugin: {error:#}");
+            if let Some(message) = console::plugin_failure(&error) {
+                eprintln!("plugin: {message}");
+            } else {
+                eprintln!("plugin: {error:#}");
+            }
             std::process::exit(1);
         }
     }

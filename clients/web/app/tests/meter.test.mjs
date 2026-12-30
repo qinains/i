@@ -1,6 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {meterDetails} from '../meter.js';
+import {deliverySummary,meterDetails,referenceCost} from '../meter.js';
+
+test('a reopened turn is evidence, not proof of acceptance or a live process',()=>{
+    const data={requests:2,priced_responses:1,estimated_usd:0};
+    const lastDelivery={status:'unverified',model:'fixture',tools:2};
+    const record={status:'idle',lastDelivery,resourceMeter:{data}};
+    assert.equal(deliverySummary({}),'');
+    assert.equal(deliverySummary({...record,status:'running'}),'');
+    assert.match(deliverySummary(record),/fixture.*unverified.*2 tools.*cost unknown/);
+    data.priced_responses=2;
+    assert.equal(referenceCost(data),'Est. $0.0000');
+    assert.match(deliverySummary(record),/Est\. \$0\.0000/);
+    assert.match(deliverySummary({...record,status:'interrupted'}),/unknown/);
+    assert.match(deliverySummary({...record,journal:{}}),/unknown/);
+    assert.equal(referenceCost({requests:1,estimated_usd:2}),'cost unknown');
+    assert.equal(referenceCost({requests:1,priced_responses:1,estimated_usd:-1}),'cost unknown');
+    assert.equal(deliverySummary({...record,lastDelivery:{...lastDelivery,status:'verified'}}),'');
+});
 
 test('paired tokens use only paired responses; prefix is not a cache hit',()=>{
     const text=meterDetails({data:{requests:2,priced_responses:1,cache_read_discount_usd:-.01,

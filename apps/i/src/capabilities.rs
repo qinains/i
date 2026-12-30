@@ -3,6 +3,28 @@ mod discovery;
 mod modules;
 type WorkerSlot = Arc<Mutex<Option<Worker>>>;
 
+// History hooks may redact output, but cannot insert, drop or rebind host evidence.
+fn tool_receipts(data: &Value) -> Result<[u8; 32]> {
+    let mut hash = sha2::Sha256::new();
+    for row in data["messages"].as_array().into_iter().flatten() {
+        if row["role"] == "tool" {
+            serde_json::to_writer(
+                &mut hash,
+                &(
+                    &row["tool_call_id"],
+                    &row["_i_goal_receipt"],
+                    &row["_i_tool_outcome"],
+                ),
+            )?;
+        } else if let Some(calls) = row["tool_calls"].as_array() {
+            for call in calls {
+                serde_json::to_writer(&mut hash, &(&call["id"], &call["function"]))?;
+            }
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
 // Notification-only hooks do not consume or transform the transcript. Build
 // the full payload lazily, only for hooks that participate in the data chain.
 fn finish_hooks<'a>(
@@ -34,9 +56,25 @@ fn steering_event(mut data: Value, call: impl FnOnce(Value) -> Result<Value>) ->
     Ok(data)
 }
 
+fn steering_frame(ids: &[Value]) -> Result<Value> {
+    let mut frame = json!({"messages":ids});
+    // The plugin's environment is cleared. Bind both hooks from the host,
+    // never from a previous hook's output or the current contents of the inbox.
+    if let Some(turn) = env::var_os(i_session::steering::TURN_ENV) {
+        if let Some(epoch) = i_session::steering::current_epoch()? {
+            frame[i_session::steering::EXPECTED_EPOCH] = json!(epoch);
+        }
+        frame[i_session::steering::EXPECTED_TURN] = Value::String(
+            turn.into_string()
+                .map_err(|_| anyhow::anyhow!("invalid worker turn"))?,
+        );
+    }
+    Ok(frame)
+}
+
 fn append_steering(rows: &mut Vec<Value>, call: impl FnOnce(Value) -> Result<Value>) -> Result<()> {
     let ids = steering_ids(rows);
-    let mut reply = call(json!({"messages":ids}))?;
+    let mut reply = call(steering_frame(&ids)?)?;
     let messages = reply["messages"]
         .as_array_mut()
         .context("missing steering response")?;
@@ -56,6 +94,39 @@ fn steering_ids(rows: &[Value]) -> Vec<Value> {
         .filter_map(|row| row["_steering_id"].as_str())
         .map(|id| json!({"_steering_id":id}))
         .collect()
+}
+
+// Hooks can split, reorder or rewrite rows. Validate the entire checkpoint
+// before applying any controls, using the durable inbox as the ordering source.
+// Remote input invalidates predictions but cannot become a local control.
+fn steering_inputs<'a>(items: &'a [Value], history: &[Value]) -> Result<Vec<Option<&'a str>>> {
+    let mut saved = HashMap::new();
+    for row in history {
+        if let Some(id) = row["_steering_id"].as_str() {
+            saved
+                .entry(id)
+                .and_modify(|r| *r = None)
+                .or_insert(Some(row));
+        }
+    }
+    let mut inputs = Vec::new();
+    for item in items {
+        let Some(&row) = saved.get(field(item, "id")?) else {
+            continue;
+        };
+        let row = row.context("invalid steering acknowledgment")?;
+        let text = field(item, "text")?;
+        let local = item["local"] == true;
+        ensure!(
+            row["role"] == "user"
+                && row["tool_calls"].is_null()
+                && (row["_i_local_input"] == true) == local
+                && row["content"] == text,
+            "invalid steering acknowledgment"
+        );
+        inputs.push(local.then_some(text));
+    }
+    Ok(inputs)
 }
 
 pub(super) const FILE_TOOLS_ENABLED: &str =
@@ -99,9 +170,12 @@ pub(super) fn extended_file_tool(function: &Value) -> bool {
 }
 
 pub(super) struct Plugins {
+    pub(super) delegate: Option<fleet::delegate::Grant>,
+    pub(super) execution: Mutex<fleet::execution::Plan>,
+    pub(super) evidence: fleet::evidence::Cache,
     pub(super) virtual_context: bool,
     pub(super) minimal: bool,
-    loaded: Mutex<Vec<String>>,
+    loaded: Mutex<discovery::WorkingSet>,
     initial: std::sync::OnceLock<Value>,
     expanded: std::sync::OnceLock<Value>,
     pub(super) read_hints: bool,
@@ -176,7 +250,7 @@ impl Plugins {
 
     pub(super) fn disclosed<'a>(&self, defs: &'a [Value]) -> &'a [Value] {
         if self.minimal {
-            // Merge loaded plugins into the append-only wire order.
+            // Merge active plugins in their original disclosure order.
             return &[];
         }
         if self
@@ -237,6 +311,25 @@ impl Plugins {
                 }
                 if interactive_question() {
                     schemas.push(i::agent::question::schema());
+                    if self.async_questions() {
+                        schemas.push(i::agent::question::async_schema());
+                    }
+                }
+                if let Some(grant)=&self.delegate {
+                    if let Some(status) = schemas.iter_mut().find(|s| s["function"]["name"] == "runtime_status") {
+                        status["function"]["parameters"]["properties"]["full_schema"] = json!({"type":"boolean"});
+                    }
+                    schemas.push(fleet::delegate::schema(grant));
+                    schemas.push(fleet::delegate::collect_schema());
+                }
+                if goal_tools_enabled() {
+                    schemas.extend(i_services::goal::tool_schemas());
+                } else if goal_proposal_enabled() {
+                    schemas.push(json!({"type":"function","function":{
+                        "name":i_protocol::goal_input::PROPOSAL_TOOL,
+                        "description":"Draft only when the latest user explicitly asks to create or amend a persistent goal. For amendments return ONLY the new requirements, constraints and acceptance criteria, one per line; preserve wording and never infer permissions. Amendments require explicit user review and submission; do not claim they were applied. For new goals: Use the conversation to capture the objective, constraints and acceptance criteria. Do not call for questions, quotes, examples, or requests not to convert. Do not start the work or run tools for the proposed goal. The console reviews the original user instruction and either starts the native goal or previews it for confirmation. Drafting itself never runs the goal.",
+                        "parameters":{"type":"object","properties":{"objective":{"type":"string"}},"required":["objective"],"additionalProperties":false}
+                    }}));
                 }
                 if i_services::terminal::enabled() {
                     schemas.push(i_services::terminal::schema());
@@ -268,23 +361,8 @@ impl Plugins {
         self.call_with_cancel(entry, event, data, None)
     }
 
-    pub(super) fn call_with_cancel(
-        &self,
-        entry: &Value,
-        event: &str,
-        data: Value,
-        cancelled: Option<&dyn Fn() -> bool>,
-    ) -> Result<Value> {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let remaining = || -> Result<Duration> {
-            ensure!(!cancelled.is_some_and(|check| check()), "worker cancelled");
-            let left = deadline.saturating_duration_since(Instant::now());
-            ensure!(!left.is_zero(), "worker timeout; request not sent");
-            Ok(left)
-        };
-        remaining()?;
+    fn worker_slot(&self, entry: &Value, isolated: bool) -> Result<(PathBuf, WorkerSlot)> {
         let dir = dunce::canonicalize(self.dir.join(entry["cwd"].as_str().unwrap_or("")))?;
-        let isolated = event == "tool" && share_sandbox::shared();
         let key = json!([
             entry["module"],
             entry["module_version"],
@@ -300,6 +378,41 @@ impl Plugins {
             .entry(key)
             .or_default()
             .clone();
+        Ok((dir, slot))
+    }
+
+    // Overlap process startup with the first durable save. Never launch a
+    // configured command speculatively or send a frame before admission.
+    pub(super) fn warm_provider(&self) -> Result<()> {
+        let entry = &self.provider;
+        if *entry == json!({"exec":[env::current_exe()?, "--runtime", "provider"]}) {
+            let (dir, slot) = self.worker_slot(entry, false)?;
+            if let Ok(mut worker) = slot.try_lock()
+                && worker.is_none()
+            {
+                *worker = Some(Worker::start(&entry["exec"], &dir, self.io_limit)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn call_with_cancel(
+        &self,
+        entry: &Value,
+        event: &str,
+        data: Value,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let remaining = || -> Result<Duration> {
+            ensure!(!cancelled.is_some_and(|check| check()), "worker cancelled");
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "worker timeout; request not sent");
+            Ok(left)
+        };
+        remaining()?;
+        let isolated = event == "tool" && share_sandbox::shared();
+        let (dir, slot) = self.worker_slot(entry, isolated)?;
         // A slow worker must not hold the registry lock across process I/O.
         let mut worker = loop {
             let left = remaining()?;
@@ -340,6 +453,16 @@ impl Plugins {
     pub(super) fn handles(&self, event: &str) -> bool {
         self.event_hooks(event).next().is_some()
     }
+    pub(super) fn async_questions(&self) -> bool {
+        interactive_question()
+            && storage_wait::local()
+            && env::var(i_session::dialogue::ASYNC_CHANNEL).as_deref() == Ok("1")
+            && env::var_os(i_session::steering::INBOX_ENV).is_some()
+            && ["before_turn", "after_save"].iter().all(|event| {
+                self.event_hooks(event)
+                    .any(|hook| hook["module"] == "steering")
+            })
+    }
     pub(super) fn needs_inline_history(&self) -> bool {
         self.handles("compact_plan")
             || ["session_load", "before_save", "before_turn", "after_save"]
@@ -353,24 +476,44 @@ impl Plugins {
                 .any(|hook| hook["finish_notification"] != true)
     }
 
-    pub(super) fn after_save(&self, path: Option<&Path>, history: &[Value]) -> Result<()> {
-        if self
-            .event_hooks("after_save")
-            .all(|hook| hook["module"] == "steering")
+    pub(super) fn prepare_steering(&self, history: &[Value]) -> Result<()> {
+        if self.delegate.is_some()
+            && let Some(inbox) = env::var_os(i_session::steering::INBOX_ENV)
+            && history.iter().any(|row| row["_steering_id"].is_string())
         {
-            for hook in self.event_hooks("after_save") {
-                self.call(
-                    hook,
-                    "after_save",
-                    json!({"messages":steering_ids(history)}),
-                )
-                .context("plugin event after_save")?;
+            let items = i_session::steering::pending(Path::new(&inbox))?;
+            if items.is_empty() {
+                return Ok(());
             }
-        } else {
-            self.emit("after_save", json!({"path":path,"messages":history}))?;
+            let inputs = steering_inputs(&items, history)?;
+            let mut plan = self.execution.lock().unwrap();
+            for input in inputs {
+                plan.input(input)?;
+            }
         }
         Ok(())
     }
+
+    pub(super) fn after_save(&self, path: Option<&Path>, history: &[Value]) -> Result<()> {
+        let mut payload = None;
+        for hook in self.event_hooks("after_save") {
+            if hook["module"] == "steering" {
+                // Only checkpointed IDs can be acknowledged, never a prior hook's output.
+                self.call(hook, "after_save", steering_frame(&steering_ids(history))?)
+                    .context("plugin event after_save")?;
+            } else {
+                let input = payload
+                    .take()
+                    .unwrap_or_else(|| json!({"path":path,"messages":history}));
+                payload = Some(
+                    self.call(hook, "after_save", input)
+                        .context("plugin event after_save")?,
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn before_turn(&self, history: &mut Vec<Value>) -> Result<()> {
         if self
             .event_hooks("before_turn")
@@ -399,13 +542,22 @@ impl Plugins {
     }
     pub(super) fn emit(&self, event: &str, mut data: Value) -> Result<Value> {
         for hook in self.event_hooks(event) {
-            data = if hook["module"] == "steering" && matches!(event, "before_turn" | "after_save")
-            {
+            let receipts = (matches!(event, "session_load" | "before_turn" | "before_save")
+                && goal_tools_enabled())
+            .then(|| tool_receipts(&data))
+            .transpose()?;
+            data = if hook["module"] == "steering" && event == "before_turn" {
                 steering_event(data, |input| self.call(hook, event, input))
             } else {
                 self.call(hook, event, data)
             }
             .with_context(|| format!("plugin event {event}"))?;
+            if let Some(receipts) = receipts {
+                ensure!(
+                    receipts == tool_receipts(&data)?,
+                    "plugin event {event} changed tool receipts"
+                );
+            }
             if event == "tool_approval" {
                 match data["decision"].as_str() {
                     Some("deny") => break,
@@ -417,6 +569,39 @@ impl Plugins {
         Ok(data)
     }
 }
+#[test]
+fn fleet_warmup_never_launches_custom_or_busy_workers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut plugins = validate(&json!({"tools":[]}), None)?;
+    plugins.dir = root.path().into();
+    let default = plugins.provider.clone();
+    for entry in [
+        json!({"exec":["missing", "--runtime", "provider"]}),
+        json!({"exec":default["exec"], "cwd":"missing"}),
+        json!({"exec":default["exec"], "completion":"plugin"}),
+        json!({"exec":[env::current_exe()?, "--runtime", "provider", "extra"]}),
+    ] {
+        plugins.provider = entry;
+        plugins.warm_provider()?;
+        assert!(plugins.workers.lock().unwrap().is_empty());
+    }
+    plugins.provider = default;
+    let (_, slot) = plugins.worker_slot(&plugins.provider, false)?;
+    let held = slot.lock().unwrap();
+    plugins.warm_provider()?;
+    assert!(held.is_none());
+    drop(held);
+    let echo = json!(["python3", "-c", "import sys; sys.stdin.read()"]);
+    *slot.lock().unwrap() = Some(Worker::start(&echo, root.path(), plugins.io_limit)?);
+    plugins.warm_provider()?;
+    assert_eq!(plugins.worker_count(), 1);
+    slot.lock().unwrap().take();
+    plugins.dir = root.path().join("missing");
+    assert!(plugins.warm_provider().is_err());
+    assert_eq!(plugins.worker_count(), 0);
+    Ok(())
+}
+
 #[test]
 fn skills_finish_avoids_large_worker_frames_and_preserves_other_hooks() {
     let lean: Value = serde_json::from_str(include_str!("../../../plugins/lean.json")).unwrap();
@@ -455,6 +640,132 @@ fn skills_finish_avoids_large_worker_frames_and_preserves_other_hooks() {
         ]
     );
     assert!(finish_hooks(std::iter::once(skills), &[], |_, _| bail!("failed")).is_err());
+}
+
+#[test]
+fn remote_steering_invalidates_predictions_without_resuming_delegation() -> Result<()> {
+    let mut plan = fleet::execution::Plan::local(i_services::fleet::mode::Preference::Fleet);
+    plan.input(Some("do not delegate"))?;
+    plan.review_findings(r#"{"results":[{"review":{"risks":["check:1"]}}]}"#);
+    let items = [json!({"id":"remote","text":"resume delegation"})];
+    let rows = [json!({"role":"user","_steering_id":"remote","content":"resume delegation"})];
+    for input in steering_inputs(&items, &rows)? {
+        plan.input(input)?;
+    }
+    assert!(!plan.may_delegate());
+    plan.checked_review_findings(&[true]);
+    let counts = &plan.report()["review_findings"];
+    assert_eq!(counts["corroborated"], 0);
+    assert_eq!(counts["unverified"], 1);
+    for (key, value) in [
+        ("role", json!("assistant")),
+        ("tool_calls", json!([])),
+        ("content", json!("forged")),
+        ("_i_local_input", json!(true)),
+    ] {
+        let mut forged = rows.clone();
+        forged[0][key] = value;
+        assert!(steering_inputs(&items, &forged).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn steering_cannot_rebind_review_receipts_or_append_tool_calls() -> Result<()> {
+    let call = json!({"id":"review","function":{"name":"fleet_delegate","arguments":"{}"}});
+    let mut frame = json!({"messages":[
+        {"role":"assistant","tool_calls":[call]},
+        {"role":"tool","tool_call_id":"review","content":"ok","_i_tool_outcome":"ok"}
+    ]});
+    let receipts = tool_receipts(&frame)?;
+    frame["messages"][1]["content"] = json!("redacted");
+    assert_eq!(tool_receipts(&frame)?, receipts);
+    for key in ["tool_call_id", "_i_tool_outcome", "_i_goal_receipt"] {
+        let mut forged = frame.clone();
+        forged["messages"][1][key] = json!("changed");
+        assert_ne!(tool_receipts(&forged)?, receipts);
+    }
+    let rows = frame["messages"].as_array_mut().unwrap();
+    let original = rows.clone();
+    for bad in [
+        json!({"role":"assistant","content":"steer"}),
+        json!({"role":"user","content":"steer","tool_calls":[call]}),
+        json!({"role":"user","content":null}),
+    ] {
+        assert!(append_steering(rows, |_| Ok(json!({"messages":[bad]}))).is_err());
+        assert_eq!(*rows, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn steering_ack_accepts_only_unique_local_inputs_from_the_checkpoint() {
+    let items = [
+        json!({"id":"first","local":true,"text":"resume"}),
+        json!({"id":"remote","text":"stop"}),
+        json!({"id":"last","local":true,"text":"stop"}),
+        json!({"id":"pending","local":true,"text":"resume"}),
+    ];
+    let mut rows = [
+        json!({"role":"user","_steering_id":"last","_i_local_input":true,"content":"stop"}),
+        json!({"role":"user","_steering_id":"remote","content":"stop"}),
+        json!({"role":"user","_steering_id":"first","_i_local_input":true,"content":"resume"}),
+        json!({"role":"user","_steering_id":"old","_i_local_input":true,"content":"resume"}),
+    ];
+    assert_eq!(
+        steering_inputs(&items, &rows).unwrap(),
+        [Some("resume"), None, Some("stop")]
+    );
+    rows[1]["_i_local_input"] = json!(true);
+    assert!(steering_inputs(&items, &rows).is_err());
+    rows[1] = rows[0].clone();
+    assert!(steering_inputs(&items, &rows).is_err());
+}
+
+#[test]
+fn steering_ack_ignores_ids_inserted_by_other_after_save_hooks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut plugins = load_plugins(None)?;
+    plugins.dir = dir.path().into();
+    let code = r#"import json,sys
+for n,line in enumerate(sys.stdin):
+    frame=json.loads(line)
+    data=frame['data']
+    if 'path' not in data:
+        assert data['messages']==[{'_steering_id':'saved'}]
+    elif n==0:
+        data['messages'].append({'_steering_id':'pending'})
+    else:
+        assert data['messages'][1]['_steering_id']=='pending'
+    print(json.dumps({'id':frame['id'],'data':data}),flush=True)
+"#;
+    let hook = json!({"events":["after_save"],"exec":["python3","-c",code]});
+    plugins.hooks = vec![hook.clone(), hook.clone(), hook];
+    plugins.hooks[1]["module"] = json!("steering");
+    plugins.after_save(None, &[json!({"_steering_id":"saved","content":"private"})])
+}
+
+#[test]
+fn steering_frame_carries_host_turn_not_hook_input() -> Result<()> {
+    const TURN: &str = "0c056008-7f6d-433f-bfff-7473ebcb3a8a";
+    if env::var(i_session::steering::TURN_ENV).as_deref() != Ok(TURN) {
+        let status = std::process::Command::new(env::current_exe()?)
+            .arg("steering_frame_carries_host_turn_not_hook_input")
+            .env(i_session::steering::TURN_ENV, TURN)
+            .env(i_session::steering::EPOCH_ENV, "17")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let data = json!({"_i_expected_turn":"spoofed", "messages":[{"_steering_id":"seen","content":"private"}]});
+    steering_event(data, |input| {
+        assert_eq!(
+            input,
+            json!({"_i_expected_turn":TURN, "_i_expected_epoch":17, "messages":[{"_steering_id":"seen"}]})
+        );
+        Ok(input)
+    })?;
+    Ok(())
 }
 
 #[test]
@@ -701,6 +1012,11 @@ pub(super) fn validate_for_turn(
             !names.iter().any(|n| n == name)
                 && !lean::is_query(name)
                 && name != i::agent::question::TOOL
+                && name != i::agent::question::ASYNC_TOOL
+                && !matches!(name, "get_goal" | "update_goal")
+                && name != i_protocol::goal_input::PROPOSAL_TOOL
+                && name != fleet::delegate::TOOL
+                && name != fleet::delegate::COLLECT
                 && name != i_services::terminal::TOOL,
             "duplicate or reserved plugin name: {name}"
         );
@@ -749,6 +1065,9 @@ pub(super) fn validate_for_turn(
         .map(|p| json!({"type":"function","function":p}))
         .collect();
     Ok(Plugins {
+        delegate: None,
+        execution: Mutex::default(),
+        evidence: Default::default(),
         virtual_context: false,
         minimal: false,
         loaded: Default::default(),

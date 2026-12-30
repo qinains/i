@@ -7,6 +7,7 @@ use std::{
 };
 
 use i_session::{session_meter, state, steering};
+pub mod fleet;
 mod providers {
     pub mod adapter {
         use crate::{
@@ -158,6 +159,9 @@ pub fn build_version(version: &str) -> String {
 }
 pub fn model_proxy() -> Result<Option<String>> {
     proxy::model()
+}
+pub fn chatgpt_loopback_proxy() -> Option<std::net::SocketAddr> {
+    proxy::snapshot("chatgpt").ok()?.loopback()
 }
 pub fn public_search(source: &str, query: &str) -> Result<Value> {
     let paths = paths::AppPaths::desktop()?;

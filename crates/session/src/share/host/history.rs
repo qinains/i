@@ -407,6 +407,14 @@ mod tests {
         };
         assert!(!items[0].to_string().contains(&payload));
         let hash = items[0]["images"][0].as_str().unwrap();
+        assert!(
+            h.image_handle(&path, &dir.path().join("other"), hash)
+                .is_none()
+        );
+        assert!(
+            h.image_handle(&dir.path().join("copy.json"), dir.path(), hash)
+                .is_none()
+        );
         assert_eq!(
             History::image(
                 h.image_handle(&path, dir.path(), "unknown"),
@@ -448,6 +456,58 @@ mod tests {
                 more: false
             }
         );
+    }
+
+    #[test]
+    fn disappearing_checkpoint_expires_pinned_pages_without_recreating_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("session.json");
+        let other = root.join("other.json");
+        // Each message fits the 16 KiB preview, but nine exceed the 128 KiB page.
+        let large = "旧".repeat(5000);
+        let messages: Vec<_> = (0..9)
+            .map(|n| json!({"role":"user","content":format!("{n}:{large}")}))
+            .collect();
+        crate::session_log::Writer::open(&path, root)?.commit(&messages, &Value::Null)?;
+        let mut history = History::default();
+        let Response::History { items, next } = history.page(&path, root, None)? else {
+            panic!("expected a page")
+        };
+        assert_eq!(items.len(), 8);
+        for (item, message) in items.iter().zip(&messages[1..]) {
+            assert_eq!(item["user"], message["content"]);
+        }
+        let token = Some(next.expect("older page"));
+        crate::session_log::Writer::open(&other, root)?.commit(&[], &Value::Null)?;
+        assert_eq!(history.page(&other, root, token)?, Response::HistoryExpired);
+        let Response::History { items, next } = history.page(&path, root, token)? else {
+            panic!("other session must not spend the original cursor")
+        };
+        assert!(next.is_none());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["user"], messages[0]["content"]);
+        let moved = root.join("held.json");
+        std::fs::rename(&path, &moved)?;
+        assert_eq!(history.page(&path, root, token)?, Response::HistoryExpired);
+        assert_eq!(
+            history.page(&path, root, None)?,
+            Response::History {
+                items: Vec::new(),
+                next: None
+            }
+        );
+        assert!(!path.try_exists()?);
+        std::fs::rename(&moved, &path)?;
+        assert_eq!(history.page(&path, root, token)?, Response::HistoryExpired);
+        let Response::History { next, .. } = history.page(&path, root, None)? else {
+            panic!("restored checkpoint must open normally")
+        };
+        assert!(next.is_some());
+        assert_ne!(next, token);
+        history.expire_idle(Instant::now() + Duration::from_secs(600));
+        assert_eq!(history.page(&path, root, next)?, Response::HistoryExpired);
+        Ok(())
     }
 
     #[test]

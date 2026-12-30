@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) fn prefers_chinese() -> bool {
+    i_services::paths::preferred_language()
+        .unwrap_or_else(i18n::detect_system_language)
+        .starts_with("zh")
+}
+
 pub(super) fn checked_history(value: Value) -> Result<Vec<Value>> {
     i::agent::history::checked_history(value)
 }
@@ -40,6 +46,13 @@ pub(super) fn load_config_with(
         "network_retries must be 0..8"
     );
     ensure!(
+        !matches!(
+            config.uncertain_retries,
+            crate::config::UncertainRetries::Count(4..)
+        ),
+        "uncertain_retries must be 0..3 or \"unlimited\""
+    );
+    ensure!(
         config
             .managed_attempt_limit
             .is_none_or(|limit| (1..=16).contains(&limit)),
@@ -66,6 +79,18 @@ pub(super) fn provider_header(name: &str) -> Result<http::header::HeaderName> {
 }
 pub(super) struct ConsoleToolTiming(pub(super) Instant);
 pub(super) struct ConsoleModelWait;
+pub(super) struct ConsoleVerification;
+impl ConsoleVerification {
+    pub(super) fn start() -> Self {
+        console_frame(":verifying");
+        Self
+    }
+}
+impl Drop for ConsoleVerification {
+    fn drop(&mut self) {
+        console_frame(":verifying-done");
+    }
+}
 pub(super) struct ConsoleCompaction;
 impl ConsoleCompaction {
     pub(super) fn start() -> Self {
@@ -184,6 +209,10 @@ pub(super) fn prompt(label: &str) -> Result<String> {
     if label.starts_with("Allow?") {
         console_frame("");
     }
+    read_prompt(label)
+}
+
+pub(super) fn read_prompt(label: &str) -> Result<String> {
     eprint!("{label}");
     io::stderr().flush()?;
     let mut line = String::new();
@@ -318,6 +347,18 @@ pub(super) fn emit_sample(stage: &str, body: &serde_json::Value, raw: Option<Str
     }
     console_frame(&format!(":net:{sample}"));
 }
+pub(super) fn goal_tools_enabled() -> bool {
+    env::var_os("I_APPROVAL_TOKEN").is_some()
+        && env::var_os(i_protocol::goal_input::GOAL_ENV).is_some()
+        && !share_sandbox::shared()
+}
+
+pub(super) fn goal_proposal_enabled() -> bool {
+    env::var_os("I_APPROVAL_TOKEN").is_some()
+        && env::var_os(i_protocol::goal_input::PROPOSAL_ENV).is_some()
+        && !share_sandbox::shared()
+}
+
 pub(super) fn interactive_question() -> bool {
     env::var_os("I_APPROVAL_TOKEN").is_some() && env::var_os("I_CONSOLE_QUESTIONS").is_some()
 }

@@ -136,6 +136,31 @@ pub fn run(binary: &str) {
             self.expect(input.as_bytes(), ready)
         }
     }
+    // A successful mock worker must persist the actual admission, otherwise the
+    // console correctly retains an uncommitted draft and refuses /resume.
+    if binary == "--save-admission" {
+        use serde_json::{Value, json};
+        let args = std::env::args().skip(3).collect::<Vec<_>>();
+        let session = args.windows(2).find(|pair| pair[0] == "--session").unwrap();
+        let path = Path::new(&session[1]);
+        let workspace = std::env::current_dir().unwrap();
+        assert!(path.starts_with(workspace.join("data/workspaces")));
+        let inbox = std::env::var_os("I_CONSOLE_STEERING_INBOX").unwrap();
+        let inbox: Value = serde_json::from_slice(&fs::read(inbox).unwrap()).unwrap();
+        let receipt = &inbox["admission"];
+        assert_eq!(receipt["text"], args.last().unwrap().as_str());
+        let mut state: Value = if receipt["start"] == 0 {
+            json!({"version":1, "workspace":workspace, "messages":[]})
+        } else {
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        };
+        state["messages"].as_array_mut().unwrap().push(json!({
+            "role":"user", "content":receipt["text"],
+            "_i_local_input":true, "_i_admission_id":receipt["id"]
+        }));
+        fs::write(path, state.to_string()).unwrap();
+        return;
+    }
     let binary = Path::new(binary)
         .canonicalize()
         .expect("build i-plugins before the PTY test");
@@ -143,6 +168,7 @@ pub fn run(binary: &str) {
     let backend = root.path().join("questions");
     fs::write(&backend, r#"#!/bin/sh
 [ "$I_CONSOLE_QUESTIONS" = 1 ] || exit 1
+"$I_PTY_FIXTURE" console-menu-pty --save-admission "$@" || exit 1
 case "$*" in
 *'Show tool details'*)
 printf '\036%s:tool-view:%s\036' "$I_APPROVAL_TOKEN" '{"type":"step","step":3}' >&2
@@ -173,7 +199,14 @@ exit 0 ;;
 printf '\036%s:tool-view:%s\036' "$I_APPROVAL_TOKEN" '{"type":"step","step":42}' >&2
 printf '\036%s:tool-done:90\036' "$I_APPROVAL_TOKEN" >&2
 printf '\036%s:model\036' "$I_APPROVAL_TOKEN" >&2
-sleep 7
+# Keep the model running until the test has inspected the live context.
+# Bound the wait in case the PTY driver exits early.
+n=0
+while [ ! -f "$HOME/finish-model-clock" ]; do
+  n=$((n + 1))
+  [ "$n" -le 300 ] || exit 1
+  sleep 0.05
+done
 printf '\036%s:model-done\036' "$I_APPROVAL_TOKEN" >&2
 printf 'Model clock finished.\n'
 exit 0 ;;
@@ -265,6 +298,7 @@ printf 'Saved choice.\n'
         .env("TERM", "xterm-256color")
         .env("TERM_PROGRAM", "pty-fixture")
         .env("I_OFFLINE_RATES", "1")
+        .env("I_PTY_FIXTURE", std::env::current_exe().unwrap())
         .env_remove("ZELLIJ")
         .env("I_FIXED_COMPOSER", if fixed { "auto" } else { "0" })
         .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -313,20 +347,27 @@ printf 'Saved choice.\n'
     if fixed {
         assert!(startup.windows(8).any(|bytes| bytes == b"\x1b[?1049h"));
         assert!(!dock_ready);
-        console.expect(b"Wait for model clock\r", |text| {
-            text.contains("Turn(42) 00:00 · Thinking 00:00") && !text.contains("[Thinking]")
+        let clock = console.expect(b"Wait for model clock\r", |text| {
+            text.split_once("Turn(42) ")
+                .is_some_and(|(_, steps)| steps.contains(" · Thinking 00:02"))
         });
-        for seconds in [1, 2] {
-            console.expect(b"", |text| {
-                text.contains(&format!("Turn(42) 00:{seconds:02}"))
-                    && text.contains(&format!("Thinking 00:{seconds:02}"))
-            });
+        assert!(!clock.contains("[Thinking]"), "{clock}");
+        // The turn starts before the backend reports step 42 and starts the model clock.
+        let turns = clock.replace("Turn(42) ", "Turn ");
+        let mut turn_ticks = turns.split("Turn ").skip(1);
+        let mut model_ticks = clock.split("Turn(42) ").skip(1);
+        for seconds in 0..=2 {
+            let turn = format!("00:{seconds:02} · Thinking ");
+            let model = format!(" · Thinking 00:{seconds:02}");
+            assert!(turn_ticks.any(|tick| tick.starts_with(&turn)), "{clock}");
+            assert!(model_ticks.any(|tick| tick.contains(&model)), "{clock}");
         }
         let context = console.expect(b"/context\r", |text| {
             text.contains("Context estimate: unknown") && text.contains("Enter / Esc close")
         });
         assert!(!context.contains("finish the task and resolve queued work first"));
         console.send(b"\x1b");
+        fs::write(root.path().join("finish-model-clock"), b"").unwrap();
         console.expect(b"", |text| {
             text.contains("Model clock finished.")
                 && text.contains("[Turn finished]")
@@ -369,7 +410,10 @@ printf 'Saved choice.\n'
                 && text.contains("Back to bottom")
         });
         assert!(!frame.contains("history line 60"), "{frame}");
-        assert!(frame.ends_with("\x1b[29;8H"), "{frame}");
+        assert!(
+            frame.contains("\x1b[?2026h") && frame.ends_with("\x1b[29;8H\x1b[?2026l"),
+            "{frame}"
+        );
         console.expect(b"\x14", |text| text.contains("\x1b[?1000l"));
         console.expect(b"\x1b[1;5F", |text| {
             text.contains("history line 60") && text.contains("\x1b[29;8H")
@@ -411,7 +455,10 @@ printf 'Saved choice.\n'
         assert!(resume.contains("\x1b[2KSaved answer 12"), "{resume}");
         console.expect(b"\x14", |text| text.contains("\x1b[?1002h"));
         console.expect(b"\x1b[<64;2;1M", |text| {
-            text.contains("Saved task 06") && text.contains("Saved answer 08")
+            text.contains("Saved task 07") && text.contains("Saved answer 08")
+        });
+        console.expect(b"\x1b[<64;2;1M", |text| {
+            text.contains("Saved answer 06") && text.contains("Saved answer 08")
         });
         console.expect(b"\x1b[5~", |text| text.contains("Saved task 01"));
         console.expect(b"\x1b[6~\x1b[6~", |text| text.contains("Saved answer 12"));
@@ -421,10 +468,10 @@ printf 'Saved choice.\n'
                 && text.contains("+ REPLACED")
                 && text.contains("[Turn finished]")
         });
-        let item = console.fixed_click(&expanded, "▼ Step 3 · #1 edit", 5, |text| {
+        let item = console.fixed_click(&expanded, "▾ Step 3 · #1 edit", 5, |text| {
             text.contains("▸ #1 edit")
         });
-        let collapsed = console.fixed_click(&item, "▼ 1 tool call", 3, |text| {
+        let collapsed = console.fixed_click(&item, "▾ 1 tool call", 3, |text| {
             text.contains("▸ 1 tool call")
         });
         let listed = console.fixed_click(&collapsed, "▸ 1 tool call", 3, |text| {
@@ -433,12 +480,12 @@ printf 'Saved choice.\n'
         let details = console.fixed_click(&listed, "▸ #1 edit", 5, |text| {
             text.contains("Changes: notes.txt")
         });
-        let collapse_item = console.fixed_click(&details, "▼ Step 3 · #1 edit", 5, |text| {
+        let collapse_item = console.fixed_click(&details, "▾ Step 3 · #1 edit", 5, |text| {
             text.rfind("▸ #1 edit")
                 .zip(text.rfind("Tool transcript marker."))
                 .is_some_and(|(tool, reply)| tool < reply)
         });
-        console.fixed_click(&collapse_item, "▼ 1 tool call", 3, |text| {
+        console.fixed_click(&collapse_item, "▾ 1 tool call", 3, |text| {
             text.rfind("▸ 1 tool call")
                 .zip(text.rfind("Tool transcript marker."))
                 .is_some_and(|(tool, reply)| tool < reply)
@@ -463,7 +510,7 @@ printf 'Saved choice.\n'
         });
         assert!(!archive.contains("▸ 1 saved tool call"), "{archive}");
         let drawer = console.fixed_click(&archive, "▸ 2 saved tool calls", 3, |text| {
-            text.contains("▼ 2 saved tool calls")
+            text.contains("▾ 2 saved tool calls")
                 && text
                     .find("▸ #1 edit")
                     .zip(text.find("▸ #2 shell"))
@@ -611,7 +658,11 @@ printf 'Saved choice.\n'
     let fresh = console.expect(b"/new\r", |text| {
         text.contains("next task uses this conversation")
             && text.contains("Session ")
-            && text.contains("\x1b]0;i\x07")
+            && text.split("\x1b]0;i #").skip(1).any(|rest| {
+                rest.split_once('\x07').is_some_and(|(id, _)| {
+                    id.len() == 8 && id.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+            })
             && text.contains("[auto]")
     });
     assert!(fresh.contains("[new session:"), "{fresh}");
@@ -705,17 +756,20 @@ printf 'Saved choice.\n'
         expanded.contains("- ORIGINAL") && expanded.contains("+ REPLACED"),
         "{expanded}"
     );
-    let summary = console.click(&expanded, "▸ Δ Changes", 29, |text| {
-        text.contains("▼ Δ notes.txt") && text.contains("- ORIGINAL") && text.contains("+ REPLACED")
+    let summary = console.click(&expanded, "▸ Changes", 29, |text| {
+        text.contains("▾ [Changes] notes.txt")
+            && text.contains("Changes: #1 notes.txt")
+            && text.contains("- ORIGINAL")
+            && text.contains("+ REPLACED")
     });
     assert!(!summary.contains("Arguments:"), "{summary}");
     let restored = console.expect(b"\x1b", |text| {
-        text.contains("▼ Step 3 · #1 edit") && text.contains("Arguments:")
+        text.contains("▾ Step 3 · #1 edit") && text.contains("Arguments:")
     });
-    let item = console.click(&restored, "▼ Step 3 · #1 edit", 5, |text| {
+    let item = console.click(&restored, "▾ Step 3 · #1 edit", 5, |text| {
         text.contains("▸ #1 edit")
     });
-    let compact = console.click(&item, "▼ 1 tool call", 3, |text| {
+    let compact = console.click(&item, "▾ 1 tool call", 3, |text| {
         text.contains("▸ 1 tool call")
     });
     assert!(

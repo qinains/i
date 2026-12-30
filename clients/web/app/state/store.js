@@ -2,10 +2,38 @@ const DB='harness_state';
 import {openEvidence,prepareEvidence,writeEvidence,deleteEvidence,forgetEvidence,needsEvidence} from './history-evidence.js';
 import {historyLineage,changeToken} from './history-checkpoint.js';
 import {transcriptStart,sealTranscript} from './transcript-checkpoint.js';
-import {canDeferSession,validateSession} from './records.js';
+import {documentParents,acceptedParent,acceptanceEvidence,invalidProof,canDeferSession,validateSession} from './records.js';
 import {archiveBatch,archiveFits,archiveWarns,archiveList,archiveMetadata,archivePage,archiveSearch} from './output-archive.js';
 import {detachHistoryImages,historyImageReferences,restoreHistoryImage} from './history-images.js';
 import {paginate,readPages,writePages,verifyPages,removePages} from './session-pages.js';
+// Versions are appended in order. Locate the first evidence segment even in legacy
+// documents, without scanning history. Keep every lookup inside the caller's transaction.
+function verifyAcceptance(pages,key,row,head,done){
+    const id=row?.task?.id;
+    if(!Number.isSafeInteger(id)||id<1||!acceptedParent(row,id,head.version)||!Number.isSafeInteger(head.count))return done(false);
+    const version=row.accepted.version;
+    function find(lo,hi){
+        if(lo===hi){
+            const range=IDBKeyRange.bound([key,'goal',lo],[key,'goal',head.count]);
+            const read=pages.getAll(range,9);
+            read.onsuccess=()=>{
+                const end=read.result.findIndex(item=>item?.version!==version);
+                const evidence=end<0?read.result:read.result.slice(0,end);
+                done(lo+evidence.length<=head.count&&acceptanceEvidence(evidence,id,version,lo));
+            };
+            return;
+        }
+        const mid=lo+Math.floor((hi-lo)/2),read=pages.get([key,'goal',mid]);
+        read.onsuccess=()=>{
+            const item=read.result;
+            if(item?.index!==mid||!Number.isSafeInteger(item.version))return done(false);
+            if(item.version<version)find(mid+1,hi);
+            else find(lo,mid);
+        };
+    }
+    if(id>=head.count)return done(false);
+    find(id,head.count);
+}
 const MiB=1024*1024;
 const hasFileWrites=history=>Array.isArray(history)&&history.some(m=>m?.role==='tool'&&typeof m.content==='string'&&m.content.startsWith('Wrote '));
 async function prepareImages(record,budget){
@@ -13,6 +41,7 @@ async function prepareImages(record,budget){
     const draft=record.composerBlocks??[],queued=record.pendingMessages??[];
     if(!Array.isArray(draft))throw new Error('Invalid saved attachments.');
     const groups=[draft,...queued.map(entry=>entry.blocks)],images=[];let bytes=0;
+    if(record.admission)groups.push(record.admission.message.blocks);
     for(const [index,blocks]of groups.entries()){
         let count=0,total=0;
         for(const block of blocks){
@@ -21,7 +50,7 @@ async function prepareImages(record,budget){
             if(!(block.blob instanceof Blob)||block.blob.size>8*MiB)throw new Error('Invalid or oversized saved image.');
             count++;total+=block.blob.size;bytes+=block.blob.size;images.push(block);
         }
-        if(index===0&&(count>8||total>16*MiB))throw new Error('Saved draft images exceed the size limit.');
+        if((index===0||index>queued.length)&&(count>8||total>16*MiB))throw new Error('Saved draft images exceed the size limit.');
     }
     if(bytes>budget)throw new Error('Saved images exceed the restore memory budget.');
     const copies=[];
@@ -68,6 +97,7 @@ export async function openStateStore() {
         request.onerror=()=>reject(new Error('Cannot open browser state storage.'));
         request.onblocked=()=>reject(new Error('Close other app windows to upgrade storage.'));
     });
+    const archiveRange=(id,key)=>IDBKeyRange.bound([id,'archive',key,0],[id,'archive',key,Number.MAX_SAFE_INTEGER]);
     async function write(name,fn) {
         return new Promise((resolve,reject)=>{
             const tx=db.transaction(name,'readwrite');let failure,result;
@@ -193,6 +223,65 @@ export async function openStateStore() {
             return {workspaces,...saved,ui,deferred};
         },
         readSession,
+        // Only this generation of staging keys is protected by Web Locks.
+        // A bare UUID may belong to a live importer in an older tab.
+        async withGoalImport(id,revision,fn){
+            if(!navigator.locks?.request)throw new Error('Safe archive locking unavailable.');
+            return navigator.locks.request(`harness:goal-import:${id}`,{ifAvailable:true},async lock=>{
+                if(!lock)throw new Error('Archive import active in another window.');
+                await write(['sessions','session_pages'],(sessions,_,fail,tx)=>{
+                    const read=sessions.get(id);
+                    read.onsuccess=()=>{
+                        if(!read.result||read.result.revision!==revision||read.result.goal){fail(new SessionRevisionConflict());return;}
+                        const range=IDBKeyRange.bound([id,'archive','managed:'],[id,'archive','managed;'],false,true);
+                        tx.objectStore('session_pages').delete(range);
+                    };
+                });
+                return fn(`managed:${crypto.randomUUID()}`);
+            });
+        },
+        stageGoal(id,key,revision,rows){
+            return write(['sessions','session_pages'],(sessions,_,fail,tx)=>{
+                const read=sessions.get(id);
+                read.onsuccess=()=>{
+                    if(read.result?.revision!==revision||read.result.goal){fail(new SessionRevisionConflict());return;}
+                    const pages=tx.objectStore('session_pages');
+                    for(const {index,version,text} of rows)pages.add({index,version,text},[id,'archive',key,index]);
+                };
+            });
+        },
+        discardGoal(id,key){
+            return write(['sessions','session_pages'],(sessions,_,fail,tx)=>{
+                const read=sessions.get(id);
+                read.onsuccess=()=>{
+                    if(read.result?.goal?.webDocument?.archive!==key)tx.objectStore('session_pages').delete(archiveRange(id,key));
+                };
+            });
+        },
+        goalRows(id,start,end,revision,archive){
+            const prefix=archive?[id,'archive',archive]:[id,'goal'];
+            const range=IDBKeyRange.bound([...prefix,start],[...prefix,end],false,true);
+            // A different tab can clear and recreate a document under the same page keys.
+            return new Promise((resolve,reject)=>{
+                const tx=db.transaction(['sessions','session_pages']);
+                const head=tx.objectStore('sessions').get(id);
+                const pages=tx.objectStore('session_pages'),rows=pages.getAll(range,10);
+                rows.onsuccess=()=>{
+                    const doc=head.result?.goal?.webDocument;
+                    if(!doc||archive||doc.archive||head.result.revision!==revision)return;
+                    for(const row of rows.result){
+                        if(acceptedParent(row,row?.task?.id,doc.version))verifyAcceptance(pages,id,row,doc,valid=>{
+                            if(!valid)row[invalidProof]=true;
+                        });
+                    }
+                };
+                tx.onabort=()=>reject(tx.error);
+                tx.oncomplete=()=>{
+                    if(!head.result?.goal?.webDocument||head.result.goal.webDocument.archive!==archive||head.result.revision!==revision)reject(new SessionRevisionConflict());
+                    else resolve(rows.result);
+                };
+            });
+        },
         async readSessionHead(id){
             const row=await fetchOutputs('sessions',s=>s.get(id));
             if(!row)return;
@@ -218,7 +307,7 @@ export async function openStateStore() {
                 return prepareImages(fresh,budget);
             }
         },
-        async commitSession(snapshot,expectedRevision,{clearOutputs=false,onNearLimit,fork,trackCheckpoints=false}={}){
+        async commitSession(snapshot,expectedRevision,{goalRows,acceptTask,archive,archiveSource,revision:importRevision,clearOutputs=false,onNearLimit,fork,trackCheckpoints=false}={}){
             const prior=cache.get(snapshot.id);
             const start=trackCheckpoints?transcriptStart(snapshot.transcript,prior?.transcript?.checkpoint,expectedRevision):0;
             const pending=start?snapshot.transcript.slice(start):snapshot.transcript;
@@ -253,6 +342,13 @@ export async function openStateStore() {
             const stores=['sessions','history_images','session_pages'];
             if(clearOutputs||fork)stores.push('outputs','output_metadata');
             return write(stores,(store,result,fail,tx)=>{
+                if(archiveSource){
+                    const source=store.get(archiveSource.id);
+                    source.onsuccess=()=>{
+                        if(expectedRevision!==0||!archiveSource.archive||source.result?.goal?.webDocument?.archive!==archiveSource.archive||
+                            source.result.revision!==archiveSource.revision||source.result.workspaceId!==copy.workspaceId)fail(new SessionRevisionConflict());
+                    };
+                }
                 const get=store.get(copy.id);get.onsuccess=()=>{
                     if((get.result?.revision ?? 0)!==expectedRevision||fork&&get.result){fail(new SessionRevisionConflict());return;}
                     if((append&&(get.result?._pages?.history?.root!==prior.history.root||get.result?._evidence))||
@@ -260,6 +356,64 @@ export async function openStateStore() {
                         (plan.fileChanges?.unchanged&&get.result?._pages?.fileChanges?.root!==prior.fileChanges.root)){
                         fail(new SessionRevisionConflict());return;
                     }
+                    const pages=tx.objectStore('session_pages'),old=get.result?.goal?.webDocument,head=copy.goal?.webDocument;
+                    if(archive){
+                        if(get.result?.goal||importRevision!==expectedRevision||head?.archive!==archive||goalRows||!head.count){
+                            fail(new SessionRevisionConflict());return;
+                        }
+                        // Publish the pointer and session revision only if staging is still complete.
+                        const count=pages.count(archiveRange(copy.id,archive));
+                        count.onsuccess=()=>{if(count.result!==head.count)fail(new SessionRevisionConflict());};
+                    }else if(old?.archive&&!copy.goal)pages.delete(archiveRange(copy.id,old.archive));
+                    else if(goalRows){
+                        if(old?.archive||head?.archive){fail(new SessionRevisionConflict());return;}
+                        if(head?.count!==(old?.count??0)+goalRows.length||head.version!==(old?.version??0)+1){
+                            fail(new SessionRevisionConflict());return;
+                        }
+                        for(const row of goalRows)pages.add(row,[copy.id,'goal',row.index]);
+                        // Recheck the same parents at the transaction boundary for both writes.
+                        const checkParents=row=>{
+                            const ids=documentParents(row.task);
+                            if(!ids){
+                                fail(new SessionRevisionConflict());return false;
+                            }
+                            for(const id of ids){
+                                const prior=pages.get([copy.id,'goal',id-1]);
+                                prior.onsuccess=()=>{
+                                    if(prior.result?.task?.id!==id){fail(new SessionRevisionConflict());return;}
+                                    verifyAcceptance(pages,copy.id,prior.result,old,valid=>{
+                                        if(!valid)fail(new SessionRevisionConflict());
+                                    });
+                                };
+                            }
+                            return true;
+                        };
+                        // Consume resume eligibility atomically with the pre-send checkpoint.
+                        const attempt=goalRows[0]?.review;
+                        if(attempt?.kind==='attempt'){
+                            const id=attempt.id,key=[copy.id,'goal',id-1],target=pages.get(key);
+                            target.onsuccess=()=>{
+                                const row=target.result;
+                                if(row?.task?.id!==id||row.accepted!==undefined||goalRows.length!==1||goalRows[0].version!==head.version){
+                                    fail(new SessionRevisionConflict());return;
+                                }
+                                if(checkParents(row))pages.put({...row,fresh:false},key);
+                            };
+                        }
+                        if(acceptTask){
+                            const {id,version}=acceptTask,key=[copy.id,'goal',id-1];
+                            const target=pages.get(key);
+                            target.onsuccess=()=>{
+                                const row=target.result;
+                                if(!Number.isSafeInteger(id)||id<1||id>old.count||row?.task?.id!==id||row.accepted!==undefined||version!==head.version||!goalRows.length||
+                                    !acceptanceEvidence(goalRows,id,version,old.count)){
+                                    fail(new SessionRevisionConflict());return;
+                                }
+                                if(checkParents(row))pages.put({...row,accepted:{id,version}},key);
+                            };
+                        }
+                    }else if(old&&!copy.goal)pages.delete(IDBKeyRange.bound([copy.id,'goal',0],[copy.id,'goal',Number.MAX_SAFE_INTEGER]));
+                    else if(JSON.stringify(old)!==JSON.stringify(head)){fail(new SessionRevisionConflict());return;}
                     writeEvidence(tx.objectStore('session_pages'),copy,get.result,evidence,original,clearOutputs,fail);
                     next=writePages(tx.objectStore('session_pages'),copy.id,plan,get.result,prior);
                     if(fork)forkOutputs(tx,fork,copy,fail);
@@ -299,6 +453,8 @@ export async function openStateStore() {
                         }
                         sessions.delete(id);removeOutputs(tx,id);removeHistoryImages(tx,id);
                         removePages(tx.objectStore('session_pages'),id);
+                        tx.objectStore('session_pages').delete(IDBKeyRange.bound([id,'archive'],[id,'archive',[]]));
+                        tx.objectStore('session_pages').delete(IDBKeyRange.bound([id,'goal',0],[id,'goal',Number.MAX_SAFE_INTEGER]));
                         deleteEvidence(tx.objectStore('session_pages'),id);
                         next(index+1);
                     };

@@ -14,8 +14,14 @@ test('folded text retains leading indentation and trailing newlines',()=>{
     const record={},text='  indented\n'.repeat(200);const token=stageText(record,text);
     assert.equal(composeDraft(record,token).text,text);
 });
-test('even a short multiline paste folds so a single-line input cannot discard newlines',()=>{
-    const record={},token=stageText(record,'one\ntwo');assert.match(token,/Pasted Content/);
+test('short multiline pastes stay editable through 512 Unicode scalars',()=>{
+    const record={},token=stageText(record,'one\r\ntwo');assert.equal(token,'one\ntwo');
+    for(const len of [511,512,513])for(const sep of ['中','\n']){
+        const draft={},text='🎯'.repeat(len-2)+sep+'尾',visible=stageText(draft,text);
+        if(len<=512){assert.equal(visible,text);assert.equal(draft.composerBlocks,undefined);}
+        else assert.match(visible,/Pasted Content.*513 chars/);
+        assert.equal(composeDraft(draft,visible).text,text);
+    }
     assert.equal(composeDraft(record,token).text,'one\ntwo');
 });
 test('image-only drafts have actual blobs, are session scoped and can be removed',async()=>{

@@ -2,9 +2,40 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Context} from '../plugins/vendor/cordis.js';
 import {SessionController} from '../sessions.js';
+import {harnessEvent,holdMessage} from '../event-inbox.js';
 
 const record=id=>({id,workspaceId:'default',history:[{role:'system',content:'keep'}],connectionId:'a',connectionIdentity:''});
 const config=model=>({base_url:'https://example.invalid/v1',model,protocol:'openai',transport:'direct'});
+
+test('only the exact user receipt can take over a held draft, and an aborted checkpoint keeps it recoverable',async()=>{
+    const context=new Context(),session=record('lease'),original=session.history;
+    let checkpoint,fail=true;
+    const Agent={create_workspace:async(_id,_event,_approve,_download,save)=>{
+        checkpoint=save;
+        return {import_history(){},cancel(){},async close(){},free(){}};
+    }};
+    const controller=new SessionController(Agent,{commitSession:async row=>{
+        assert.equal(row.admission,undefined);
+        if(fail)throw Error('aborted save');
+        return 2;
+    }},{},context);
+    await controller.agent(session);
+    const admission=harnessEvent(session,'turn','user_message');
+    holdMessage(session,admission,{id:'turn',visible:'same text',blocks:[]},false);
+    const input={role:'user',_i_admission_id:admission.event_id,content:'same text'};
+    await assert.rejects(checkpoint({history:[...original,{...input,_i_admission_id:'other'}]}),/identity mismatch/);
+    assert.equal(session.history,original);
+    await assert.rejects(checkpoint({history:[...original,input]}),/aborted save/);
+    assert.equal(session.history,original);
+    assert.equal(session.admission.eventId,admission.event_id);
+    assert.equal(admission.status,'admitting');
+    fail=false;
+    await checkpoint({history:[...original,input]});
+    assert.equal(session.admission,undefined);
+    assert.equal(admission.status,'applied');
+    assert.equal(session.history.at(-1),input);
+    await controller.shutdown();await context.fiber.dispose();
+});
 
 test('upstream root owns the actual session adapter, not only controller metadata',async()=>{
     const context=new Context(),events=[];
@@ -53,6 +84,27 @@ test('model replacement cancels and drains an old run before acquiring the repla
     const next=await replacing;
     assert.notEqual(next,old);assert.equal(created,2);
     assert.deepEqual(events,['checkpoint:1','close:1','free:1']);
+    await controller.shutdown();await context.fiber.dispose();
+});
+
+test('optional questions and live replies cannot be sent through a retired adapter',async()=>{
+    const context=new Context(),calls=[];
+    const Agent={create_workspace:async()=>({import_history(){},configure(){},cancel(){},async close(){},free(){},
+        set_async_question_handler(handler){calls.push(handler);},
+        answer_async(...args){calls.push(args);return true;},
+        inject_input(...args){calls.push(args);return true;}})};
+    const controller=new SessionController(Agent,{},{},context),session=record('questions');
+    const old=await controller.configure(session,config('first'),'a');
+    const ask=()=>true;
+    old.set_async_question_handler(ask);
+    assert.equal(old.answer_async(1,'id','{"skip":true}'),true);
+    assert.equal(old.inject_input(1,'read only',true),true);
+    old.set_async_question_handler();
+    await controller.configure(session,config('second'),'a');
+    assert.throws(()=>old.set_async_question_handler(ask),/closing|retired/);
+    assert.throws(()=>old.answer_async(1,'id','{}'),/closing|retired/);
+    assert.throws(()=>old.inject_input(1,'stale',false),/closing|retired/);
+    assert.deepEqual(calls,[ask,[1,'id','{"skip":true}'],[1,'read only',true],undefined]);
     await controller.shutdown();await context.fiber.dispose();
 });
 

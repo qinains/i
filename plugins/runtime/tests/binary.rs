@@ -18,6 +18,57 @@ fn command(root: &std::path::Path) -> Command {
     command
 }
 #[test]
+fn invalid_plugin_record_preserves_settings_and_uses_the_selected_language() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    let file = config.join("native-plugins.json");
+    let original = br#"{"chatgpt":"broken","claude":{"enabled":true}}"#;
+    std::fs::write(&file, original).unwrap();
+    std::fs::write(config.join("language.json"), r#""zh-CN""#).unwrap();
+    for (lang, expected) in [
+        (None, "原生插件配置无效"),
+        (Some("zh_Hant_HK.UTF-8"), "原生外掛程式設定無效"),
+        (Some("ja-JP"), "ネイティブプラグインの設定が無効です"),
+        (Some("C"), "Invalid native plugin record"),
+    ] {
+        let mut cmd = command(root.path());
+        cmd.env_remove("I_LANG");
+        if let Some(lang) = lang {
+            cmd.env("I_LANG", lang);
+        }
+        let output = cmd
+            .args(["plugins", "disable", "chatgpt"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains(expected), "{lang:?}: {message}");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+    let mut child = command(root.path())
+        .args(["console", "--no-logo", "-C"])
+        .arg(root.path())
+        .env("I_LANG", "zh-CN")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/plugins disable chatgpt\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("原生插件配置无效"), "{text}");
+    assert!(!text.contains("plugin operation failed"));
+    assert_eq!(std::fs::read(file).unwrap(), original);
+}
+
+#[test]
 fn desktop_init_preserves_files_and_separates_portable_and_executable_configuration() {
     let root = tempfile::tempdir().unwrap();
     assert!(

@@ -100,7 +100,14 @@ impl Menu {
             config_options(layout, self.section)
         };
         for (label, key) in &mut options {
-            if let Some(text) = l.config.get(key) {
+            if key == "command_sort" && l.timing.goal.starts_with('目') {
+                *label = if layout.commands_by_name {
+                    "命令排序：名称 (A-Z)"
+                } else {
+                    "命令排序：使用频率"
+                }
+                .into();
+            } else if let Some(text) = l.config.get(key) {
                 if key == "screen" {
                     *label = format!("{text} · {:?}", layout.screen);
                 } else if let Some((flag, _)) = label.split_once("] ") {
@@ -362,7 +369,10 @@ fn scope_filters_choices_and_offers_explicit_promotion() {
     let mut menu = Menu::new(Path::new("."));
     let has = |menu: &Menu, key: &str| menu.options(&layout).iter().any(|row| row.1 == key);
     assert!(has(&menu, "prompt-model"));
+    menu.section = Some("bottom");
+    assert!(has(&menu, "cache_last_request"));
     menu.section = Some("context");
+    assert!(!has(&menu, "cache_last_request"));
     assert!(!has(&menu, "apply:user"));
     menu.strategy = Some(Strategy::ModelManaged);
     assert!(has(&menu, "apply:project") && has(&menu, "apply:user"));
@@ -450,13 +460,137 @@ pub(super) fn config_options(
             .chain(rows.into_iter().filter(|(_, key)| match section {
                 "appearance" => matches!(
                     key.as_str(),
-                    "emoji" | "screen" | "title_status" | "title_animation"
+                    "emoji" | "screen" | "command_sort" | "title_status" | "title_animation"
                 ),
                 "notifications" => key.starts_with("notify:") || key == "background_bell",
                 "top" => key.starts_with("top:"),
-                "bottom" => key.starts_with("bottom:"),
+                "bottom" => key.starts_with("bottom:") || key == "cache_last_request",
                 _ => false,
             }))
             .collect(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::console::flow_tests::isolated;
+    use model_settings::scoped::{Level, Store};
+    use std::fs;
+
+    #[test]
+    fn context_promotion_is_explicit_and_reset_reloads_the_nearest_parent() -> Result<()> {
+        isolated(
+            None,
+            || {
+                let paths = AppPaths::desktop()?;
+                let root = Path::new("project");
+                let session = Path::new("session.json");
+                let mut menu = Menu::new(root);
+                let layout = RefCell::default();
+                let mut ui = Ui::new(statusline::ScreenMode::Fullscreen)?;
+                let mut select = |m: &mut Menu, key: &str| {
+                    m.select(&mut ui, &paths, &mut Vec::new(), session, &layout, key)
+                };
+                for key in ["open", "section:context", "context:adaptive"] {
+                    select(&mut menu, key)?;
+                }
+                let saved = || model_settings::session_strategy(&paths.config_dir, session);
+                assert_eq!(saved()?, Some(Strategy::Adaptive));
+                assert_eq!(model_settings::project_strategy(root)?, None);
+                assert_eq!(model_settings::context_strategy(&paths, &[])?, None);
+                select(&mut menu, "apply:user")?;
+                select(&mut menu, "context:hybrid")?;
+                select(&mut menu, "apply:project")?;
+                select(&mut menu, "context:model-managed")?;
+                assert_eq!(saved()?, Some(Strategy::ModelManaged));
+                select(&mut menu, "reset_context")?;
+                assert_eq!(saved()?, None);
+                assert!(menu.origin == Scope::Project);
+                assert_eq!(menu.inherited, Some(Strategy::Hybrid));
+                select(&mut menu, "scope:prev")?;
+                assert!(menu.scope == Scope::Project && !menu.in_section());
+                select(&mut menu, "section:context")?;
+                let file = root.join(".i/context.json");
+                fs::write(&file, b"broken")?;
+                select(&mut menu, "reset_context")?;
+                assert_eq!(fs::read(&file)?, b"broken");
+                select(&mut menu, "open")?;
+                select(&mut menu, "section:context")?;
+                assert!(!menu.in_section());
+                fs::remove_file(&file)?;
+                select(&mut menu, "section:context")?;
+                assert!(menu.in_section() && menu.origin == Scope::User);
+                assert_eq!(menu.inherited, Some(Strategy::Adaptive));
+                assert!(!session.exists());
+                Ok(())
+            },
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn back_and_stale_budget_choices_do_not_write_and_layout_changes_are_user_only() -> Result<()> {
+        isolated(
+            None,
+            || {
+                let paths = AppPaths::desktop()?;
+                let root = Path::new("project");
+                let session = Path::new("session.json");
+                let store = Store {
+                    paths: &paths,
+                    flags: &[],
+                    root,
+                    session,
+                };
+                let mut menu = Menu::new(root);
+                let layout = RefCell::default();
+                let mut ui = Ui::new(statusline::ScreenMode::Fullscreen)?;
+                let mut select = |m: &mut Menu, key: &str| {
+                    m.select(&mut ui, &paths, &mut Vec::new(), session, &layout, key)
+                };
+                let limit = "max_requests";
+                select(&mut menu, "section:Resource limits")?;
+                select(&mut menu, "field:max_requests")?;
+                select(&mut menu, "back")?;
+                assert!(menu.in_section() && menu.fields.key.is_none());
+                assert_eq!(store.layers()?.get(Level::Session, limit), None);
+                select(&mut menu, "field:max_requests")?;
+                let choices = store.choices(&store.layers()?, Level::Session, limit)?;
+                let stale = choices.iter().position(|v| v.as_u64() == Some(10)).unwrap();
+                let cap = serde_json::json!(5);
+                store.set(Level::Project, limit, Some(cap.clone()))?;
+                assert!(!select(&mut menu, &format!("choose:{stale}"))?);
+                assert!(!menu.in_section());
+                assert_eq!(store.layers()?.get(Level::Session, limit), None);
+                select(&mut menu, "section:Resource limits")?;
+                select(&mut menu, "field:max_requests")?;
+                assert!(select(&mut menu, "choose:0")?);
+                assert!(store.layers()?.get(Level::Session, limit).is_some());
+                assert!(select(&mut menu, "inherit")?);
+                assert_eq!(
+                    store.layers()?.resolve(limit, Level::Session),
+                    Some((Level::Project, &cap))
+                );
+
+                let file = paths.config_dir.join("statusline.json");
+                select(&mut menu, "open")?;
+                assert!(!select(&mut menu, "emoji")? && !file.exists());
+                select(&mut menu, "scope")?;
+                select(&mut menu, "section:appearance")?;
+                let default = layout.borrow().emoji;
+                assert!(select(&mut menu, "emoji")?);
+                assert_ne!(statusline::Layout::load(&paths.config_dir)?.emoji, default);
+                let before = fs::read(&file)?;
+                assert!(!select(&mut menu, "unknown-option")?);
+                assert_eq!(fs::read(&file)?, before);
+                assert_ne!(layout.borrow().emoji, default);
+                assert!(select(&mut menu, "reset_appearance")?);
+                assert_eq!(layout.borrow().emoji, default);
+                assert_eq!(statusline::Layout::load(&paths.config_dir)?.emoji, default);
+                Ok(())
+            },
+            |_| {},
+        )
     }
 }

@@ -1,0 +1,21 @@
+{
+  "repair_attempts": 1,
+  "pinned_files": {
+    "scripts/verify_fleet.mjs": "9331abec8b2fdbc99d69b1bbfffe985960cb171e32743bd23c9db65cc824c983",
+    "scripts/check_fleet_threads.mjs": "770f469b6ccbb9e4e7a68cb69e4f70d34e383a7bb7dc87ed9e46ec9358b020eb",
+    "scripts/check_fleet_patches.mjs": "1a35b04366bc0705f7f04e31f09dc8d162c2b6027a9d7b7e006c3014bb923e70",
+    "scripts/check_console.py": "4aed66dc5afc6eb47cd9d5265c9a7fd8e2e90fa7121a1b57d324ac41979bb220",
+    "scripts/check_fleet_autonomy.mjs": "822c0a0f6c4cc1055f78f5e2fd8533554b3d56e4397cd7766ff12cc773ca3f1e",
+    "scripts/check_fleet_coding.mjs": "e335bd7f2058745a1bcafd608343f77fd56a896d9c5d641cc7491d78072c6c6f"
+  },
+  "checks": [
+    {"kind":"command","argv":["node","scripts/verify_fleet.mjs","checklist"],"timeout_seconds":30},
+    {"kind":"command","argv":["node","scripts/verify_fleet.mjs","quality"],"timeout_seconds":300},
+    {"kind":"command","argv":["node","scripts/verify_fleet.mjs","fleet"],"timeout_seconds":300},
+    {"kind":"command","argv":["node","scripts/verify_fleet.mjs","core"],"timeout_seconds":300},
+    {"kind":"command","argv":["node","scripts/verify_fleet.mjs","build"],"timeout_seconds":300},
+    {"kind":"command","argv":["node","scripts/verify_fleet.mjs","cli"],"timeout_seconds":180},
+    {"kind":"command","argv":["node","scripts/verify_fleet.mjs","console"],"timeout_seconds":300},
+    {"kind":"command","argv":["node","scripts/verify_fleet.mjs","benchmark"],"timeout_seconds":300}
+  ]
+}

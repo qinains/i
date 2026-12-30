@@ -265,6 +265,21 @@ fn worker_round_trip_retains_only_safe_structural_details() {
             "no tool output found for function call SECRET",
             "stream validation before output",
         ),
+        (
+            422,
+            "messages[4].role: unknown variant SECRET",
+            "unknown field or variant",
+        ),
+        (
+            400,
+            "model SECRET does not support images",
+            "use text evidence",
+        ),
+        (
+            400,
+            "could not decode image data SECRET",
+            "image input rejected",
+        ),
         (400, "invalid image SECRET", "image input rejected"),
         (
             400,

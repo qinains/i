@@ -79,6 +79,39 @@ impl Gate {
     }
 }
 
+#[cfg(test)]
+pub(super) fn fixture_paths(root: &Path) -> AppPaths {
+    AppPaths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        cache_dir: root.join("cache"),
+        runtime_dir: root.join("runtime"),
+    }
+}
+
+#[test]
+fn missing_workspace_uses_parent_space_and_noninteractive_errors_do_not_retry() -> Result<()> {
+    use std::io::{Error, ErrorKind};
+    let dir = tempfile::tempdir()?;
+    let paths = fixture_paths(dir.path());
+    let store = paths.data_dir.join("workspace");
+    assert_eq!(
+        ready(&paths, &store),
+        i_services::available_space(dir.path())? >= MIN_FREE
+    );
+    assert!(!paths.runtime_dir.exists() && !paths.data_dir.exists());
+
+    let mut ui = crate::console_ui::tests::decoder();
+    let mut gate = Gate::default();
+    let failed = gate.acquire(&paths, &store, &mut ui, || -> Result<u8> {
+        Err(Error::from(ErrorKind::StorageFull).into())
+    });
+    assert!(full(&failed.unwrap_err()));
+    assert!(gate.next.is_none());
+    assert_eq!(gate.acquire(&paths, &store, &mut ui, || Ok(7))?, Some(7));
+    Ok(())
+}
+
 #[test]
 fn disk_wait_preserves_queued_input_until_a_lease_exists() {
     use std::io::{Error, ErrorKind};
@@ -110,4 +143,42 @@ fn disk_wait_preserves_queued_input_until_a_lease_exists() {
         )
         .is_err()
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn interactive_disk_pressure_warns_once_and_does_not_spend_the_next_lease() -> Result<()> {
+    use std::io::{Error, ErrorKind};
+    super::flow_tests::isolated(
+        None,
+        || {
+            let paths = AppPaths::desktop()?;
+            let store = &paths.data_dir;
+            let mut ui = Ui::new(crate::statusline::ScreenMode::Fullscreen)?;
+            assert!(ui.is_interactive());
+            let mut gate = Gate::default();
+            let attempts = std::cell::Cell::new(0);
+            let full = || -> Result<u8> {
+                attempts.set(attempts.get() + 1);
+                Err(Error::from(ErrorKind::StorageFull).into())
+            };
+            assert_eq!(gate.acquire(&paths, store, &mut ui, full)?, None);
+            let retry = gate.next.expect("retry scheduled");
+            assert_eq!(gate.acquire(&paths, store, &mut ui, full)?, None);
+            assert_eq!(attempts.get(), 1);
+            assert_eq!(gate.next, Some(retry));
+            gate.next = Some(Instant::now());
+            assert_eq!(gate.acquire(&paths, store, &mut ui, full)?, None);
+            assert_eq!(attempts.get(), 2);
+            gate.next = Some(Instant::now());
+            assert_eq!(gate.acquire(&paths, store, &mut ui, || Ok(7))?, Some(7));
+            assert!(gate.next.is_none());
+            Ok(())
+        },
+        |output| {
+            // The alternate screen is painted live, then replayed on exit.
+            let (_, history) = output.rsplit_once("\x1b[?1049l").expect("restored screen");
+            assert_eq!(history.matches("3s · /exit").count(), 1, "{history}");
+        },
+    )
 }

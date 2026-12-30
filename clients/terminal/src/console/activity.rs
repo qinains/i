@@ -1,42 +1,94 @@
 use super::{Duration, Instant, Running};
 use crate::labels::ACTIVITY;
-use std::collections::HashSet;
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputState {
+    Queued,
+    Included,
+    Responded,
+}
+
+impl InputState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Queued => &ACTIVITY.queued,
+            Self::Included => &ACTIVITY.included,
+            Self::Responded => &ACTIVITY.responded,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct QueueFeedback {
-    queued_inputs: HashSet<String>,
+    inputs: VecDeque<(String, InputState)>,
     included_at: Option<Instant>,
     followup_at: Option<Instant>,
+    pub revision: Option<i64>,
 }
 impl QueueFeedback {
     pub fn queued(&mut self, id: String) {
-        self.queued_inputs.insert(id);
+        self.inputs.push_back((id, InputState::Queued));
+        if self.inputs.len() > 32 {
+            self.inputs.pop_front();
+        }
+    }
+    pub fn input_summary(&self, lines: &mut Vec<String>) {
+        for (id, state) in &self.inputs {
+            lines.push(format!(
+                "  @{} · {}",
+                id.get(..8).unwrap_or(id),
+                state.label()
+            ));
+        }
     }
     pub fn followup(&mut self) {
         self.followup_at = Some(Instant::now());
     }
     pub fn finished(&mut self) {
         self.followup_at = None;
+        self.revision = None;
     }
     pub fn acknowledge(&mut self, task: &Running) {
-        let ids = std::mem::take(&mut *task.signals.included.lock().unwrap());
-        for id in ids {
-            self.include(&id);
+        let events = std::mem::take(&mut *task.signals.input_events.lock().unwrap());
+        for (id, responded) in events {
+            self.advance(&id, responded);
         }
     }
-    fn include(&mut self, id: &str) {
-        if self.queued_inputs.remove(id) {
+    fn advance(&mut self, id: &str, responded: bool) {
+        if let Some((_, state)) = self.inputs.iter_mut().find(|(key, _)| key == id)
+            && matches!(
+                (*state, responded),
+                (InputState::Queued, false) | (InputState::Included, true)
+            )
+        {
+            *state = if responded {
+                InputState::Responded
+            } else {
+                InputState::Included
+            };
             self.included_at = Some(Instant::now());
         }
     }
     pub fn append_labels(&self, labels: &mut Vec<String>) {
-        if !self.queued_inputs.is_empty() {
+        if let Some(version) = self.revision {
+            labels.push(format!("/goal v{version}"));
+        }
+        let queued = self
+            .inputs
+            .iter()
+            .filter(|(_, s)| *s == InputState::Queued)
+            .count();
+        if queued > 1 {
+            labels.push(format!("{}: {queued}", ACTIVITY.queued));
+        } else if queued == 1 {
             labels.push(ACTIVITY.queued.clone());
         } else if self
             .included_at
             .is_some_and(|at| at.elapsed() < Duration::from_secs(4))
+            && let Some((_, state)) = self.inputs.back()
         {
-            labels.push(ACTIVITY.included.clone());
+            labels.push(state.label().to_owned());
         }
         if self
             .followup_at
@@ -51,15 +103,21 @@ fn included_only_after_all_matching_acks() {
     let mut queue = QueueFeedback::default();
     queue.queued("1".into());
     queue.queued("2".into());
-    queue.include("1");
-    queue.include("unknown");
+    queue.advance("1", false);
+    queue.advance("unknown", false);
     let mut labels = Vec::new();
     queue.append_labels(&mut labels);
     assert_eq!(labels, [ACTIVITY.queued.as_str()]);
-    queue.include("2");
+    queue.advance("2", true);
+    queue.advance("2", false);
     labels.clear();
     queue.append_labels(&mut labels);
     assert_eq!(labels, [ACTIVITY.included.as_str()]);
+    queue.advance("2", true);
+    queue.advance("2", false);
+    labels.clear();
+    queue.input_summary(&mut labels);
+    assert!(labels[0].ends_with(&ACTIVITY.included) && labels[1].ends_with(&ACTIVITY.responded));
 }
 
 #[cfg(unix)]
@@ -166,7 +224,9 @@ pub(super) struct Activity<'a> {
     pub session_elapsed: Duration,
     pub last_turn: Option<TurnTiming>,
     pub feedback: &'a QueueFeedback,
-    pub goal: Option<&'a str>,
+    pub goal: bool,
+    pub goal_timer: Option<super::timing::GoalTimer>,
+    pub goal_offset: Duration,
     pub count: usize,
     pub loading_models: bool,
 }
@@ -181,12 +241,14 @@ impl Activity<'_> {
             last_turn,
             feedback,
             goal,
+            mut goal_timer,
+            goal_offset,
             count,
             loading_models,
         } = self;
         let (status, timings) = if let Some(task) = running {
             let timing = task.timing();
-            let (status, model_wait, keep_status) = task.status(pending);
+            let (status, model_wait, keep_status) = task.status(pending, ui.tool_log());
             #[cfg(unix)]
             let (status, keep_status) =
                 if pending && task.draft.as_ref().is_some_and(Task::requires_share_gate) {
@@ -194,20 +256,28 @@ impl Activity<'_> {
                 } else {
                     (status, keep_status)
                 };
-            let mut labels = timing.live_labels(session_elapsed, model_wait);
-            labels[2] = task.phase_label(pending, timing, model_wait);
+            // A live goal ticks every second. Keep its parent session on the same
+            // clock so the goal cannot appear longer than the entire session.
+            let mut labels = if goal {
+                timing.phase_labels(session_elapsed.saturating_add(timing.elapsed), model_wait)
+            } else {
+                timing.live_labels(session_elapsed, model_wait)
+            };
+            let (phase, label) = task.phase_label(pending, timing, model_wait);
+            labels[2] = label;
+            if goal {
+                let timer = goal_timer.get_or_insert_default();
+                timer.advance(timing.elapsed.saturating_sub(goal_offset));
+                timer.status = Some(super::goal::live_label(phase));
+            }
             let compact = layout.top.contains(&statusline::Top::Tool) && !keep_status;
             let step = ui.active_step();
-            if compact && step > 0 {
-                if layout.top.contains(&statusline::Top::Turn) {
-                    labels[1] = format!(
-                        "{}({step}) {}",
-                        crate::labels::UI.timing.turn,
-                        super::elapsed_label(timing.elapsed.as_secs())
-                    );
-                } else {
-                    labels[2].push_str(&format!(" · {} {step}", crate::labels::UI.timing.step));
-                }
+            if compact && step > 0 && layout.top.contains(&statusline::Top::Turn) {
+                labels[1] = format!(
+                    "{}({step}) {}",
+                    crate::labels::UI.timing.turn,
+                    super::elapsed_label(timing.elapsed.as_secs())
+                );
             }
             (
                 (!compact).then(|| timing.live_status(status, &layout.top, model_wait)),
@@ -222,7 +292,13 @@ impl Activity<'_> {
             labels.insert(0, format!("[{}]", ACTIVITY.loading));
         }
         feedback.append_labels(&mut labels);
-        let mut timings = layout.timings(timings);
+        if let Some(task) = running {
+            let count = task.signals.questions.lock().unwrap().count();
+            if count > 0 {
+                labels.insert(0, format!("? {count} · Shift+Enter /questions"));
+            }
+        }
+        let mut timings = super::timing::with_goal(layout, timings, goal_timer);
         if running.is_none()
             && let Some(lines) = &mut timings
         {
@@ -238,9 +314,6 @@ impl Activity<'_> {
                     .insert(0, format!("[{}]", ACTIVITY.exit));
             }
         }
-        if let Some(label) = goal {
-            labels.push(label.to_owned());
-        }
         if count > 0 {
             labels.push(format!("{}: {count} · /bg", ACTIVITY.background));
         }
@@ -254,4 +327,147 @@ impl Activity<'_> {
 
         Ok(())
     }
+}
+
+#[test]
+fn expired_or_evicted_acknowledgements_do_not_revive_goal_notifications() {
+    let mut feedback = QueueFeedback::default();
+    for i in 0..33 {
+        feedback.queued(format!("{i:08}-fixture"));
+    }
+    feedback.revision = Some(7);
+    feedback.followup();
+    feedback.advance("00000000-fixture", false);
+    assert!(feedback.included_at.is_none());
+    let mut lines = Vec::new();
+    feedback.input_summary(&mut lines);
+    assert_eq!(lines.len(), 32);
+    assert_eq!(lines[0], format!("  @00000001 · {}", ACTIVITY.queued));
+    lines.clear();
+    feedback.append_labels(&mut lines);
+    assert_eq!(
+        lines,
+        [
+            "/goal v7".to_owned(),
+            format!("{}: 32", ACTIVITY.queued),
+            ACTIVITY.followup.clone()
+        ]
+    );
+    for i in 1..=32 {
+        feedback.advance(&format!("{i:08}-fixture"), false);
+    }
+    feedback.advance("00000032-fixture", true);
+    feedback.finished();
+    lines.clear();
+    feedback.append_labels(&mut lines);
+    assert_eq!(lines, [ACTIVITY.responded.as_str()]);
+    feedback.included_at = Instant::now().checked_sub(Duration::from_secs(5));
+    feedback.advance("00000032-fixture", false);
+    feedback.advance("00000032-fixture", true);
+    lines.clear();
+    feedback.append_labels(&mut lines);
+    assert!(lines.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_updates_meters_and_wait_states_without_consuming_the_next_draft() -> Result<()> {
+    use super::process::{Launcher, Phase};
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let mut ui = crate::console_ui::tests::decoder();
+    ui.apply_draft("next draft")?;
+    let approval = Arc::new(AtomicBool::new(false));
+    // No model or shell: exercise the real worker handle with a no-op executable.
+    let launcher = Launcher {
+        binary: if std::path::Path::new("/usr/bin/true").is_file() {
+            "/usr/bin/true"
+        } else {
+            "/bin/true"
+        },
+        runtime: dir.path(),
+        inbox: dir.path().join("inbox.json"),
+        session: dir.path().join("session.json"),
+        goal: None,
+        share: None,
+        approval: &approval,
+    };
+    let mut draft = Task::from("fixture");
+    draft.submission = Some(uuid::Uuid::new_v4());
+    let task = launcher.start(launcher.lease()?, &[], draft, true, &ui, None)?;
+    let signals = &task.signals;
+    let mut feedback = QueueFeedback::default();
+    feedback.queued("current".into());
+    signals.input_events.lock().unwrap().extend([
+        ("obsolete".into(), true),
+        ("current".into(), false),
+        ("current".into(), true),
+    ]);
+    feedback.acknowledge(&task);
+    assert!(signals.input_events.lock().unwrap().is_empty());
+    let mut summary = Vec::new();
+    feedback.input_summary(&mut summary);
+    assert_eq!(summary, [format!("  @current · {}", ACTIVITY.responded)]);
+
+    let mut meters = Meters::default();
+    *signals.slots.lock().unwrap() = serde_json::from_value(json!([
+        {"label":"cache","paired":1,"responses":1,"bps":5000}
+    ]))?;
+    *signals.context.lock().unwrap() = Some(serde_json::from_value(json!({
+        "used":140,"capacity":1000,"text_sizes":{"system":4,"user":7}
+    }))?);
+    *signals.resources.lock().unwrap() = Some(serde_json::from_value(json!({
+        "requests":2,"priced_responses":1,
+        "fold_stats":{"changes":2,"estimated_reduced":145,"estimated_restored":5,"provider_input_pair":[280,140]}
+    }))?);
+    assert!(meters.observe(&task, false));
+    let details = meters.detail();
+    assert!(details.contains("~2t (66.7%) · 7 B"));
+    assert!(details.contains("~145t"));
+    assert!(details.contains("~5t"));
+    assert!(details.contains("280 → 140 (-140t)"));
+    signals.slots.lock().unwrap().clear();
+    assert!(!meters.observe(&task, false));
+    assert_eq!(meters.slots.len(), 1);
+    assert!(meters.observe(&task, true));
+    assert!(meters.slots.is_empty());
+    assert!(meters.clear());
+    assert!(!meters.clear());
+
+    signals.questions.lock().unwrap().publish(json!({
+        "id":i_session::dialogue::question_id(), "question":"Continue?"
+    }));
+    signals.waiting_answers.store(true, Ordering::Release);
+    let render = |ui: &mut Ui, running: Option<&Running>, pending| {
+        Activity {
+            running,
+            pending,
+            choice: false,
+            backing_off: false,
+            session_elapsed: Duration::from_secs(12),
+            last_turn: None,
+            feedback: &feedback,
+            goal: running.is_some(),
+            goal_timer: None,
+            goal_offset: Duration::ZERO,
+            count: 1,
+            loading_models: running.is_none(),
+        }
+        .present(ui, &statusline::Layout::default())
+    };
+    for (pending, phase) in [(true, Phase::Approval), (false, Phase::Waiting)] {
+        render(&mut ui, Some(&task), pending)?;
+        assert_eq!(signals.phase_clock.lock().unwrap().unwrap().0, phase);
+    }
+    assert_eq!(signals.questions.lock().unwrap().count(), 1);
+    drop(task);
+    assert!(!ui.confirm_escape());
+    render(&mut ui, None, false)?;
+    assert_eq!(ui.draft_text(), "next draft");
+    Ok(())
 }

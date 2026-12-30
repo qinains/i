@@ -172,6 +172,47 @@ pub(super) fn manifest(
     Ok((manifest, external))
 }
 
+// Keep the admitted bindings intact when the console switches sessions. Only
+// the generated steering worker's queue argument follows the new session.
+pub(super) fn rebind_inbox(path: &Path, old: &Path, new: &Path) -> Result<()> {
+    let mut manifest: Value = serde_json::from_slice(&state::read_bounded(path, 2_000_000)?)?;
+    let arg = manifest["hooks"]
+        .as_array_mut()
+        .context("missing console hooks")?
+        .iter_mut()
+        .rev()
+        .find(|hook| hook["module"] == "steering")
+        .and_then(|hook| hook["exec"].as_array_mut())
+        .and_then(|args| args.last_mut())
+        .context("missing steering inbox")?;
+    ensure!(*arg == json!(old), "unexpected steering inbox");
+    *arg = json!(new);
+    state::storage::stage(|| {
+        let mut temp =
+            tempfile::NamedTempFile::new_in(path.parent().context("missing runtime directory")?)?;
+        serde_json::to_writer(&mut temp, &manifest)?;
+        state::commit_temp(temp, path)
+    })
+}
+
+#[test]
+fn session_switch_rebinds_only_the_admitted_steering_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("plugins.json");
+    let mut manifest = json!({"hooks":[
+        {"module":"external","exec":["worker","--queue","old"]},
+        {"module":"steering","exec":["steering","--queue","old"]},
+        {"module":"approval","exec":["approval"]}
+    ]});
+    state::atomic(&path, &manifest)?;
+    let new = Path::new("new");
+    assert!(rebind_inbox(&path, Path::new("wrong"), new).is_err());
+    rebind_inbox(&path, Path::new("old"), new)?;
+    manifest["hooks"][1]["exec"][2] = json!("new");
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, manifest);
+    Ok(())
+}
+
 pub(super) fn replace_plugins(
     binary: &str,
     path: &Path,
@@ -214,4 +255,107 @@ pub(super) fn replace_plugins(
     );
     fs::write(staged.path(), output)?;
     state::commit_temp(staged, path)
+}
+
+#[test]
+fn plugin_bindings_pin_the_approval_file_and_queue_without_rewriting_the_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    let paths = super::storage::fixture_paths(&root);
+    let config = root.join("config.json");
+    let plugins = root.join("plugins.json");
+    let queue = root.join("queue");
+    let mode = root.join("approval");
+    let worker = root.join("fixture");
+    fs::create_dir(&paths.config_dir)?;
+    fs::write(&config, r#"{"plugins":"plugins.json"}"#)?;
+    fs::write(
+        paths.config_dir.join("bindings.json"),
+        json!({
+            "provider":{"exec":[worker, "provider"]},
+            "steering":{"exec":[worker, "steer"]},
+            "approval":{"exec":[worker, "approve"],"cwd":root}
+        })
+        .to_string(),
+    )?;
+    let args = [format!("--config={}", config.display())];
+    let load = || manifest(&args, &queue, &mode, &paths);
+    let mut source = json!({"provider":{"exec":["old"]}, "hooks":[
+        {"module":"approval","events":["tool_approval"],"exec":["old"]}
+    ]});
+    fs::write(&plugins, source.to_string())?;
+    let (resolved, external) = load()?;
+    assert!(external);
+    assert_eq!(resolved["provider"]["cwd"], json!(paths.config_dir));
+    assert_eq!(resolved["provider"]["exec"], json!([worker, "provider"]));
+    assert_eq!(
+        resolved["hooks"][0]["exec"],
+        json!([worker, "approve", "--mode-file", mode])
+    );
+    assert_eq!(
+        resolved["hooks"][1]["exec"],
+        json!([worker, "steer", "--queue", queue])
+    );
+    assert_eq!(fs::read_to_string(&plugins)?, source.to_string());
+
+    source["hooks"][0]["events"] = json!(["after_save"]);
+    fs::write(&plugins, source.to_string())?;
+    assert!(load().unwrap_err().to_string().contains("tool_approval"));
+    source["provider"]["cwd"] = json!("missing");
+    fs::write(&plugins, source.to_string())?;
+    assert!(
+        load()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid plugin directory")
+    );
+    assert!(!mode.exists());
+    assert!(!queue.exists());
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn failed_validation_preserves_the_last_admitted_manifest() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("active.json");
+    let validator = dir.path().join("validator");
+    fs::write(
+        &validator,
+        r#"#!/bin/sh
+test -s "$2" || exit 1
+case "$1" in
+    --check-plugin-schema) printf '%s' '{"tools":[],"hooks":[],"resolved":true}' ;;
+    --check-plugins) printf '%s' '{"tools":[]}' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&validator, fs::Permissions::from_mode(0o700))?;
+    let validate =
+        |connection| replace_plugins(validator.to_str().unwrap(), &path, json!({}), connection);
+    validate(false)?;
+    let admitted = fs::read(&path)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&admitted)?["resolved"],
+        true
+    );
+    assert!(
+        validate(true)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid validation response")
+    );
+    assert_eq!(fs::read(&path)?, admitted);
+    fs::write(&validator, "#!/bin/sh\nexit 1\n")?;
+    assert!(
+        validate(false)
+            .unwrap_err()
+            .to_string()
+            .contains("manifest validation failed")
+    );
+    assert_eq!(fs::read(&path)?, admitted);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+    Ok(())
 }

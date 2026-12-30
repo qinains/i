@@ -23,7 +23,8 @@ pub const COMPACT: &[&str] = &[
 ];
 pub const LIMITS: &[&str] = &["max_requests", "max_estimated_usd"];
 pub const TOOLS: &[&str] = &["shell", "write", "edit", "read", "search", "view_image"];
-pub const EFFORTS: &[&str] = &[
+// Suggestions only when the provider has not published any choices.
+const FALLBACK_EFFORTS: &[&str] = &[
     "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
 ];
 
@@ -34,9 +35,7 @@ fn valid(key: &str, v: &Value) -> bool {
         "model" => v
             .as_str()
             .is_some_and(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)),
-        "effort" => v
-            .as_str()
-            .is_some_and(|s| EFFORTS.contains(&s) || s == "default"),
+        "effort" => v.as_str().is_some_and(model_caps::valid_effort),
         "summary_model" => v.as_str().is_some_and(|s| {
             i_context_budget::compaction::Policy {
                 summary_model: Some(s.into()),
@@ -261,7 +260,12 @@ impl Layers {
         }
         for key in LIMITS {
             if let Some(v) = overlay(key) {
-                config["resources"][*key] = v.clone();
+                let resources = &mut config["resources"];
+                ensure!(
+                    resources.is_null() || resources.is_object(),
+                    "Invalid resources"
+                );
+                resources[*key] = v.clone();
             }
         }
         for name in TOOLS {
@@ -271,7 +275,12 @@ impl Layers {
                 } else {
                     "require_confirmation"
                 };
-                let rules = &mut config["tool_policy"][field];
+                let policy = &mut config["tool_policy"];
+                ensure!(
+                    policy.is_null() || policy.is_object(),
+                    "Invalid tool policy"
+                );
+                let rules = &mut policy[field];
                 if rules.is_null() {
                     *rules = json!([]);
                 }
@@ -339,13 +348,8 @@ impl Store<'_> {
             "effort" => {
                 let facts = model_caps::for_config(&config, self.flags, &[model.into()])?;
                 let protocol = model_caps::endpoint(&config, self.flags).0;
-                EFFORTS
-                    .iter()
-                    .copied()
-                    .filter(|e| {
-                        model_caps::check(&facts[model], Some(e), false, true).is_ok()
-                            && edit(&mut json!({"protocol":protocol}), None, Some(e)).is_ok()
-                    })
+                effort_choices(&facts[model], &protocol, FALLBACK_EFFORTS)
+                    .into_iter()
                     .map(Value::from)
                     .collect()
             }
@@ -412,6 +416,21 @@ impl Store<'_> {
                 && choice.as_ref().is_none_or(|v| valid(key, v)),
             "Invalid preference"
         );
+        if key == "effort"
+            && let Some(effort) = choice.as_ref().and_then(Value::as_str)
+        {
+            let layers = self.layers()?;
+            let model = layers
+                .argument("model")
+                .or_else(|| layers.resolve("model", level).map(|(_, v)| v))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let config = base(self.paths, self.flags)?;
+            let facts = model_caps::for_config(&config, self.flags, &[model.into()])?;
+            let protocol = model_caps::endpoint(&config, self.flags).0;
+            edit(&mut json!({"protocol":protocol}), None, Some(effort))?;
+            model_caps::check(&facts[model], Some(effort), false, true)?;
+        }
         let dir = &self.paths.config_dir;
         let path = match level {
             User => file(self.paths, self.flags),
@@ -464,23 +483,24 @@ impl Store<'_> {
             }
         }
         if level == User {
-            if COMPACT.contains(&key) && key != "summary_model" {
+            let overrides = if COMPACT.contains(&key) && key != "summary_model" {
                 let model_key = self.layers()?.model_key;
-                if let Some(fields) = data
-                    .pointer_mut("/budget/compaction/model_overrides")
+                data.pointer_mut("/budget/compaction/model_overrides")
                     .and_then(|map| map.get_mut(&model_key))
                     .and_then(Value::as_object_mut)
-                    && fields.contains_key(key)
-                {
-                    if let Some(v) = choice {
-                        fields.insert(key.into(), v);
-                    } else {
-                        fields.remove(key);
-                    }
-                    return state::atomic(&path, &data);
+                    .filter(|fields| fields.contains_key(key))
+            } else {
+                None
+            };
+            if let Some(fields) = overrides {
+                if let Some(v) = choice {
+                    fields.insert(key.into(), v);
+                } else {
+                    fields.remove(key);
                 }
+            } else {
+                update_user(&mut data, key, choice)?;
             }
-            update_user(&mut data, key, choice)?;
         } else if let Some(v) = choice {
             data[key] = v;
         } else {

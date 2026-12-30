@@ -27,6 +27,9 @@ const DIRECTORIES: &[&str] = &[
 const FILES: &[&str] = &[
     ".gitattributes",
     ".gitignore",
+    ".gitleaks.toml",
+    "AGENTS.md",
+    "CHANGELOG.md",
     "Cargo.toml",
     "Cargo.lock",
     "LICENSE",
@@ -35,7 +38,6 @@ const FILES: &[&str] = &[
     "CONTRIBUTING.md",
     "SECURITY.md",
     "THIRD_PARTY_LICENSES.txt",
-    ".gitleaks.toml",
 ];
 const SKIP_PARTS: &[&str] = &[
     ".git",
@@ -54,6 +56,12 @@ const SKIP_PARTS: &[&str] = &[
 ];
 const SKIP_PATHS: &[&str] = &[
     "examples/plugins.json",
+    "docs/product",
+    "scripts/check_product_delivery.mjs",
+    "scripts/check_delivery_cost.mjs",
+    "scripts/delivery_cost.mjs",
+    "scripts/delivery_cost.test.mjs",
+    "plugins/wasm-protocol/pkg",
     "docs/tools-composer-verification.md",
     "docs/dependency-size-history.md",
     "clients/web/app/plugins/vendor",
@@ -61,6 +69,10 @@ const SKIP_PATHS: &[&str] = &[
     "clients/web/app/plugin-pkg",
     "clients/web/app/assets.json",
     "clients/web/app/service-worker.js",
+    "clients/web/app/markdown.js",
+    "clients/web/app/chat-ui.js",
+    "clients/web/app/chat-ui.css",
+    "clients/web/app/cors-downloads.js",
     "clients/web/app/locale-catalog.js",
     "clients/web/app/locale-index.js",
     "clients/web/app/locale-packs",
@@ -75,6 +87,11 @@ const SKIP_PATHS: &[&str] = &[
 ];
 
 fn included(relative: &Path) -> bool {
+    if !FILES.iter().any(|name| relative == Path::new(name))
+        && !DIRECTORIES.iter().any(|name| relative.starts_with(name))
+    {
+        return false;
+    }
     if relative
         .components()
         .any(|part| SKIP_PARTS.iter().any(|skip| part.as_os_str() == *skip))
@@ -85,11 +102,27 @@ fn included(relative: &Path) -> bool {
         return false;
     }
     let name = relative.file_name().unwrap_or_default().to_string_lossy();
+    if relative.parent() == Some(Path::new("clients/web/app"))
+        && name
+            .strip_prefix("manifest.")
+            .is_some_and(|rest| rest.ends_with(".webmanifest"))
+    {
+        return false;
+    }
     name != ".DS_Store"
         && !name.starts_with(".env")
-        && ![".pyc", ".local.json", ".pem", ".key", ".log", ".swp"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+        && ![
+            ".pyc",
+            ".local.json",
+            ".pem",
+            ".key",
+            ".log",
+            ".swp",
+            ".profraw",
+            ".profdata",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 fn export(root: &Path, destination: &Path) -> Result<usize> {
     ensure!(
@@ -132,9 +165,6 @@ fn export(root: &Path, destination: &Path) -> Result<usize> {
         paths.sort();
         for path in paths {
             let relative = path.strip_prefix(root)?;
-            if !included(relative) {
-                continue;
-            }
             let metadata = fs::symlink_metadata(&path)?;
             ensure!(
                 !metadata.file_type().is_symlink(),
@@ -224,10 +254,78 @@ mod tests {
             "plugins/key.local.json",
             "site/__pycache__/x.pyc",
             ".DS_Store",
+            "docs/.DS_Store",
             "tools/repo-tool/target/debug/i-repo-tool",
+            "services/private-api/src/main.rs",
+            "plugins/wasm-protocol/pkg/i_wasm_protocol.js",
+            "default_1.profraw",
+            "default.profdata",
         ] {
             assert!(!included(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn public_snapshot_and_inventory_omit_private_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let public = [
+            ".gitleaks.toml",
+            "AGENTS.md",
+            "CHANGELOG.md",
+            "docs/index.md",
+            "plugins/services/src/lib.rs",
+            "scripts/check_fleet_quality.mjs",
+            "clients/web/app/manifest.webmanifest",
+            "plugins/web/markdown.js",
+        ];
+        let private = [
+            "services/private-worker/src/lib.rs",
+            "docs/product/records/internal.md",
+            "scripts/check_product_delivery.mjs",
+            "scripts/check_delivery_cost.mjs",
+            "scripts/delivery_cost.mjs",
+            "scripts/delivery_cost.test.mjs",
+            "apps/i/default_2.profraw",
+            "plugins/services/coverage/report.profdata",
+            "clients/web/app/markdown.js",
+            "clients/web/app/chat-ui.js",
+            "clients/web/app/chat-ui.css",
+            "clients/web/app/cors-downloads.js",
+            "clients/web/app/manifest.zh-CN.webmanifest",
+        ];
+        for name in public.into_iter().chain(private) {
+            let path = root.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"fixture").unwrap();
+        }
+        assert!(run(root.path(), &["unexpected".into()]).is_err());
+        assert!(!root.path().join("dist").exists());
+        run(root.path(), &[]).unwrap();
+        let snapshot = root.path().join("dist/release-source");
+        let inventory: Vec<serde_json::Value> = serde_json::from_slice(
+            &fs::read(root.path().join("dist/release-inventory.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inventory.len(), public.len());
+        for name in public {
+            assert!(snapshot.join(name).is_file(), "{name}");
+            assert!(inventory.iter().any(|row| row["path"] == name), "{name}");
+        }
+        for name in private {
+            assert!(!included(Path::new(name)), "{name}");
+            assert!(!snapshot.join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn source_metadata_error_does_not_publish_an_empty_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let invalid = root.path().join("not-a-directory");
+        fs::write(&invalid, b"fixture").unwrap();
+        let destination = root.path().join("dist/release-source");
+        assert!(export(&invalid, &destination).is_err());
+        assert!(!destination.exists());
+        assert!(!root.path().join("dist/release-inventory.json").exists());
     }
 
     #[test]

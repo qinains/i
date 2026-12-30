@@ -136,6 +136,10 @@ fn main() {
                     );
                     std::process::exit(1);
                 }
+                if let Ok(catalog) = fs::read_to_string(owner.join("model-catalog.json")) {
+                    println!("{catalog}");
+                    return;
+                }
                 println!(
                     "{}",
                     json!({"models":[{"slug":"fixture-model","visibility":"list"},{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"hidden-model","visibility":"hide"}]})
@@ -243,8 +247,23 @@ fn main() {
                             request["data"]["history"].to_string(),
                         )
                         .unwrap();
+                        if let Some((phase, hint)) = kind.split_once('/') {
+                            println!("{}", json!({"id":request["id"],"error":"fixture failure",
+                                "diagnostic_phase":phase, "recovery_hint":hint}));
+                            continue;
+                        }
                         let mut reply = json!({"id":request["id"],"error":"fixture connect failure","error_kind":kind});
-                        if kind == "unclassified_fixture_error" {
+                        if let Some((code, seconds)) = kind.split_once(':') {
+                            reply["error_kind"] = json!(code);
+                            reply["diagnostic_phase"] = json!("http_rejection");
+                            reply["retry_after_seconds"] = json!(seconds.parse::<u64>().unwrap());
+                        }
+                        if matches!(
+                            kind,
+                            "unclassified_fixture_error"
+                                | "response_body_interrupted"
+                                | "function_arguments_interrupted"
+                        ) {
                             reply["diagnostic_phase"] = json!("response_body");
                         }
                         println!("{reply}");

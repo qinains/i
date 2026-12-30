@@ -10,10 +10,10 @@ const ITEMS: &str =
     "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items";
 const MAX_PNG: usize = 8 * 1024 * 1024;
 
-pub(crate) fn pasted_image(text: &str) -> Option<Result<Vec<u8>>> {
+pub(crate) fn pasted_image(text: &str) -> Option<impl FnOnce() -> Result<Vec<u8>> + use<>> {
     let root = dirs_next::home_dir()?.join(ITEMS);
     let path = item_path(text, &root)?;
-    Some(read_item(&path))
+    Some(move || read_item(&path))
 }
 
 fn item_path(text: &str, root: &Path) -> Option<PathBuf> {

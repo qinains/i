@@ -39,6 +39,7 @@ use i_services::terminal as background;
 mod commands;
 pub(crate) mod goal;
 mod process;
+mod questions;
 use process::Running;
 #[cfg(test)]
 use process::task_command;
@@ -222,6 +223,12 @@ fn reflection_when_idle(text: &str, busy: bool) -> Result<Option<Vec<String>>> {
     );
     Ok(args)
 }
+pub fn plugin_failure(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .is::<super::connections::InvalidNativePluginRecord>()
+        .then(|| crate::labels::ACTIVITY.invalid_plugin.as_str())
+}
+
 fn show_connection_message(
     ui: &mut Ui,
     menu: &super::connections::Menu,
@@ -230,7 +237,11 @@ fn show_connection_message(
     message: &str,
 ) -> io::Result<()> {
     if ui.is_interactive()
-        && let Some(picker) = menu.picker(paths, backend)
+        && let Some(picker) = menu.picker(
+            paths,
+            backend,
+            crate::labels::UI.timing.goal.starts_with('目'),
+        )
     {
         ui.choice_note(&picker.heading)?;
         ui.open_picker(PickerKind::Connection, picker.options, picker.selected)
@@ -288,11 +299,24 @@ fn console_run(
     };
     if args.iter().any(|arg| arg == "--help") {
         eprintln!(
-            "lninl / i console: i-plugins console [--bin PATH] [--task TEXT] [--no-logo] [--no-statusline] [--ask] [--allow-unsandboxed-shell | --allow-all] [i options]\n/new starts a new conversation; /resume [NAME] lists or resumes workspace sessions; /approval ask|auto switches policy; Esc twice stops the current task; /exit finishes; Ctrl-C exits."
+            "lninl / i console: i-plugins console [--bin PATH] [--task TEXT] [--no-logo] [--no-statusline] [--ask] [--allow-unsandboxed-shell | --allow-all] [i options]\n/new starts a new conversation; /resume [NAME] lists or resumes workspace sessions; /approval ask|auto switches policy; Esc twice stops the current task; /exit finishes; Ctrl-C clears the draft, or exits if empty."
         );
         return Ok(0);
     }
     validate_args(args)?;
+    let initial_task = option(args, "--task");
+    #[cfg(unix)]
+    let initial_task = if super::share::commands::background()
+        && env::var("I_SHARE_BACKGROUND").as_deref() == Ok("owner-task")
+    {
+        ensure!(
+            initial_task.is_none() && env::var_os("I_CONSOLE_SHARED_TASK").is_none(),
+            "conflicting task origin"
+        );
+        Some(super::share::commands::owner_task(std::io::stdin().lock())?)
+    } else {
+        initial_task
+    };
     let sibling = env::current_exe()?
         .parent()
         .unwrap()
@@ -317,6 +341,12 @@ fn console_run(
             .iter()
             .any(|arg| arg.split('=').next() == Some("--private-turn")),
         "--private-turn is a single-task CLI option, not a console-wide setting"
+    );
+    ensure!(
+        !backend
+            .iter()
+            .any(|arg| arg.split('=').next() == Some("--agent-mode")),
+        "--agent-mode applies to a single CLI task; use /agent in the console"
     );
     let auto = |arg: &str| matches!(arg, "--yolo" | "--dangerously-skip-permissions");
     let policy = policy::LaunchPolicy::from_args(&backend);
@@ -354,7 +384,7 @@ fn console_run(
         fs::create_dir_all(&paths.runtime_dir)?;
         Ok(tempfile::tempdir_in(&paths.runtime_dir)?)
     })?;
-    let inbox = directory.path().join("inbox.json");
+    let mut inbox = steering::session_path(&store, &current_session)?;
     let mode = directory.path().join("approval-mode.json");
     let initial_mode = policy.mode(&store, &sessions, &current_session);
     approval::set_mode(&mode, &initial_mode)?;
@@ -379,12 +409,12 @@ fn console_run(
             .unwrap_or_default(),
     )?;
     ui.set_workspace(&workspace, &paths.cache_dir);
+    ui.set_notes_roots(&store, &paths.data_dir);
     ui.notification_session(&current_session);
     if !args.iter().any(|arg| arg == "--no-logo") {
         if ui.is_interactive() {
-            if !reopen_session {
-                ui.note(&brand::welcome(ui.color_enabled()))?;
-            }
+            // Paint before restoring history, including on `i resume`.
+            ui.note(&brand::welcome(ui.color_enabled()))?;
         } else {
             ui.note(&brand::banner())?;
         }
@@ -392,7 +422,7 @@ fn console_run(
     if !ui.is_interactive() {
         ui.note(&format!("[session: {}]", current_session.display()))?;
     }
-    ui.session_title(console_sessions::explicit_title(&store, &current_session))?;
+    ui.session_title(console_sessions::terminal_title(&store, &current_session))?;
     ui.refresh_program_title(false)?;
     let layout = RefCell::new(match settings {
         Ok(layout) => layout,
@@ -422,6 +452,7 @@ fn console_run(
                     "session": console_sessions::title(&store, session),
                     "approval": approval::mode(&mode)?,
                     "show_provider_stats": connection_plugin,
+                    "cache_last_request": layout.borrow().cache_last_request,
                 }));
             }
             ui.footer(snapshot.items(&meters.borrow(), &quota.borrow(), &layout.borrow().bottom))?;
@@ -431,14 +462,17 @@ fn console_run(
     let refresh_footer = |ui: &mut Ui, backend: &[String], session: &Path| {
         update_footer(ui, backend, session, footer::Event::Change)
     };
-    let mut queue = queue::Queue::new(option(args, "--task"));
+    let mut queue = queue::Queue::new(initial_task);
     let mut lifecycle = lifecycle::Lifecycle::new();
+    let mut approval_failed = false;
 
     let mut inspection = inspection::Inspection::default();
 
     let mut goal_running = false;
+    let mut goal_timer = goal::timer(&store, &current_session);
+    // Promotion during an existing turn counts only time after adoption.
+    let mut goal_offset = Duration::ZERO;
     let mut repeat = repeat::Repeat::default();
-    let mut goal_label = String::new();
     let mut terminals = background::Terminals::default();
     let mut connections = super::connections::Menu::default();
     if ui.is_interactive() && !queue.ready() {
@@ -450,12 +484,17 @@ fn console_run(
     let mut prompt = improve::Editor::new(&workspace);
     let mut memory_draft = MemoryDraft::default();
     let mut rewind_preview: Option<(PathBuf, String)> = None;
+    let mut goal_draft: Option<String> = None;
     let mut session_elapsed = console_sessions::elapsed(&store, &current_session);
     let mut last_turn: Option<TurnTiming> = None;
     let approval = Arc::new(AtomicBool::new(false));
-    let launcher = process::Launcher {
+    let mut launcher = process::Launcher {
         binary: &binary,
         runtime: directory.path(),
+        inbox: inbox.clone(),
+        session: current_session.clone(),
+        goal: None,
+        share: None,
         approval: &approval,
     };
     let mut disk = storage::Gate::default();
@@ -513,6 +552,8 @@ fn console_run(
             }
         }
     };
+    let mut _inbox_owner = steering::claim(&inbox)?;
+    queue.recover(&mut ui, &inbox, &current_session)?;
     #[cfg(unix)]
     let mut bridge = super::share::commands::Bridge::default();
     #[cfg(target_os = "macos")]
@@ -520,12 +561,11 @@ fn console_run(
     #[cfg(target_os = "macos")]
     let login_enabled = ui.is_interactive() && login::enabled(args);
     #[cfg(target_os = "macos")]
-    if let Some(recovery) = recovery.as_ref() {
+    if let Some(recovery) = recovery.as_ref().filter(|_| !queue.has_held()) {
         ensure!(ui.is_interactive(), "login recovery requires a terminal");
         match recovery.continuation(&store, &current_session, &workspace) {
             Ok((task, goal)) => {
                 if goal {
-                    goal_label = goal::label(&store, &current_session)?;
                     goal_running = true;
                 }
                 queue.push(task);
@@ -538,21 +578,48 @@ fn console_run(
     if let Some(expected) = handoff {
         match goal::handoff(&store, &current_session, &workspace) {
             Ok((token, task)) if token == expected && !queue.busy() => {
-                goal_label = goal::label(&store, &current_session)?;
                 goal_running = true;
                 queue.push(task);
                 ui.note("[CLI updated · continuing goal]")?;
             }
             _ => ui.note("[Goal handoff unavailable · review /recover and /goal]")?,
         }
-    } else if reopen_session && !queue.busy() && current_session.is_file() {
+    }
+    if reopen_session && !queue.ready() && current_session.is_file() {
+        if let Some(line) = super::session_meter::Totals::last_recorded(&current_session) {
+            ui.note(&line)?;
+        }
         match console_sessions::interrupted_at_open(&current_session, &workspace) {
             Ok(true) => {
-                ui.note("[Interrupted turn · /recover to inspect · no commands replayed]")?
+                ui.note("[Interrupted turn · /recover to inspect · no commands replayed]")?;
+                match questions::review(
+                    &current_session,
+                    &workspace,
+                    &queue,
+                    (!allow_all).then_some(&mode),
+                ) {
+                    Ok((Some(notice), _)) => ui.note(&notice)?,
+                    Ok((None, _)) => {}
+                    Err(_) => ui.note("[Recovery details unavailable · review /history]")?,
+                }
+                if goal::is_open(&store, &current_session) {
+                    ui.note("[Open goal · review /goal and /history before /goal resume]")?;
+                }
+                refresh_footer(&mut ui, &backend, &current_session)?;
             }
             Err(_) => ui.note("[Recovery status unavailable · /recover to inspect]")?,
             Ok(false) if goal::is_open(&store, &current_session) => {
-                ui.note("[Open goal · /goal to inspect · /goal resume to continue]")?;
+                if ui.is_interactive() && !queue.has_held() {
+                    goal::menu(
+                        &mut ui,
+                        goal::saved(&store, &current_session)?.as_ref(),
+                        false,
+                        false,
+                        None,
+                    )?;
+                } else {
+                    ui.note(&crate::labels::GOAL.reopened)?;
+                }
             }
             Ok(false) => {}
         }
@@ -632,9 +699,28 @@ fn console_run(
             ))?,
             Ok(None) => {}
         }
+        if !approval_failed
+            && approval.load(Ordering::Acquire)
+            && let Some(task) = lifecycle.current_mut()
+            && task.draft.as_ref().is_some_and(|draft| draft.live_input)
+            && let Some(input) = task.child.inner().stdin.as_mut()
+        {
+            match task.signals.supersede_approval(&approval, &inbox, input) {
+                Ok(true) => {
+                    ui.note("[Approval superseded by new instructions; tool not started]")?
+                }
+                Ok(false) => {}
+                Err(_) => approval_failed = true,
+            }
+        }
         ui.approval_pending(approval.load(Ordering::Acquire))?;
         if cancelled.load(Ordering::Acquire) {
             if let Some(task) = lifecycle.current() {
+                // Cancellation itself must not depend on writable storage.
+                let _ = steering::publish(
+                    &inbox,
+                    i_protocol::harness::HarnessEvent::CancellationRequested,
+                );
                 remember_turn(
                     &store,
                     &current_session,
@@ -644,7 +730,9 @@ fn console_run(
             }
             return Ok(130);
         }
-        if let Some(mut task) = lifecycle.poll()? {
+        // An undeliverable decision must take the interrupt path even if the
+        // worker exited successfully in the meantime. Never retry the write.
+        if !approval_failed && let Some(mut task) = lifecycle.poll()? {
             display_watch = i_session::session_log::DisplayWatch::new(&current_session);
             #[cfg(target_os = "macos")]
             drop(login_ticket.take());
@@ -666,17 +754,78 @@ fn console_run(
             ui.interrupt_tools();
 
             meters.borrow_mut().observe(&task, true);
-            last_turn = Some(remember_turn(
+            let completed = remember_turn(
                 &store,
                 &current_session,
                 &mut session_elapsed,
                 task.timing(),
-            ));
+            );
+            last_turn = Some(completed);
+            let goal_delta = completed
+                .elapsed
+                .saturating_sub(std::mem::take(&mut goal_offset));
+            if goal_running {
+                goal_timer.get_or_insert_default().advance(goal_delta);
+            }
             let rejected_draft = (status != 0
                 && !lifecycle.exiting
+                && !task
+                    .draft
+                    .as_ref()
+                    .is_some_and(|t| t.followup_id.is_some() && t.held_input.is_some())
                 && task.signals.draft_context_limit.load(Ordering::Acquire))
             .then(|| task.draft.take())
             .flatten();
+            let proposed_goal = if status == 0
+                && !lifecycle.exiting
+                && task.draft.as_ref().is_some_and(process::goal_draft_allowed)
+            {
+                task.signals.goal_draft.lock().unwrap().take()
+            } else {
+                None
+            };
+            let amendment = proposed_goal.is_some()
+                && task
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| i_protocol::goal_input::amendment_candidate(&draft.text));
+            let auto_start = task
+                .draft
+                .as_ref()
+                .is_some_and(|draft| i_protocol::goal_input::proposal_auto_start(&draft.text));
+            let goal_resources = *task.signals.resources.lock().unwrap();
+            inspection.observe_network(&current_session, *task.signals.network.lock().unwrap());
+            let revised = task.signals.goal_revised.load(Ordering::Acquire);
+            if let Some(notice) = task.signals.questions.lock().unwrap().notice() {
+                ui.choice_note(&notice)?;
+            }
+            let unresolved_questions = task.signals.questions.lock().unwrap().requires_answer();
+            let unknown = status != 0 && task.signals.submission_unknown.load(Ordering::Acquire);
+            let invalid = status != 0 && task.signals.invalid_response.load(Ordering::Acquire);
+            // A piped /queue is a separate explicit submission, not a retry.
+            // Only drain it after a closed batch with no unresolved execution.
+            if status != 0 && queue.ready() {
+                let safe_batch = task.signals.step_limit.load(Ordering::Acquire)
+                    && !ui.is_interactive()
+                    && !goal_running
+                    && !unknown
+                    && !invalid
+                    && !unresolved_questions
+                    && i_session::session_log::index::Index::shared(
+                        &current_session,
+                        Some(&workspace),
+                    )
+                    .is_ok_and(|idx| {
+                        idx.metadata["journal"].is_null()
+                            && idx
+                                .len()
+                                .checked_sub(1)
+                                .is_some_and(|n| idx.is_tool_output(n))
+                    });
+                if !safe_batch {
+                    queue.release_followups();
+                }
+            }
             drop(task);
             usage.turn_finished();
             ui.disarm_escape();
@@ -691,18 +840,79 @@ fn console_run(
                 }
                 host.session().finish(status, &inbox)?;
             }
+            if !finished_goal {
+                if status == 0 && !lifecycle.exiting {
+                    queue.settle(&inbox, &current_session, true)?;
+                } else {
+                    queue.recover(&mut ui, &inbox, &current_session)?;
+                }
+            }
             ui.task_status(
                 None,
-                layout
-                    .borrow()
-                    .timings(idle_labels(session_elapsed, last_turn)),
+                timing::with_goal(
+                    &layout.borrow(),
+                    idle_labels(session_elapsed, last_turn),
+                    goal_timer,
+                ),
                 false,
             )?;
-            ui.turn_outcome(status == 0)?;
+
+            if let Some(text) = proposed_goal {
+                let mut started = false;
+                let idle = !finished_goal
+                    && !lifecycle.eof
+                    && !queue.busy()
+                    && !approval.load(Ordering::Acquire)
+                    && memory_draft.is_empty()
+                    && !steering::has_pending(&inbox)?;
+                #[cfg(unix)]
+                let idle = idle && bridge.access().is_none();
+                if auto_start && idle {
+                    match goal::command(
+                        &store,
+                        &current_session,
+                        &workspace,
+                        goal::Request::Promote(&text),
+                        false,
+                    ) {
+                        Ok((message, Some(next))) => {
+                            ui.note(&format!("[AI goal created and started]\n{text}\n{message}"))?;
+                            goal_running = true;
+                            queue.push(next);
+                            goal_timer = Some(Default::default());
+                            started = true;
+                        }
+                        Ok((message, None)) => ui.note(&message)?,
+                        Err(error) => ui.note(&format!("[goal not started: {error:#}]"))?,
+                    }
+                }
+                if amendment {
+                    if matches!(goal::saved(&store,&current_session),Ok(Some(g)) if !g.done && g.verification.is_none())
+                    {
+                        ui.note(&format!("[Amendment draft · not applied]\n{text}\n[/goal · edit amendment draft, then submit to apply]"))?;
+                        goal_draft = Some(text);
+                    } else {
+                        ui.note("[No editable goal; amendment not applied or promoted]")?;
+                    }
+                } else if !started {
+                    ui.note(&format!(
+                        "[AI goal draft · not started]\n{text}\n[Type /goal to review the draft. Select Start draft to run it.]"
+                    ))?;
+                    goal_draft = Some(text);
+                }
+            }
             approval.store(false, Ordering::Release);
-            if status == 0 && !lifecycle.exiting && !steering::pending(&inbox)?.is_empty() {
+            if status == 0
+                && !finished_goal
+                && !lifecycle.exiting
+                && steering::pending(&inbox)?
+                    .iter()
+                    .any(|item| item["local"] == true)
+            {
                 queue.continue_pending();
-            } else if let Some(mut draft) = rejected_draft {
+            } else if let Some(mut draft) =
+                rejected_draft.and_then(|task| queue.rejected_draft(task))
+            {
                 if !draft.memory.is_empty() {
                     draft.memory.clear();
                     ui.note(
@@ -715,10 +925,15 @@ fn console_run(
                     ui.note("[unsent input retained; clear space in the editor to restore it]")?;
                 }
                 queue.reject(rejected);
-            } else if status != 0 {
+            } else if status != 0 && !unknown && !invalid {
                 ui.note(&format!(
                     "[Turn failed: {status}; no automatic task replay; enter a task to continue]"
                 ))?;
+            }
+            if unknown {
+                ui.note(goal::submission_notice())?;
+            } else if invalid {
+                ui.note(goal::response_notice())?;
             }
             if finished_goal {
                 let queued = queue.busy();
@@ -728,33 +943,54 @@ fn console_run(
                         Some(host) => host.state()?.has_queued(crate::share::Intent::FollowUp),
                         None => false,
                     };
-                if status == 0 {
-                    match goal::next(
-                        &store,
-                        &current_session,
-                        &workspace,
-                        !lifecycle.exiting && !lifecycle.eof && !queued,
-                    ) {
-                        Ok(Some(next)) => {
-                            goal_running = true;
-                            goal_label = goal::label(&store, &current_session)
-                                .unwrap_or_else(|_| "Goal".into());
-                            queue.push(next);
-                        }
-                        Ok(None) => {}
-                        Err(error) => ui.note(&format!("[goal paused: {error:#}]"))?,
+                let end = if status == 0 {
+                    let can_continue = !lifecycle.exiting && !lifecycle.eof && !queued;
+                    if unresolved_questions {
+                        goal::End::Paused("unanswered user question; review before resuming")
+                    } else if revised {
+                        goal::End::Revised { can_continue }
+                    } else {
+                        goal::End::Completed { can_continue }
                     }
-                } else if let Err(e) = goal::pause(
+                } else {
+                    goal::End::Paused(if unknown {
+                        goal::UNKNOWN_SUBMISSION
+                    } else if invalid {
+                        goal::INVALID_RESPONSE
+                    } else {
+                        "task failed; review /recover before resuming"
+                    })
+                };
+                match goal::finish(
                     &store,
                     &current_session,
                     &workspace,
-                    "task failed; review /recover before resuming",
+                    end,
+                    goal_delta,
+                    goal_resources,
+                    Some(&inbox),
                 ) {
-                    ui.note(&format!("[goal: {e:#}]"))?;
+                    Ok(Some(next)) => {
+                        goal_running = true;
+                        queue.push(next);
+                    }
+                    Ok(None) => {}
+                    Err(error) => ui.note(&format!("[goal paused: {error:#}]"))?,
                 }
+                goal_timer = goal::timer(&store, &current_session);
                 if !goal_running {
-                    ui.note("[goal saved; /goal resume to continue or /goal done to finish]")?;
+                    if let Ok(Some(g)) = goal::saved(&store, &current_session) {
+                        ui.note(&goal::stop_notice(&g))?;
+                        ui.goal_outcome(g.done)?;
+                    } else {
+                        ui.goal_outcome(false)?;
+                    }
                 }
+            } else if !goal_running {
+                ui.turn_outcome(status == 0)?;
+            }
+            if finished_goal {
+                queue.recover(&mut ui, &inbox, &current_session)?;
             }
             if status == 0 {
                 ui.finish_tool_turn()?;
@@ -846,7 +1082,7 @@ fn console_run(
                     #[cfg(unix)]
                     let args = {
                         let mut args = args;
-                        shared_events::begin(
+                        launcher.share = shared_events::begin(
                             _pending_task,
                             &mut args,
                             &shared,
@@ -858,14 +1094,16 @@ fn console_run(
                     };
                     Ok((owner, args))
                 })?
-                && let Some(mut task) = queue.next()
+                && let Some(mut task) = queue.dispatch(&inbox)?
             {
                 ui.disarm_escape();
                 #[cfg(unix)]
                 let local = task.submission.is_none() && bridge.access().is_none();
                 #[cfg(not(unix))]
                 let local = true;
-                if local && ui.is_interactive() && !lifecycle.eof && task.memory.is_empty() {
+                task.live_input =
+                    local && ui.is_interactive() && !lifecycle.eof && task.memory.is_empty();
+                if task.live_input {
                     connections.maintain(&paths, &backend);
                 }
                 task.terminal = terminals.model_enabled()
@@ -920,6 +1158,14 @@ fn console_run(
                         Err(_) => ui.note("[Login recovery unavailable for this turn]")?,
                     }
                 }
+                goal_draft = None;
+                launcher.goal = if task.goal_tools {
+                    goal::saved(&store, &current_session)?
+                        .as_ref()
+                        .map(i_services::goal::Goal::event_binding)
+                } else {
+                    None
+                };
                 lifecycle.launch(|| {
                     launcher.start(
                         owner,
@@ -933,9 +1179,26 @@ fn console_run(
             }
         }
         let backing_off = lifecycle.current().is_some_and(Running::backing_off);
+        if let Some(notice) = lifecycle
+            .current()
+            .and_then(|task| task.signals.questions.lock().unwrap().notice())
+        {
+            repeat.stop(&mut ui)?;
+            ui.choice_note(&notice)?;
+        }
         let question = lifecycle
             .current()
             .and_then(|task| task.signals.question.lock().unwrap().snapshot());
+        ui.local_question = question.is_some();
+        if let Some(PickerKind::AsyncQuestion(id)) = ui.picker_kind()
+            && (question.is_some()
+                || approval.load(Ordering::Acquire)
+                || !lifecycle
+                    .current()
+                    .is_some_and(|task| task.signals.questions.lock().unwrap().contains(id)))
+        {
+            ui.close_picker()?;
+        }
         if question.is_some() || approval.load(Ordering::Acquire) {
             repeat.stop(&mut ui)?;
         }
@@ -958,9 +1221,12 @@ fn console_run(
                         .current()
                         .and_then(|r| r.draft.as_ref())
                         .is_some_and(Task::requires_share_gate))
-                && host.state()?.remote_questions()
             {
-                host.state()?.ask(spec)?;
+                // An interrupt or shutdown must not slip between admission and publication.
+                let mut state = host.state()?;
+                if state.remote_questions() {
+                    state.ask(spec)?;
+                }
             }
             ui.present_question(spec, &crate::labels::PICKER.waiting)?;
         }
@@ -981,7 +1247,9 @@ fn console_run(
                 choice: question.is_some()
                     || (!lifecycle.active()
                         && (connections.awaits_choice() || !resume_choices.is_empty())),
-                goal: goal_running.then_some(goal_label.as_str()),
+                goal: goal_running,
+                goal_timer,
+                goal_offset,
                 count: terminals.count(),
                 feedback: &queue.feedback,
             }
@@ -1013,6 +1281,13 @@ fn console_run(
         };
         #[cfg(not(unix))]
         let interrupt = false;
+        // A closed input channel cannot resolve a pending asynchronous decision.
+        let interrupt = interrupt
+            || ((lifecycle.eof || lifecycle.exiting)
+                && lifecycle.current().is_some_and(|task| {
+                    task.signals.waiting_answers.load(Ordering::Acquire)
+                        && task.signals.questions.lock().unwrap().requires_answer()
+                }));
         #[cfg(unix)]
         let switchable = !lifecycle.exiting
             && !lifecycle.eof
@@ -1033,8 +1308,55 @@ fn console_run(
             backing_off,
             pending_io: connections.working() || usage.working() || prompt.working(),
         }
-        .next(&mut ui, interrupt, goal_running)?;
+        .next(&mut ui, interrupt || approval_failed, goal_running)?;
+        let event = match event {
+            Some(Input::Picked(PickerKind::Goal, value)) if value == "/goal pause" => {
+                ui.close_picker()?;
+                if !goal_running || approval.load(Ordering::Acquire) || question.is_some() {
+                    continue;
+                }
+                ui.record_command_pick(&value);
+                Some(Input::Escape)
+            }
+            other => other,
+        };
+        let mut accept_draft = false;
+        let mut review_ids = Vec::new();
         let mut line = match event {
+            Some(Input::GoalTasks) => {
+                if question.is_none()
+                    && !approval.load(Ordering::Acquire)
+                    && !connections.awaits_choice()
+                    && !connections.working()
+                    && memory_choices.is_empty()
+                    && resume_choices.is_empty()
+                    && !lifecycle.exiting
+                {
+                    match goal::saved(&store, &current_session) {
+                        Ok(Some(g)) => {
+                            let mut body = g.checklist.display();
+                            if body.is_empty() {
+                                body = if crate::labels::UI.timing.goal.starts_with('目') {
+                                    "尚未生成任务清单"
+                                } else {
+                                    "No tasks yet"
+                                }
+                                .into();
+                            }
+                            if g.checklist.archived() > 0 {
+                                body.push_str(&format!(
+                                    "\n/goal archive · {}",
+                                    g.checklist.archived()
+                                ));
+                            }
+                            ui.inspect(&crate::labels::UI.timing.goal, body.trim_start())?;
+                        }
+                        Ok(None) => (),
+                        Err(error) => ui.note(&format!("[goal: {error:#}]"))?,
+                    }
+                }
+                continue;
+            }
             Some(Input::Footer(field)) => {
                 use statusline::Bottom::*;
                 if question.is_some()
@@ -1079,8 +1401,8 @@ fn console_run(
                 .to_owned()
             }
             Some(Input::Improve) => {
-                if !lifecycle.active()
-                    && !connections.working()
+                // The prompt editor previews a separate draft, never steers the active task.
+                if !connections.working()
                     && !connections.awaits_choice()
                     && !approval.load(Ordering::Acquire)
                     && question.is_none()
@@ -1112,6 +1434,11 @@ fn console_run(
                 }
                 ui.note("[no confirmed update or console busy; keep this session open]")?;
                 continue;
+            }
+            Some(Input::Reviewed(line, ids)) => {
+                repeat.stop(&mut ui)?;
+                review_ids = ids;
+                line
             }
             Some(Input::Line(line)) => {
                 if line.split_whitespace().next() == Some("/continue") {
@@ -1186,9 +1513,85 @@ fn console_run(
                     PickerKind::Approval
                         if question.is_none() && !approval.load(Ordering::Acquire) =>
                     {
+                        ui.record_command_pick(&value);
                         value
                     }
+                    PickerKind::Goal if question.is_none() && !approval.load(Ordering::Acquire) => {
+                        match value.as_str() {
+                            "confirm-clear" => {
+                                ui.open_picker(
+                                    PickerKind::Goal,
+                                    vec![
+                                        (
+                                            (if crate::labels::UI.timing.goal.starts_with('目') {
+                                                "取消"
+                                            } else {
+                                                "Cancel"
+                                            })
+                                            .into(),
+                                            "cancel".into(),
+                                        ),
+                                        (
+                                            (if crate::labels::UI.timing.goal.starts_with('目') {
+                                                "确认清除目标？"
+                                            } else {
+                                                "Clear goal?"
+                                            })
+                                            .into(),
+                                            "/goal clear".into(),
+                                        ),
+                                    ],
+                                    0,
+                                )?;
+                                continue;
+                            }
+                            "cancel" => continue,
+                            "new" | "edit-draft" => {
+                                if ui.draft_text().is_empty() {
+                                    let text = if value == "new" {
+                                        ""
+                                    } else {
+                                        goal_draft.as_deref().unwrap_or_default()
+                                    };
+                                    ui.apply_draft(&format!("/goal {text}"))?;
+                                }
+                                continue;
+                            }
+                            "append-draft" => {
+                                if ui.draft_text().is_empty()
+                                    && !lifecycle.active()
+                                    && let Some(text) = goal_draft
+                                        .as_deref()
+                                        .and_then(i_protocol::goal_input::proposal_objective)
+                                {
+                                    ui.apply_draft(&format!("/goal append-doc {text}"))?;
+                                    goal_draft = None;
+                                }
+                                continue;
+                            }
+                            "discard-draft" => {
+                                goal_draft = None;
+                                continue;
+                            }
+                            "start-draft" => {
+                                accept_draft = true;
+                                "/goal".into()
+                            }
+                            _ => {
+                                ui.record_command_pick(&value);
+                                value
+                            }
+                        }
+                    }
                     PickerKind::Tool => value,
+                    PickerKind::AsyncQuestion(id) => {
+                        let key = &id.simple().to_string()[..8];
+                        if value == "/skip" {
+                            format!("/skip {key}")
+                        } else {
+                            format!("/reply {key} {value}")
+                        }
+                    }
                     PickerKind::Connection if connections.awaits_choice() => value,
                     PickerKind::Session if !resume_choices.is_empty() => value,
                     PickerKind::Memory if !memory_choices.is_empty() => value,
@@ -1200,9 +1603,7 @@ fn console_run(
                 }
             }
             Some(Input::Clipboard) => {
-                match super::clipboard::read_png()
-                    .and_then(|bytes| ui.stage_image(bytes).map_err(Into::into))
-                {
+                match ui.paste_image(super::clipboard::read_png) {
                     Ok(()) => {}
                     Err(error) => ui.note(&format!(
                         "[image paste failed: {error:#}; text paste still uses terminal paste]"
@@ -1216,15 +1617,16 @@ fn console_run(
                 markers,
             }) => {
                 repeat.stop(&mut ui)?;
-                if lifecycle.exiting || approval.load(Ordering::Acquire) {
-                    ui.note(
-                        "[attachments are not approval answers; send after the pending approval]",
-                    )?;
-                    continue;
-                }
-                resume_choices.clear();
-                ui.close_picker()?;
-                match image_task(line, images, markers, &backend) {
+                let staged = if lifecycle.exiting || approval.load(Ordering::Acquire) {
+                    Err(anyhow::anyhow!(
+                        "attachments are not approval answers; send after the pending approval"
+                    ))
+                } else {
+                    resume_choices.clear();
+                    ui.close_picker()?;
+                    image_task(&line, &images, &markers, &backend)
+                };
+                match staged {
                     Ok(mut task) => {
                         if !lifecycle.active() && !queue.ready() && !memory_draft.is_empty() {
                             match memory_draft.take(&paths, &backend, &mut ui) {
@@ -1242,7 +1644,18 @@ fn console_run(
                         queue.push(task);
                         ui.note("[image message queued; sent after the current task]")?;
                     }
-                    Err(error) => ui.note(&format!("[image message rejected: {error:#}]"))?,
+                    Err(error) => {
+                        let draft = Task {
+                            unstaged_images: images,
+                            image_markers: markers,
+                            ..Task::from(line)
+                        };
+                        queue.keep_unsent(
+                            &mut ui,
+                            draft,
+                            &format!("image message rejected: {error:#}"),
+                        )?;
+                    }
                 }
                 continue;
             }
@@ -1348,6 +1761,12 @@ fn console_run(
                     break;
                 }
                 if let Some(task) = lifecycle.retire(130) {
+                    if let Err(error) = steering::publish(
+                        &inbox,
+                        i_protocol::harness::HarnessEvent::CancellationRequested,
+                    ) {
+                        ui.note(&format!("[Cancellation event not saved: {error}]"))?;
+                    }
                     #[cfg(target_os = "macos")]
                     drop(login_ticket.take());
                     #[cfg(unix)]
@@ -1357,38 +1776,59 @@ fn console_run(
                     usage.turn_finished();
                     task.show_tools(&mut ui)?;
                     ui.interrupt_tools();
-                    last_turn = Some(remember_turn(
+                    let completed = remember_turn(
                         &store,
                         &current_session,
                         &mut session_elapsed,
                         task.timing(),
-                    ));
+                    );
+                    last_turn = Some(completed);
+                    let goal_delta = completed
+                        .elapsed
+                        .saturating_sub(std::mem::take(&mut goal_offset));
+                    if goal_running {
+                        goal_timer.get_or_insert_default().advance(goal_delta);
+                    }
+                    let goal_resources = *task.signals.resources.lock().unwrap();
                     drop(task);
 
                     #[cfg(unix)]
                     if let Some(host) = &shared {
                         host.session().finish(lifecycle.status, &inbox)?;
                     }
-                    queue.interrupt(&inbox)?;
+                    queue.interrupt(&inbox, &current_session)?;
                     approval.store(false, Ordering::Release);
                     ui.approval_pending(false)?;
                     ui.drain()?;
                     ui.task_status(
                         None,
-                        layout
-                            .borrow()
-                            .timings(idle_labels(session_elapsed, last_turn)),
+                        timing::with_goal(
+                            &layout.borrow(),
+                            idle_labels(session_elapsed, last_turn),
+                            goal_timer,
+                        ),
                         false,
                     )?;
                     ui.report_program_status(ProgramStatus::Idle)?;
+                    let delivery_failed = std::mem::take(&mut approval_failed);
                     if std::mem::take(&mut goal_running) {
-                        if let Err(e) =
-                            goal::pause(&store, &current_session, &workspace, "interrupted by user")
-                        {
+                        if let Err(e) = goal::pause(
+                            &store,
+                            &current_session,
+                            &workspace,
+                            if delivery_failed {
+                                "approval delivery failed"
+                            } else {
+                                "interrupted by user"
+                            },
+                            goal_delta,
+                            goal_resources,
+                        ) {
                             ui.note(&format!("[goal: {e:#}]"))?;
                         }
-                        ui.note("[goal paused; /goal resume to continue]")?;
-                    } else {
+                        goal_timer = goal::timer(&store, &current_session);
+                        ui.note(&crate::labels::GOAL.paused)?;
+                    } else if !delivery_failed {
                         ui.note("[Turn interrupted by Esc]")?;
                     }
                     let _ = console_sessions::remember_title(&store, &current_session);
@@ -1397,6 +1837,11 @@ fn console_run(
                         ui.note(&format!(
                             "[could not restore all queued work; it remains held: {error:#}]"
                         ))?;
+                    }
+                    if delivery_failed {
+                        ui.note(
+                            "[approval delivery failed; task interrupted, review before retrying]",
+                        )?;
                     }
                 }
                 continue;
@@ -1455,6 +1900,39 @@ fn console_run(
             #[cfg(unix)]
             shared: &shared,
         };
+        if line.split_whitespace().next() == Some("/events") {
+            work(&mut queue, &lifecycle)
+                .events(&mut ui, line.trim_start()["/events".len()..].trim())?;
+            continue;
+        }
+        if line.split_whitespace().next() == Some("/agent") {
+            #[cfg(unix)]
+            let sharing = bridge.access().is_some();
+            #[cfg(not(unix))]
+            let sharing = false;
+            ui.note(&commands::work::agent_preference(
+                &current_session,
+                &line.split_whitespace().skip(1).collect::<Vec<_>>(),
+                sharing,
+            ))?;
+            continue;
+        }
+        if line.split_whitespace().next() == Some("/agents") {
+            work(&mut queue, &lifecycle).agents(
+                &mut ui,
+                &paths.config_dir,
+                &line.split_whitespace().skip(1).collect::<Vec<_>>(),
+            )?;
+            continue;
+        }
+        if line.split_whitespace().next() == Some("/fleet") {
+            let name = line.trim_start()["/fleet".len()..].trim();
+            match i_services::fleet::graph::Graph::summary(&store,name) {
+                Ok(text)=>ui.inspect("Agent threads",&text)?,
+                Err(_)=>ui.note("[Fleet unavailable · /fleet NAME · use i --fleet init NAME PLAN to create a graph]")?,
+            }
+            continue;
+        }
         if line.trim() == "/jobs" {
             work(&mut queue, &lifecycle).jobs(
                 &mut ui,
@@ -1463,6 +1941,83 @@ fn console_run(
                 session_elapsed,
                 last_turn,
             )?;
+            continue;
+        }
+        if matches!(
+            line.split_whitespace().next(),
+            Some("/questions" | "/reply" | "/skip" | "/supplement")
+        ) {
+            if !lifecycle.active()
+                && !lifecycle.exiting
+                && !queue.ready()
+                && !line.trim_start().starts_with("/supplement")
+                && current_session.is_file()
+            {
+                #[cfg(unix)]
+                if bridge.access().is_some() {
+                    ui.note("[Stop Share before answering recovered questions]")?;
+                    continue;
+                }
+                match questions::recovered_reply(
+                    line.trim(),
+                    &current_session,
+                    &workspace,
+                    &inbox,
+                    &mut queue,
+                ) {
+                    Ok(message) => ui.note(&message)?,
+                    Err(error) if line.trim() != "/questions" => {
+                        queue.rejected_live_input(&mut ui, &line, review_ids, error)?;
+                    }
+                    Err(error) => ui.note(&format!("[Recovery input not submitted: {error}]"))?,
+                }
+                continue;
+            }
+            let Some(task) = lifecycle.current().filter(|task| {
+                !lifecycle.exiting && task.draft.as_ref().is_some_and(|t| t.live_input)
+            }) else {
+                ui.note("[No active non-private task]")?;
+                continue;
+            };
+            let command = line.trim();
+            if command == "/questions" {
+                let questions = task.signals.questions.lock().unwrap();
+                if question.is_none()
+                    && !approval.load(Ordering::Acquire)
+                    && ui.picker_kind().is_none()
+                {
+                    questions.open(&mut ui)?;
+                } else {
+                    ui.note(&questions.list())?;
+                }
+                continue;
+            }
+            let result = if let Some(text) = command.strip_prefix("/supplement ") {
+                let id = uuid::Uuid::new_v4();
+                steering::supplement_with_id(&inbox, text, id)
+                    .map(|_| (id.simple().to_string(), None))
+            } else if command.starts_with("/supplement") {
+                ui.note("[usage: /supplement TEXT]")?;
+                continue;
+            } else {
+                task.signals
+                    .questions
+                    .lock()
+                    .unwrap()
+                    .reply(command, &inbox)
+                    .map(|(id, reply)| (id, Some(reply)))
+            };
+            match result {
+                Ok((id, reply)) => {
+                    queue.feedback.queued(id);
+                    if let Some(reply) = reply {
+                        ui.choice_note(&reply)?;
+                    } else {
+                        ui.note("[Queued for the next model step · current tools continue]")?;
+                    }
+                }
+                Err(error) => queue.rejected_live_input(&mut ui, &line, review_ids, error)?,
+            }
             continue;
         }
         if let Some((spec, _)) = &question
@@ -1535,10 +2090,22 @@ fn console_run(
             if ui.picker_kind() == Some(PickerKind::Connection) {
                 ui.close_picker()?;
             }
+            if line.split_whitespace().eq(["/model", "fleet"]) {
+                let preview = i_services::fleet::settings::Settings::preview(
+                    &paths.config_dir,
+                    &workspace,
+                    &current_session,
+                    option(&backend, "--fleet-task").as_deref(),
+                );
+                ui.note(preview.as_deref().unwrap_or(
+                    "[fleet configuration unavailable; check fleet.json and --fleet-task]",
+                ))?;
+                continue;
+            }
             let session_selection = match line.split_whitespace().next() {
                 Some("/model") => !matches!(
                     line.split_whitespace().nth(1),
-                    Some("capabilities" | "check" | "test" | "history")
+                    Some("capabilities" | "check" | "test" | "history" | "feedback")
                 ),
                 Some(word) if !word.starts_with('/') => connections.switching_model(),
                 _ => false,
@@ -1565,9 +2132,13 @@ fn console_run(
                     continue;
                 }
                 Err(error) => {
-                    ui.note(&format!(
-                        "[plugin operation failed: {error:#}; current connection preserved]"
-                    ))?;
+                    if let Some(message) = plugin_failure(&error) {
+                        ui.note(message)?;
+                    } else {
+                        ui.note(&format!(
+                            "[plugin operation failed: {error:#}; current connection preserved]"
+                        ))?;
+                    }
                     continue;
                 }
                 Ok(None) => {}
@@ -1606,6 +2177,9 @@ fn console_run(
         if line.trim() == "/queue" || line.starts_with("/queue --") {
             match queue.manage(line.trim_start().strip_prefix("/queue").unwrap().trim()) {
                 Ok(detail) => ui.inspect("Local follow-ups", &detail)?,
+                Err(error) if error.is::<steering::UnconfirmedInput>() => {
+                    queue.rejected_live_input(&mut ui, &line, review_ids, error)?;
+                }
                 Err(error) => ui.note(&format!("[queue unchanged: {error}]"))?,
             }
             continue;
@@ -1614,6 +2188,38 @@ fn console_run(
             ui.note("[usage: /steer TEXT]")?;
             continue;
         }
+        if goal_running
+            && lifecycle.active()
+            && !lifecycle.exiting
+            && ui.is_interactive()
+            && !accept_draft
+            && !approval.load(Ordering::Acquire)
+            && question.is_none()
+            && memory_draft.is_empty()
+            && ui.draft_text().is_empty()
+            && !line.trim_start().starts_with(['/', '!'])
+        {
+            use events::LiveInput;
+            match events::live_input(&line) {
+                LiveInput::Progress => line = "/goal progress".into(),
+                intent @ (LiveInput::Amendment | LiveInput::FollowUp) => {
+                    let (prefix, hint) = if intent == LiveInput::Amendment {
+                        ("/goal append-doc ", "目标补充待确认 · 未写入")
+                    } else {
+                        ("/queue ", "独立任务待确认 · 未排队")
+                    };
+                    if line.len() + prefix.len() > crate::console_editor::LIMIT {
+                        ui.note("[内容过长，请分段确认 · 未提交]")?;
+                        ui.apply_draft(&line)?;
+                    } else {
+                        ui.note(&format!("[{hint} · 编辑后回车确认，Ctrl+C 清空]"))?;
+                        ui.apply_draft(&format!("{prefix}{line}"))?;
+                    }
+                    continue;
+                }
+                LiveInput::Guide => {}
+            }
+        }
         let command: Vec<_> = line.split_whitespace().collect();
         if command.first().is_some_and(|name| {
             [
@@ -1621,6 +2227,7 @@ fn console_run(
             ]
             .contains(name)
         }) && command.len() != 1
+            && command != ["/restore", "--discard"]
         {
             ui.note("[invalid slash command arguments; type /help]")?;
             continue;
@@ -1635,9 +2242,9 @@ fn console_run(
             } else if !current_session.exists() {
                 ui.note("[no saved checkpoint]")?;
             } else {
-                match console_sessions::recovery_notice(&current_session, &workspace) {
-                    Ok(Some(message)) => ui.note(&message)?,
-                    Ok(None) => ui.note("[no interrupted batch in the last checkpoint]")?,
+                match questions::review(&current_session, &workspace, &queue, None) {
+                    Ok((Some(message), _)) => ui.note(&message)?,
+                    Ok((None, _)) => ui.note("[no interrupted tool batch in the last checkpoint; model submission and billing are not checked]")?,
                     Err(error) => ui.note(&format!("[recovery unavailable: {error:#}]"))?,
                 }
                 if goal::is_open(&store, &current_session) {
@@ -1646,9 +2253,15 @@ fn console_run(
             }
             continue;
         }
-        if line == "/restore" {
-            if lifecycle.active() {
+        if command.first() == Some(&"/restore") {
+            if lifecycle.active() || queue.ready() {
                 ui.note("[stop or finish the current task before restoring queued work]")?;
+            } else if command == ["/restore", "--discard"] {
+                let count = steering::discard_reviewed(&inbox)?;
+                queue.settle(&inbox, &current_session, false)?;
+                ui.note(&format!("[Discarded {count} previously restored draft(s)]"))?;
+            } else if let Err(error) = queue.settle(&inbox, &current_session, false) {
+                ui.note(&format!("[Recovery unavailable: {error:#}]"))?;
             } else if !queue.has_held() {
                 ui.note("[no held queued work]")?;
             } else if let Err(error) = queue.restore(&mut ui) {
@@ -1667,9 +2280,73 @@ fn console_run(
             queued: queue.busy(),
             busy: lifecycle.active() || queue.busy() || lifecycle.exiting,
         };
-        let promotion = i_protocol::goal_input::promotion(&line);
+        // Older consoles displayed `/goal · review draft`. Neither spelling is an
+        // objective, even if the draft has expired or the menu is unavailable.
+        let review_draft = matches!(
+            command.as_slice(),
+            ["/goal", "review", "draft"] | ["/goal", "·", "review", "draft"]
+        );
+        if review_draft && goal_draft.is_none() {
+            ui.note("[no goal draft to review]")?;
+            continue;
+        }
+        if (command == ["/goal"] || review_draft)
+            && !accept_draft
+            && ui.is_interactive()
+            && !approval.load(Ordering::Acquire)
+            && question.is_none()
+        {
+            match goal::saved(&store, &current_session) {
+                Ok(saved) => goal::menu(
+                    &mut ui,
+                    saved.as_ref(),
+                    goal_running,
+                    lifecycle.active() || queue.busy(),
+                    goal_draft.as_deref(),
+                )?,
+                Err(e) => ui.note(&format!("[goal: {e:#}]"))?,
+            }
+            continue;
+        }
+        if review_draft {
+            ui.note("[open /goal in an idle interactive terminal to review the draft]")?;
+            continue;
+        }
+        if (command == ["/goal", "edit"] || command == ["/goal", "append"]) && ui.is_interactive() {
+            match goal::saved(&store, &current_session) {
+                Ok(Some(g))
+                    if !g.done
+                        && g.verification.is_none()
+                        && !lifecycle.active()
+                        && ui.draft_text().is_empty() =>
+                {
+                    if command[1] == "append" {
+                        ui.apply_draft("/goal append ")?
+                    } else {
+                        ui.apply_draft(&format!("/goal edit {}", g.objective))?
+                    }
+                }
+                _ => ui.note("[pause an editable goal and clear the input first]")?,
+            }
+            continue;
+        }
+        let promotion = if accept_draft {
+            if lifecycle.active() || goal_draft.is_none() {
+                continue;
+            }
+            goal_draft.as_deref()
+        } else {
+            i_protocol::goal_input::promotion(&line)
+        };
         if promotion.is_some() || matches!(command_name, Some("/goal" | "/bg")) {
-            if lifecycle.exiting || approval.load(Ordering::Acquire) {
+            let revising = goal_running
+                && promotion.is_none()
+                && matches!(command.as_slice(), ["/goal", "append" | "append-doc", ..])
+                && lifecycle.current().is_some_and(|task| {
+                    task.draft.as_ref().is_some_and(|draft| draft.live_input)
+                        && task.signals.local_approval.lock().unwrap().is_some()
+                });
+            if lifecycle.exiting || (approval.load(Ordering::Acquire) && !revising) {
                 ui.note("[finish approval or exit first]")?;
             } else if command_name == Some("/bg") {
                 work(&mut queue, &lifecycle).background(
@@ -1679,16 +2356,28 @@ fn console_run(
                     #[cfg(unix)]
                     &bridge,
                 )?;
-            } else if let Some(label) = work(&mut queue, &lifecycle).goal(
-                &mut ui,
-                &line,
-                &command,
-                promotion,
-                !memory_draft.is_empty(),
-            )? {
-                goal_label = label;
-                goal_running = true;
+            } else {
+                use commands::work::GoalEffect;
+                match work(&mut queue, &lifecycle).goal(
+                    &mut ui,
+                    &line,
+                    &command,
+                    promotion,
+                    !memory_draft.is_empty(),
+                    goal_running,
+                )? {
+                    GoalEffect::KeepDraft => {}
+                    GoalEffect::DiscardDraft => goal_draft = None,
+                    GoalEffect::Started => {
+                        goal_draft = None;
+                        goal_running = true;
+                        goal_offset = lifecycle
+                            .current()
+                            .map_or(Duration::ZERO, |r| r.timing().elapsed);
+                    }
+                }
             }
+            goal_timer = goal::timer(&store, &current_session);
             continue;
         }
         #[cfg(unix)]
@@ -1714,7 +2403,7 @@ fn console_run(
             ui.note("[unknown or multiline slash command; type /help]")?;
             continue;
         }
-        if matches!(command_name, Some("/net" | "/debug")) {
+        if matches!(command_name, Some("/net" | "/debug" | "/network")) {
             inspection.command(
                 &mut ui,
                 &command,
@@ -1879,6 +2568,16 @@ fn console_run(
             {
                 continue;
             }
+            let next_inbox = steering::session_path(&store, &path)?;
+            if next_inbox != inbox {
+                let owner = steering::claim(&next_inbox)?;
+                launch::rebind_inbox(&directory.path().join("plugins.json"), &inbox, &next_inbox)?;
+                _inbox_owner = owner;
+                inbox = next_inbox;
+                launcher.inbox.clone_from(&inbox);
+                launcher.session.clone_from(&path);
+                queue.recover(&mut ui, &inbox, &path)?;
+            }
             ui.reset_tools()?;
             memory_draft.clear();
             rewind_preview = None;
@@ -1895,9 +2594,12 @@ fn console_run(
                 ui.note("[Session changed · Ctrl+G to reschedule upgrade]")?;
             }
             current_session = path;
+            goal_timer = goal::timer(&store, &current_session);
+            goal_offset = Duration::ZERO;
+            goal_draft = None;
             ui.notification_session(&current_session);
             approval::set_mode(&mode, &next_mode)?;
-            ui.session_title(console_sessions::explicit_title(&store, &current_session))?;
+            ui.session_title(console_sessions::terminal_title(&store, &current_session))?;
             session_elapsed = console_sessions::elapsed(&store, &current_session);
             last_turn = None;
             meters.borrow_mut().clear();
@@ -1915,12 +2617,35 @@ fn console_run(
                 console_sessions::title(&store, &current_session)
             ))?;
             if action == "/resume" {
-                if goal::is_open(&store, &current_session) {
-                    ui.note("[open goal: /goal to inspect, /goal resume to continue]")?;
+                if let Some(line) = super::session_meter::Totals::last_recorded(&current_session) {
+                    ui.note(&line)?;
                 }
-                match console_sessions::recovery_notice(&current_session, &workspace) {
-                    Ok(Some(notice)) => ui.note(&notice)?,
-                    Ok(None) => {}
+                match questions::review(
+                    &current_session,
+                    &workspace,
+                    &queue,
+                    (!allow_all).then_some(&mode),
+                ) {
+                    Ok((Some(notice), _)) => {
+                        ui.note(&notice)?;
+                        if goal::is_open(&store, &current_session) {
+                            ui.note("[Open goal · review /goal and /history before /goal resume]")?;
+                        }
+                    }
+                    Ok((None, _)) if goal::is_open(&store, &current_session) => {
+                        if ui.is_interactive() && !queue.busy() && !queue.has_held() {
+                            goal::menu(
+                                &mut ui,
+                                goal::saved(&store, &current_session)?.as_ref(),
+                                false,
+                                false,
+                                None,
+                            )?;
+                        } else {
+                            ui.note(&crate::labels::GOAL.switched)?;
+                        }
+                    }
+                    Ok((None, _)) => {}
                     Err(_) => {
                         ui.note("[could not read session recovery status; no work was replayed]")?
                     }
@@ -2000,38 +2725,79 @@ fn console_run(
         ) {
             Intent::Decide(allow) => {
                 if approval.swap(false, Ordering::AcqRel) {
-                    if let Some(input) = lifecycle
-                        .current_mut()
-                        .and_then(|r| r.child.inner().stdin.as_mut())
+                    if let Some(task) = lifecycle.current_mut()
+                        && let Some(input) = task.child.inner().stdin.as_mut()
                     {
                         #[cfg(unix)]
-                        let allow = if let Some(host) = &shared {
+                        let allow = if let Some(host) = &shared
+                            && task.signals.local_approval.lock().unwrap().is_none()
+                        {
                             host.state()?.local_approval(allow)
                         } else {
                             allow
                         };
-                        input.write_all(if allow { b"y\n" } else { b"n\n" })?;
-                        input.flush()?;
+                        use i_protocol::approval::Decision;
+                        let decision = if allow {
+                            Decision::Allow
+                        } else {
+                            Decision::Deny
+                        };
+                        approval_failed = task.signals.reply_approval(input, decision).is_err();
                     }
                 } else {
                     ui.note("[no pending approval]")?;
                 }
             }
             Intent::Exit => {
+                if let Err(error) = queue.discard_ready(&inbox) {
+                    ui.note(&format!("[exit cancelled; queue unchanged: {error:#}]"))?;
+                    continue;
+                }
                 lifecycle.exiting = true;
-                queue.discard_ready();
                 ui.note("[exit requested; queued follow-ups discarded, current task will finish]")?;
             }
             Intent::Closing => ui.note("[exiting; only approvals are accepted]")?,
             Intent::Invalid => ui.note("[invalid slash command arguments; type /help]")?,
             Intent::FollowUp(text) => {
-                queue.followup(text);
+                let local = memory_draft.is_empty()
+                    && !lifecycle
+                        .current()
+                        .and_then(|task| task.draft.as_ref())
+                        .is_some_and(|task| !task.memory.is_empty());
+                #[cfg(unix)]
+                let local = local
+                    && bridge.access().is_none()
+                    && lifecycle
+                        .current()
+                        .and_then(|task| task.draft.as_ref())
+                        .is_none_or(|task| task.submission.is_none());
+                if let Err(error) = queue.followup(text, local.then_some(&inbox)) {
+                    queue.rejected_live_input(&mut ui, &line, review_ids, error)?;
+                    continue;
+                }
+                if !local {
+                    ui.note("[Private or shared context · follow-up queued in memory only]")?;
+                }
                 if lifecycle.active() {
                     ui.mark_tool_input(text, true)?;
                 }
             }
             Intent::Steer(text) => {
-                queue.steer(&inbox, text, lifecycle.active())?;
+                if lifecycle.current().is_some_and(|task| {
+                    task.draft
+                        .as_ref()
+                        .is_some_and(|draft| !draft.memory.is_empty())
+                }) {
+                    ui.note("[private task; steering not saved or sent, finish it first]")?;
+                    continue;
+                }
+                if let Err(error) = queue.steer(&inbox, text, lifecycle.active()) {
+                    queue.rejected_live_input(&mut ui, &line, review_ids, error)?;
+                    continue;
+                }
+                if goal_running {
+                    ui.note("[指导已排队 · 不新增需求条目 · 正式补充用 /goal append]")?;
+                }
                 if lifecycle.active() {
                     ui.mark_tool_input(text, false)?;
                 }
@@ -2043,6 +2809,9 @@ fn console_run(
             }
             Intent::Submit => {
                 let mut task = Task::from(line);
+                if memory_draft.is_empty() {
+                    task.review_ids = review_ids;
+                }
                 match memory_draft.take(&paths, &backend, &mut ui) {
                     Ok(ids) => task.memory = ids,
                     Err(_) => {
@@ -2060,3 +2829,5 @@ fn console_run(
 
 #[cfg(test)]
 mod composer_tests;
+#[cfg(all(test, unix))]
+pub(crate) mod flow_tests;

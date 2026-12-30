@@ -7,6 +7,7 @@ use std::{
 
 impl Ui {
     pub fn notification_session(&mut self, path: &Path) {
+        self.session = Some(path.to_owned());
         let id = path
             .file_stem()
             .and_then(|v| v.to_str())
@@ -31,13 +32,36 @@ fn event(
     }
 }
 
+fn message(
+    settings: crate::statusline::Notifications,
+    status: ProgramStatus,
+    goal: bool,
+) -> Option<&'static str> {
+    let normal = event(settings, status)?;
+    if !goal {
+        return Some(normal);
+    }
+    let zh = crate::labels::UI.timing.goal.starts_with('目');
+    Some(match (status, zh) {
+        (ProgramStatus::Done, true) => "目标已完成",
+        (ProgramStatus::Done, false) => "Goal complete",
+        (ProgramStatus::Failed, true) => "目标已暂停，请查看 /goal",
+        (ProgramStatus::Failed, false) => "Goal paused; check /goal",
+        _ => normal,
+    })
+}
+
 fn title(session: &str) -> String {
     let name: String = session
         .chars()
         .filter(|c| !c.is_control())
         .take(72)
         .collect();
-    format!("i · {name}")
+    if name.starts_with("i · ") || name.starts_with("i #") {
+        name
+    } else {
+        format!("i · {name}")
+    }
 }
 
 fn terminal_notice(program: &str, term: &str, title: &str, message: &str) -> Option<String> {
@@ -80,8 +104,13 @@ pub(super) struct Alerts {
     pub(super) notification_session: String,
 }
 impl Alerts {
-    pub(super) fn notify(&self, status: ProgramStatus, session: Option<&str>) -> io::Result<()> {
-        let Some(message) = event(self.notifications, status) else {
+    pub(super) fn notify(
+        &self,
+        status: ProgramStatus,
+        session: Option<&str>,
+        goal: bool,
+    ) -> io::Result<()> {
+        let Some(message) = message(self.notifications, status, goal) else {
             return Ok(());
         };
         if self.notifications.desktop && env::var_os("I_NO_DESKTOP_NOTIFICATIONS").is_none() {
@@ -186,6 +215,22 @@ fn native(_: &str, _: &str) -> Option<Command> {
 mod tests {
     use super::*;
     #[test]
+    fn goal_notifications_follow_preferences_and_leave_approvals_alone() {
+        let mut settings = crate::statusline::Notifications::default();
+        use ProgramStatus::*;
+        assert_eq!(message(settings, Working, true), None);
+        assert_ne!(
+            message(settings, Done, true),
+            message(settings, Done, false)
+        );
+        assert!(message(settings, Failed, true).unwrap().contains("/goal"));
+        assert_eq!(message(settings, Approval, true), event(settings, Approval));
+        settings.done = false;
+        settings.failed = false;
+        assert_eq!(message(settings, Done, true), None);
+        assert_eq!(message(settings, Failed, true), None);
+    }
+    #[test]
     fn terminal_owned_notifications() {
         for program in [
             "apple_terminal",
@@ -221,6 +266,8 @@ mod tests {
         assert!(event(settings, ProgramStatus::Failed).is_some());
         let name = title("test\x07\x1b]52;\n");
         assert_eq!(name, "i · test]52;");
+        assert_eq!(title("i · notify"), "i · notify");
+        assert_eq!(title("i #abc12345"), "i #abc12345");
         assert!(
             terminal_notice("kitty", "", &name, "ok")
                 .unwrap()

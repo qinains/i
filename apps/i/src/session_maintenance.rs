@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const FILE_LIMIT: u64 = 64 * 1024 * 1024;
+const FILE_LIMIT: u64 = i_session::session_log::FULL_MAX as u64;
 const MANIFEST_LIMIT: u64 = 1024 * 1024;
 const STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -21,6 +21,25 @@ struct Bundle {
     version: u8,
     snapshot_sha256: String,
     outputs: BTreeMap<String, String>,
+}
+
+// Older sessions may have only per-message flags. A journal's assistant can
+// join the history during recovery. Validate every flag, even after a true one.
+pub(super) fn private_context_used(state: &Value) -> Result<bool> {
+    fn marker(flag: Option<&Value>) -> Result<bool> {
+        match flag {
+            None => Ok(false),
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(_) => anyhow::bail!("invalid session privacy marker"),
+        }
+    }
+
+    let mut private = marker(state.get("private_context_used"))?;
+    let history = state["messages"].as_array().context("missing history")?;
+    for message in history.iter().chain(state["journal"].get("assistant")) {
+        private |= marker(message.get("_i_private_context_used"))?;
+    }
+    Ok(private)
 }
 
 pub(super) fn fork(
@@ -54,15 +73,13 @@ fn fork_to(
     target: &Path,
 ) -> Result<()> {
     let destination = SessionLock::acquire(destination)?;
-    ensure!(
-        absent(destination.path())? && absent(&archive_dir(destination.path())?)?,
-        "fork destination exists"
-    );
+    check_new_destination(&destination, "fork")?;
     let state = i_session::session_log::read(source.path())?;
     ensure!(
         i_session::session_log::belongs_to(&state, workspace),
         "session workspace mismatch"
     );
+    let private = private_context_used(&state)?;
     let branch = i::agent::session_ops::branch(
         state["messages"].as_array().context("missing history")?,
         state["context_folds"].clone(),
@@ -75,11 +92,21 @@ fn fork_to(
             branch["outputs"].as_array().unwrap(),
         )?;
         let mut writer = i_session::session_log::Writer::open(destination.path(), target)?;
-        writer.commit(branch["history"].as_array().unwrap(), &branch["folds"])?;
+        let history = branch["history"].as_array().unwrap();
+        writer.commit(history, &branch["folds"])?;
+        if let Some(parent) = source.path().file_stem().and_then(|name| name.to_str()) {
+            let index =
+                i_session::session_log::index::Index::shared(source.path(), Some(workspace))?;
+            let anchor = history
+                .len()
+                .checked_sub(1)
+                .and_then(|last| index.message_id(last));
+            writer.forked(parent.into(), history.len(), anchor)?;
+        }
         if !state["task_card"].is_null() {
             writer.set_task_card(Some(state["task_card"].clone()))?;
         }
-        if state["private_context_used"] == true {
+        if private {
             writer.mark_private_context()?;
         }
         Ok(())
@@ -196,8 +223,7 @@ pub(super) fn export(
     );
     ensure!(ids.len() <= 4, "select at most four evidence IDs");
     let history = state["messages"].as_array().context("missing history")?;
-    let private = state["private_context_used"] == true
-        || history.iter().any(|m| m["_i_private_context_used"] == true);
+    let private = private_context_used(&state)?;
     let mut evidence = Vec::new();
     if !private {
         for id in ids {
@@ -477,7 +503,8 @@ pub(super) fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)?;
+    // Do not keep a staged snapshot alive inside a retained PersistError.
+    temp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -492,7 +519,7 @@ pub(super) fn backup(session: &Path, destination: &Path, workspace: &Path) -> Re
     let card = crate::task_card::TaskCard::parse(&state["task_card"])?;
     let data = serde_json::to_vec(
         &json!({"version":1,"messages":history,"context_folds":folds,"task_card":card,
-        "private_context_used":state["private_context_used"] == true}),
+        "private_context_used":private_context_used(&state)?}),
     )?;
     ensure!(
         data.len() as u64 <= FILE_LIMIT,
@@ -513,7 +540,7 @@ pub(super) fn backup(session: &Path, destination: &Path, workspace: &Path) -> Re
             .file_name()
             .and_then(|name| name.to_str())
             .context("invalid output filename")?;
-        let bytes = read_file(&path, FILE_LIMIT)?;
+        let bytes = read_file(&path, 64 * 1024 * 1024)?;
         write_new(&outputs.join(name), &bytes)?;
         manifest.outputs.insert(name.to_owned(), hash(&bytes));
     }
@@ -532,27 +559,42 @@ pub(super) fn backup(session: &Path, destination: &Path, workspace: &Path) -> Re
     Ok(())
 }
 
+// A missing checkpoint does not imply that its recovery data is disposable.
+// Check before copying anything: fork rollback removes journals and image blobs.
+fn check_new_destination(lock: &SessionLock, operation: &str) -> Result<()> {
+    let session = lock.path();
+    ensure!(
+        absent(session)? && absent(&archive_dir(session)?)?,
+        "{operation} destination already exists"
+    );
+    // A missing session log does not mean the user's editable transcript is gone.
+    for extension in ["blobs", "segments", "context"] {
+        ensure!(
+            absent(&session.with_added_extension(extension))?,
+            "{operation} destination has existing {extension}; choose a new session name"
+        );
+    }
+    // Unlike the cleanup inventory, callers may use explicit non-*.json names.
+    let name = session.file_name().context("session filename required")?;
+    let prefix = format!("{}.journal-", name.to_string_lossy());
+    for entry in fs::read_dir(parent(session))? {
+        let filename = entry?.file_name();
+        ensure!(
+            !filename
+                .to_string_lossy()
+                .strip_prefix(&prefix)
+                .is_some_and(is_generation),
+            "{operation} destination has orphaned journal data; choose a new session name"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn restore(session: &Path, source: &Path, workspace: &Path) -> Result<()> {
     ensure!(absent(session)?, "restore requires a new session name");
     let lock = SessionLock::acquire(session)?;
+    check_new_destination(&lock, "restore")?;
     let session = lock.path();
-    let archive = archive_dir(session)?;
-    ensure!(
-        absent(session)? && absent(&archive)?,
-        "restore destination already exists"
-    );
-    let name = session.file_name().context("session filename required")?;
-    for entry in fs::read_dir(parent(session))? {
-        let entry = entry?;
-        let filename = entry.file_name();
-        ensure!(
-            !filename
-                .to_str()
-                .and_then(log_name)
-                .is_some_and(|(base, _)| name == base),
-            "restore destination has orphaned journal data; choose a new session name"
-        );
-    }
     ensure!(
         fs::symlink_metadata(source)?.is_dir(),
         "expected a regular backup directory"
@@ -573,16 +615,15 @@ pub(super) fn restore(session: &Path, source: &Path, workspace: &Path) -> Result
         state["version"] == 1 && state["journal"].is_null(),
         "backup contains an unsupported session state"
     );
+    let private = private_context_used(&state)?;
     let history = checked_history(state["messages"].take())?;
     let card = crate::task_card::TaskCard::parse(&state["task_card"])?;
-    let restored = serde_json::to_vec(&json!({
+    let mut restored = json!({
         "version":1,"workspace":workspace,"messages":history,"context_folds":state["context_folds"],"task_card":card,
-        "private_context_used":state["private_context_used"] == true
-    }))?;
-    ensure!(
-        restored.len() as u64 <= FILE_LIMIT,
-        "restored session exceeds its size limit"
-    );
+        "private_context_used":private
+    });
+    drop(data);
+    drop(history);
     let outputs = source.join("outputs");
     ensure!(
         fs::symlink_metadata(&outputs)?.is_dir(),
@@ -607,26 +648,116 @@ pub(super) fn restore(session: &Path, source: &Path, workspace: &Path) -> Result
         write_new(&staged_archive.join(name), &data)?;
     }
     i_session::output_archive::pack_files(&staged_session)?;
-    if !manifest.outputs.is_empty() {
-        private_dir(&archive)?;
-    }
-    let result = (|| {
-        for name in manifest.outputs.keys() {
-            fs::rename(staged_archive.join(name), archive.join(name))?;
-        }
-        if !manifest.outputs.is_empty() {
-            sync_dir(&archive)?;
-        }
-        sync_dir(parent(session))?;
+    i_session::session_log::segment_snapshot(&staged_session, &mut restored)?;
+    let restored = serde_json::to_vec(&restored)?;
+    ensure!(
+        restored.len() <= i_session::session_log::SNAPSHOT_MAX,
+        "restored session exceeds its size limit"
+    );
+    publish_restore(session, &staged_session, &manifest, || {
         write_new(session, &restored)
-    })();
-    if result.is_err() && !manifest.outputs.is_empty() {
-        let _ = i_session::output_archive::remove(session);
-    }
-    result?;
-    sync_dir(parent(session))?;
+    })?;
     println!("Restored new session: {}", session.display());
     Ok(())
+}
+
+// The checkpoint is the commit point. Never roll back by sweeping a whole
+// directory: even a valid pack may have been added by a different writer.
+struct RestoreDir {
+    path: PathBuf,
+    identity: same_file::Handle,
+    published: Vec<(PathBuf, PathBuf, String)>,
+}
+
+impl RestoreDir {
+    fn create(path: PathBuf) -> Result<Self> {
+        private_dir(&path)?;
+        Ok(Self {
+            identity: same_file::Handle::from_path(&path)?,
+            path,
+            published: Vec::new(),
+        })
+    }
+
+    fn publish(&mut self, staged: PathBuf, digest: String) -> Result<()> {
+        let dest = self
+            .path
+            .join(staged.file_name().context("missing restore filename")?);
+        // Staging is on the same filesystem. Link without replacing anything,
+        // keeping a witness to the file identity without holding up to 4096 FDs.
+        fs::hard_link(&staged, &dest)
+            .context("cannot publish restored file without overwriting")?;
+        self.published.push((staged, dest, digest));
+        Ok(())
+    }
+
+    fn rollback(self) {
+        // A replaced directory, replaced file (even with identical bytes), or
+        // in-place edit is not ours to delete. Leave uncertain files alone.
+        if !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir())
+            || !same_file::Handle::from_path(&self.path).is_ok_and(|dir| dir == self.identity)
+        {
+            return;
+        }
+        for (staged, dest, digest) in self.published {
+            if read_file(&staged, FILE_LIMIT).is_ok_and(|data| hash(&data) == digest)
+                && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file())
+                && same_file::is_same_file(&staged, &dest).unwrap_or(false)
+            {
+                let _ = fs::remove_file(dest);
+            }
+        }
+        let _ = fs::remove_dir(self.path);
+    }
+}
+
+fn publish_restore(
+    session: &Path,
+    staged_session: &Path,
+    manifest: &Bundle,
+    checkpoint: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let archive = archive_dir(session)?;
+    let staged_archive = archive_dir(staged_session)?;
+    let staged_parts = staged_session.with_added_extension("segments");
+    let parts = session.with_added_extension("segments");
+    ensure!(
+        absent(&parts)?,
+        "restore segment destination already exists"
+    );
+    let mut output_dir = None;
+    let mut segment_dir = None;
+    let result = (|| {
+        if !manifest.outputs.is_empty() {
+            let dir = output_dir.insert(RestoreDir::create(archive)?);
+            for (name, digest) in &manifest.outputs {
+                dir.publish(staged_archive.join(name), digest.clone())?;
+            }
+            sync_dir(&dir.path)?;
+        }
+        if staged_parts.try_exists()? {
+            let dir = segment_dir.insert(RestoreDir::create(parts)?);
+            for entry in fs::read_dir(staged_parts)? {
+                let path = entry?.path();
+                let digest = hash(&read_file(&path, FILE_LIMIT)?);
+                dir.publish(path, digest)?;
+            }
+            sync_dir(&dir.path)?;
+        }
+        sync_dir(parent(session))?;
+        checkpoint()
+    })();
+    if let Err(error) = result {
+        for dir in [segment_dir, output_dir].into_iter().flatten() {
+            dir.rollback();
+        }
+        return Err(error);
+    }
+    sync_dir(parent(session))
+}
+
+fn is_generation(generation: &str) -> bool {
+    generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn log_name(name: &str) -> Option<(&str, &str)> {
@@ -635,8 +766,7 @@ fn log_name(name: &str) -> Option<(&str, &str)> {
         && base
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        && generation.len() == 32
-        && generation.bytes().all(|b| b.is_ascii_hexdigit()))
+        && is_generation(generation))
     .then_some((base, generation))
 }
 
@@ -958,6 +1088,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_worktree_names_are_rejected_before_touching_the_source_or_repository() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let session = root.join("source.json");
+        seed(&root, &session);
+        let before = i_session::session_log::read(&session)?;
+        let names = || {
+            fs::read_dir(&root)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<io::Result<BTreeSet<_>>>()
+        };
+        let entries = names()?;
+        for name in ["", &"x".repeat(49), "with/slash", "trial-_1.."] {
+            let error = fork_worktree(&session, &root, name).unwrap_err();
+            assert_eq!(error.to_string(), "invalid worktree name");
+            assert_eq!(names()?, entries);
+        }
+        assert_eq!(i_session::session_log::read(&session)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn fork_omits_future_evidence_and_never_copies_a_pending_tool_batch() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
@@ -987,6 +1140,15 @@ mod tests {
         fork(&source, &branch_path, Some(5), &root).unwrap();
         let branch = i_session::session_log::read(&branch_path).unwrap();
         assert_eq!(branch["messages"], json!(&history[..5]));
+        assert_eq!(branch["fork_origin"]["parent"], "source");
+        assert_eq!(branch["fork_origin"]["through"], 5);
+        assert!(branch["fork_origin"]["anchor"].is_string());
+        assert_eq!(
+            i_session::session_log::index::Index::shared(&branch_path, Some(&root))
+                .unwrap()
+                .metadata["fork_origin"],
+            branch["fork_origin"]
+        );
         assert!(branch["journal"].is_null());
         assert_eq!(branch["task_card"]["goal"], "remember");
         assert_eq!(i_session::session_log::read(&source).unwrap(), before);
@@ -1110,6 +1272,30 @@ mod tests {
     }
 
     #[test]
+    fn segmented_backup_restores_independently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let path = root.join("test.json");
+        let mut history = vec![json!({"role":"system","content":"original"})];
+        for _ in 0..33 {
+            history.push(json!({"role":"user","content":"a".repeat(1024*1024)}));
+        }
+        i_session::session_log::Writer::open(&path, &root)?.commit(&history, &Value::Null)?;
+        let bundle = root.join("backup");
+        backup(&path, &bundle, &root)?;
+        let restored = root.join("restored.json");
+        restore(&restored, &bundle, &root)?;
+        assert!(root.join("restored.json.segments").is_dir());
+        assert_eq!(
+            i_session::session_log::read(&restored)?["messages"]
+                .as_array()
+                .unwrap(),
+            &history
+        );
+        Ok(())
+    }
+
+    #[test]
     fn backup_materializes_image_references_into_a_portable_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
@@ -1183,6 +1369,912 @@ mod tests {
         let bad = other_root.join("tampered.json");
         assert!(restore(&bad, &bundle, &other_root).is_err());
         assert!(absent(&bad).unwrap() && absent(&archive_dir(&bad).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn failed_fork_must_not_clean_up_recovery_data_from_an_older_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let source = root.join("source.json");
+        seed(&root, &source);
+        let before = i_session::session_log::read(&source)?;
+        let target = root.join("retry.json");
+        let log = root.join(format!("retry.json.journal-{}", "b".repeat(32)));
+        let images = root.join("retry.json.blobs");
+        fs::create_dir(&images)?;
+        let image = images.join(format!("{}.img", hash(b"image")));
+        fs::write(&image, b"image")?;
+        fs::write(&log, b"old generation")?;
+        // Force the copy step to fail if a fork starts without checking the target.
+        let broken = archive_dir(&source)?;
+        fs::write(&broken, b"not an archive directory")?;
+        let err = fork(&source, &target, None, &root).unwrap_err();
+        assert!(
+            log.is_file() && image.is_file(),
+            "rollback lost old data: {err:#}"
+        );
+        assert_eq!(fs::read(log)?, b"old generation");
+        assert_eq!(fs::read(image)?, b"image");
+        assert!(absent(&target)? && absent(&archive_dir(&target)?)?);
+        // A genuinely new destination reaches the copy failure, releases the
+        // lock and can be retried after the source archive has been repaired.
+        let fresh = root.join("fresh.json");
+        let error = fork(&source, &fresh, None, &root).unwrap_err();
+        assert!(error.to_string().contains("not a regular directory"));
+        assert!(absent(&fresh)? && absent(&archive_dir(&fresh)?)?);
+        assert_eq!(fs::read(&broken)?, b"not an archive directory");
+        fs::remove_file(broken)?;
+        fork(&source, &fresh, None, &root)?;
+        let created = i_session::session_log::read(&fresh)?;
+        assert_eq!(created["messages"], before["messages"]);
+        assert!(created["journal"].is_null());
+        assert_eq!(i_session::session_log::read(&source)?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_does_not_treat_an_invalid_destination_parent_as_absent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let source = root.join("source.json");
+        let mut writer = i_session::session_log::Writer::open(&source, &root)?;
+        writer.commit(
+            &[
+                json!({"role":"system","content":"rules"}),
+                json!({"role":"user","content":"original"}),
+            ],
+            &Value::Null,
+        )?;
+        drop(writer);
+        let before = i_session::session_log::read(&source)?;
+        let file = root.join("not-a-directory");
+        fs::write(&file, b"untouched")?;
+        let target = file.join("backup");
+        assert!(absent(&target).is_err());
+        let error = backup(&source, &target, &root).unwrap_err();
+        assert!(error.to_string().contains("backup directory"));
+        assert_eq!(fs::read(&file)?, b"untouched");
+        assert_eq!(i_session::session_log::read(&source)?, before);
+        assert!(!SessionLock::is_busy(&source)?);
+        backup(&source, &root.join("valid"), &root)?;
+        Ok(())
+    }
+
+    fn check_orphaned_draft(restoring: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let source = root.join("source.json");
+        seed(&root, &source);
+        let before = i_session::session_log::read(&source)?;
+        let bundle = root.join("backup");
+        backup(&source, &bundle, &root)?;
+        let target = root.join("new session.data");
+        let draft_dir = target.with_added_extension("context");
+        fs::create_dir(&draft_dir)?;
+        let draft = draft_dir.join("transcript.json");
+        let edited = r#"[{"role":"user","content":"unpublished draft"}]"#;
+        fs::write(&draft, edited)?;
+        let create = || {
+            if restoring {
+                restore(&target, &bundle, &root)
+            } else {
+                fork(&source, &target, None, &root)
+            }
+        };
+        let error = create().unwrap_err();
+        assert!(error.to_string().contains("existing context"), "{error:#}");
+        assert_eq!(fs::read_to_string(&draft)?, edited);
+        assert!(absent(&target)?);
+        assert!(absent(&archive_dir(&target)?)?);
+        assert!(!SessionLock::is_busy(&target)?);
+        assert_eq!(i_session::session_log::read(&source)?, before);
+        let saved = root.join("saved-draft");
+        fs::rename(&draft_dir, &saved)?;
+        create()?;
+        assert_eq!(fs::read_to_string(saved.join("transcript.json"))?, edited);
+        assert!(absent(&draft_dir)?);
+        let created = i_session::session_log::read(&target)?;
+        assert_eq!(created["messages"][1]["content"], "preserve me");
+        assert_eq!(i_session::session_log::read(&source)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_refuses_orphaned_working_draft() -> Result<()> {
+        check_orphaned_draft(false)
+    }
+
+    #[test]
+    fn restore_refuses_orphaned_working_draft() -> Result<()> {
+        check_orphaned_draft(true)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_draft_link_target_does_not_make_a_session_name_available() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let source = root.join("source.json");
+        seed(&root, &source);
+        let before = i_session::session_log::read(&source)?;
+        let bundle = root.join("backup");
+        backup(&source, &bundle, &root)?;
+        let target = root.join("new");
+        let context = root.join("new.context");
+        let offline = root.join("offline-drafts");
+        std::os::unix::fs::symlink(&offline, &context)?;
+        for restoring in [false, true] {
+            let error = if restoring {
+                restore(&target, &bundle, &root)
+            } else {
+                fork(&source, &target, None, &root)
+            }
+            .unwrap_err();
+            assert!(error.to_string().contains("existing context"));
+            assert_eq!(fs::read_link(&context)?, offline);
+            assert!(absent(&offline)?);
+            assert!(absent(&target)?);
+            assert!(absent(&archive_dir(&target)?)?);
+            assert!(!SessionLock::is_busy(&target)?);
+        }
+        assert_eq!(i_session::session_log::read(&source)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_and_restore_require_an_unused_name_including_sidecars() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let source = root.join("source.json");
+        let mut writer = i_session::session_log::Writer::open(&source, &root)?;
+        writer.commit(
+            &[
+                json!({"role":"system","content":"rules"}),
+                json!({"role":"user","content":"saved"}),
+            ],
+            &Value::Null,
+        )?;
+        writer.mark_private_context()?;
+        let before = i_session::session_log::read(&source)?;
+        let bundle = root.join("backup");
+        backup(&source, &bundle, &root)?;
+        for restoring in [true, false] {
+            let create = |path: &Path| {
+                if restoring {
+                    restore(path, &bundle, &root)
+                } else {
+                    fork(&source, path, None, &root)
+                }
+            };
+            let name = if restoring {
+                "restore.json"
+            } else {
+                "fork.json"
+            };
+            let target = root.join(name);
+            for ext in ["blobs", "segments", "outputs"] {
+                let folder = root.join(format!("{name}.{ext}"));
+                fs::create_dir(&folder)?;
+                let evidence = folder.join("previous");
+                fs::write(&evidence, b"retain")?;
+                assert!(create(&target).is_err(), "unexpected reuse: {folder:?}");
+                assert!(absent(&target)?);
+                assert_eq!(fs::read(&evidence)?, b"retain");
+                fs::remove_file(evidence)?;
+                fs::remove_dir(folder)?;
+            }
+            let generation = "C".repeat(32);
+            for base in [name, "my session.data"] {
+                let log = root.join(format!("{base}.journal-{generation}"));
+                fs::write(&log, b"retained")?;
+                assert!(
+                    create(&root.join(base)).is_err(),
+                    "unexpected journal reuse: {base}"
+                );
+                assert!(absent(&root.join(base))?);
+                assert_eq!(fs::read(&log)?, b"retained");
+                fs::remove_file(log)?;
+            }
+            let other = root.join(format!("{name}.other.journal-{generation}"));
+            fs::write(&other, b"other session")?;
+            create(&target)?;
+            let created = i_session::session_log::read(&target)?;
+            assert_eq!(created["messages"], before["messages"]);
+            assert_eq!(created["private_context_used"], true);
+            assert!(create(&target).is_err());
+            assert_eq!(i_session::session_log::read(&target)?, created);
+            assert_eq!(fs::read(other)?, b"other session");
+            assert_eq!(i_session::session_log::read(&source)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_private_reply_is_withheld_and_never_resumes_a_pending_approval() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let source = root.join("in-flight.json");
+        let report = root.join("report.md");
+        let bundle = root.join("backup");
+        let restored = root.join("restored.json");
+        let mut state = json!({
+            "version": 1, "workspace": root, "private_context_used": false,
+            "messages": [{"role":"system","content":"rules"},
+                         {"role":"user","content":"private fixture"}],
+            "journal": {
+                "assistant": {"role":"assistant", "content":null, "_i_private_context_used":"true",
+                    "tool_calls":[{"id":"pending","type":"function",
+                        "function":{"name":"write","arguments":"{}"}}]},
+                "calls":[{"id":"pending","status":"waiting_approval"}]
+            }
+        });
+        let invalid = serde_json::to_vec(&state)?;
+        fs::write(&source, &invalid)?;
+        for result in [
+            export(&source, &root, Some(&report), &[]),
+            backup(&source, &bundle, &root),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("privacy marker"));
+        }
+        assert!(absent(&bundle)? && absent(&report)?);
+        assert_eq!(fs::read(&source)?, invalid);
+
+        state["journal"]["assistant"]["_i_private_context_used"] = json!(true);
+        let before = serde_json::to_vec(&state)?;
+        fs::write(&source, &before)?;
+        export(&source, &root, Some(&report), &["not-selected".into()])?;
+        let text = fs::read_to_string(&report)?;
+        assert!(text.contains("withheld") && !text.contains("private fixture"));
+        backup(&source, &bundle, &root)?;
+        restore(&restored, &bundle, &root)?;
+        let after = i_session::session_log::read(&restored)?;
+        assert_eq!(after["private_context_used"], true);
+        assert!(after["journal"].is_null());
+        assert_eq!(after["messages"][3]["tool_call_id"], "pending");
+        assert!(
+            after["messages"][3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("not executed")
+        );
+        assert_eq!(fs::read(&source)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_flags_survive_legacy_backups_and_cannot_be_silently_downgraded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let source = root.join("source.json");
+        let bundle = root.join("bundle");
+        let target = root.join("new.json");
+        let forked = root.join("branch.json");
+        let report = root.join("report.md");
+        let legacy = json!({"version":1,"workspace":root,"messages":[
+            {"role":"system","content":"rules"},
+            {"role":"user","content":"fixture dialogue"}
+        ]});
+        for (in_message, marker) in [
+            (false, json!("true")),
+            (true, json!(1)),
+            (false, Value::Null),
+        ] {
+            let mut state = legacy.clone();
+            if in_message {
+                state["messages"][1]["_i_private_context_used"] = marker;
+            } else {
+                state["private_context_used"] = marker;
+            }
+            let bytes = serde_json::to_vec(&state)?;
+            fs::write(&source, &bytes)?;
+            for result in [
+                export(&source, &root, Some(&report), &[]),
+                backup(&source, &bundle, &root),
+                fork(&source, &forked, None, &root),
+            ] {
+                assert!(result.unwrap_err().to_string().contains("privacy marker"));
+            }
+            assert_eq!(fs::read(&source)?, bytes);
+            for path in [&report, &bundle, &forked] {
+                assert!(absent(path)?);
+            }
+        }
+        let mut marked = legacy;
+        marked["messages"][1]["_i_private_context_used"] = json!(true);
+        fs::write(&source, serde_json::to_vec(&marked)?)?;
+        fork(&source, &forked, None, &root)?;
+        backup(&source, &bundle, &root)?;
+        restore(&target, &bundle, &root)?;
+        for session in [forked, target] {
+            assert_eq!(
+                i_session::session_log::read(&session)?["private_context_used"],
+                true
+            );
+            let output = session.with_extension("md");
+            export(&session, &root, Some(&output), &["not-selected".into()])?;
+            let text = fs::read_to_string(output)?;
+            assert!(text.contains("withheld") && !text.contains("fixture dialogue"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_damaged_or_incomplete_bundles_before_publishing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let session = root.join("source.json");
+        seed(&root, &session);
+        let before = i_session::session_log::read(&session)?;
+        let bundle = root.join("backup");
+        backup(&session, &bundle, &root)?;
+        let manifest = bundle.join("manifest.json");
+        let snapshot = bundle.join("session.json");
+        let original_manifest = fs::read(&manifest)?;
+        let original_snapshot = fs::read(&snapshot)?;
+        let target = root.join("new.json");
+        let rejected = |reason: &str| -> Result<()> {
+            let error = restore(&target, &bundle, &root).unwrap_err();
+            assert!(error.to_string().contains(reason), "{reason}: {error:#}");
+            assert!(absent(&target)? && absent(&archive_dir(&target)?)?);
+            assert!(absent(&target.with_added_extension("segments"))?);
+            assert!(!SessionLock::is_busy(&target)?);
+            assert_eq!(i_session::session_log::read(&session)?, before);
+            Ok(())
+        };
+        for (field, value, reason) in [
+            ("version", json!(2), "unsupported or oversized"),
+            ("snapshot_sha256", json!("invalid"), "checksum mismatch"),
+            (
+                "outputs",
+                json!({"bad-name":"unused"}),
+                "invalid output pack name",
+            ),
+        ] {
+            let mut changed: Value = serde_json::from_slice(&original_manifest)?;
+            changed[field] = value;
+            fs::write(&manifest, serde_json::to_vec(&changed)?)?;
+            rejected(reason)?;
+        }
+        fs::remove_file(&manifest)?;
+        fs::create_dir(&manifest)?;
+        fs::write(manifest.join("unrelated"), b"keep")?;
+        rejected("not a regular file")?;
+        assert_eq!(fs::read(manifest.join("unrelated"))?, b"keep");
+        fs::remove_file(manifest.join("unrelated"))?;
+        fs::remove_dir(&manifest)?;
+        File::create(&manifest)?.set_len(MANIFEST_LIMIT + 1)?;
+        rejected("over size limit")?;
+        for (key, value) in [("version", json!(0)), ("journal", json!({"calls":[]}))] {
+            let mut state: Value = serde_json::from_slice(&original_snapshot)?;
+            state[key] = value;
+            let data = serde_json::to_vec(&state)?;
+            let mut valid: Value = serde_json::from_slice(&original_manifest)?;
+            valid["snapshot_sha256"] = json!(hash(&data));
+            fs::write(&snapshot, &data)?;
+            fs::write(&manifest, serde_json::to_vec(&valid)?)?;
+            rejected("unsupported session state")?;
+            assert_eq!(fs::read(&snapshot)?, data);
+        }
+        let mut legacy: Value = serde_json::from_slice(&original_snapshot)?;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("private_context_used");
+        for on_row in [false, true] {
+            let mut invalid = legacy.clone();
+            if on_row {
+                invalid["messages"][1]["_i_private_context_used"] = json!("true");
+            } else {
+                invalid["private_context_used"] = json!(1);
+            }
+            let bytes = serde_json::to_vec(&invalid)?;
+            let mut valid: Value = serde_json::from_slice(&original_manifest)?;
+            valid["snapshot_sha256"] = json!(hash(&bytes));
+            fs::write(&snapshot, &bytes)?;
+            fs::write(&manifest, serde_json::to_vec(&valid)?)?;
+            rejected("privacy marker")?;
+            assert_eq!(fs::read(&snapshot)?, bytes);
+        }
+        let bytes = serde_json::to_vec(&legacy)?;
+        let mut valid: Value = serde_json::from_slice(&original_manifest)?;
+        valid["snapshot_sha256"] = json!(hash(&bytes));
+        fs::write(&snapshot, bytes)?;
+        fs::write(&manifest, serde_json::to_vec(&valid)?)?;
+        let outputs = bundle.join("outputs");
+        fs::remove_dir(&outputs)?;
+        fs::write(&outputs, "invalid")?;
+        rejected("regular backup outputs directory")?;
+        fs::remove_file(&outputs)?;
+        fs::create_dir(outputs)?;
+        restore(&target, &bundle, &root)?;
+        let restored = i_session::session_log::read(&target)?;
+        assert_eq!(restored["messages"][1], before["messages"][1]);
+        assert!(restored["journal"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn late_restore_conflict_rolls_back_only_the_published_files() -> Result<()> {
+        for (packs, segmented) in [(false, false), (true, false), (false, true), (true, true)] {
+            let root = tempfile::tempdir()?;
+            let target = root.path().join("new.json");
+            let stage = tempfile::tempdir_in(root.path())?;
+            let staged = stage.path().join("session.json");
+            let mut manifest = Bundle {
+                version: 1,
+                snapshot_sha256: hash(b"new"),
+                outputs: BTreeMap::new(),
+            };
+            if packs {
+                let mut batch = i_session::output_archive::Batch::new();
+                batch.push("read", "restored").unwrap();
+                batch.commit(&staged)?;
+                for file in i_session::output_archive::pack_files(&staged)? {
+                    manifest.outputs.insert(
+                        file.file_name().unwrap().to_str().unwrap().to_owned(),
+                        hash(&fs::read(file)?),
+                    );
+                }
+            }
+            let parts = target.with_added_extension("segments");
+            if segmented {
+                let dir = staged.with_added_extension("segments");
+                private_dir(&dir)?;
+                write_new(&dir.join("part.zst"), b"fixture")?;
+            }
+            let mut extra = i_session::output_archive::Batch::new();
+            let (id, _) = extra.push("read", "unrelated").unwrap();
+            let err = publish_restore(&target, &staged, &manifest, || {
+                assert_eq!(
+                    i_session::output_archive::pack_files(&target)?.len(),
+                    usize::from(packs)
+                );
+                assert_eq!(parts.join("part.zst").try_exists()?, segmented);
+                write_new(&target, b"other session")?;
+                extra.commit(&target)?;
+                if segmented {
+                    write_new(&parts.join("unrelated"), b"other segment")?;
+                }
+                write_new(&target, b"new")
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::AlreadyExists)
+            );
+            drop(stage);
+            assert_eq!(fs::read(&target)?, b"other session");
+            assert!(!parts.join("part.zst").try_exists()?);
+            if segmented {
+                assert_eq!(fs::read(parts.join("unrelated"))?, b"other segment");
+            }
+            assert_eq!(i_session::output_archive::pack_files(&target)?.len(), 1);
+            assert_eq!(
+                i_session::output_archive::complete(&target, &id, 128)?.as_deref(),
+                Some("unrelated")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_keeps_replacements_and_cleans_up_a_partially_published_batch() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("new.json");
+        let stage = tempfile::tempdir_in(root.path())?;
+        let staged = stage.path().join("session.json");
+        let mut batch = i_session::output_archive::Batch::new();
+        batch.push("read", "restored").unwrap();
+        batch.commit(&staged)?;
+        let pack = i_session::output_archive::pack_files(&staged)?
+            .pop()
+            .unwrap();
+        let name = pack.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut manifest = Bundle {
+            version: 1,
+            snapshot_sha256: hash(b"new"),
+            outputs: BTreeMap::from([(name.clone(), hash(&fs::read(&pack)?))]),
+        };
+        let dest = archive_dir(&target)?;
+        let parts = target.with_added_extension("segments");
+        let staged_parts = staged.with_added_extension("segments");
+        private_dir(&staged_parts)?;
+        write_new(&staged_parts.join("part.zst"), b"initial")?;
+        let replaced = dest.join(&name);
+        let err = publish_restore(&target, &staged, &manifest, || {
+            fs::rename(&replaced, root.path().join("moved"))?;
+            write_new(&replaced, b"other writer")?;
+            fs::write(parts.join("part.zst"), b"changed")?;
+            anyhow::bail!("late write failure")
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "late write failure");
+        drop(stage);
+        assert_eq!(fs::read(&replaced)?, b"other writer");
+        assert_eq!(fs::read(parts.join("part.zst"))?, b"changed");
+        assert!(absent(&target)?);
+
+        let stage = tempfile::tempdir_in(root.path())?;
+        let staged = stage.path().join("second.json");
+        let target = root.path().join("second.json");
+        let source = archive_dir(&staged)?;
+        private_dir(&source)?;
+        fs::copy(root.path().join("moved"), source.join(name))?;
+        manifest
+            .outputs
+            .insert("zz-missing.out".to_owned(), String::new());
+        let err = publish_restore(&target, &staged, &manifest, || {
+            panic!("premature checkpoint")
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(absent(&archive_dir(&target)?)? && absent(&target)?);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rollback_requires_both_original_directory_and_file_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let payload = b"identical bytes";
+        let staged = root.path().join("part");
+        write_new(&staged, payload)?;
+        for mode in [
+            "existing",
+            "replaced",
+            "missing",
+            "new-directory",
+            "moved-directory",
+        ] {
+            let dest = root.path().join(mode);
+            let mut dir = RestoreDir::create(dest.clone())?;
+            let part = dest.join("part");
+            if mode == "existing" {
+                write_new(&part, payload)?;
+                assert!(dir.publish(staged.clone(), hash(payload)).is_err());
+            } else {
+                dir.publish(staged.clone(), hash(payload))?;
+                assert!(same_file::is_same_file(&staged, &part)?);
+                if mode.ends_with("directory") {
+                    let moved = root.path().join(format!("{mode}.moved"));
+                    fs::rename(&dest, &moved)?;
+                    if mode == "new-directory" {
+                        private_dir(&dest)?;
+                        // Same name, same bytes and even the same file, but the
+                        // replacement directory wasn't created by this restore.
+                        fs::hard_link(&staged, &part)?;
+                    }
+                } else {
+                    fs::remove_file(&part)?;
+                    if mode == "replaced" {
+                        write_new(&part, payload)?;
+                        assert!(!same_file::is_same_file(&staged, &part)?);
+                    }
+                }
+            }
+            dir.rollback();
+            assert_eq!(fs::read(&staged)?, payload);
+            if mode.ends_with("directory") {
+                assert_eq!(
+                    fs::read(root.path().join(format!("{mode}.moved/part")))?,
+                    payload
+                );
+            }
+            if matches!(mode, "missing" | "moved-directory") {
+                assert!(absent(&dest)?);
+            } else {
+                assert_eq!(fs::read(part)?, payload);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_backup_write_discards_staged_data_while_the_error_is_held() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        write_new(&file, b"first snapshot")?;
+        let conflict = write_new(&file, b"second snapshot").unwrap_err();
+        assert_eq!(fs::read(&file)?, b"first snapshot");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1, "{conflict:#}");
+        assert_eq!(
+            conflict.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_counts_attachments_and_revalidates_the_workspace_after_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let session = root.join("trial-1_a.json");
+        let dirs = BTreeSet::from([root.clone(), root.join("missing")]);
+        let history = [json!({"role":"user","content":"report"})];
+        i_session::session_log::Writer::open(&session, &root)?.commit(&history, &Value::Null)?;
+        let state = i_session::session_log::read(&session)?;
+        let count = |policy| inventory(&dirs, &root, policy);
+        let base = count(Cleanup::default())?.kept_bytes;
+        let [first, second] =
+            ["a", "b"].map(|id| session.with_added_extension(format!("journal-{}", id.repeat(32))));
+        for (path, age) in [(&first, 4), (&second, 2)] {
+            fs::write(path, b"log")?;
+            File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(SystemTime::now() - STALE_AGE * age)?;
+        }
+        for (ext, data) in [("outputs", "result"), ("blobs", "image")] {
+            let folder = session.with_added_extension(ext);
+            fs::create_dir_all(folder.join("nested"))?;
+            fs::write(folder.join("sample"), data)?;
+            fs::write(folder.join("nested/ignored"), "not an attachment")?;
+        }
+        for name in ["wrong!.json", "not-json", "trial.json.journal-invalid"] {
+            let bad = format!("{name}.journal-{}", "1".repeat(32));
+            assert!(log_name(&bad).is_none());
+        }
+        let policy = Cleanup {
+            keep_bytes: 3,
+            ..Cleanup::default()
+        };
+        let report = count(policy)?;
+        assert_eq!(
+            (report.images, report.outputs, report.kept_bytes),
+            (5, 6, base + 14)
+        );
+        assert_eq!(report.candidates, [(first.clone(), 3)]);
+        let all = count(Cleanup {
+            keep_bytes: 6,
+            ..policy
+        })?;
+        assert!(all.candidates.is_empty());
+        assert_eq!(all.kept_bytes, base + 17);
+        let lock = SessionLock::acquire(&session)?;
+        assert!(count(policy)?.candidates.is_empty());
+        drop(lock);
+        assert_eq!(
+            remove_candidates(report.candidates, &root.join("other"), policy)?,
+            (0, 1)
+        );
+        assert_eq!(fs::read(&first)?, b"log");
+        assert_eq!(
+            remove_candidates(count(policy)?.candidates, &root, policy)?,
+            (1, 0)
+        );
+        assert!(absent(&first)?);
+        assert_eq!(fs::read(&second)?, b"log");
+        assert_eq!(i_session::session_log::read(&session)?, state);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_approval_allows_projection_inspection_but_blocks_undo_before_validation()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let session = root.join("pending.json");
+        let rows = [json!({"role":"user","content":"waiting"})];
+        let mut writer = i_session::session_log::Writer::open(&session, &root)?;
+        writer.commit(&rows, &json!({"image_folds":{"0:0":"earlier"}}))?;
+        writer.commit(&rows, &Value::Null)?;
+        writer.begin(
+            &json!({"assistant":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"pending","type":"function","function":{"name":"write","arguments":"{}"}}
+        ]},"calls":[{"id":"pending","status":"waiting_approval"}]}),
+        )?;
+        drop(writer);
+        let before = i_session::session_log::read(&session)?;
+        assert!(before.get("context_undo").is_some());
+        assert_eq!(before["journal"]["calls"][0]["status"], "waiting_approval");
+        let inspect = |action| {
+            context_view(&session, action, &root, |_, _| {
+                panic!("unexpected validation")
+            })
+        };
+        inspect("list")?;
+        inspect("diff")?;
+        let err = inspect("undo").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("resolve the interrupted tool batch")
+        );
+        assert_eq!(i_session::session_log::read(&session)?, before);
+        assert!(!SessionLock::is_busy(&session)?);
+        Ok(())
+    }
+
+    #[test]
+    fn inspecting_sealed_sizes_does_not_authorize_undo_over_local_edits() -> Result<()> {
+        use crate::transcript::Transcript;
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let session = root.join("sealed.json");
+        let history = [
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"original"}),
+            json!({"role":"assistant","content":"reply"}),
+        ];
+        let mut writer = i_session::session_log::Writer::open_for_turn(&session, &root)?;
+        writer.commit(&history, &json!({"image_folds":{"0:0":"earlier"}}))?;
+        writer.commit(&history, &Value::Null)?;
+        let mut work = Transcript::open(&session, &history, || history[..2].to_vec())?;
+        work.sync(&history)?;
+        writer.seal_working_copy(work.accept(&history)?.unwrap());
+        writer.record_turn(&json!({"resources":{"requests":1}}), None)?;
+        drop((work, writer));
+        let before = i_session::session_log::read(&session)?;
+        assert_eq!(
+            Transcript::sealed_sizes(&session, &root, &history).unwrap()["messages"],
+            2
+        );
+        assert!(Transcript::sealed_sizes(&session, &root, &history[..2]).is_none());
+        context_view(&session, "list", &root, |_, _| {
+            panic!("unexpected validation")
+        })?;
+        assert_eq!(i_session::session_log::read(&session)?, before);
+        let file = session
+            .with_added_extension("context")
+            .join("transcript.json");
+        let edited = r#"[{"role":"user","content":"local draft"}]"#;
+        fs::write(&file, edited)?;
+        context_view(&session, "list", &root, |_, _| {
+            panic!("unexpected validation")
+        })?;
+        let err = context_view(&session, "undo", &root, |_, _| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("edited transcript.json"));
+        assert_eq!(fs::read_to_string(&file)?, edited);
+        assert_eq!(i_session::session_log::read(&session)?, before);
+        assert!(!SessionLock::is_busy(&session)?);
+        Ok(())
+    }
+
+    #[test]
+    fn context_inspection_is_read_only_and_undo_requires_a_fresh_budget_check() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let session = root.join("context.json");
+        let history = [json!({"role":"user","content":"task"})];
+        let prior = json!({"image_folds":{"0:0":"earlier"}});
+        let mut writer = i_session::session_log::Writer::open(&session, &root)?;
+        writer.commit(&history, &prior)?;
+        writer.commit(&history, &Value::Null)?;
+        drop(writer);
+        let before = i_session::session_log::read(&session)?;
+        let inspect =
+            |action| context_view(&session, action, &root, |_, _| panic!("unexpected undo"));
+        // Both adding the image fold and clearing it created a version.
+        for action in ["list", "diff", "diff1", "diff2"] {
+            inspect(action)?;
+        }
+        for invalid in ["diff0", "diff3", "diffinvalid"] {
+            assert!(inspect(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(i_session::session_log::read(&session)?, before);
+        let check = |rows: &[Value], folds: &Value| {
+            assert_eq!(rows, &history);
+            assert_eq!(folds, &prior);
+        };
+        let refused = context_view(&session, "undo", &root, |rows, folds| {
+            check(rows, folds);
+            anyhow::bail!("over budget")
+        });
+        assert_eq!(refused.unwrap_err().to_string(), "over budget");
+        assert_eq!(i_session::session_log::read(&session)?, before);
+        context_view(&session, "undo", &root, |rows, folds| {
+            check(rows, folds);
+            Ok(())
+        })?;
+        let after = i_session::session_log::read(&session)?;
+        assert_eq!(after["context_folds"], prior);
+        assert_eq!(after["messages"], before["messages"]);
+        context_view(&session, "undo", &root, |rows, folds| {
+            assert_eq!(rows, &history);
+            assert_eq!(folds, &before["older_projections"][0]);
+            Ok(())
+        })?;
+        let initial = i_session::session_log::read(&session)?;
+        assert_eq!(initial["context_folds"], before["older_projections"][0]);
+        assert_eq!(initial["messages"], before["messages"]);
+        assert!(initial.get("context_undo").is_none());
+        assert!(inspect("undo").is_err());
+        assert!(inspect("diff").is_err());
+        assert_eq!(i_session::session_log::read(&session)?, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_rechecks_size_age_and_generation_before_removing_each_previewed_log() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let session = root.join("original.json");
+        seed(&root, &session);
+        let pending = i_session::session_log::read(&session)?;
+        i_session::session_log::Writer::open(&session, &root)?.commit(
+            pending["messages"].as_array().unwrap(),
+            &pending["context_folds"],
+        )?;
+        let state = i_session::session_log::read(&session)?;
+        let current = state["log_generation"].as_str().unwrap();
+        let journal = |id: &str| root.join(format!("original.json.journal-{id}"));
+        let active = journal(current);
+        let old = SystemTime::now() - STALE_AGE * 2;
+        let age = |path: &Path| File::options().write(true).open(path)?.set_modified(old);
+        let [changed, young, removed, stable] =
+            [1, 2, 3, 4].map(|id| journal(&format!("{id:032x}")));
+        for path in [&changed, &young, &removed, &stable] {
+            fs::write(path, "old")?;
+            age(path)?;
+        }
+        let policy = Cleanup::default();
+        let mut preview = inventory(&BTreeSet::from([root.clone()]), &root, policy)?.candidates;
+        assert_eq!(preview.len(), 4);
+        fs::write(&changed, "resized")?;
+        age(&changed)?;
+        fs::write(&young, "new")?;
+        fs::remove_file(&removed)?;
+        age(&active)?;
+        preview.push((active.clone(), fs::metadata(&active)?.len()));
+        let malformed = journal("bad-id");
+        fs::write(&malformed, "old")?;
+        age(&malformed)?;
+        preview.push((malformed.clone(), 3));
+        assert_eq!(remove_candidates(preview, &root, policy)?, (1, 4));
+        assert!(absent(&stable)? && absent(&removed)?);
+        assert_eq!(fs::read(&changed)?, b"resized");
+        assert_eq!(fs::read(&young)?, b"new");
+        assert_eq!(fs::read(&malformed)?, b"old");
+        assert!(active.is_file());
+        assert_eq!(i_session::session_log::read(&session)?, state);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_rejects_nonfiles_at_apply_and_skips_unrelated_directory_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let session = root.join("local.json");
+        let rows = [json!({"role":"user","content":"task"})];
+        i_session::session_log::Writer::open(&session, &root)?.commit(&rows, &Value::Null)?;
+        let state = i_session::session_log::read(&session)?;
+        let dirs = BTreeSet::from([root.clone()]);
+        let policy = Cleanup::default();
+        let baseline = inventory(&dirs, &root, policy)?.kept_bytes;
+        let path = session.with_added_extension(format!("journal-{}", "a".repeat(32)));
+        fs::write(&path, b"")?;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(SystemTime::now() - STALE_AGE * 2)?;
+        fs::write(root.join("unrelated.txt"), b"ignore")?;
+        // APFS rejects invalid UTF-8 filenames before the inventory can see them.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            fs::write(
+                root.join(std::ffi::OsStr::from_bytes(b"nonutf-\xff.json")),
+                b"ignore",
+            )?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&path, root.join("alias.json"))?;
+        let preview = inventory(&dirs, &root, policy)?;
+        assert_eq!(preview.candidates, [(path.clone(), 0)]);
+        assert_eq!(preview.kept_bytes, baseline);
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        fs::write(path.join("unrelated"), b"keep")?;
+        assert_eq!(
+            remove_candidates(preview.candidates, &root, policy)?,
+            (0, 1)
+        );
+        assert_eq!(fs::read(path.join("unrelated"))?, b"keep");
+        assert!(inventory(&dirs, &root, policy)?.candidates.is_empty());
+        assert_eq!(i_session::session_log::read(&session)?, state);
+        Ok(())
     }
 
     #[test]

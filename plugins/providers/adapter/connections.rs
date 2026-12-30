@@ -96,17 +96,27 @@ pub fn checked_exe(paths: &AppPaths, id: &str, enabled: bool) -> Result<PathBuf>
     // Package manifests use '/', but saved worker bindings use native paths.
     Ok(exe.components().collect())
 }
+#[derive(Debug)]
+pub struct InvalidNativePluginRecord;
+
+impl std::fmt::Display for InvalidNativePluginRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid native plugin record")
+    }
+}
+
 fn enable(paths: &AppPaths, id: &str, enabled: bool) -> Result<()> {
     valid(id)?;
     if enabled {
         checked_exe(paths, id, false)?;
     }
     save_selection(paths, |value| {
-        ensure!(
-            value.get(id).is_some(),
-            "Plugin is not installed; use /plugins install NAME"
-        );
-        value[id]["enabled"] = json!(enabled);
+        let record = value
+            .get_mut(id)
+            .context("Plugin is not installed; use /plugins install NAME")?
+            .as_object_mut()
+            .context(InvalidNativePluginRecord)?;
+        record.insert("enabled".into(), json!(enabled));
         Ok(())
     })
 }
@@ -139,7 +149,12 @@ impl Menu {
             self.evaluation = super::model_evaluation::maintain(paths, backend);
         }
     }
-    pub fn picker(&self, paths: &AppPaths, backend: &[String]) -> Option<ConnectionPicker> {
+    pub fn picker(
+        &self,
+        paths: &AppPaths,
+        backend: &[String],
+        zh: bool,
+    ) -> Option<ConnectionPicker> {
         let (models, provider, switching) = match self.pending.as_ref()? {
             Pending::SwitchModel(models, provider) => (models, provider, true),
             Pending::SwitchEffort(model, levels) => {
@@ -182,10 +197,16 @@ impl Menu {
         let current = switching
             .then(|| super::model_settings::current(paths, backend).ok())
             .flatten();
-        let active = current.as_ref().and_then(|cfg| cfg["model"].as_str());
-        let prior = super::option(backend, "--session")
-            .and_then(|path| super::session_meter::Totals::read(std::path::Path::new(&path)))
-            .and_then(|totals| totals.last_input);
+        let selected_model = current
+            .as_ref()
+            .map(|cfg| super::model_settings::selected(cfg, backend).0);
+        let active = selected_model.as_deref();
+        let prior = current.as_ref().and_then(|cfg| {
+            let scope = super::model_caps::config_scope(cfg, backend)?;
+            let key = super::model_caps::meter_key(&scope, active?);
+            let path = super::option(backend, "--session")?;
+            super::session_meter::Totals::read(Path::new(&path))?.main_input(&key)
+        });
         let caps = current
             .as_ref()
             .and_then(|cfg| super::model_caps::for_config(cfg, backend, models).ok())
@@ -214,14 +235,22 @@ impl Menu {
                 .map(|(index, mut label)| {
                     if let Some(window) = caps[&models[index]]["context_window"].as_u64() {
                         label.push_str(&format!(" · {window} ctx"));
-                        if let Some(p) =
-                            prior.and_then(|n| super::session_meter::preview(n, window))
+                        if active == Some(models[index].as_str())
+                            && let Some(p) =
+                                prior.and_then(|n| super::session_meter::preview(n, window))
                         {
-                            label.push_str(&format!(" · last input ~{p}%"));
+                            let title = if zh {
+                                "上次输入占比"
+                            } else {
+                                "Last request input"
+                            };
+                            label.push_str(&format!(" · {title} {p}%"));
+                        } else {
+                            label.push_str(" · —");
                         }
                     }
                     if active == Some(models[index].as_str()) {
-                        label.push_str("  (current)");
+                        label.push_str(if zh { "  (当前)" } else { "  (current)" });
                     }
                     (label, (index + 1).to_string())
                 })
@@ -448,7 +477,7 @@ impl Menu {
         if args.first() == Some(&"/model") {
             if matches!(
                 args.get(1),
-                Some(&("capabilities" | "check" | "test" | "history"))
+                Some(&("capabilities" | "check" | "test" | "history" | "feedback"))
             ) {
                 return super::model_evaluation::command(
                     &mut self.evaluation,
@@ -553,14 +582,8 @@ impl Menu {
                 let config = super::model_settings::current(paths, backend)?;
                 let facts =
                     super::model_caps::for_config(&config, backend, std::slice::from_ref(&model))?;
-                let mut levels = vec!["auto".to_owned()];
-                if let Some(supported) = facts[&model]["supported_reasoning_efforts"].as_array() {
-                    for level in supported.iter().filter_map(Value::as_str) {
-                        if !levels.iter().any(|entry| entry == level) && level != "default" {
-                            levels.push(level.to_owned());
-                        }
-                    }
-                }
+                let protocol = super::model_caps::endpoint(&config, backend).0;
+                let levels = super::model_settings::effort_choices(&facts[&model], &protocol, &[]);
                 let prompt = format!(
                     "Choose thinking effort for {model}: {}. /cancel preserves settings.",
                     levels.join(", ")
@@ -800,5 +823,313 @@ impl Menu {
             )));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    fn isolated_paths(root: &Path) -> Result<AppPaths> {
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+            runtime_dir: root.join("runtime"),
+        };
+        fs::create_dir_all(&paths.config_dir)?;
+        fs::create_dir_all(&paths.data_dir)?;
+        Ok(paths)
+    }
+
+    fn install_fixture(paths: &AppPaths, content: &[u8], enabled: bool) -> Result<PathBuf> {
+        let file = paths.data_dir.join("fixture");
+        fs::write(&file, content)?;
+        save_selection(paths, |v| {
+            v["claude"] = json!({"enabled":enabled,"executable":"fixture","sha256":hash(content)});
+            Ok(())
+        })?;
+        Ok(file)
+    }
+
+    #[test]
+    fn plugin_consent_rechecks_installed_bytes_and_preserves_files_on_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = isolated_paths(dir.path())?;
+        let mut menu = Menu::default();
+        let mut input = |line: &str| -> Result<String> {
+            menu.handle(line, &paths, &mut vec![], false)?
+                .context("unhandled choice")
+        };
+        assert!(input("/login")?.contains("No enabled"));
+        assert!(input("/plugins list")?.contains("not installed"));
+        assert!(input("1")?.contains("Install ChatGPT?"));
+        assert!(input("no")?.contains("cancelled"));
+        assert_eq!(selection(&paths)?, json!({}));
+        let file = install_fixture(&paths, b"offline", false)?;
+        assert!(input("/plugins")?.contains("installed, disabled"));
+        assert!(input("2")?.contains("Enabled Claude"));
+        assert!(input("/plugins list")?.contains("[enabled]"));
+        input("/plugins disable claude")?;
+        assert!(
+            input("/login claude")
+                .unwrap_err()
+                .to_string()
+                .contains("disabled")
+        );
+        let before = selection(&paths)?;
+        fs::write(&file, b"replacement")?;
+        assert!(
+            input("/plugins enable claude")
+                .unwrap_err()
+                .to_string()
+                .contains("integrity")
+        );
+        input("/plugins remove claude")?;
+        assert!(input("n")?.contains("cancelled"));
+        assert_eq!(selection(&paths)?, before);
+        input("/plugins remove claude")?;
+        assert!(input("yes")?.contains("Removed Claude"));
+        assert_eq!(selection(&paths)?, json!({}));
+        assert_eq!(fs::read(file)?, b"replacement");
+        assert!(!paths.config_dir.join("config.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn model_switch_revalidates_budget_and_effort_before_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = isolated_paths(dir.path())?;
+        let file = paths.config_dir.join("config.json");
+        let mut config = json!({"base_url":"http://localhost", "model":"old",
+            "budget":{"models":{"old":{"context_window":8192},
+                "new":{"context_window":4096,"supported_reasoning_efforts":["auto","high","persistent","high","default"]}}}});
+        state::atomic(&file, &config)?;
+        let mut args = vec!["--model=old".into()];
+        let switch = || Pending::SwitchModel(vec!["old".into(), "new".into()], "chatgpt".into());
+        let mut menu = Menu {
+            pending: Some(switch()),
+            ..Default::default()
+        };
+        for n in ["0", "3"] {
+            assert!(
+                menu.handle(n, &paths, &mut args, false)?
+                    .unwrap()
+                    .contains("out of range")
+            );
+            assert!(menu.switching_model());
+        }
+        menu.handle("2", &paths, &mut args, false)?;
+        let picker = menu.picker(&paths, &args, false).unwrap();
+        assert!(picker.heading.contains("for new"));
+        assert_eq!(
+            picker.options,
+            [
+                ("auto — provider default".to_owned(), "auto".to_owned()),
+                ("high".to_owned(), "high".to_owned()),
+                ("persistent".to_owned(), "persistent".to_owned())
+            ]
+        );
+        assert!(
+            menu.handle("low", &paths, &mut args, false)?
+                .unwrap()
+                .contains("listed")
+        );
+        assert!(menu.switching_model());
+        let mut session_args = vec![format!(
+            "--session={}",
+            dir.path().join("test.jsonl").display()
+        )];
+        assert!(
+            menu.handle("persistent", &paths, &mut session_args, false)?
+                .unwrap()
+                .contains("Saved for this session only")
+        );
+        assert_eq!(
+            crate::model_settings::selection(&paths, &session_args)?,
+            ("new".into(), "persistent".into(), false)
+        );
+        assert_eq!(crate::model_settings::base(&paths, &args)?, config);
+        menu.pending = Some(switch());
+        menu.handle("/cancel", &paths, &mut args, false)?;
+        assert!(!menu.awaits_choice());
+        assert_eq!(crate::model_settings::base(&paths, &args)?, config);
+
+        menu.pending = Some(switch());
+        menu.handle("new", &paths, &mut args, false)?;
+        config["budget"]["models"]["new"]["supported_reasoning_efforts"] = json!(["low"]);
+        state::atomic(&file, &config)?;
+        assert!(
+            menu.handle("high", &paths, &mut args, false)
+                .unwrap_err()
+                .to_string()
+                .contains("does not support")
+        );
+        assert_eq!(args, ["--model=old"]);
+        assert_eq!(crate::model_settings::base(&paths, &args)?, config);
+        menu.pending = Some(switch());
+        menu.handle("2", &paths, &mut args, false)?;
+        let saved = menu.handle("low", &paths, &mut args, false)?.unwrap();
+        assert!(saved.contains("4096 tokens"), "{saved}");
+        assert!(args.is_empty());
+        let value = crate::model_settings::base(&paths, &args)?;
+        assert_eq!(value["model"], "new");
+        assert_eq!(value["extra_body"]["reasoning_effort"], "low");
+        assert_eq!(
+            value["budget"]["connections"]["openai:http://localhost"],
+            config["budget"]["models"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_selection_cannot_be_overwritten_by_disable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = isolated_paths(dir.path())?;
+        let file = paths.config_dir.join("native-plugins.json");
+        for record in [json!("broken"), Value::Null, json!([])] {
+            let original = json!({"chatgpt":record, "claude":{"enabled":true}});
+            state::atomic(&file, &original)?;
+            let mut menu = Menu::default();
+            let error = menu
+                .handle("/plugins disable chatgpt", &paths, &mut vec![], false)
+                .unwrap_err();
+            assert!(error.is::<InvalidNativePluginRecord>());
+            assert_eq!(error.to_string(), "Invalid native plugin record");
+            assert_eq!(selection(&paths)?, original);
+            assert!(!menu.working());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_login_and_catalog_jobs_commit_only_the_selected_scope() -> Result<()> {
+        use std::{env, os::unix::fs::PermissionsExt};
+
+        // The child resolves proxy and capability caches via AppPaths::desktop().
+        if env::var_os("I_TEST_MENU_CHILD").is_none() {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().canonicalize()?;
+            let mut child = Command::new(env::current_exe()?);
+            child
+                .env_clear()
+                .current_dir(&root)
+                .env("HOME", &root)
+                .env("PATH", &root)
+                .env("TMPDIR", &root)
+                .env("I_TEST_MENU_CHILD", "1")
+                .arg("staged_login_and_catalog_jobs_commit_only_the_selected_scope");
+            if let Some(profile) = env::var_os("LLVM_PROFILE_FILE") {
+                child.env("LLVM_PROFILE_FILE", profile);
+            }
+            assert!(child.status()?.success());
+            assert!(root.join("committed").is_file());
+            return Ok(());
+        }
+        for key in ["HOME", "PATH", "TMPDIR"] {
+            assert_eq!(env::var_os(key).unwrap(), env::current_dir()?.as_os_str());
+        }
+        let paths = isolated_paths(&env::current_dir()?)?;
+        let file = paths.config_dir.join("config.json");
+        let script = br#"#!/bin/sh
+case "$3" in
+  login) printf '{"signed_in":true}' ;;
+  models) test ! -f "$HOME/offline" || exit 1
+          printf '{"models":[{"id":"local"},{"id":"other"}]}' ;;
+  *) exit 2 ;;
+esac
+"#;
+        let helper = install_fixture(&paths, script, true)?;
+        fs::set_permissions(helper, fs::Permissions::from_mode(0o700))?;
+        let mut menu = Menu::default();
+        let mut args = vec![];
+        let mut input = |menu: &mut Menu, line: &str| -> Result<String> {
+            menu.handle(line, &paths, &mut args, false)?
+                .context("expected a menu response")
+        };
+        let poll = |menu: &mut Menu| -> Result<String> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(message) = menu.poll(&paths)? {
+                    return Ok(message);
+                }
+                ensure!(std::time::Instant::now() < deadline, "fixture job stalled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        input(&mut menu, "/login")?;
+        assert_eq!(menu.picker(&paths, &[], false).unwrap().options[0].1, "2");
+        input(&mut menu, "2")?;
+        let staged = menu
+            .job
+            .as_ref()
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_owned();
+        assert!(menu.working());
+        assert!(input(&mut menu, "wait")?.contains("waiting for provider"));
+        input(&mut menu, "/cancel")?;
+        assert!(!staged.exists());
+        assert!(menu.poll(&paths)?.is_none());
+
+        fs::write("offline", "")?;
+        input(&mut menu, "/login claude")?;
+        assert!(poll(&mut menu)?.contains("Signed in"));
+        assert!(!menu.loading_models());
+        assert!(poll(&mut menu)?.contains("manually"));
+        assert!(menu.picker(&paths, &[], false).is_none());
+        assert!(input(&mut menu, "bad\tname")?.contains("invalid model ID"));
+        input(&mut menu, "/cancel")?;
+        assert!(!file.exists());
+        assert_eq!(
+            fs::read_dir(paths.data_dir.join("connections/accounts/claude"))?.count(),
+            0
+        );
+
+        fs::remove_file("offline")?;
+        input(&mut menu, "/login claude")?;
+        poll(&mut menu)?;
+        poll(&mut menu)?;
+        assert_eq!(menu.picker(&paths, &[], false).unwrap().options.len(), 2);
+        for invalid in ["0", "3", " ", &"x".repeat(257)] {
+            input(&mut menu, invalid)?;
+            assert!(menu.awaits_choice());
+            assert!(!file.exists());
+        }
+        input(&mut menu, "1")?;
+        let saved = fs::read(&file)?;
+        let mut config: Value = serde_json::from_slice(&saved)?;
+        assert_eq!(config["model"], "local");
+        check_connection(&paths, &config["provider"])?;
+        assert!(input(&mut menu, "/model")?.contains("Cached"));
+        input(&mut menu, "/cancel")?;
+
+        fs::write("offline", "")?;
+        input(&mut menu, "/model refresh")?;
+        assert!(menu.loading_models());
+        assert!(poll(&mut menu)?.contains("model unchanged"));
+        assert!(!menu.awaits_choice());
+        assert_eq!(fs::read(&file)?, saved);
+        fs::remove_file("offline")?;
+        input(&mut menu, "/model refresh")?;
+        assert!(poll(&mut menu)?.contains("Choose a model"));
+        input(&mut menu, "/cancel")?;
+        input(&mut menu, "/model refresh")?;
+        config["provider"]["exec"][2] = json!(paths.data_dir.join("changed"));
+        state::atomic(&file, &config)?;
+        assert!(
+            poll(&mut menu)
+                .unwrap_err()
+                .to_string()
+                .contains("account changed")
+        );
+        assert!(!menu.awaits_choice());
+        assert_eq!(crate::model_settings::base(&paths, &[])?, config);
+        fs::write("committed", "")?;
+        Ok(())
     }
 }

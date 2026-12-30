@@ -48,6 +48,10 @@ class WebsiteTests(unittest.TestCase):
                 if target.is_dir():
                     target /= "index.html"
                 self.assertTrue(target.is_file(), f"{page.relative_to(output)} -> {path}")
+        fleet = (output / "docs/fleet-threads/index.html").read_text()
+        self.assertIn('href="/docs/fleet-autonomy.goal/"', fleet)
+        for name in ("fleet-autonomy.verify.json", "fleet-autonomy.bench.json"):
+            self.assertIn(f'href="https://github.com/qinains/i/blob/main/docs/{name}"', fleet)
         plugin_page = (output / "plugins/index.html").read_text()
         self.assertIn("/app/?view=plugins", plugin_page)
         self.assertIn("connect-src 'self' https://qinains.github.io;", plugin_page)

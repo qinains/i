@@ -133,7 +133,7 @@ function category(row){
   if(row.stage==='tool.verification') return 'verification';
   if(row.stage.startsWith('tool.')) return 'tools';
   if(row.stage==='metrics.prefix'||row.stage==='metrics.cache_refresh'||row.body?.purpose==='cache_refresh') return 'cache';
-  if(row.stage==='metrics.usage'||row.stage==='metrics.turn'||row.stage==='metrics.compaction') return 'context';
+  if(row.stage==='metrics.usage'||row.stage==='metrics.turn'||row.stage==='metrics.compaction'||row.stage==='debug.fold') return 'context';
   return 'network';
 }
 // Avoid fetching the entire retained history on first paint.
@@ -344,12 +344,19 @@ function append(row,first) {
     }catch{copy.textContent='复制失败';}
     setTimeout(()=>copy.textContent='复制预览',1600);
   };
-  detail.ontoggle=()=>{ if(detail.open) showJSON(item); else raw.textContent=''; };
+  detail.ontoggle=()=>{
+    if(!detail.open) raw.replaceChildren();
+    else if(!raw.hasChildNodes()) showJSON(item);
+  };
   rows.set(row.sequence,item);
   el('feed').append(node);
   if(category(row)==='network'){
     if(wire) visibleWire.observe(wire);
-    else detail.open=true;
+    else {
+      // The toggle event runs later, after update() has already positioned the feed.
+      detail.open=true;
+      showJSON(item);
+    }
   }
 }
 // Samples are immutable. Retain the match, not a second copy of the payload.
@@ -412,6 +419,7 @@ function update(data) {
   const top=anchor?.getBoundingClientRect().top;
   const reset=data.first==null || captureOrigin!==data.origin || (data.origin==null && data.first>cursor);
   captureOrigin=data.origin;
+  updateFolds(data,reset);
   if(reset) { visibleWire.disconnect(); rows.clear(); el('feed').replaceChildren(); cursor=unread=0; }
   for(const [id,item] of rows) if(id<data.first) {
     if(item.node===anchor) { item.expired=true; continue; }

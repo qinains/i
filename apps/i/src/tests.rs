@@ -1,6 +1,9 @@
 use super::*;
 use tempfile::TempDir;
 
+mod archive_inputs;
+mod handoff;
+
 #[test]
 #[ignore = "read-only check of an explicitly selected idle session"]
 fn inspect_working_set() -> Result<()> {
@@ -112,6 +115,128 @@ fn auto_approval_flag_names_replace_yes() {
     assert!(Args::try_parse_from(["i", "--yes", "test"]).is_err());
     assert!(!Args::try_parse_from(["i", "test"]).unwrap().yes);
 }
+
+async fn session_command(root: &Path, path: &Path, flags: &[&str]) -> Result<()> {
+    let args = Args::try_parse_from(
+        [
+            "i",
+            "--dir",
+            root.to_str().unwrap(),
+            "--session",
+            path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .chain(flags.iter().copied()),
+    )?;
+    commands::execute(args, i18n::I18n::load("en", root)).await
+}
+
+#[tokio::test]
+async fn history_commands_preserve_pending_calls_on_denial_and_read() -> Result<()> {
+    use i_session::session_log::{Writer, inspect};
+    let (_dir, ws) = workspace();
+    let path = ws.root.join("saved.json");
+    let mut writer = Writer::open(&path, &ws.root)?;
+    writer.commit(&[json!({"role":"user","content":"saved"})], &Value::Null)?;
+    writer.begin(&json!({"calls":[{"id":"pending","status":"waiting_approval"}]}))?;
+    drop(writer);
+    let before = inspect(&path)?;
+    let owner = session_lock::SessionLock::acquire(&path)?;
+    let long = "x".repeat(1025);
+    for (flags, reason) in [
+        (&["search"][..], "--history-query"),
+        (&["search", "--history-query", "  "], "--history-query"),
+        (&["search", "--history-query", &long], "--history-query"),
+        (&["page", "--history-query", "saved"], "--history-query"),
+        (
+            &["verify-history", "--history-start", "0"],
+            "--history-start",
+        ),
+        (
+            &["page", "--session-bundle", "unused"],
+            "unexpected session bundle",
+        ),
+        (&["verify-history"], "session is in use"),
+        (&["reindex-history"], "session is in use"),
+        (&["search", "--history-query", "saved"], "session is in use"),
+    ] {
+        let args = [&["--sessions"][..], flags].concat();
+        let error = session_command(&ws.root, &path, &args).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{flags:?}: {error:#}");
+        assert_eq!(inspect(&path)?, before);
+    }
+    drop(owner);
+    let other = TempDir::new()?;
+    let verify = ["--sessions", "verify-history"];
+    let error = session_command(other.path(), &path, &verify)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("workspace mismatch"));
+    let error = session_command(&ws.root, &path, &["--sessions", "reindex-history"])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no eligible sealed blocks"));
+    session_command(&ws.root, &path, &verify).await?;
+    session_command(
+        &ws.root,
+        &path,
+        &["--sessions", "search", "--history-query", "absent"],
+    )
+    .await?;
+    assert_eq!(inspect(&path)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_card_changes_require_valid_input_and_exclusive_access() -> Result<()> {
+    use i_session::session_log::inspect;
+    let (_dir, ws) = workspace();
+    let path = ws.root.join("saved.json");
+    let file = ws.root.join("card.json");
+    let set = [
+        "--task-card",
+        "set",
+        "--task-card-file",
+        file.to_str().unwrap(),
+    ];
+    let clear = ["--task-card", "clear"];
+    assert!(session_command(&ws.root, &path, &clear).await.is_err());
+    assert!(!path.exists());
+    fs::write(
+        &file,
+        json!({"goal":"review","constraints":["read only"]}).to_string(),
+    )?;
+    session_command(&ws.root, &path, &set).await?;
+    let before = inspect(&path)?;
+    assert_eq!(before["task_card"]["goal"], "review");
+    session_command(&ws.root, &path, &["--task-card", "show"]).await?;
+    let owner = session_lock::SessionLock::acquire(&path)?;
+    fs::write(&file, json!({"goal":"replace"}).to_string())?;
+    for flags in [&clear[..], &set] {
+        let error = session_command(&ws.root, &path, flags).await.unwrap_err();
+        assert!(error.to_string().contains("session is in use"));
+        assert_eq!(inspect(&path)?, before);
+    }
+    drop(owner);
+    for invalid in [
+        Value::Null,
+        json!({"goal":" "}),
+        json!({"goal":"edit","auto_approve":true}),
+        json!({"goal":"edit","next":["a\u{1b}"]}),
+        json!({"goal":"edit","done_when":vec!["x";13]}),
+        json!({"goal":"edit","evidence":["x".repeat(1025)]}),
+    ] {
+        fs::write(&file, invalid.to_string())?;
+        assert!(session_command(&ws.root, &path, &set).await.is_err());
+        assert_eq!(inspect(&path)?, before);
+    }
+    session_command(&ws.root, &path, &clear).await?;
+    let after = inspect(&path)?;
+    assert!(after.get("task_card").is_none());
+    assert_eq!(after["messages"], before["messages"]);
+    Ok(())
+}
+
 fn rpc(exec: &Value, input: &Value, dir: &Path, limit: usize) -> Result<Value> {
     let home = tempfile::tempdir()?;
     let mut input = input.clone();
@@ -258,11 +383,27 @@ fn api_config_validation() {
     let config = load_config(Some(&path)).unwrap();
     assert_eq!(config.api_key.as_deref(), Some("direct-key"));
     assert_eq!(config.api_key_env.as_deref(), Some("FALLBACK_KEY"));
+    assert!(!config.uncertain_retries.allows(0));
+    fs::write(&path, r#"{"uncertain_retries":3,"network_retries":2}"#).unwrap();
+    let retries = load_config(Some(&path)).unwrap().uncertain_retries;
+    assert!(retries.allows(2));
+    assert!(!retries.allows(3));
+    fs::write(&path, r#"{"uncertain_retries":"unlimited"}"#).unwrap();
+    assert!(
+        load_config(Some(&path))
+            .unwrap()
+            .uncertain_retries
+            .allows(u64::MAX)
+    );
     for invalid in [
         r#"{"protocol":123}"#,
         r#"{"max_tokens":"wrong"}"#,
         r#"{"network_retries":9}"#,
         r#"{"network_retries":-1}"#,
+        r#"{"uncertain_retries":4}"#,
+        r#"{"uncertain_retries":-1}"#,
+        r#"{"uncertain_retries":true}"#,
+        r#"{"uncertain_retries":"forever"}"#,
         r#"{"proxy":true}"#,
     ] {
         fs::write(&path, invalid).unwrap();
@@ -964,6 +1105,158 @@ fn shell_runs_on_native_platform() {
 }
 
 #[tokio::test]
+async fn download_does_not_replace_a_file_created_after_the_overwrite_check() -> Result<()> {
+    let (_dir, ws) = workspace();
+    let plugins = load_plugins(None)?;
+    let target = ws.root.join(".i/downloads/report.zip");
+    std::fs::write(ws.root.join("notes"), b"export me")?;
+    let result = ws
+        .dispatch_tool(
+            "download",
+            &json!({"paths":["notes"],"filename":"report.zip"}),
+            &plugins,
+            8,
+            ToolLifecycle {
+                api: None,
+                parallel_read: false,
+                load_output: &|_, _| unreachable!(),
+                waiting: &|| panic!("first save needs no overwrite approval"),
+                executing: || {
+                    std::fs::create_dir_all(target.parent().unwrap())?;
+                    std::fs::write(&target, b"another writer")?;
+                    Ok(())
+                },
+                cancelled: &|| false,
+                record: None,
+            },
+        )
+        .await;
+    assert!(result.is_err(), "unexpected overwrite: {result:?}");
+    assert_eq!(std::fs::read(&target)?, b"another writer");
+    assert_eq!(std::fs::read_dir(target.parent().unwrap())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_checks_cancellation_before_publishing_an_approved_replacement() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, ws) = workspace();
+    let mut plugins = load_plugins(None)?;
+    plugins.allow_all = true;
+    let args = json!({"paths":["notes"],"filename":"report.zip"});
+    let target = ws.root.join(".i/downloads/report.zip");
+    std::fs::write(ws.root.join("notes"), b"export me")?;
+    let first = ws.tool("download", &args, &plugins, 8, &|| false).await?;
+    assert!(
+        first["output"]
+            .as_str()
+            .unwrap()
+            .contains("report.zip (1 entries)")
+    );
+    let before = std::fs::read(&target)?;
+    assert!(before.starts_with(b"PK\x03\x04"));
+    std::fs::write(ws.root.join("notes"), b"changed")?;
+    let cancelled = AtomicBool::new(false);
+    let result = ws
+        .dispatch_tool(
+            "download",
+            &args,
+            &plugins,
+            8,
+            ToolLifecycle {
+                api: None,
+                parallel_read: false,
+                load_output: &|_, _| unreachable!(),
+                waiting: &|| panic!("local auto mode"),
+                executing: || {
+                    cancelled.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+                cancelled: &|| cancelled.load(Ordering::Relaxed),
+                record: None,
+            },
+        )
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "cancelled");
+    assert_eq!(std::fs::read(&target)?, before);
+    ws.tool("download", &args, &plugins, 8, &|| false).await?;
+    assert_ne!(std::fs::read(&target)?, before);
+    assert_eq!(std::fs::read_dir(target.parent().unwrap())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_failed_replacement_leaves_no_staged_zip_or_modified_directory() -> Result<()> {
+    let (_dir, ws) = workspace();
+    let mut plugins = load_plugins(None)?;
+    plugins.allow_all = true;
+    let target = ws.root.join(".i/downloads/report.zip");
+    std::fs::create_dir_all(&target)?;
+    std::fs::write(target.join("existing"), b"keep")?;
+    std::fs::write(ws.root.join("notes"), b"export me")?;
+    let error = ws
+        .tool(
+            "download",
+            &json!({"paths":["notes"],"filename":"report.zip"}),
+            &plugins,
+            8,
+            &|| false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(std::fs::read(target.join("existing"))?, b"keep");
+    assert_eq!(
+        std::fs::read_dir(target.parent().unwrap())?.count(),
+        1,
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_refused_overwrite_and_invalid_selection_leave_the_zip_alone() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_dir, ws) = workspace();
+    let plugins = load_plugins(None)?;
+    let target = ws.root.join(".i/downloads/report.zip");
+    std::fs::create_dir_all(target.parent().unwrap())?;
+    std::fs::write(&target, "do not replace")?;
+    std::fs::write(ws.root.join("notes"), b"export me")?;
+    let prompts = AtomicUsize::new(0);
+    for (source, expected) in [("missing", 0), ("notes", 1)] {
+        let result = ws
+            .dispatch_tool(
+                "download",
+                &json!({"paths":[source],"filename":"report.zip"}),
+                &plugins,
+                8,
+                ToolLifecycle {
+                    api: None,
+                    parallel_read: false,
+                    load_output: &|_, _| unreachable!(),
+                    waiting: &|| {
+                        prompts.fetch_add(1, Ordering::Relaxed);
+                        anyhow::bail!("overwrite approval unavailable")
+                    },
+                    executing: || panic!("no permission to write"),
+                    cancelled: &|| false,
+                    record: None,
+                },
+            )
+            .await;
+        let error = result.unwrap_err();
+        assert_eq!(prompts.load(Ordering::Relaxed), expected);
+        assert_eq!(
+            error.to_string() == "overwrite approval unavailable",
+            expected == 1
+        );
+        assert_eq!(std::fs::read(&target)?, b"do not replace");
+        assert_eq!(std::fs::read_dir(target.parent().unwrap())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (_dir, mut ws) = workspace();
@@ -981,6 +1274,7 @@ async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
     let check = || cancelled.load(Ordering::Relaxed);
     let lifecycle = || ToolLifecycle {
         api: None,
+        parallel_read: false,
         waiting: &|| Ok(()),
         executing: &|| Ok(()),
         cancelled: &check,

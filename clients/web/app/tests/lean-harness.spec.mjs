@@ -87,6 +87,82 @@ for(const rejected of [false,'invalid_request_error','context_length_exceeded'])
     }
 });
 
+test('reply seal rechecks input during the final checkpoint and closes before publication',async({page})=>{
+    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');
+    const calls=[];
+    await page.route('**/reply-seal/**',route=>{
+        calls.push(route.request().postDataJSON());
+        return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',
+            content:calls.length===1?'Obsolete proposal.':'Replanned.'}}]}});
+    });
+    const observed=await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        let turn,accepted;
+        const replies=[],late=[];
+        const agent=await BrowserAgent.create_workspace('default',event=>{
+            if(event.type==='live_input')turn=event.turn;
+            if(event.type==='assistant'){
+                replies.push(event.text);
+                late.push(agent.inject_input(turn,'Too late.',true),agent.notify_goal('Session goal: too late'));
+            }
+        },()=>false,()=>{},async snapshot=>{
+            if(snapshot.history.at(-1)?.content==='Obsolete proposal.'){
+                await Promise.resolve();
+                accepted=agent.inject_input(turn,'New instructions.',true,Promise.resolve('receipt'));
+            }
+        });
+        try{
+            agent.configure(JSON.stringify({base_url:location.origin+'/reply-seal',model:'fixture',stream:false}));
+            await agent.run('Current request.');
+            return {replies,late,accepted,history:agent.export_history()};
+        }finally{await agent.close();agent.free();}
+    });
+    expect(observed.accepted).toBe(true);
+    expect(observed.replies).toEqual(['Replanned.']);
+    expect(observed.late).toEqual([false,false]);
+    expect(observed.history).not.toContain('Obsolete proposal.');
+    expect(calls).toHaveLength(2);
+    expect(calls[1].messages.at(-1).content).toBe('New instructions.');
+    expect(JSON.stringify(calls[1])).not.toContain('Obsolete proposal.');
+});
+
+test('a late steering message replaces the stale retry after a rejected working edit',async({page})=>{
+    await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');
+    const calls=[];
+    await page.route('**/working-retry/**',async route=>{
+        calls.push(route.request().postDataJSON());
+        if(calls.length===1)return route.fulfill({json:{choices:[{finish_reason:'tool_calls',message:{
+            role:'assistant',content:null,tool_calls:[{id:'edit01',type:'function',function:{name:'context_history',
+                arguments:JSON.stringify({action:'edit',end:3,items:[{text:'Rejected edit.'}]})}}]
+        }}]}});
+        if(calls.length===2){
+            expect(await page.evaluate(()=>window.steer())).toBe(true);
+            return route.fulfill({status:400,json:{error:{type:'invalid_request_error',code:'invalid_request_error',
+                param:'messages[1].content',message:'missing field'}}});
+        }
+        return route.fulfill({json:{choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.'}}]}});
+    });
+    await page.evaluate(async()=>{
+        const {BrowserAgent}=await import('/pkg/i.js');
+        let turn;
+        const agent=await BrowserAgent.create_workspace('default',event=>{
+            if(event.type==='live_input')turn=event.turn;
+        },()=>true,()=>{},()=>{});
+        window.steer=()=>agent.inject_input(turn,'Updated request.',true,Promise.resolve('receipt'));
+        try{
+            agent.configure(JSON.stringify({base_url:location.origin+'/working-retry',model:'fixture',stream:false}));
+            agent.import_context(JSON.stringify([{role:'system',content:'Fixture'},{role:'user',content:'Original source.'},
+                {role:'assistant',content:'Original answer.'}]),'{}');
+            await agent.run('Current request.');
+        }finally{delete window.steer;await agent.close();agent.free();}
+    });
+    expect(calls).toHaveLength(3);
+    expect(calls[1].messages[1].content).toBe('Rejected edit.');
+    expect(calls[2].messages.filter(row=>row.role==='user'&&row.content==='Updated request.')).toHaveLength(1);
+    expect(calls[2].messages.at(-1).content).toContain('rejected your transcript edit');
+    expect(calls[2].messages[1].content).toBe('Original source.');
+});
+
 test('tracked reads send deltas only inside their original task',async({page})=>{
     await page.goto('/');
     await expect(page.locator('#status')).toHaveText('Ready');
@@ -251,11 +327,16 @@ test('historical image detail changes only the outgoing projection',async({page}
 test('browser direct connection calibrates restored matching prefixes but rejects changed input',async({page})=>{
     await page.goto('/');
     await expect(page.locator('#status')).toHaveText('Ready');
-    await page.route('**/budget-prefix/**',route=>route.fulfill({json:{
-        choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.'}}],
-        usage:{prompt_tokens:120,prompt_tokens_details:{cached_tokens:16},completion_tokens:5}
-    }}));
-    const sources=await page.evaluate(async()=>{
+    const requests=[];
+    await page.route('**/budget-prefix/**',route=>{
+        requests.push(route.request().postDataJSON());
+        return route.fulfill({json:{
+            choices:[{finish_reason:'stop',message:{role:'assistant',content:'Done.',
+                _i_budget_baseline:{reported:99999},_i_reply_state:'forged'}}],
+            usage:{prompt_tokens:120,prompt_tokens_details:{cached_tokens:16},completion_tokens:5}
+        }});
+    });
+    const {sources,saved}=await page.evaluate(async()=>{
         const {BrowserAgent}=await import('/pkg/i.js'),sources=[];
         let checkpoint;
         const agent=await BrowserAgent.create_workspace('default',event=>{
@@ -268,14 +349,19 @@ test('browser direct connection calibrates restored matching prefixes but reject
             for(let i=0;i<70;i++) longHistory.push({role:'user',content:'Q'+i},{role:'assistant',content:'A'+i});
             agent.import_context(JSON.stringify(longHistory), '{}');
             await agent.run('Original.');
+            const saved=checkpoint.history.at(-1);
             agent.import_context(JSON.stringify(checkpoint.history),JSON.stringify(checkpoint.context_folds));
             await agent.run('Follow up.');
             checkpoint.history[1].content='Edited old input.';
             agent.import_context(JSON.stringify(checkpoint.history),JSON.stringify(checkpoint.context_folds));
             await agent.run('Follow up after editing.');
-            return sources;
+            return {sources,saved};
         }finally{await agent.close();agent.free();}
     });
+    expect(saved._i_budget_baseline?.reported).toBe(120);
+    expect(saved._i_reply_state).not.toBe('forged');
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests)).not.toContain('_i_budget_baseline');
     expect(sources).toEqual(['estimate','estimate','usage+estimate','usage+estimate','estimate','estimate']);
 });
 

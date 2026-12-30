@@ -138,6 +138,8 @@ use std::{
 #[derive(Deserialize)]
 struct Header<'a> {
     version: u64,
+    #[serde(default)]
+    segments: Vec<super::segments::Part>,
     workspace: String,
     log_generation: Option<String>,
     #[serde(default)]
@@ -148,6 +150,8 @@ struct Header<'a> {
     journal: Option<&'a RawValue>,
     #[serde(borrow)]
     task_card: Option<&'a RawValue>,
+    #[serde(borrow)]
+    fork_origin: Option<&'a RawValue>,
     #[serde(borrow)]
     session_meter: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -245,9 +249,14 @@ fn append(
 pub struct Index {
     folds: Option<(Span, bool)>,
     snapshot: Mutex<File>,
+    path: std::path::PathBuf,
+    parts: Vec<(usize, super::segments::Part)>,
+    cache: Mutex<Option<(usize, Vec<u8>)>>,
     journal: Option<Mutex<File>>,
     workspace: String,
     pub metadata: Value,
+    // The public display index deliberately strips call IDs and result payloads.
+    pub(crate) tool_receipts: std::collections::HashMap<String, i_protocol::harness::HarnessEvent>,
     // A commit can only retain a prefix and replace its suffix. All rows
     // from the original snapshot therefore precede all journal rows.
     snapshot_count: usize,
@@ -274,18 +283,22 @@ fn open(path: &Path, limit: usize) -> Result<(File, Vec<u8>)> {
     Ok((file, bytes))
 }
 
+pub(super) fn position_id(runs: &[(usize, uuid::Uuid)], len: usize, n: usize) -> Option<String> {
+    if n >= len {
+        return None;
+    }
+    let i = runs.partition_point(|(start, _)| *start <= n);
+    let (start, seed) = runs.get(i.checked_sub(1)?)?;
+    Some(format!("{}:{}", seed.simple(), n - start))
+}
+
 impl Index {
     #[cfg(test)]
     pub fn retained_span_bytes(&self) -> usize {
         self.spans.capacity() * std::mem::size_of::<Span>()
     }
     pub fn message_id(&self, n: usize) -> Option<String> {
-        if n >= self.len() {
-            return None;
-        }
-        let i = self.runs.partition_point(|(start, _)| *start <= n);
-        let (start, seed) = self.runs.get(i.checked_sub(1)?)?;
-        Some(format!("{}:{}", seed.simple(), n - start))
+        position_id(&self.runs, self.len(), n)
     }
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
@@ -305,7 +318,22 @@ impl Index {
                 .clone()
                 .context("missing interrupted question");
         }
-        self.read(position)
+        let mut row = self.read(position)?;
+        if row["role"] == "user"
+            && row["_i_local_input"] == true
+            && let Some(text) = row["content"].as_str()
+            && let Some(reply) = crate::dialogue::matched_reply(
+                self,
+                position,
+                text,
+                row["_steering_id"].as_str(),
+                &serde_json::from_value::<Vec<String>>(row["_i_reviewed_inputs"].clone())
+                    .unwrap_or_default(),
+            )?
+        {
+            row["content"] = Value::String(reply);
+        }
+        Ok(row)
     }
     /// Soft source byte budget. Readers finish at least one visible entry,
     /// keeping tool calls and their results together across page boundaries.
@@ -347,6 +375,26 @@ impl Index {
             .spans
             .get(position)
             .context("invalid session position")?;
+        if position < self.snapshot_count {
+            let i = self.parts.partition_point(|(end, _)| *end <= position);
+            if let Some((_, part)) = self.parts.get(i) {
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("session segment unavailable"))?;
+                if cache.as_ref().is_none_or(|(id, _)| *id != i) {
+                    *cache = Some((i, part.read(&self.path)?));
+                }
+                let data = &cache.as_ref().unwrap().1;
+                let start = span.start as usize;
+                let raw = data
+                    .get(start..start + span.len as usize)
+                    .context("invalid archived message")?;
+                ensure!(fingerprint(raw) == span.hash, "archived message changed");
+                check_shape(raw)?;
+                return Ok(serde_json::from_slice(raw)?);
+            }
+        }
         self.read_span(span, position >= self.snapshot_count)
     }
     pub fn projection_stats(&self) -> Result<i_context_budget::ProjectionStats> {
@@ -411,13 +459,14 @@ impl Index {
             let (snapshot, bytes) = open(path, SNAPSHOT_MAX)?;
             let header: Header = serde_json::from_slice(&bytes)?;
             ensure!(
-                header.version == 1 && workspace.is_none_or(|w| Path::new(&header.workspace) == w),
+                workspace.is_none_or(|w| Path::new(&header.workspace) == w),
                 "invalid session or workspace"
             );
             let mut state = json!({});
             for (name, value) in [
                 ("journal", header.journal),
                 ("task_card", header.task_card),
+                ("fork_origin", header.fork_origin),
                 ("session_meter", header.session_meter),
             ] {
                 if let Some(raw) = value {
@@ -435,7 +484,24 @@ impl Index {
                 .map(|raw| Some(fold_span(raw, &bytes, false)))
                 .collect();
             let mut roles = Roles::default();
-            let mut spans = header.messages.locate(&bytes, &mut roles, 0)?;
+            ensure!(
+                super::segments::validate(header.version, &header.segments)? <= super::FULL_MAX
+                    && header.segments.iter().map(|p| p.count).sum::<usize>() <= MAX_MESSAGES,
+                "history too large for full display index; use --sessions page"
+            );
+            let mut parts = Vec::new();
+            let mut spans = Vec::new();
+            for part in header.segments {
+                let data = part.read(path)?;
+                let rows: Messages = serde_json::from_slice(&data)?;
+                ensure!(
+                    rows.spans.len() == part.count,
+                    "session segment count mismatch"
+                );
+                append(&mut spans, &mut roles, &data, rows)?;
+                parts.push((spans.len(), part));
+            }
+            append(&mut spans, &mut roles, &bytes, header.messages)?;
             let mut snapshot_count = spans.len();
             let workspace_name = header.workspace;
             let mut runs = header.message_runs;
@@ -498,7 +564,7 @@ impl Index {
                             )?;
                             state.as_object_mut().unwrap().remove("journal");
                         }
-                        "batch" | "archived" | "tool" | "task_card" | "meter" => {
+                        "batch" | "archived" | "tool" | "task_card" | "meter" | "forked" => {
                             check_shape(frame.change.get().as_bytes())?;
                             apply(&mut state, serde_json::from_str(frame.change.get())?)?
                         }
@@ -532,16 +598,37 @@ impl Index {
                 continue;
             }
             let question = crate::dialogue::interrupted_question(&state["journal"]);
-            if let Some(journal) = state.get_mut("journal") {
+            let tool_receipts = state["journal"]["calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|call| {
+                    use i_protocol::harness::HarnessEvent as E;
+                    let id = call["id"].as_str()?;
+                    let event = match call["status"].as_str() {
+                        Some("finished") => crate::steering::saved_tool_event(&call["result"]),
+                        Some("waiting_user") => E::ToolCancelled,
+                        Some("waiting_approval" | "pending") => E::ToolSkipped,
+                        _ => E::ToolUnknown,
+                    };
+                    Some((id.to_owned(), event))
+                })
+                .collect();
+            if let Some(journal) = state.get_mut("journal").filter(|row| !row.is_null()) {
+                let details = crate::dialogue::recovery_details(journal);
                 let statuses=journal["calls"].as_array().map(|calls|calls.iter().map(|c|json!({"status":c.get("status").cloned().unwrap_or(json!("pending"))})).collect::<Vec<_>>());
-                *journal = json!({"calls":statuses});
+                *journal = json!({"calls":statuses,"details":details});
             }
             return Ok(Self {
                 folds,
                 snapshot: Mutex::new(snapshot),
+                parts,
+                path: path.into(),
+                cache: Mutex::new(None),
                 journal: journal.map(Mutex::new),
                 workspace: workspace_name,
                 metadata: state,
+                tool_receipts,
                 snapshot_count,
                 spans,
                 roles,
@@ -604,8 +691,105 @@ mod tests {
         let next = Index::shared(&path, Some(dir.path())).unwrap();
         assert!(!Arc::ptr_eq(&initial, &next));
         assert_ne!(initial.message_id(0), next.message_id(0));
+        let checkpoint = super::super::Checkpoint::open(&path, dir.path()).unwrap();
+        assert_eq!(checkpoint.message_id(0), next.message_id(0));
+        assert_eq!(checkpoint.message_id(1), None);
         assert_eq!(next.read(0).unwrap()["content"], "second");
         assert_eq!(initial.read(0).unwrap()["content"], "first");
+    }
+
+    #[test]
+    fn interrupted_batch_retains_outcomes_but_not_private_payloads_in_display_metadata()
+    -> Result<()> {
+        use i_protocol::harness::HarnessEvent as E;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let cases = [
+            ("finished", E::ToolFailed),
+            ("waiting_user", E::ToolCancelled),
+            ("waiting_approval", E::ToolSkipped),
+            ("pending", E::ToolSkipped),
+            ("executing", E::ToolUnknown),
+        ];
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for (status, _) in cases {
+            let id = format!("private-{status}");
+            calls.push(json!({"id":id,"function":{"name":"read","arguments":"private-path"}}));
+            results.push(json!({"id":id,"status":status}));
+        }
+        results[0]["result"] = json!({"output":"private-text","_i_harness_outcome":"tool_failed"});
+        results.push(json!({}));
+        let snapshot = serde_json::to_vec(&json!({
+            "version":1,"workspace":dir.path(),"messages":[],
+            "journal":{"assistant":{"tool_calls":calls},"calls":results}
+        }))?;
+        std::fs::write(&path, &snapshot)?;
+        let index = Index::build(&path, dir.path())?;
+        assert_eq!(index.tool_receipts.len(), cases.len());
+        let journal = &index.metadata["journal"];
+        for (n, (status, outcome)) in cases.into_iter().enumerate() {
+            assert_eq!(index.tool_receipts[&format!("private-{status}")], outcome);
+            assert_eq!(journal["calls"][n], json!({"status":status}));
+            assert_eq!(journal["details"][n]["name"], "read");
+        }
+        assert_eq!(journal["calls"][cases.len()], json!({"status":"pending"}));
+        assert!(!index.metadata.to_string().contains("private-"));
+        assert_eq!(index.dialogue_len(), 0);
+        assert!(index.dialogue_row(0).is_err());
+        assert_eq!(std::fs::read(path)?, snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_frame_is_not_cached_and_invalid_commits_do_not_replace_the_prefix() -> Result<()>
+    {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let generation = uuid::Uuid::new_v4().simple().to_string();
+        let log = super::super::log_path(&path, &generation)?;
+        let snapshot = serde_json::to_vec(&json!({"version":1,"workspace":dir.path(),
+            "log_generation":generation,"messages":[{"role":"user","content":"first"}]}))?;
+        fs::write(&path, &snapshot)?;
+        let load = || Index::shared(&path, Some(dir.path()));
+        assert!(load().is_err());
+        let frame = |seq: usize, change: Value| {
+            let body = json!({"seq":seq,"change":change}).to_string();
+            format!("{:x} {body}\n", Sha256::digest(body.as_bytes()))
+        };
+        let commit = json!({"op":"commit","keep":1,"tail":[{"role":"assistant","content":"回答"}]});
+        let data = frame(1, commit.clone());
+        fs::write(&log, &data.as_bytes()[..data.len() - 1])?;
+        let partial = load()?;
+        assert_eq!(partial.len(), 1);
+        assert!(partial.revision.is_none());
+        assert!(partial.read(1).is_err());
+        for (seq, change, reason) in [
+            (2, commit, "missing or reordered"),
+            (1, json!({"op":"unknown"}), "unknown session log entry"),
+            (1, json!({"op":"commit","tail":[]}), "missing commit prefix"),
+            (
+                1,
+                json!({"op":"commit","keep":2,"tail":[]}),
+                "invalid session commit prefix",
+            ),
+            (1, json!({"op":"commit","keep":0}), "missing commit tail"),
+        ] {
+            let bad = frame(seq, change);
+            fs::write(&log, &bad)?;
+            let error = load().err().context("invalid log was accepted")?;
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(fs::read_to_string(&log)?, bad);
+            assert_eq!(partial.read(0)?["content"], "first");
+        }
+        fs::write(&log, data)?;
+        let complete = load()?;
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete.read(1)?["content"], "回答");
+        assert!(Arc::ptr_eq(&complete, &load()?));
+        assert_eq!(fs::read(path)?, snapshot);
+        Ok(())
     }
 
     #[test]
@@ -638,6 +822,68 @@ mod tests {
                 assert_eq!(index.is_tool_output(i), role == 't');
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_multimodal_rows_decodes_escaped_ids_without_inventing_user_input() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let local = json!({"role":"user", "_i_local_input":true,
+            "content":[{"type":"text", "text":"question"}]});
+        let id = "step\"a\\b";
+        let answer = json!({"role":"tool", "tool_call_id":id, "content":"done"});
+        let snapshot = json!({"version":1, "workspace":dir.path(), "messages":[
+            {"content":"user"}, local, {"role":"assistant", "content":"tool"},
+            {"role":"tool","tool_call_id":7},answer
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&snapshot)?)?;
+        let index = Index::build(&path, dir.path())?;
+        assert_eq!(index.user_positions(), &[1]);
+        assert_eq!(index.dialogue_row(1)?, local);
+        assert_eq!(index.matching_tool_results(0..4, &[id]).count(), 0);
+        assert_eq!(index.matching_tool_results(0..5, &["7"]).count(), 0);
+        assert_eq!(
+            index
+                .matching_tool_results(0..5, &[id])
+                .collect::<Result<Vec<_>>>()?,
+            [answer]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_message_ranges_never_replace_a_readable_index_or_rewrite_the_snapshot() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let first = uuid::Uuid::from_u128(1);
+        let last = uuid::Uuid::from_u128(2);
+        let mut snapshot = json!({"version":1, "workspace":dir.path(),
+            "messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"}],
+            "message_runs":[[0,first],[1,last]]});
+        let original = serde_json::to_vec(&snapshot)?;
+        std::fs::write(&path, &original)?;
+        let prior = Index::shared(&path, Some(dir.path()))?;
+        assert_eq!(prior.message_id(0), Some(format!("{}:0", first.simple())));
+        assert_eq!(prior.message_id(1), Some(format!("{}:0", last.simple())));
+        for (start, end) in [(1, 0), (0, 0), (0, 3)] {
+            snapshot["message_runs"] = json!([[start, first], [end, last]]);
+            let corrupt = serde_json::to_vec_pretty(&snapshot)?;
+            let next = dir.path().join("replacement");
+            std::fs::write(&next, &corrupt)?;
+            std::fs::rename(next, &path)?;
+            let err = Index::shared(&path, Some(dir.path()))
+                .err()
+                .context("invalid ranges were accepted")?;
+            assert!(err.to_string().contains("invalid message ID ranges"));
+            assert_eq!(std::fs::read(&path)?, corrupt);
+            assert_eq!(prior.read(1)?["content"], "two");
+        }
+        std::fs::write(&path, original)?;
+        let restored = Index::shared(&path, Some(dir.path()))?;
+        assert_eq!(restored.message_id(1), prior.message_id(1));
+        assert_eq!(restored.read(0)?, prior.read(0)?);
         Ok(())
     }
 

@@ -56,6 +56,38 @@ pub fn stage<T>(mut write: impl FnMut() -> Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserve_retry_is_scoped_and_never_removes_an_unrelated_file() -> Result<()> {
+        let outer = tempfile::tempdir()?;
+        let inner = tempfile::tempdir()?;
+        let reserve = outer.path().join(FILE);
+        let unrelated = inner.path().join(FILE);
+        std::fs::File::create(&reserve)?.set_len(EMERGENCY)?;
+        std::fs::write(&unrelated, b"keep")?;
+        let no_space = || io::Error::from(io::ErrorKind::StorageFull);
+        with_reserve(outer.path(), || -> Result<()> {
+            let rejected = with_reserve(inner.path(), || stage::<()>(|| Err(no_space().into())));
+            assert!(full(&rejected.unwrap_err()));
+            assert_eq!(std::fs::read(&unrelated)?, b"keep");
+            assert!(reserve.exists());
+
+            let mut attempts = 0;
+            let result = stage(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(serde_json::Error::io(no_space()).into());
+                }
+                assert!(!reserve.exists());
+                Ok(42)
+            })?;
+            assert_eq!(result, 42);
+            assert_eq!(attempts, 2);
+            assert!(!release(outer.path()));
+            Ok(())
+        })
+    }
+
     #[test]
     fn only_retries_real_enospc_once_inside_owner_scope() -> Result<()> {
         let dir = tempfile::tempdir()?;

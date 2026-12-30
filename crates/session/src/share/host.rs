@@ -14,13 +14,27 @@ mod history;
 pub type ModelCatalog = fn(Option<&Path>) -> Result<(String, Vec<String>, serde_json::Value)>;
 pub struct SessionHost {
     pub(super) catalog: Option<ModelCatalog>,
+    session_id: Option<String>,
     history: Mutex<history::History>,
     pub(super) state: Arc<Mutex<Host>>,
     stopping: AtomicBool,
 }
 
+/// Opaque linkage only. Neither Share credentials nor the guest's text belong
+/// in the harness timeline. A nil submission is never a valid guest ticket.
+pub struct HarnessTurn {
+    pub(crate) session_id: Option<String>,
+    pub(crate) marker: uuid::Uuid,
+    pub(crate) ticket: Option<uuid::Uuid>,
+}
+
+fn turn_marker(key: uuid::Uuid) -> uuid::Uuid {
+    super::steering_marker(Some(key), uuid::Uuid::nil())
+}
+
 impl SessionHost {
     pub fn open(directory: &Path, session: Option<&Path>) -> Result<Self> {
+        let session_id = session.map(crate::steering::session_id).transpose()?;
         let mut host = Host::open_session(directory.join("submissions.json"), session)?;
         // A console restart may change approval settings. Never auto-run
         // queued submissions accepted by a previous instance.
@@ -42,6 +56,7 @@ impl SessionHost {
 
         Ok(Self {
             catalog: None,
+            session_id,
             state: Arc::new(Mutex::new(host)),
             history: Mutex::default(),
             stopping: AtomicBool::new(false),
@@ -281,13 +296,33 @@ impl SessionHost {
         private: bool,
         submission: Option<uuid::Uuid>,
     ) -> Result<Option<uuid::Uuid>> {
+        Ok(self
+            .begin_linked(text, private, submission)?
+            .map(|(key, _)| key))
+    }
+
+    pub fn begin_linked(
+        &self,
+        text: &str,
+        private: bool,
+        submission: Option<uuid::Uuid>,
+    ) -> Result<Option<(uuid::Uuid, HarnessTurn)>> {
         let mut host = self.state()?;
         ensure!(
             !self.is_stopping() && !host.stop_when_idle,
             "share host stopping"
         );
-        host.begin_turn(submission, private, text)
-            .map(|(_, key)| key)
+        let (_, key) = host.begin_turn(submission, private, text)?;
+        Ok(key.map(|key| {
+            (
+                key,
+                HarnessTurn {
+                    session_id: self.session_id.clone(),
+                    marker: turn_marker(key),
+                    ticket: submission.map(|id| super::steering_marker(Some(key), id)),
+                },
+            )
+        }))
     }
 
     pub fn finish(&self, status: i32, inbox: &Path) -> Result<()> {
@@ -306,12 +341,18 @@ impl SessionHost {
     pub fn deliver_steering(&self, inbox: &Path) -> Result<Vec<Input>> {
         let (turn, key, inputs) = {
             let mut host = self.state()?;
-            let Some(turn) = host.active_turn() else {
+            let (Some(turn), Some(key)) = (host.active_turn(), host.active_key()) else {
                 return Ok(Vec::new());
             };
+            ensure!(
+                self.session_id
+                    .as_deref()
+                    .is_none_or(|id| inbox.file_stem() == Some(id.as_ref())),
+                "Share inbox belongs to another session"
+            );
             (
                 turn,
-                host.active_key(),
+                key,
                 host.claim(Intent::Steer { turn }, super::MAX_SUBMISSIONS)?,
             )
         };
@@ -319,18 +360,19 @@ impl SessionHost {
             return Ok(inputs);
         }
         // Do not block guest connections on the runner's inbox lock.
-        crate::steering::enqueue_batch(
+        crate::steering::enqueue_shared_batch(
             inbox,
+            Some(turn_marker(key)),
             inputs
                 .iter()
-                .map(|i| (super::steering_marker(key, i.id), i.text.as_str())),
+                .map(|i| (super::steering_marker(Some(key), i.id), i.text.as_str())),
         )?;
         let mut host = self.state()?;
         ensure!(host.active_turn() == Some(turn), "stale turn");
         let receipts = host.commit(|journal| {
             inputs
                 .iter()
-                .map(|i| journal.apply(i.id, turn, key))
+                .map(|i| journal.apply(i.id, turn, Some(key)))
                 .collect::<Result<Vec<_>>>()
         })?;
         for (input, receipt) in inputs.iter().zip(receipts) {

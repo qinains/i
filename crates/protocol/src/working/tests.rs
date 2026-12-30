@@ -1,3 +1,29 @@
+#[test]
+fn async_safety_rejects_torn_provider_batches() -> Result<()> {
+    let call = json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]});
+    let a = json!({"role":"tool","tool_call_id":"a","content":"one"});
+    let b = json!({"role":"tool","tool_call_id":"b","content":"two"});
+    let gap = json!({"role":"user","content":"steer"});
+    assert!(responses_input(&json!([call, a])).is_err());
+    for bad in [
+        json!([a]),
+        json!([call, a, gap, b]),
+        json!([call, a, a]),
+        json!([{"role":"assistant","tool_calls":[{"id":"a"},{"id":"a"}]},a,a]),
+        json!([{"role":"user","tool_calls":[{"id":"a"}]},a]),
+        json!([{"role":"assistant","tool_calls":[{"id":""}]}]),
+        json!([{"role":"assistant","tool_calls":{}}]),
+        json!([{"role":"assistant","_responses_output":[{"type":"function_call","call_id":"hidden"}]}]),
+        json!([{"role":"assistant","_responses_output":[{"type":"function_call_output"}]}]),
+        json!([{"role":"assistant","_anthropic_content":[{"type":"tool_use","id":"hidden"}]}]),
+    ] {
+        assert!(responses_input(&bad).is_err(), "{bad}");
+    }
+    let good = json!([call, b, a, gap, call, a, b]);
+    assert_eq!(responses_input(&good)?.as_array().unwrap().len(), 9);
+    Ok(())
+}
+
 use super::*;
 use std::borrow::Cow;
 

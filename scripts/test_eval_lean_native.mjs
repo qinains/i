@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {promisify} from 'node:util';
 import {test} from 'node:test';
+import {runStress} from './goal_stress.mjs';
 import {attemptCheckpoint, suites} from './eval_lean_cases.mjs';
 import {rates,samples,verifyMeter} from '../tests/fixtures/provider-meter.mjs';
 import {trackedReads} from '../tests/fixtures/tracked-reads.mjs';
@@ -105,48 +106,40 @@ test('minimal and full disclosure retrieve the same evidence without changing wr
     }
 });
 
-test('concurrent goal writers elect one objective; only explicit resume submits again',{skip:!native},async t=>{
+test('concurrent goal writers cannot replace the owner; only explicit resume submits again',{skip:!native},async t=>{
     const root=await realpath(await mkdtemp(join(tmpdir(),'i-goal-')));
     t.after(()=>rm(root,{recursive:true,force:true}));
-    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    const env={...process.env,I_LANG:'en',NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
     for(const key of ['CONFIG','DATA','CACHE','RUNTIME'])env['I_'+key+'_DIR']=join(root,key);
-    const requests=[];
+    const requests=[],winner='核对甲',other='核对乙';
+    let conflict;
     const server=createServer(async(req,res)=>{
         let body='';
         for await(const chunk of req)body+=chunk;
         requests.push(JSON.parse(body));
+        // The mode banner precedes the session lease. Hold the owner inside its first request.
+        if(requests.length===1){
+            try { await run('/goal '+other); }
+            catch(error) { conflict=error; }
+        }
         res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(finish('prior checkpoint')));
     });
     await new Promise(done=>server.listen(0,'127.0.0.1',done));
     t.after(()=>{server.closeAllConnections();return new Promise(done=>server.close(done));});
-    const writers=[];
-    const run=async(input,session='shared',race=false)=>{
+    const run=async(input,session='shared')=>{
         const child=exec(resolve(native),['start','--no-logo','--session-name',session,
             '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--protocol','openai',
             '--model','offline-fixture','--max-steps','1'],{cwd:root,env,timeout:15000});
-        if(race){
-            // Release both writers at the input boundary, not at process spawn.
-            let output='',ready=false;
-            const release=chunk=>{
-                if(ready)return;
-                output+=chunk;
-                if(!output.includes('[mode:'))return;
-                ready=true;
-                writers.push(()=>child.child.stdin.end(input+'\n'));
-                if(writers.length===2)for(const send of writers)send();
-            };
-            child.child.stdout.on('data',release);
-            child.child.stderr.on('data',release);
-        }else child.child.stdin.end(input+'\n');
+        child.child.stdin.end(input+'\n');
         const {stdout,stderr}=await child;
         return stdout+stderr;
     };
-    const labels=['核对甲','核对乙'];
-    const results=await Promise.all(labels.map(text=>run('/goal '+text,'shared',true)));
-    assert.equal(requests.length,1,results.join('\n'));
-    const winner=labels.find(label=>requests[0].messages.at(-1).content.includes(label));
-    assert.ok(winner);
-    assert.match(results.join('\n'),/open goal exists/);
+    await run('/goal '+winner);
+    assert.equal(conflict?.code,1);
+    assert.match(conflict.stderr,/session already has a console/);
+    assert.equal(requests.length,1);
+    assert.ok(requests[0].messages.at(-1).content.includes(winner));
+    assert.match(await run('/goal '+other),/open goal exists/);
     assert.match(await run('/goal','other'),/No goal/);
     const status=await run('/resume shared\n/goal','other');
     assert.ok(status.includes('Goal (open): '+winner),status);
@@ -156,30 +149,50 @@ test('concurrent goal writers elect one objective; only explicit resume submits 
     const messages=requests[1].messages;
     assert.ok(messages.some(row=>row.role==='assistant'&&row.content.includes('prior checkpoint')));
     assert.ok(messages.at(-1).content.includes(winner));
-    assert.match(await run('/goal done'),/Goal marked done/);
+    assert.match(await run('/goal clear'),/Goal cleared/);
     assert.match(await run('/goal resume'),/no open goal/);
     assert.equal(requests.length,2);
 });
 
-async function goalFixture(t,respond) {
+async function goalFixture(t,respond,timeout=15000,review=false) {
     const root=await realpath(await mkdtemp(join(tmpdir(),'i-goal-')));
     t.after(()=>rm(root,{recursive:true,force:true}));
-    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    const env={...process.env,I_LANG:'en',NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
     for(const key of ['CONFIG','DATA','CACHE','RUNTIME'])env['I_'+key+'_DIR']=join(root,key);
+    // Nested node --test must actually run the isolated fixture.
+    delete env.NODE_TEST_CONTEXT;
+    env.I_GOAL_REVIEW=review?'1':'0';
     const requests=[];
     const server=createServer(async(req,res)=>{
         let body='';
         for await(const chunk of req)body+=chunk;
-        requests.push(JSON.parse(body).messages);
+        const bodyJson=JSON.parse(body);
+        if(review && requests.length===2)assert.ok(!bodyJson.tools?.length);
+        requests.push(bodyJson.messages);
         respond(requests.length,reply=>res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(reply)));
     });
     await new Promise(done=>server.listen(0,'127.0.0.1',done));
     t.after(()=>{server.closeAllConnections();return new Promise(done=>server.close(done));});
     const start=(session,steps=1,...flags)=>exec(resolve(native),['start','--no-logo','--session-name',session,
         '--base-url','http://127.0.0.1:'+server.address().port+'/v1','--protocol','openai',
-        '--model','offline-fixture','--max-steps',String(steps),...flags],{cwd:root,env,timeout:15000});
-    return {start,requests,root};
+        '--model','offline-fixture','--max-steps',String(steps),...flags],{cwd:root,env,timeout,maxBuffer:8*1024*1024});
+    return {start,requests,root,port:server.address().port};
 }
+
+test('paused goal persists across launches without dispatch or replacement',{skip:!native},async t=>{
+    const {start,requests}=await goalFixture(t,(_,send)=>send(finish('unexpected')));
+    async function run(line){
+        const proc=start('prepared');
+        proc.child.stdin.end(line+'\n');
+        const {stdout,stderr}=await proc;
+        return stdout+stderr;
+    }
+    assert.match(await run('/goal --paused'),/usage:/);
+    assert.match(await run('/goal --paused 统一评估与调度'),/Goal saved without starting/);
+    assert.match(await run('/goal --paused replacement'),/open goal exists/);
+    assert.match(await run('/goal status'),/Goal \(open\): 统一评估与调度[\s\S]*paused:/);
+    assert.equal(requests.length,0);
+});
 
 test('natural goal promotion adopts a running task or continues the last task exactly once',{skip:!native},async t=>{
     let active,release;
@@ -213,7 +226,7 @@ test('natural goal promotion adopts a running task or continues the last task ex
         const {stdout,stderr}=await child;
         return stdout+stderr;
     };
-    assert.match(await run('帮我转成/goal处理'),/no eligible recent task/);
+    assert.match(await run('帮我转成/goal处理'),/this session has no saved conversation yet/);
     await run('auto 12 inspect');
     await run('好，帮我转化成 /goal 进行处理');
     assert.match(await run('/goal'),/Goal \(open\): auto 12 inspect/);
@@ -221,7 +234,8 @@ test('natural goal promotion adopts a running task or continues the last task ex
     assert.equal(requests.length,3);
     assert.ok(requests[2].some(m=>m.role==='assistant'&&m.content.includes('prior checkpoint')));
     assert.match(requests[2].at(-1).content,/^Session goal: auto 12 inspect\n/);
-    assert.doesNotMatch(JSON.stringify(requests),/转化?成|Bounded goal turn/);
+    assert.doesNotMatch(JSON.stringify(requests),/转化?成/);
+    assert.match(requests[2].at(-1).content,/Continuous goal turn 1/);
 });
 
 test('long goal survives two pauses and process restarts without replaying committed tools',{skip:!native},async t=>{
@@ -261,10 +275,191 @@ test('long goal survives two pauses and process restarts without replaying commi
     assert.deepEqual(writes.map(line=>line.trim()),['checkpoint-1','checkpoint-3']);
 });
 
-test('bounded goal continues only after a committed tool turn, then awaits acceptance',{skip:!native},async t=>{
+import {writeFileSync} from 'node:fs';
+async function driveGoal(child,command) {
+    let output='';
+    const collect=chunk=>{
+        output+=chunk;
+        if(/goal saved;|Goal complete|目标已完成/.test(output)&&!child.child.stdin.writableEnded)child.child.stdin.end('/goal status\n/exit\n');
+    };
+    child.child.stdout.on('data',collect);
+    child.child.stderr.on('data',collect);
+    child.child.stdin.write(command+'\n');
+    await child;
+    return output;
+}
+
+const inspected=(id=0)=>call('update_goal',{status:'complete',review:['verified fixture'],evidence:'read fixture',tasks:[{id,task:'inspect',depends_on:[],status:'done',note:'verified'}]},'report'+id);
+const inspectFile=(path)=>call('read',{files:[{path}]},path);
+
+for(const verdict of ['PASS','FAIL'])test(`goal isolated review ${verdict}`,{skip:!native},async t=>{
+    const {start,requests,root}=await goalFixture(t,(n,send)=>send([inspectFile('a.txt'),inspected(),{choices:[{finish_reason:'stop',message:{role:'assistant',content:verdict}}]}][n-1]??finish('Reviewed.')),15000,true);
+    await writeFile(join(root,'a.txt'),'private fixture output');
+    const output=await driveGoal(start('audit',4),'/goal inspect fixture');
+    assert.match(JSON.stringify(requests[2]),/Audit a proposed goal completion/);
+    assert.doesNotMatch(JSON.stringify(requests[2]),/private fixture output/);
+    assert.equal(/Goal complete|目标已完成/.test(output),verdict==='PASS',output.slice(-600));
+});
+
+test('goal asks once for missing progress without repeating the work',{skip:!native},async t=>{
+    const {start,requests,root}=await goalFixture(t,(n,send)=>send([inspectFile('a.txt'),finish('Read.'),inspected(),finish('Verified.')][n-1]));
+    await writeFile(join(root,'a.txt'),'text');
+    const output=await driveGoal(start('correction',4),'/goal inspect fixture');
+    assert.equal(requests.length,4,output.slice(-450));
+    assert.match(requests[2].at(-1).content,/missing goal progress/);
+    assert.match(output,/Goal complete|目标已完成/);
+});
+
+test('goal skips a blocked item, renames by id and stops when only blocked remains',{skip:!native},async t=>{
+    const blocked=call('update_goal',{status:'blocked',review:[],evidence:'no device',tasks:[{id:0,task:'device',depends_on:[],status:'blocked',note:'offline'},{id:0,task:'inspect',depends_on:[],status:'in_progress',note:''},{id:0,task:'publish',status:'todo',note:'',depends_on:[1]}]},'blocked');
+    const renamed=call('update_goal',{status:'active',review:[],evidence:'read b',tasks:[{id:2,task:'inspect B',depends_on:[],status:'done',note:'read'}]},'changed');
+    const {start,requests,root}=await goalFixture(t,(n,send)=>send([inspectFile('a.txt'),blocked,finish('Blocked.'),inspectFile('b.txt'),renamed,finish('B inspected.')][n-1]));
+    for(const f of ['a','b'])await writeFile(join(root,f+'.txt'),f);
+    const output=await driveGoal(start('blocked',3),'/goal inspect fixtures');
+    assert.equal(requests.length,6,output.slice(-450));
+    assert.match(output,/#2 inspect B/);
+    assert.match(requests[3].at(-1).content,/Ready task IDs: \[2\]/);
+    assert.match(output,/1\/3 .*1 blocked · 1 waiting/);
+    assert.match(output,/#3 publish · waiting for #1/);
+    assert.doesNotMatch(output,/Goal complete|目标已完成/);
+});
+
+for(const repair of [false,true])test(repair?'goal accepts a matching test after repair':'goal rejects unrelated success after a failed test',{skip:!native},async t=>{
+    const test=()=>call('shell',{command:'node --test check.mjs'},'check');
+    const progress=call('update_goal',{status:'active',review:[],evidence:'read fixture, test failed',tasks:[{id:0,task:'inspect',depends_on:[],status:'in_progress',note:''}]},'progress');
+    const {start,requests,root}=await goalFixture(t,(n,send)=>{
+        if(n===5)writeFileSync(join(root,'check.mjs'),'process.exit(0)');
+        send([inspectFile('a.txt'),test(),progress,finish('Testing.'),repair?test():call('shell',{command:'pwd'},'other'),inspected(1),finish('Claimed completion.')][n-1]??finish('Stop.'));
+    },30000);
+    await writeFile(join(root,'a.txt'),'fixture');
+    await writeFile(join(root,'check.mjs'),'process.exit(1)');
+    const output=await driveGoal(start('proof',4,'--allow-all'),'/goal inspect the fixture');
+    assert.equal(requests.length,7,output.slice(-800));
+    assert.match(requests[2].at(-1).content,/exit (status|code): 1;/);
+    assert.match(requests[4].at(-1).content,/previous test command failed/);
+    if(repair)assert.match(output,/Goal complete|目标已完成/);
+    else {
+        assert.match(output,/failed test command still unresolved/);
+        assert.doesNotMatch(output,/Goal complete|目标已完成/);
+    }
+});
+
+test('verified goal continues before checking and can repair a failed check once',{skip:!native},async t=>{
+    const progress=call('update_goal',{status:'active',review:[],evidence:'read requirements',tasks:[{id:0,task:'inspect',depends_on:[],status:'in_progress',note:''}]},'progress');
+    const {start,requests,root}=await goalFixture(t,(n,send)=>{
+        if(n===7)writeFileSync(join(root,'result.txt'),'expected');
+        send([inspectFile('a.txt'),progress,finish('Started.'),inspectFile('result.txt'),inspected(1),finish('Check.'),inspectFile('b.txt'),inspected(1),finish('Verified.')][n-1]);
+    });
+    for(const f of ['a','b','result'])await writeFile(join(root,f+'.txt'),f);
+    await writeFile(join(root,'plan.json'),JSON.stringify({checks:[{kind:'file_contains',path:'result.txt',text:'expected'}]}));
+    const output=await driveGoal(start('repair',6),'/goal verify plan.json inspect fixture');
+    assert.equal(requests.length,9,output.slice(-500));
+    assert.match(requests[6].at(-1).content,/Completion check failed/);
+    assert.match(output,/Host checks passed|主机验收通过/);
+    assert.match(output,/Goal complete|目标已完成/);
+});
+
+for(const repair of [false,true])test(repair?'goal replans with new prerequisites and verifies a changed approach':'goal replans then stops alternating edits despite fresh reads',{skip:!native},async t=>{
+    const {start,requests,root}=await goalFixture(t,(n,send)=>{
+        const turn=Math.ceil(n/4);
+        if(repair && n>=17){
+            const base={id:1,task:'fix',depends_on:[2],status:'todo',note:''};
+            const check={id:0,task:'check expected value',depends_on:[],status:'done',note:'expected C'};
+            return send([
+                inspectFile('expected.txt'),
+                call('update_goal',{status:'active',review:[],evidence:'checked expected value',tasks:[base,check]},'replan'),
+                finish('Diagnosed.'),
+                inspectFile('state.txt'),
+                call('edit',{path:'state.txt',edits:[{old:'A',new:'C'}]},'fix'),
+                call('update_goal',{status:'complete',review:['set state to C'],evidence:'fixed state',tasks:[{...base,status:'done',note:'set C'}]},'fixed'),
+                finish('Fixed.')
+            ][n-17]??finish('Unexpected continuation.'));
+        }
+        if(turn>5)return send(finish('Unexpected continuation.'));
+        const a=turn%2?'A':'B',b=turn%2?'B':'A';
+        send([call('read',{files:[{path:'state.txt'},{path:`sample${turn}.txt`}]},'read'+turn),
+            call('edit',{path:'state.txt',edits:[{old:a,new:b}]},'edit'+turn),
+            call('update_goal',{status:'active',review:[],evidence:`attempt ${turn}`,tasks:turn===1?[{id:0,task:'fix',depends_on:[],status:'in_progress',note:''}]:[]},'update'+turn),
+            finish(`Attempt ${turn}`)][(n-1)%4]);
+    },30000);
+    await writeFile(join(root,'state.txt'),'A');
+    for(let i=1;i<=5;i++)await writeFile(join(root,`sample${i}.txt`),String(i));
+    await writeFile(join(root,'expected.txt'),'C');
+    await writeFile(join(root,'plan.json'),JSON.stringify({checks:[{kind:'file_contains',path:'state.txt',text:'C'}]}));
+    const output=await driveGoal(start('cycle',4,'--allow-all'),repair?'/goal verify plan.json fix state':'/goal fix state');
+    assert.equal(requests.length,repair?23:20,output.slice(-800));
+    assert.match(requests[16].at(-1).content,/Repeated edit cycle detected/);
+    if(repair){
+        assert.equal(await readFile(join(root,'state.txt'),'utf8'),'C');
+        assert.match(output,/Host checks passed|主机验收通过/);
+        assert.match(output,/2\/2/);
+        assert.match(output,/#2 check expected value/);
+        return;
+    }
+    assert.match(output,/repeated edit cycle after replanning/);
+    assert.doesNotMatch(output,/Goal complete|目标已完成/);
+});
+
+test('goal survives 100 continuous incremental updates',{skip:!native||!process.env.I_GOAL_STRESS},async t=>{
+    const {requests,port}=await goalFixture(t,(n,send)=>{
+        const turn=Math.ceil(n/3);
+        const proof=n%3===1?null:requests[n-1].findLast(row=>row.role==='tool' && row.tool_call_id===`part${turn}.txt`)?.content.match(/\b[0-9a-f]{16}\b/)?.[0];
+        const reply=n%3===1?inspectFile(`part${turn}.txt`):n%3===2?call('update_goal',{
+            status:turn===100?'complete':'active',review:turn===100?['All 100 parts inspected']:[],
+            evidence:proof,tasks:[{id:turn===1?0:1,task:'inspect 100 parts',depends_on:[],status:turn===100?'done':'in_progress',note:`read ${turn}`}]
+        },`u${turn}`):finish(`PROOF: ${proof}`);
+        reply.usage={prompt_tokens:160,completion_tokens:10,prompt_tokens_details:{cached_tokens:40}};
+        send(reply);
+    },240000);
+    const output=await runStress({binary:resolve(native),tokenLimit:60000,offline:{port}});
+    assert.equal(requests.length,300,output.slice(-450));
+    assert.match(output,/Goal complete|目标已完成/);
+    assert.match(output,/51000 tokens/);
+    assert.match(output,/No host checks configured|未配置主机验收/);
+    assert.match(output,/(Model review|模型自查): All 100 parts inspected/);
+});
+
+test('continuous goal passes twelve turns and stops at the last checklist item',{skip:!native},async t=>{
+    const {start,requests,root}=await goalFixture(t,(n,send)=>{
+        const turn=Math.ceil(n/4);
+        if(n%4===1 && turn<=14)return send(call('get_goal',{},`get${turn}`));
+        if(n%4===2 && turn<=14)return send(call('read',{files:[{path:`file${turn}.txt`}]},`read${turn}`));
+        if(n%4===3 && turn<=14){
+            const tasks=turn===1?Array.from({length:14},(_,i)=>({id:0,task:`file${i+1}`,depends_on:i?[i]:[],status:'todo',note:''})):[];
+            tasks[0]={id:turn===1?0:turn,task:`file${turn}`,depends_on:[],status:'done',note:'read'};
+            return send(call('update_goal',{status:turn===14?'complete':'active',review:turn===14?["All 14 files inspected"]:[],evidence:`inspected file ${turn}`,tasks},`update${turn}`));
+        }
+        send(finish(`Read file ${turn}.`));
+    });
+    for(let i=1;i<=14;i++)await writeFile(join(root,`file${i}.txt`),`fixture ${i}`);
+    const child=start('continuous',4);
+    let output='';
+    const collect=chunk=>{
+        output+=chunk;
+        if(/goal saved;|Goal complete|目标已完成/.test(output)&&!child.child.stdin.writableEnded)child.child.stdin.end('/goal\n/exit\n');
+    };
+    child.child.stdout.on('data',collect);
+    child.child.stderr.on('data',collect);
+    child.child.stdin.write('/goal inspect 14 files\n');
+    await child;
+    assert.equal(requests.length,56,output.slice(-800));
+    assert.match(requests[52].at(-1).content,/Continuous goal turn 14/);
+    const saved=JSON.parse(requests[53].at(-1).content);
+    for(let i=2;i<=14;i++) {
+        const checkpoint=JSON.parse(requests[(i-1)*4+1].at(-1).content);
+        assert.deepEqual(checkpoint.ready_ids,[i]);
+        assert.deepEqual(checkpoint.tasks[i-1].depends_on,[i-1]);
+    }
+    assert.equal(saved.tasks.length,14);
+    assert.equal(saved.tasks.filter(t=>t.status==='done').length,13);
+    assert.match(output,/14\/14 \(100%\)/);
+    assert.match(output,/Goal complete|目标已完成/);
+});
+
+test('goal continues only after a committed tool turn and honors request budget',{skip:!native},async t=>{
     const root=await realpath(await mkdtemp(join(tmpdir(),'i-auto-')));
     t.after(()=>rm(root,{recursive:true,force:true}));
-    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    const env={...process.env,I_LANG:'en',NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
     for(const key of ['CONFIG','DATA','CACHE','RUNTIME'])env['I_'+key+'_DIR']=join(root,key);
     await writeFile(join(root,'fixture.txt'),'fixture-value');
     const requests=[];
@@ -272,9 +467,8 @@ test('bounded goal continues only after a committed tool turn, then awaits accep
         let body='';
         for await(const chunk of req)body+=chunk;
         requests.push(JSON.parse(body));
-        const content=requests.length===2?'GOAL_PROGRESS: inspected fixture':'GOAL_VERIFIED: fixture-value';
         const response=requests.length===1?call('read',{files:[{path:'fixture.txt'}]},'inspect'):
-            {choices:[{finish_reason:'stop',message:{role:'assistant',content}}]};
+            requests.length===2?call('update_goal',{status:'active',review:[],evidence:'inspected fixture',tasks:[{id:0,task:'verify',depends_on:[],status:'todo',note:''}]},'update'):finish('Inspected.');
         response.usage={prompt_tokens:160,completion_tokens:10,prompt_tokens_details:{cached_tokens:40}};
         res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(response));
     });
@@ -286,33 +480,34 @@ test('bounded goal continues only after a committed tool turn, then awaits accep
     let output='';
     const collect=chunk=>{
         output+=chunk;
-        if(output.includes('[goal saved;')&&!child.child.stdin.writableEnded)child.child.stdin.end('/cache\n/goal\n/goal resume\n/exit\n');
+        if(/goal saved;|Goal complete|目标已完成/.test(output)&&!child.child.stdin.writableEnded)child.child.stdin.end('/cache\n/goal\n/goal resume\n/exit\n');
     };
     child.child.stdout.on('data',collect);
     child.child.stderr.on('data',collect);
-    child.child.stdin.write('/goal budget 3 510 - auto 3 inspect fixture\n');
+    child.child.stdin.write('/goal budget 4 680 - inspect fixture\n');
     await child;
-    assert.equal(requests.length,3,output);
-    assert.match(requests[2].messages.at(-1).content,/turn 2\/3/);
+    assert.equal(requests.length,4,output);
+    assert.match(requests[3].messages.at(-1).content,/turn 2/);
     assert.match(output,/40 cached \/ 160 input; 120 not read/);
-    assert.match(output,/Goal \(open, auto 2\/3\)/);
-    assert.match(output,/requests 3\/3 · tokens 510\/510/);
+    assert.match(output,/Goal \(open\)/);
+    assert.match(output,/680 tokens · (cache|缓存) 25.0%/);
+    assert.match(output,/requests 4\/4 · tokens 680\/680/);
     assert.match(output,/goal request limit reached/);
 });
 
 test('verified goal requires a committed host pass, not a model claim',{skip:!native},async t=>{
     const root=await realpath(await mkdtemp(join(tmpdir(),'i-verify-')));
     t.after(()=>rm(root,{recursive:true,force:true}));
-    const env={...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
+    const env={...process.env,I_LANG:'en',NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1',API_KEY:''};
     for(const key of ['CONFIG','DATA','CACHE','RUNTIME'])env['I_'+key+'_DIR']=join(root,key);
-    await writeFile(join(root,'plan.json'),JSON.stringify({checks:[{kind:'file_contains',path:'result.txt',text:'expected'}]}));
+    await writeFile(join(root,'plan.json'),JSON.stringify({repair_attempts:0,checks:[{kind:'file_contains',path:'result.txt',text:'expected'}]}));
     let count=0;
     const server=createServer((req,res)=>{
         count++;
         req.resume();
-        res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({
-            choices:[{finish_reason:'stop',message:{role:'assistant',content:'GOAL_VERIFIED: trust me'}}]
-        }));
+        const reply=count%3===1?call('read',{files:[{path:'result.txt'}]},'inspect'+count):
+            count%3===2?call('update_goal',{status:'complete',review:['read fixture'],tasks:[{id:0,task:'inspect',depends_on:[],status:'done',note:'read'}],evidence:'inspected '+count},'update'+count):finish('Inspected.');
+        res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(reply));
     });
     await new Promise(done=>server.listen(0,'127.0.0.1',done));
     t.after(()=>{server.closeAllConnections();return new Promise(done=>server.close(done));});
@@ -324,15 +519,20 @@ test('verified goal requires a committed host pass, not a model claim',{skip:!na
         let output='';
         const collect=chunk=>{
             output+=chunk;
-            if(output.includes('[goal saved;')&&!child.child.stdin.writableEnded)child.child.stdin.end('/goal done\n/exit\n');
+            if(/goal saved;|Goal complete|目标已完成/.test(output)&&!child.child.stdin.writableEnded)child.child.stdin.end('/goal status\n/exit\n');
         };
         child.child.stdout.on('data',collect);
         child.child.stderr.on('data',collect);
         child.child.stdin.write(success?'/goal resume\n':'/goal verify plan.json inspect fixture\n');
         await child.catch(error=>{if(success||!error.code)throw error;});
-        assert.match(output,success?/Goal marked done/:/goal checks not passed/);
+        if(success)assert.match(output,/Goal complete|目标已完成/);
+        else{
+            assert.match(output,/completion checks failed/);
+            assert.match(output,/Goal \(open\): inspect fixture/);
+            assert.doesNotMatch(output,/Goal complete|目标已完成/);
+        }
     }
-    assert.equal(count,2);
+    assert.equal(count,6);
 });
 
 test('console allow-all preapproves tool confirmations but respects ask and deny', {skip:!native}, async t=>{

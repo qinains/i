@@ -26,6 +26,7 @@ mod input;
 mod layout;
 mod local_shell;
 mod media;
+mod notebook;
 mod notifications;
 mod output;
 mod picker;
@@ -39,9 +40,11 @@ use layout::*;
 
 pub(super) enum Input {
     Footer(crate::statusline::Bottom),
+    GoalTasks,
     Upgrade,
     Improve,
     Line(String),
+    Reviewed(String, Vec<String>),
     Picked(PickerKind, String),
     Attachments {
         line: String,
@@ -219,6 +222,7 @@ pub(super) struct Ui {
     keys: Keys,
     escape_confirm: Option<Instant>,
     editor: Editor,
+    notes: notebook::Notebook,
     utf8: [Vec<u8>; 2],
     markdown: bool,
     emoji: bool,
@@ -245,6 +249,9 @@ pub(super) struct Ui {
     footer_hits: FooterHits,
     menu_hits: Option<(std::ops::Range<usize>, usize)>,
     picker: Option<ChoicePicker>,
+    pub(super) local_question: bool,
+    session: Option<std::path::PathBuf>,
+    goal_hit: Option<(usize, std::ops::RangeInclusive<usize>)>,
     back_to_bottom_row: Option<(usize, std::ops::RangeInclusive<usize>)>,
     terminal_progress: bool,
     last_progress_tick: Option<Instant>,
@@ -256,6 +263,7 @@ pub(super) struct Ui {
     turn_changes: crate::console_tools::TurnChanges,
     saved_tools: Option<(usize, ToolPanel)>,
     live_tool_group: Option<usize>,
+    live_changes_group: Option<usize>,
 }
 struct Dock {
     // Keep transcript output on the normal screen; only the editable frame is positioned
@@ -350,6 +358,7 @@ impl ToolPointer {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PickerKind {
+    Goal,
     Improve,
     Preview,
     Approval,
@@ -362,6 +371,7 @@ pub(super) enum PickerKind {
     Connection,
     Tool,
     Question,
+    AsyncQuestion(uuid::Uuid),
 }
 impl PickerKind {
     fn hint(self) -> &'static str {
@@ -370,7 +380,7 @@ impl PickerKind {
             Self::Preview => &crate::labels::PROMPT["hint"],
             Self::Improve => &crate::labels::PROMPT["scope"],
             Self::Session => &labels.session,
-            Self::Question => &labels.question,
+            Self::Question | Self::AsyncQuestion(_) => &labels.question,
             Self::Inspect | Self::Usage => &labels.inspect,
             Self::Search => &labels.search,
             Self::Config => crate::labels::UI
@@ -378,11 +388,15 @@ impl PickerKind {
                 .get("hint")
                 .map(String::as_str)
                 .unwrap_or("←/→ scope | ↑/↓ select | Enter apply | Esc back / close"),
-            Self::Approval | Self::Memory | Self::Connection | Self::Tool => &labels.confirm,
+            Self::Goal | Self::Approval | Self::Memory | Self::Connection | Self::Tool => {
+                &labels.confirm
+            }
         }
     }
 }
 struct ChoicePicker {
+    page_bar: Option<String>,
+    heading: Option<String>,
     protect_draft: bool,
     kind: PickerKind,
     options: Vec<(String, String)>,
@@ -391,16 +405,41 @@ struct ChoicePicker {
 }
 
 impl ChoicePicker {
-    fn hint(&self) -> &'static str {
+    fn page_action(&self, right: bool) -> Option<Input> {
+        let marker = if right { ">" } else { "<" };
+        self.options
+            .iter()
+            .find(|(label, _)| label == marker)
+            .map(|(_, value)| Input::Picked(self.kind, value.clone()))
+    }
+    fn page_click(&self, column: usize) -> Option<Input> {
+        use unicode_width::UnicodeWidthStr;
+        let left = 5; // two-column menu prefix plus two spaces
+        let divider = left + 3 + UnicodeWidthStr::width(crate::labels::DIFF[0].as_str());
+        let end = divider + 3 + UnicodeWidthStr::width(crate::labels::DIFF[1].as_str());
+        if (left..divider - 1).contains(&column) {
+            self.page_action(false)
+        } else if (divider + 2..=end).contains(&column) {
+            self.page_action(true)
+        } else {
+            None
+        }
+    }
+
+    fn hint(&self) -> &str {
         if self.saved_editor.is_some() {
             &crate::labels::PICKER.submit
         } else {
-            self.kind.hint()
+            self.heading.as_deref().unwrap_or_else(|| self.kind.hint())
         }
     }
 
     fn begin_reply(&mut self, editor: &mut Editor) -> bool {
-        if self.kind == PickerKind::Question && self.options[self.selected].1.is_empty() {
+        if matches!(
+            self.kind,
+            PickerKind::Question | PickerKind::AsyncQuestion(_)
+        ) && self.options[self.selected].1.is_empty()
+        {
             self.saved_editor = Some(std::mem::take(editor));
         }
         self.saved_editor.is_some()
@@ -417,6 +456,12 @@ fn transient_command(line: &str) -> bool {
     matches!(
         words.as_slice(),
         ["/config"]
+            | ["/events", ..]
+            | ["/queue"]
+            | ["/recover"]
+            | ["/questions"]
+            | ["/reply", ..]
+            | ["/skip", ..]
             | ["/help"]
             | ["/meter"]
             | ["/cache"]
@@ -428,6 +473,10 @@ fn transient_command(line: &str) -> bool {
             | ["/goal"]
             | ["/goal", "status"]
             | ["/jobs"]
+            | ["/agent"]
+            | ["/agents", ..]
+            | ["/fleet"]
+            | ["/fleet", _]
             | ["/tools", ..]
             | ["/approval"]
             | ["/approval", "status"]
@@ -542,6 +591,7 @@ impl Ui {
             keys: Keys::default(),
             escape_confirm: None,
             editor: Editor::default(),
+            notes: Default::default(),
             utf8: [Vec::new(), Vec::new()],
             markdown: std::env::var_os("NO_COLOR").is_none()
                 && std::env::var("TERM").as_deref() != Ok("dumb"),
@@ -569,6 +619,9 @@ impl Ui {
             footer_hits: Default::default(),
             menu_hits: None,
             picker: None,
+            local_question: false,
+            session: None,
+            goal_hit: None,
             back_to_bottom_row: None,
             terminal_progress: false,
             last_progress_tick: None,
@@ -587,6 +640,7 @@ impl Ui {
             turn_changes: Default::default(),
             saved_tools: None,
             live_tool_group: None,
+            live_changes_group: None,
             #[cfg(unix)]
             publisher: Default::default(),
         };
@@ -711,6 +765,7 @@ impl Ui {
 
     pub fn upgrade_idle(&self) -> bool {
         self.is_interactive()
+            && !self.notes.open
             && !self.closed
             && !self.unfocused
             && self.editor.text.is_empty()
@@ -743,6 +798,7 @@ impl Ui {
         self.inline_saved = None;
         match super::console_sessions::saved_dialogue(session, workspace) {
             Ok(mut saved) => {
+                let origin = saved.origin.take();
                 let inputs = std::mem::take(&mut saved.inputs);
                 self.editor.restore_inputs(inputs);
                 if let Some(history) = &mut self.history {
@@ -751,6 +807,9 @@ impl Ui {
                 } else if !saved.pages.is_empty() {
                     self.inline_saved = Some(Box::new(Archive::inline(saved, self.markdown)));
                     self.show_inline_page()?;
+                }
+                if let Some(origin) = origin {
+                    self.note(&origin)?;
                 }
             }
             Err(error) => {
@@ -842,7 +901,12 @@ impl Ui {
         }
         Ok(self.draw()?)
     }
-    fn echo_submission(&mut self, visible: &str, pasted: Option<&str>) -> io::Result<()> {
+    fn echo_submission(
+        &mut self,
+        visible: &str,
+        pasted: Option<&str>,
+        ids: &[String],
+    ) -> io::Result<()> {
         self.finish_tail()?;
         if self.task_finished
             && (!crate::console_editor::slash_command(visible.trim_start())
@@ -850,6 +914,19 @@ impl Ui {
         {
             self.archive_turn_end()?;
             self.reset_tool_view();
+        }
+        let body = pasted.unwrap_or(visible);
+        if !ids.is_empty()
+            && body.starts_with('{')
+            && body.contains("\"question_id\"")
+            && let Some(session) = self.session.as_deref()
+            && let Some(workspace) = self.editor.workspace.as_deref()
+            && let Ok(index) =
+                i_session::session_log::index::Index::shared(session, Some(workspace))
+            && let Ok(Some(label)) =
+                i_session::dialogue::reviewed_reply(&index, index.len(), body, ids)
+        {
+            return self.text(&format!("{label}\n"));
         }
         let visible = match pasted {
             Some(body) if body.chars().count() <= 200 && body.split('\n').count() <= 6 => body,
@@ -901,6 +978,28 @@ impl Ui {
         let wake = self.wake.clone();
         move || wake.signal()
     }
+    pub fn paste_image(
+        &mut self,
+        read: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        // Flush the transient status before accessing the clipboard or decoding pixels.
+        self.clear()?;
+        let previous = self
+            .task_status
+            .replace(crate::labels::UI.image_paste.clone());
+        let result = self
+            .draw()
+            .map_err(anyhow::Error::from)
+            .and_then(|_| read());
+        self.task_status = previous;
+        self.clear()?;
+        let staged = result.and_then(|bytes| self.stage_image(bytes).map_err(Into::into));
+        if staged.is_err() {
+            self.draw()?;
+        }
+        staged
+    }
+
     pub fn stage_image(&mut self, bytes: Vec<u8>) -> io::Result<()> {
         self.images
             .retain(|(token, _)| self.editor.text.contains(token));
@@ -921,6 +1020,10 @@ impl Ui {
         self.clear()?;
         self.images.push((token, bytes));
         self.draw()
+    }
+
+    pub fn bind_review(&mut self, ids: &[String]) {
+        self.editor.review_ids.extend_from_slice(ids);
     }
 
     pub fn restore_draft(
@@ -1021,3 +1124,104 @@ impl Drop for Ui {
 #[cfg(test)]
 #[path = "editor_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(all(test, unix))]
+mod interaction_tests;
+
+#[cfg(all(test, unix))]
+fn isolated_screen(check: impl FnOnce(&mut Ui) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    crate::console::flow_tests::isolated(
+        None,
+        || {
+            let mut ui = Ui::new(crate::statusline::ScreenMode::Fullscreen)?;
+            assert!(ui.is_interactive() && ui.history.is_some() && ui.dock.is_some());
+            ui.markdown = true;
+            check(&mut ui)
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn isolated_ui_image_limits_never_partially_replace_a_reviewed_draft() -> io::Result<()> {
+    use crate::console_editor::LIMIT;
+    const MAX: usize = 8 * 1024 * 1024;
+    let png = |size| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(size, 0);
+        bytes
+    };
+    for (existing, size, added) in [(0, 8, 7), (0, 8, MAX + 1), (8, 8, 8), (2, MAX, 8)] {
+        let mut ui = tests::decoder();
+        ui.editor.replace_draft("original");
+        for _ in 0..existing {
+            ui.stage_image(png(size))?;
+        }
+        ui.bind_review(&["original-id".into()]);
+        let before = ui.draft_text();
+        assert!(ui.stage_image(png(added)).is_err());
+        assert!(!ui.restore_draft("unsent", vec![png(added)], &[])?);
+        assert_eq!(ui.draft_text(), before);
+        assert_eq!(ui.images.len(), existing);
+        assert_eq!(ui.editor.review_ids, ["original-id"]);
+    }
+    for remaining in [0, 2, 3] {
+        let mut ui = tests::decoder();
+        let before = "x".repeat(LIMIT - remaining);
+        ui.editor.replace_draft(&before);
+        assert!(!ui.restore_draft("x", vec![png(8)], &[])?);
+        assert!(ui.stage_image(png(8)).is_err());
+        assert_eq!(ui.editor.text, before);
+        assert!(ui.images.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_ui_restored_images_do_not_claim_literal_tokens_or_acknowledge_old_text()
+-> io::Result<()> {
+    let mut ui = tests::decoder();
+    ui.history = Some(History::new(80));
+    ui.editor.replace_draft("[Image #1]");
+    ui.bind_review(&["old".into()]);
+    let png = b"\x89PNG\r\n\x1a\n".to_vec();
+    assert!(ui.restore_draft("[Image #2]", vec![png.clone()], &[])?);
+    assert_eq!(ui.draft_text(), "[Image #1]\n\n[Image #2]\n[Image #3]");
+    ui.deferred_keys.push(Key::Enter);
+    let Some(Input::Attachments {
+        line,
+        images,
+        markers,
+    }) = ui.next(Duration::ZERO)?
+    else {
+        panic!("expected an attachment, not a reviewed text submission");
+    };
+    assert_eq!(line, "[Image #1]\n\n[Image #2]\n");
+    assert_eq!(images, [png]);
+    assert_eq!(
+        markers,
+        [Marker {
+            offset: line.len(),
+            number: 3
+        }]
+    );
+    assert!(ui.images.is_empty() && ui.editor.review_ids.is_empty());
+    Ok(())
+}
+
+#[test]
+fn isolated_ui_shell_colors_leave_quoted_and_escaped_operators_literal() -> io::Result<()> {
+    for (line, operators) in [
+        ("echo 'a\\|b' && echo \"a\\\";b\"", 1),
+        ("a\\|b > out; c | d", 3),
+        ("echo 'unfinished |", 0),
+    ] {
+        let mut bytes = Vec::new();
+        paint_row(&mut bytes, line, SHELL_STYLE, true)?;
+        let colored = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(plain(colored), line);
+        assert_eq!(colored.matches("\x1b[33m").count(), operators, "{line}");
+        assert!(colored.ends_with(RESET));
+    }
+    Ok(())
+}

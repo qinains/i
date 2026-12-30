@@ -243,3 +243,693 @@ fn local_menu_reads_are_offline_and_do_not_change_settings() {
     );
     assert_eq!(fs::read_to_string(settings).unwrap(), text);
 }
+
+#[test]
+fn feedback_menu_updates_one_turn_and_work_evidence_stays_versioned() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let paths = AppPaths {
+        config_dir: root.into(),
+        cache_dir: root.into(),
+        data_dir: root.into(),
+        runtime_dir: root.into(),
+    };
+    let mut backend = [
+        "--api-key",
+        "fixture",
+        "--model",
+        "fixture",
+        "--protocol",
+        "deepseek",
+        "--base-url",
+        "https://api.deepseek.com",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let account = model_caps::config_scope(&json!({}), &backend).unwrap();
+    model_caps::remember(
+        &paths,
+        &account,
+        &json!({"data":[{"id":"fixture","context_window":16000}]}),
+    )?;
+    let generation = model_caps::report(&paths, &account, "fixture")["generation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let file = path(&paths, &account, "fixture")?;
+    let id = uuid::Uuid::new_v4();
+    let sample = || activity::Activity {
+        turn: Some(uuid::Uuid::new_v4()),
+        at: now(),
+        requests: 1,
+        work: Work::Edit,
+        checked: Some(false),
+        host_verified: true,
+        effort: Some("auto".into()),
+        generation: Some(generation.clone()),
+        ..Default::default()
+    };
+    update(&file, |l| {
+        l.activity = vec![
+            activity::Activity {
+                turn: Some(id),
+                checked: Some(true),
+                ..sample()
+            },
+            activity::Activity {
+                generation: Some("old".into()),
+                ..sample()
+            },
+            activity::Activity {
+                effort: Some("high".into()),
+                ..sample()
+            },
+            activity::Activity {
+                work: Work::Inspect,
+                ..sample()
+            },
+            activity::Activity { at: 1, ..sample() },
+            activity::Activity {
+                checked: None,
+                ..sample()
+            },
+        ];
+        Ok(())
+    })?;
+    let mut menu = crate::connections::Menu::default();
+    let mut run = |cmd: &str| menu.handle(cmd, &paths, &mut backend, false);
+    assert!(run("/model history")?.unwrap().contains(&id.to_string()));
+    assert!(
+        run("/model history")?
+            .unwrap()
+            .contains("rechecked after failure unknown")
+    );
+    for label in ["wrong", "incomplete", "good", "clear"] {
+        run(&format!("/model feedback {id} {label}"))?;
+        let history = run("/model history")?.unwrap();
+        assert!(
+            history.contains(match label {
+                "clear" => "rated incomplete unknown",
+                "incomplete" => "rated incomplete 1/1 (100.0%)",
+                _ => "rated incomplete 0/1 (0.0%)",
+            }),
+            "{history}"
+        );
+        let l = load(&file)?;
+        assert_eq!(
+            json!(l.activity[0].feedback),
+            if label == "clear" {
+                Value::Null
+            } else {
+                json!(label)
+            }
+        );
+        assert!(l.activity.iter().skip(1).all(|a| a.feedback.is_none()));
+        let m = fleet_profile_for(
+            &paths,
+            &account,
+            "deepseek",
+            "fixture",
+            "auto",
+            Some(Work::Edit),
+        )?;
+        assert_eq!(m.verified, Some((1, 1)));
+        assert_eq!(m.quality, 66);
+    }
+    let before = fs::read(&file)?;
+    let history = run("/model history")?.unwrap();
+    assert!(history.contains("checked tasks 1/2"), "{history}");
+    assert!(run(&format!("/model feedback {id} typo")).is_err());
+    assert!(run(&format!("/model feedback {} good", uuid::Uuid::new_v4())).is_err());
+    assert_eq!(fs::read(&file)?, before);
+    update(&file, |l| {
+        l.activity.extend([
+            activity::Activity {
+                turn: Some(id),
+                finished: true,
+                elapsed_ms: 1,
+                ..sample()
+            },
+            activity::Activity {
+                at: now() + DAY,
+                ..sample()
+            },
+            activity::Activity {
+                requests: 0,
+                ..sample()
+            },
+            activity::Activity {
+                turn: None,
+                ..sample()
+            },
+            activity::Activity {
+                turn: None,
+                finished: true,
+                checked: Some(true),
+                ..sample()
+            },
+            activity::Activity {
+                turn: None,
+                finished: true,
+                ..sample()
+            },
+        ]);
+        Ok(())
+    })?;
+    let saved = fs::read(&file)?;
+    let m = fleet_profile_for(
+        &paths,
+        &account,
+        "deepseek",
+        "fixture",
+        "auto",
+        Some(Work::Edit),
+    )?;
+    assert_eq!(m.verified, Some((0, 0))); // Neither anonymous receipt is attributable.
+    assert!(m.latency_missing);
+    let history = run("/model history")?.unwrap();
+    assert!(history.contains("checked tasks 0/1"), "{history}");
+    assert_eq!(history.matches(&id.to_string()).count(), 2);
+    assert!(run(&format!("/model feedback {id} good")).is_err());
+    assert_eq!(fs::read(&file)?, saved);
+    assert!(
+        history.contains(
+            "Routing Edit · checks 0/0 · negative 0/0 · feedback cap pending (need 5 more)"
+        ),
+        "{history}"
+    );
+    assert!(history.contains("Routing Inspect · checks 0/1"));
+    let mut ids = Vec::new();
+    update(&file, |l| {
+        for _ in 0..5 {
+            let a = activity::Activity {
+                finished: true,
+                checked: Some(true),
+                ..sample()
+            };
+            ids.push(a.turn.unwrap());
+            l.activity.push(a);
+        }
+        Ok(())
+    })?;
+    for id in &ids {
+        run(&format!("/model feedback {id} wrong"))?;
+    }
+    for (label, expected) in [
+        ("wrong", "5/5 · feedback cap 43.4%"),
+        ("good", "4/5 · feedback cap 62.4%"),
+        ("clear", "4/4 · feedback cap pending (need 1 more)"),
+    ] {
+        run(&format!("/model feedback {} {label}", ids[0]))?;
+        let saved = fs::read(&file)?;
+        let history = run("/model history")?.unwrap();
+        assert!(
+            history.contains(&format!("Routing Edit · checks 5/5 · negative {expected}")),
+            "{history}"
+        );
+        assert!(
+            !run("/model capabilities")?
+                .unwrap()
+                .contains("Routing Edit")
+        );
+        assert_eq!(fs::read(&file)?, saved);
+    }
+    assert!(!menu.working());
+    Ok(())
+}
+
+#[test]
+fn quality_route_uses_comparable_verified_confidence_from_ledger() -> Result<()> {
+    use crate::fleet::policy::{Need, Policy, Strategy, choose};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let paths = AppPaths {
+        config_dir: root.into(),
+        cache_dir: root.into(),
+        data_dir: root.into(),
+        runtime_dir: root.into(),
+    };
+    let scope = "a".repeat(64);
+    model_caps::remember(
+        &paths,
+        &scope,
+        &json!({"data":[{"id":"few","context_window":16000},{"id":"many","context_window":16000}]}),
+    )?;
+    let mut models = Vec::new();
+    for (name, passed, n, cost) in [("few", 5, 5, 1), ("many", 16, 20, 2)] {
+        let generation = model_caps::report(&paths, &scope, name)["generation"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        update(&path(&paths, &scope, name)?, |ledger| {
+            ledger.activity = (0..n)
+                .map(|i| activity::Activity {
+                    at: now(),
+                    finished: true,
+                    turn: Some(uuid::Uuid::new_v4()),
+                    requests: 1,
+                    checked: Some(i < passed),
+                    host_verified: true,
+                    work: Work::Edit,
+                    effort: Some("auto".into()),
+                    generation: Some(generation.clone()),
+                    ..Default::default()
+                })
+                .collect();
+            Ok(())
+        })?;
+        let mut m = fleet_profile_for(&paths, &scope, "deepseek", name, "auto", Some(Work::Edit))?;
+        assert_eq!(m.verified, Some((passed, n)));
+        m.authorized = true;
+        m.cost_micros = Some(cost);
+        models.push(m);
+    }
+    let mut policy = Policy {
+        routing: true,
+        work: Some(Work::Edit),
+        strategy: Strategy::Quality,
+        allow: models.iter().map(|m| m.key.clone()).collect(),
+        requests: 1,
+        micros: 2,
+        concurrency: 1,
+        ..Default::default()
+    };
+    let need = Need::default();
+    assert_eq!(choose(&policy, &need, &models)?.0.model, "few");
+    policy.evaluation = true;
+    let (selected, why) = choose(&policy, &need, &models)?;
+    assert_eq!(selected.model, "many");
+    assert!(why.contains("Wilson 95% lower 58.4%") && why.contains("16/20"));
+    policy.strategy = Strategy::Balanced;
+    let (selected, why) = choose(&policy, &need, &models)?;
+    assert_eq!(selected.model, "many");
+    assert!(why.contains("Wilson 95% lower 58.4%") && why.contains("quality cap"));
+    // A lower per-request quote can hide costly rework. Only use complete,
+    // comparable reference costs, including the expense of failed turns.
+    policy.strategy = Strategy::Economy;
+    for (missing, expected) in [(true, "few"), (false, "many")] {
+        let mut priced = Vec::new();
+        for original in &models {
+            let name = &original.model;
+            let ledger_file = path(&paths, &scope, name)?;
+            update(&ledger_file, |l| {
+                for row in &mut l.activity {
+                    row.cost = match (name.as_str(), row.checked) {
+                        ("few", _) => Some(0.25),
+                        (_, Some(false)) if missing => None,
+                        (_, Some(false)) => Some(0.5),
+                        _ => Some(0.0625),
+                    };
+                }
+                Ok(())
+            })?;
+            let before = fs::read(&ledger_file)?;
+            let mut item =
+                fleet_profile_for(&paths, &scope, "deepseek", name, "auto", Some(Work::Edit))?;
+            item.authorized = true;
+            item.cost_micros = original.cost_micros;
+            priced.push(item);
+            assert_eq!(fs::read(&ledger_file)?, before);
+        }
+        let (winner, why) = choose(&policy, &need, &priced)?;
+        assert_eq!(winner.model, expected, "{why}");
+        assert_eq!(
+            why.contains("reference USD/pass $0.187500"),
+            !missing,
+            "{why}"
+        );
+        assert_eq!(why.contains("success-adjusted quote"), missing);
+        if !missing {
+            for fixed in [
+                Need {
+                    manual: Some(&priced[0].key),
+                    ..Default::default()
+                },
+                Need {
+                    pinned: Some(&priced[0].key),
+                    tool_cycle: true,
+                    ..Default::default()
+                },
+            ] {
+                let (winner, why) = choose(&policy, &fixed, &priced)?;
+                assert_eq!(winner.model, "few");
+                assert!(!why.contains("USD/pass"));
+            }
+            let mut probe = priced.clone();
+            for cost in [0., -1., f64::INFINITY] {
+                probe[0].reference_per_pass = Some(cost);
+                let (winner, why) = choose(&policy, &need, &probe)?;
+                assert_eq!(winner.model, "few");
+                assert_eq!(why.contains("USD/pass"), cost == 0.);
+            }
+            probe[0].reference_per_pass = Some(0.000002);
+            probe[1].reference_per_pass = Some(0.);
+            assert_eq!(choose(&policy, &need, &probe)?.0.model, "few");
+        }
+        policy.micros = 1;
+        assert_eq!(choose(&policy, &need, &priced)?.0.model, "few");
+        policy.micros = 2;
+        policy.evaluation = false;
+        assert_eq!(choose(&policy, &need, &priced)?.0.model, "few");
+        policy.evaluation = true;
+    }
+    {
+        let mut policy = policy.clone();
+        let mut rated = models.clone();
+        for (name, label) in [("few", "good"), ("many", "bad")] {
+            let file = path(&paths, &scope, name)?;
+            let ids = load(&file)?
+                .activity
+                .iter()
+                .take(5)
+                .map(|a| a.turn.unwrap().to_string())
+                .collect::<Vec<_>>();
+            for id in ids {
+                activity::feedback(&file, &id, label)?;
+            }
+        }
+        let file = path(&paths, &scope, "many")?;
+        let id = load(&file)?.activity[0].turn.unwrap().to_string();
+        for (label, capped) in [
+            ("bad", true),
+            ("slow", false),
+            ("wrong", true),
+            ("expensive", false),
+            ("incomplete", true),
+            ("clear", false),
+            ("good", false),
+        ] {
+            activity::feedback(&file, &id, label)?;
+            let saved = fs::read(&file)?;
+            for (item, orig) in rated.iter_mut().zip(&models) {
+                *item = fleet_profile_for(
+                    &paths,
+                    &scope,
+                    "deepseek",
+                    &orig.model,
+                    "auto",
+                    Some(Work::Edit),
+                )?;
+                item.authorized = true;
+                item.cost_micros = orig.cost_micros;
+                item.reference_per_pass = None; // isolate feedback from the earlier asymmetric rework costs
+                item.latency_ms = 100;
+                assert_eq!(item.verified, orig.verified);
+                assert_eq!(item.quality, orig.quality);
+            }
+            if label == "bad" {
+                assert!((rated[1].feedback_cap.unwrap() - 0.4345).abs() < 0.001);
+                assert_eq!(rated[0].feedback_cap, Some(1.));
+                for strategy in [Strategy::Economy, Strategy::Speed] {
+                    policy.strategy = strategy;
+                    let (winner, why) = choose(&policy, &need, &rated)?;
+                    assert!(!why.contains("feedback cap"));
+                    let mut original = rated.clone();
+                    for model in &mut original {
+                        model.feedback_cap = None;
+                    }
+                    assert_eq!(choose(&policy, &need, &original)?.0.key, winner.key);
+                }
+                policy.strategy = Strategy::Quality;
+                rated[0].authorized = false;
+                assert_eq!(choose(&policy, &need, &rated)?.0.model, "many");
+                rated[0].authorized = true;
+                let manual = Need {
+                    manual: Some(&rated[1].key),
+                    ..Default::default()
+                };
+                assert_eq!(choose(&policy, &manual, &rated)?.0.model, "many");
+                policy.micros = 1;
+                assert!(choose(&policy, &manual, &rated).is_err());
+                policy.micros = 2;
+            }
+            for strategy in [Strategy::Quality, Strategy::Balanced] {
+                policy.strategy = strategy;
+                let (winner, why) = choose(&policy, &need, &rated)?;
+                assert_eq!(
+                    winner.model,
+                    if capped { "few" } else { "many" },
+                    "{label}: {why}"
+                );
+                assert_eq!(
+                    why.contains("feedback cap"),
+                    capped || label == "good",
+                    "{why}"
+                );
+                let fixed = Need {
+                    pinned: Some(&rated[1].key),
+                    ..Default::default()
+                };
+                let (winner, why) = choose(&policy, &fixed, &rated)?;
+                assert_eq!(winner.model, "many");
+                assert!(!why.contains("feedback cap"));
+            }
+            assert_eq!(fs::read(&file)?, saved);
+        }
+    }
+    for name in ["few", "many"] {
+        update(&path(&paths, &scope, name)?, |l| {
+            for row in &mut l.activity {
+                row.feedback = None;
+            }
+            Ok(())
+        })?;
+    }
+    let timers = path(&paths, &scope, "few")?;
+    for (values, expected) in [
+        ([0, 0, 0, 0, 0], 60_000),
+        ([0, 0, 0, 1, 1], 1),
+        ([0, 0, 0, 11, 101], 11),
+    ] {
+        update(&timers, |ledger| {
+            for (row, ms) in ledger.activity.iter_mut().zip(values) {
+                row.requests = 10;
+                row.elapsed_ms = ms;
+            }
+            Ok(())
+        })?;
+        let observed =
+            fleet_profile_for(&paths, &scope, "deepseek", "few", "auto", Some(Work::Edit))?;
+        assert_eq!(observed.latency_ms, expected);
+        let mut slow = models[1].clone();
+        slow.latency_ms = 70_000;
+        slow.latency_missing = false;
+        let mut observed = observed;
+        observed.authorized = true;
+        observed.cost_micros = Some(1);
+        policy.strategy = Strategy::Speed;
+        let pair = [observed, slow];
+        let (winner, _) = choose(&policy, &need, &pair)?;
+        assert_eq!(
+            winner.model,
+            if expected == 60_000 { "many" } else { "few" }
+        );
+        let (_, reason) = choose(&policy, &need, &pair[..1])?;
+        assert_eq!(reason.contains("latency unknown"), expected == 60_000);
+        assert_eq!(pair[0].reference_ms_per_pass, None);
+        assert_eq!(pair[0].verified, Some((5, 5)));
+    }
+    // Faster requests can still mean slower delivery after multiple calls.
+    policy.strategy = Strategy::Speed;
+    for (missing, expected) in [(true, "few"), (false, "many")] {
+        let mut timed = models.clone();
+        for item in &mut timed {
+            let name = &item.model;
+            update(&path(&paths, &scope, name)?, |ledger| {
+                for row in &mut ledger.activity {
+                    if name == "few" {
+                        row.requests = 10;
+                        row.elapsed_ms = 1000;
+                    } else {
+                        row.elapsed_ms = if missing && row.checked == Some(false) {
+                            0
+                        } else {
+                            201
+                        };
+                    }
+                }
+                Ok(())
+            })?;
+            let mut observed =
+                fleet_profile_for(&paths, &scope, "deepseek", name, "auto", Some(Work::Edit))?;
+            observed.cost_micros = item.cost_micros;
+            observed.authorized = true;
+            *item = observed;
+        }
+        let (winner, why) = choose(&policy, &need, &timed)?;
+        assert_eq!(winner.model, expected, "{why}");
+        assert_eq!(why.contains("reference ms/pass 252"), !missing, "{why}");
+        policy.evaluation = false;
+        assert_eq!(choose(&policy, &need, &timed)?.0.model, "few");
+        policy.evaluation = true;
+        policy.micros = 1;
+        assert_eq!(choose(&policy, &need, &timed)?.0.model, "few");
+        policy.micros = 2;
+        let fixed = Need {
+            pinned: Some(&timed[0].key),
+            ..Default::default()
+        };
+        assert_eq!(choose(&policy, &fixed, &timed)?.0.model, "few");
+    }
+    policy.strategy = Strategy::Economy;
+    // Keep the same raw results, but make the successes older than the failures.
+    let file = path(&paths, &scope, "many")?;
+    for (old, expected) in [(Some(true), "few"), (Some(false), "many"), (None, "many")] {
+        update(&file, |l| {
+            for row in &mut l.activity {
+                row.at = if row.checked == old {
+                    now() - PERIOD
+                } else {
+                    now()
+                };
+            }
+            Ok(())
+        })?;
+        let before = fs::read(&file)?;
+        let mut candidates = models.clone();
+        candidates[0].latency_ms = 100;
+        candidates[0].latency_missing = false;
+        let mut candidate =
+            fleet_profile_for(&paths, &scope, "deepseek", "many", "auto", Some(Work::Edit))?;
+        assert_eq!(candidate.verified, Some((16, 20)));
+        assert_eq!(candidate.quality, models[1].quality);
+        candidate.authorized = true;
+        candidate.cost_micros = Some(2);
+        candidates[1] = candidate;
+        for strategy in [Strategy::Quality, Strategy::Balanced] {
+            policy.strategy = strategy;
+            assert_eq!(choose(&policy, &need, &candidates)?.0.model, expected);
+            let (_, why) = choose(&policy, &need, &candidates[1..])?;
+            assert!(why.contains("Wilson 95% lower 58.4%"));
+            assert_eq!(why.contains("age cap"), old == Some(true));
+            if old == Some(true) {
+                assert!(why.contains("age cap 39.1%"), "{why}");
+            }
+        }
+        policy.strategy = Strategy::Speed;
+        assert!(
+            !choose(&policy, &need, &candidates[1..])?
+                .1
+                .contains("age cap")
+        );
+        let economy = &mut policy;
+        economy.strategy = Strategy::Economy;
+        economy.micros = 5;
+        candidates[0].cost_micros = Some(5);
+        candidates[1].cost_micros = Some(4);
+        let (winner, why) = choose(economy, &need, &candidates)?;
+        assert_eq!(winner.model, expected, "{why}");
+        assert_eq!(why.contains("age-adjusted comparison"), old == Some(true));
+        let fixed = Need {
+            pinned: Some(&candidates[1].key),
+            ..Default::default()
+        };
+        let (winner, why) = choose(economy, &fixed, &candidates)?;
+        assert_eq!(winner.model, "many");
+        assert!(!why.contains("age-adjusted"));
+        economy.micros = 4;
+        let (winner, why) = choose(economy, &need, &candidates)?;
+        assert_eq!(winner.model, "many");
+        assert_eq!(why.contains("age cap 39.1%"), old == Some(true));
+        economy.micros = 5;
+        economy.evaluation = false;
+        assert_eq!(choose(economy, &need, &candidates)?.0.model, "many");
+        economy.micros = 2;
+        economy.evaluation = true;
+        assert_eq!(fs::read(&file)?, before);
+    }
+    policy.strategy = Strategy::Balanced;
+    let mut pair = models.clone();
+    for item in &mut pair {
+        item.reference_per_pass = Some(0.01);
+        item.reference_ms_per_pass = Some(100);
+        item.latency_ms = 100;
+    }
+    for (cost, ms, winner) in [
+        (Some(0.04), Some(100), "few"),
+        (Some(0.01), Some(40000), "few"),
+        (None, Some(100), "many"),
+        (Some(0.01), None, "many"),
+    ] {
+        pair[1].reference_per_pass = cost;
+        pair[1].reference_ms_per_pass = ms;
+        let (chosen, why) = choose(&policy, &need, &pair)?;
+        assert_eq!(chosen.model, winner, "{why}");
+        assert_eq!(why.contains("USD/pass"), cost.is_some());
+        assert_eq!(why.contains("ms/pass"), ms.is_some());
+    }
+    pair[1].reference_ms_per_pass = Some(1);
+    pair[1].reference_per_pass = Some(f64::MAX);
+    assert_eq!(choose(&policy, &need, &pair)?.0.model, "few");
+    pair[1].reference_per_pass = Some(0.);
+    pair[1].latency_ms = 100_000;
+    assert_eq!(choose(&policy, &need, &pair)?.0.model, "few");
+    pair[1].latency_ms = 1;
+    policy.micros = 1;
+    assert_eq!(choose(&policy, &need, &pair)?.0.model, "few");
+    policy.micros = 2;
+    let pinned = Need {
+        pinned: Some(&pair[0].key),
+        ..Default::default()
+    };
+    let (selected, reason) = choose(&policy, &pinned, &pair)?;
+    assert_eq!(selected.model, "few");
+    assert!(!reason.contains("/pass"));
+    // Confidence cannot erase latency, budget or reliability costs.
+    let latency = models[1].latency_ms;
+    models[1].latency_ms = latency + 100_000;
+    assert_eq!(choose(&policy, &need, &models)?.0.model, "few");
+    models[1].latency_ms = latency;
+    let reliability = models[1].reliability;
+    models[1].reliability = 0;
+    assert_eq!(choose(&policy, &need, &models)?.0.model, "few");
+    models[1].reliability = reliability;
+    policy.micros = 100_000;
+    models[1].cost_micros = Some(100_000);
+    assert_eq!(choose(&policy, &need, &models)?.0.model, "few");
+    models[1].cost_micros = Some(2);
+    policy.micros = 2;
+    let quality = models[1].quality;
+    models[1].quality = 10;
+    assert_eq!(choose(&policy, &need, &models)?.0.model, "few");
+    models[1].quality = quality;
+    policy.strategy = Strategy::Speed;
+    let (selected, why) = choose(&policy, &need, &models)?;
+    assert_eq!(selected.model, "few");
+    assert!(!why.contains("Wilson"));
+    policy.strategy = Strategy::Balanced;
+    policy.evaluation = false;
+    let (selected, why) = choose(&policy, &need, &models)?;
+    assert_eq!(selected.model, "few");
+    assert!(!why.contains("Wilson"));
+    policy.evaluation = true;
+    for strategy in [Strategy::Balanced, Strategy::Quality] {
+        policy.strategy = strategy;
+        models[0].verified = Some((5, 5));
+        for forced in [
+            Need {
+                manual: Some(&models[0].key),
+                ..Default::default()
+            },
+            Need {
+                pinned: Some(&models[0].key),
+                tool_cycle: true,
+                ..Default::default()
+            },
+        ] {
+            let (selected, why) = choose(&policy, &forced, &models)?;
+            assert_eq!(selected.model, "few");
+            assert!(!why.contains("Wilson"));
+        }
+        policy.micros = 1;
+        assert_eq!(choose(&policy, &need, &models)?.0.model, "few");
+        policy.micros = 2;
+        for evidence in [None, Some((4, 4)), Some((6, 5))] {
+            models[0].verified = evidence;
+            let (selected, why) = choose(&policy, &need, &models)?;
+            assert_eq!(selected.model, "few");
+            assert!(!why.contains("Wilson"));
+        }
+    }
+    Ok(())
+}

@@ -54,6 +54,12 @@
       <div id="running-notice" hidden><span></span><button id="jump-running" data-i18n="View running conversation">View running conversation</button></div>
       <div id="output" role="log" aria-live="polite" aria-label="Conversation output" data-i18n-aria-label="Conversation output"></div>
       <div id="stream-status" role="status" hidden></div>
+      <section id="async-panel" hidden aria-labelledby="async-title">
+        <div class="queue-heading"><strong id="async-title" aria-live="polite"></strong>
+          <button type="button" id="async-stop" data-i18n="Stop">Stop</button>
+        </div>
+        <div id="async-cards"></div>
+      </section>
       <section id="approval-panel" hidden aria-label="Tool approval" data-i18n-aria-label="Tool approval">
         <strong id="approval-owner"></strong><pre id="approval-description"></pre>
         <button id="approve" data-i18n="Allow once">Allow once</button><button id="deny" data-i18n="Deny">Deny</button>

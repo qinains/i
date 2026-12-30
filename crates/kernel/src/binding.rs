@@ -17,6 +17,7 @@ pub(crate) struct Binding {
     pub completed: Notify,
     pub definition: Context,
     pub dependents: Mutex<Vec<Weak<Activation>>>,
+    pub calls: tokio::sync::RwLock<()>,
 }
 
 impl Binding {
@@ -30,6 +31,9 @@ impl Binding {
             .collect();
         futures_util::future::join_all(dependents.iter().map(|activation| activation.finished()))
             .await;
+        // Existing activation cleanup may call a pinned dependency. Drain
+        // those activations first, then callbacks without a dependent fiber.
+        drop(self.calls.write().await);
     }
 
     pub fn ready(&self) -> bool {

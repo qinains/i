@@ -97,6 +97,17 @@
     "repository": "https://github.com/madsmtm/objc2",
     "revision": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df"
   },
+  "rsqlite-vfs@0.2.0": {
+    "files": [
+      {
+        "file": "e1c1975c3474cce31722836f101a40ffaf1cc784e4d2f38ce3e77b9712934e78.txt",
+        "sha256": "e1c1975c3474cce31722836f101a40ffaf1cc784e4d2f38ce3e77b9712934e78",
+        "upstream_file": "LICENSE"
+      }
+    ],
+    "repository": "https://github.com/Spxg/sqlite-wasm-rs",
+    "revision": "3d8318430bacd7d6a1aafdf5b5e54fb0fee8d451"
+  },
   "wasm-encoder@0.240.0": {
     "files": [
       {

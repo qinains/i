@@ -55,12 +55,20 @@ fn grants_are_scoped_revocable_and_fail_closed() {
     assert!(!ask("a", true));
     assert!(ask("b", true));
     assert!(ask("a", false));
+    bind_submission(&path, "b", false).unwrap();
+    assert_eq!(read_mode(&path).unwrap(), json!({"mode":"auto"}));
+    assert!(ask("a", true));
+    assert!(ask("b", true));
+    assert!(requires_ask(None, Some("b".as_ref()), true));
+    assert!(!requires_ask(None, None, true));
     set_mode(&path, "ask").unwrap();
     bind_submission(&path, "a", true).unwrap();
     assert!(ask("a", true));
     set_mode(&path, "auto").unwrap();
     assert!(ask("a", true));
     std::fs::write(&path, b"{").unwrap();
+    assert!(bind_submission(&path, "a", true).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"{");
     assert!(requires_ask(Some(&path), None, true));
 }
 
@@ -135,6 +143,7 @@ pub(crate) fn handle(event: &str, mut data: Value, args: &[String]) -> Result<Va
                         | "read_tool_output"
                         | "runtime_status"
                         | "ask_user"
+                        | "ask_user_async"
                 )
             );
         data["decision"] = json!(if mode == "auto" || read {
@@ -155,19 +164,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("approval.json");
         let args = ["--config".into(), config.to_str().unwrap().into()];
-        let request = |external| json!({"name":"ask_user","external":external,"decision":"allow"});
-        state::atomic(&config, &json!({"mode":"ask"})).unwrap();
-        for (external, expected) in [(false, "allow"), (true, "ask")] {
+        for name in ["ask_user", "ask_user_async"] {
+            let request = |external| json!({"name":name,"external":external,"decision":"allow"});
+            state::atomic(&config, &json!({"mode":"ask"})).unwrap();
+            for (external, expected) in [(false, "allow"), (true, "ask")] {
+                assert_eq!(
+                    handle("tool_approval", request(external), &args).unwrap()["decision"],
+                    expected
+                );
+            }
+            state::atomic(&config, &json!({"mode":"auto","deny_tools":[name]})).unwrap();
             assert_eq!(
-                handle("tool_approval", request(external), &args).unwrap()["decision"],
-                expected
+                handle("tool_approval", request(false), &args).unwrap()["decision"],
+                "deny"
             );
         }
-        state::atomic(&config, &json!({"mode":"auto","deny_tools":["ask_user"]})).unwrap();
-        assert_eq!(
-            handle("tool_approval", request(false), &args).unwrap()["decision"],
-            "deny"
-        );
     }
 
     #[test]

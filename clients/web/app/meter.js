@@ -1,5 +1,19 @@
 const state=value=>value===true?'unchanged':value===false?'changed':'unknown';
 const count=value=>Number.isSafeInteger(value)&&value>=0;
+export function referenceCost(data){
+    return count(data?.requests)&&data.requests>0&&data.priced_responses===data.requests&&
+        Number.isFinite(data.estimated_usd)&&data.estimated_usd>=0
+        ?'Est. $'+data.estimated_usd.toFixed(4):'cost unknown';
+}
+
+export function deliverySummary(record){
+    if(record.status==='running'||record.status==='approval')return '';
+    if(record.status==='interrupted'||record.journal||record.admission)return 'Last outcome unknown; review before retrying';
+    const last=record.lastDelivery;
+    if(!['unverified','blocked','failed','unknown'].includes(last?.status)||!count(last.tools)||typeof last.model!=='string')return '';
+    return 'Last turn: '+last.model.replace(/[^!-~]/gu,'?').slice(0,96)+' · '+last.status+' · '+last.tools+
+        ' tools finished · '+referenceCost(record.resourceMeter?.data);
+}
 const signed=value=>Number.isSafeInteger(value)?(value>=0?'+':'')+value+' B':'unavailable';
 
 export function meterDetails(meter){

@@ -13,6 +13,31 @@ fn usd_reference_preserves_selection_order_and_does_not_guess_prices() {
     );
 }
 #[test]
+fn invalid_reference_snapshots_never_supply_prices_under_the_builtin_label() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = paths(root.path());
+    fs::create_dir_all(&paths.cache_dir)?;
+    let file = paths.cache_dir.join("chatgpt-standard-rates.json");
+    let models = ["gpt-6.2-sol".to_owned()];
+    let builtin = model_list("chatgpt", &models, &Default::default());
+    let prices = json!({"gpt-6.2-sol":[41, 2, 99]});
+    for contents in [
+        "{broken".to_owned(),
+        json!({"checked":u64::MAX,"prices":prices}).to_string(),
+        json!({"checked":1,"prices":{}}).to_string(),
+        json!({"checked":1,"prices":{"gpt-6.2-sol":[41,2,99],"other":[1,2,3]}}).to_string(),
+        json!({"checked":0,"prices":prices}).to_string(),
+    ] {
+        fs::write(&file, &contents)?;
+        let rates = rates::Snapshot::read(&paths);
+        assert!(!rates.checked_online());
+        assert_eq!(model_list("chatgpt", &models, &rates), builtin);
+        assert_eq!(fs::read_to_string(&file)?, contents);
+    }
+    Ok(())
+}
+
+#[test]
 fn model_catalogs_support_native_and_api_shapes_without_hidden_duplicates() {
     assert_eq!(
         model_ids(&json!({"data":[{"id":"api-model"}]})),
@@ -65,7 +90,7 @@ fn menu_keeps_rendering_progress_and_cancel_does_not_wait_for_network() {
     assert!(!paths.config_dir.join("native-plugins.json").exists());
     release.send(()).unwrap();
 }
-fn paths(root: &Path) -> AppPaths {
+pub(super) fn paths(root: &Path) -> AppPaths {
     let paths = AppPaths {
         config_dir: root.join("config"),
         data_dir: root.join("data"),
@@ -520,4 +545,62 @@ fn isolated_pending_logins_reuse_the_same_host_identity() {
     };
     assert_eq!(read(first.path())["host"], read(second.path())["host"]);
     assert_eq!(read(first.path())["accounts"], json!([]));
+}
+
+#[test]
+fn picker_never_projects_input_onto_other_models_or_accounts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = paths(tmp.path());
+    let path = tmp.path().join("session.json");
+    let config = tmp.path().join("config.json");
+    let backend = [
+        "--config".into(),
+        config.display().to_string(),
+        "--session".into(),
+        path.display().to_string(),
+        "-C".into(),
+        tmp.path().display().to_string(),
+    ];
+    let cfg = json!({"provider":{"managed_connection":"claude","exec":["test","test","fixture"]},"model":"a","budget":{"models":{"a":{"context_window":272000},"b":{"context_window":500000}}}});
+    fs::write(&config, cfg.to_string()).unwrap();
+    let menu = Menu {
+        pending: Some(Pending::SwitchModel(
+            vec!["a".into(), "b".into()],
+            "claude".into(),
+        )),
+        ..Default::default()
+    };
+    let mut writer = i_session::session_log::Writer::open(&path, tmp.path()).unwrap();
+    writer
+        .commit(&[json!({"role":"user","content":"test"})], &Value::Null)
+        .unwrap();
+    let mut usage = json!({"resources":{"requests":2,"last_usage":{"input":99000},"last_main_usage":{"input":55000}}});
+    writer.record_usage(&usage).unwrap();
+    let rows = menu.picker(&paths, &backend, true).unwrap().options;
+    assert!(rows[1].0.ends_with("500000 ctx · —"), "{rows:?}");
+    assert!(!rows[0].0.contains('%'));
+    let scope = crate::model_caps::config_scope(&cfg, &backend).unwrap();
+    usage["meter_key"] = json!(crate::model_caps::meter_key(&scope, "a"));
+    writer.record_usage(&usage).unwrap();
+    let show = |args: &[String], zh| menu.picker(&paths, args, zh).unwrap().options;
+    let rows = show(&backend, true);
+    assert!(rows[0].0.ends_with("上次输入占比 20%  (当前)"), "{rows:?}");
+    assert!(!rows[1].0.contains('%'));
+    assert!(
+        show(&backend, false)[0]
+            .0
+            .ends_with("Last request input 20%  (current)")
+    );
+    let mut switched = backend.to_vec();
+    switched.extend(["--model".into(), "b".into()]);
+    let rows = show(&switched, true);
+    assert!(rows[1].0.ends_with("(当前)") && rows.iter().all(|r| !r.0.contains('%')));
+    let mut other = cfg.clone();
+    other["provider"]["exec"][2] = json!("other");
+    fs::write(&config, other.to_string()).unwrap();
+    assert!(show(&backend, true).iter().all(|r| !r.0.contains('%')));
+    fs::write(&config, cfg.to_string()).unwrap();
+    usage["resources"]["last_main_usage"] = Value::Null;
+    writer.record_usage(&usage).unwrap();
+    assert!(show(&backend, true).iter().all(|r| !r.0.contains('%')));
 }

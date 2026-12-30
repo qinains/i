@@ -107,6 +107,7 @@ impl Ui {
         if redraw {
             self.clear()?;
         }
+        let mut changes_updated = false;
         for mut event in events {
             if event["type"] == "reasoning_summary" {
                 if let Some(text) = event["text"].as_str()
@@ -156,7 +157,9 @@ impl Ui {
                 }
                 Some("tool") => {
                     let editing = event["name"] == "edit";
-                    let progress = if automatic && event["name"] != "ask_user" {
+                    let progress = if automatic
+                        && !matches!(event["name"].as_str(), Some("ask_user" | "ask_user_async"))
+                    {
                         self.history
                             .as_mut()
                             .and_then(|h| h.mark_progress(self.tools.log.last_number() + 1))
@@ -199,6 +202,7 @@ impl Ui {
                     let number = self.tools.log.pending_number(&event["id"]);
                     if diff && let Some(n) = number {
                         self.turn_changes.record(n, &event["display"]["diff"]);
+                        changes_updated = true;
                     }
                     self.tools.log.apply(event);
                     if automatic
@@ -235,6 +239,9 @@ impl Ui {
                     self.tools.log.apply(event);
                 }
             }
+        }
+        if changes_updated {
+            self.publish_changes()?;
         }
         if redraw { self.draw() } else { Ok(()) }
     }
@@ -352,20 +359,41 @@ impl Ui {
     }
 
     pub fn finish_tool_changes(&mut self) -> io::Result<()> {
-        let changes = std::mem::take(&mut self.turn_changes);
-        if self.history.is_some() {
-            self.finish_tail()?;
-            if let Some(history) = &mut self.history {
-                for log in changes.finish() {
-                    let group = history.new_group();
-                    history.update_group(group, log.changes_title(false));
-                    history.remember_group(group, log);
-                }
-            }
-        } else {
-            self.inline_changes = changes.inline().map(|log| (log.changes_title(false), log));
-        }
+        self.publish_changes()?;
+        self.turn_changes = Default::default();
+        self.live_changes_group = None;
         self.draw()
+    }
+
+    fn publish_changes(&mut self) -> io::Result<()> {
+        let Some(log) = self.turn_changes.snapshot() else {
+            return Ok(());
+        };
+        let title = log.changes_title(false);
+        if self.history.is_some() && self.live_changes_group.is_none() {
+            self.finish_tail()?;
+        }
+        // File indices can shift when a later call adds an earlier path.
+        if let Some((id, panel)) = &mut self.saved_tools
+            && panel.log.changes_only
+            && *id == self.live_changes_group.unwrap_or(0)
+        {
+            if let Some(selected) = panel.selected_file {
+                panel.selected_file = log.remap_file(&panel.log, selected);
+                panel.selected = panel.selected_file.map(|(n, _)| n);
+            }
+            panel.log = log.clone();
+        }
+        if let Some(history) = &mut self.history {
+            let group = *self
+                .live_changes_group
+                .get_or_insert_with(|| history.new_group());
+            history.update_group(group, title);
+            history.remember_group(group, log);
+        } else {
+            self.inline_changes = Some((title, log));
+        }
+        Ok(())
     }
     pub(super) fn archive_turn_end(&mut self) -> io::Result<()> {
         if std::mem::take(&mut self.task_finished) {
@@ -384,6 +412,7 @@ impl Ui {
         Ok(())
     }
     pub(super) fn reset_tool_view(&mut self) {
+        self.live_changes_group = None;
         self.inline_changes = None;
         self.inline_changes_hit = None;
         self.turn_changes = Default::default();
@@ -419,4 +448,108 @@ impl Ui {
             history.remember_group(id, self.tools.log.snapshot_since(self.tools.previous_turn));
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn tool_publication_withholds_previews_and_shell_diffs_but_keeps_local_changes()
+-> anyhow::Result<()> {
+    use i_session::share::{Access, Events, HostEvent, Request, Response, local::LocalHost};
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let host = LocalHost::bind(&dir.path().join("share"))?;
+    let cursor = host.state()?.cursor();
+    let mut ui = tests::decoder();
+    ui.publisher = host.publisher();
+    ui.history = Some(History::new(100));
+    ui.unfocused = true;
+    ui.tool_events([
+        json!({"type":"step","step":3}),
+        json!({"type":"tool","name":"shell","id":"s","arguments":"{}"}),
+        json!({"type":"shell_preview","delta":"local stdout"}),
+        json!({"type":"reasoning_summary","text":"local summary\u{1b}"}),
+        json!({"type":"tool_result","name":"shell","id":"s","display":{"diff":{"path":"local.txt","added":2,"removed":0}}}),
+    ].into())?;
+    assert_eq!(ui.active_step(), 3);
+    assert!(ui.tool_log().changes_since(0).contains("local.txt +2 -0"));
+    let Response::Events {
+        page: Events::Page { events, .. },
+    } = host
+        .session()
+        .dispatch(Access::Owner, Request::Events { cursor })?
+    else {
+        anyhow::bail!("missing share events")
+    };
+    let payloads = events
+        .iter()
+        .map(|event| {
+            let HostEvent::Tool { tool } = event.payload.as_ref() else {
+                panic!("unexpected event")
+            };
+            tool
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(payloads.len(), 3);
+    assert_eq!(payloads[1]["step"], 3);
+    assert_eq!(payloads[2]["type"], "tool_result");
+    assert!(payloads[2]["display"]["diff"].is_null());
+    assert!(!serde_json::to_string(&payloads)?.contains("local"));
+    Ok(())
+}
+
+#[test]
+fn interrupted_group_remains_settled_when_a_stale_diff_arrives_during_review() -> io::Result<()> {
+    use serde_json::json;
+    let mut ui = tests::decoder();
+    ui.history = Some(History::new(80));
+    ui.tool_events(
+        [
+            json!({"type":"lifecycle","phase":"context.folded"}),
+            json!({"type":"tool","name":"shell","id":"s","arguments":"{}"}),
+        ]
+        .into(),
+    )?;
+    assert_eq!(ui.tools.folds, 1);
+    let group = ui.live_tool_group.unwrap();
+    ui.mark_tool_input(&"x".repeat(62), true)?;
+    ui.interrupt_tools();
+    assert!(ui.open_saved_tools(group)?);
+    ui.tool_events(
+        [
+            json!({"type":"tool_result","id":"s","display":{"diff":{"path":"stale"}}}),
+            json!({"type":"tool","name":"read","id":"r"}),
+            json!({"type":"tool_result","id":"r","text":"ERROR: unavailable"}),
+        ]
+        .into(),
+    )?;
+    let panel = ui.displayed_tools();
+    assert!(panel.archived);
+    assert_eq!(
+        panel.log.input_note.as_ref().unwrap().1,
+        format!("{}…", "x".repeat(60))
+    );
+    assert!(!panel.log.settled_success(1));
+    assert!(panel.log.changes_since(0).is_empty());
+    panel.hit(ToolHit::Page(1, 3), 1);
+    assert_eq!(panel.list_page, 0);
+    panel.hit(ToolHit::Item(1), 1);
+    panel.hit(ToolHit::Page(1, 3), 100);
+    assert_eq!((panel.list_page, panel.detail_page), (0, 2));
+    assert!(ui.turn_changes.snapshot().is_none());
+    assert!(ui.close_saved_tools()?);
+    assert!(!ui.close_saved_tools()?);
+    assert!(!ui.open_saved_tools(999)?);
+    ui.tool_events(
+        [
+            json!({"type":"tool","name":"read","id":"new"}),
+            json!({"type":"tool_result","id":"new","text":"ERROR: missing"}),
+        ]
+        .into(),
+    )?;
+    assert!(ui.tools.open);
+    assert_eq!(ui.tools.selected, Some(3));
+    ui.reset_tools()?;
+    assert_eq!(ui.tool_log().last_number(), 0);
+    assert!(!ui.tools.open);
+    Ok(())
 }

@@ -10,6 +10,32 @@
 <h1>i · Debug</h1>
 <p id="status" role="status">正在连接本机控制台…</p>
 <details><summary>用量与上下文</summary><pre id="usage"></pre></details>
+<section id="folds" aria-labelledby="fold-heading">
+  <div class="fold-head">
+    <h2 id="fold-heading">折叠对照</h2>
+    <select id="fold-history" aria-label="选择折叠记录（最近 12 次）" hidden></select>
+  </div>
+  <p id="fold-empty">等待首次折叠、摘要或上下文编辑…</p>
+  <div id="fold-body" hidden>
+    <div class="fold-stats">
+      <div>原样保留 <strong id="fold-retained"></strong> <span id="fold-rate"></span></div>
+      <div>项目体积 <strong id="fold-size"></strong> <span id="fold-delta"></span></div>
+    </div>
+    <div class="fold-key">
+      <span class="kept" id="fold-kept"></span><span class="removed" id="fold-removed"></span>
+      <span class="added" id="fold-added"></span><span class="tail" id="fold-tail"></span>
+      <label><input id="fold-only" type="checkbox">只看保留项</label>
+    </div>
+    <div class="fold-lane">
+      <h3 id="fold-from"></h3><div id="fold-before" role="group" aria-labelledby="fold-from"></div>
+    </div>
+    <div class="fold-lane">
+      <h3 id="fold-to"></h3><div id="fold-after" role="group" aria-labelledby="fold-to"></div>
+    </div>
+    <div id="fold-detail" role="status"></div>
+    <small>点选序号查看前后位置。只匹配内容完全相同的项目，重复项按出现顺序配对。未保留不代表已删除，可能已被改写或摘要。自动追加不计入保留率。体积按各项 JSON 字节数合计。</small>
+  </div>
+</section>
 <section>
 <h2>执行记录</h2>
 <div class="toolbar">

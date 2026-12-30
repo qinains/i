@@ -68,6 +68,64 @@ test('file written before result checkpoint failure is recovered as unknown, nev
     expect(state.history.some(m=>m.role==='tool'&&m.content.includes('outcome unknown'))).toBe(true);
     expect(await page.evaluate(async()=>{const fs=await import('/platform.js');return new TextDecoder().decode(await fs.opfsRead(await fs.opfsOpen(),'nested/结果.txt',100));})).toBe('hello\n');
 });
+test('switching back to ask during the execution checkpoint retires the grant before any file effect',async({page})=>{
+    await configure(page);
+    page.once('dialog',dialog=>dialog.accept());
+    await page.locator('#execution-mode').selectOption('auto');
+    await expect(page.locator('#save-status')).toHaveText('Saved');
+    await page.evaluate(()=>{
+        const put=IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put=function(value,...args){
+            if(this.name==='sessions'&&value.journal?.calls.some(call=>call.status==='executing')){
+                IDBObjectStore.prototype.put=put;
+                const mode=document.getElementById('execution-mode');
+                mode.value='ask';mode.dispatchEvent(new Event('change'));
+            }
+            return put.call(this,value,...args);
+        };
+    });
+    await page.locator('#input').fill('MAKE');
+    await page.locator('#input').press('Enter');
+    await expect(page.locator('#output')).toContainText('Execution mode changed after approval');
+    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator('#execution-mode')).toHaveValue('ask');
+    await expect(page.locator('#file-list')).toContainText('No files');
+    const kinds=await page.evaluate(async()=>{
+        const {openStateStore}=await import('/state/store.js'),store=await openStateStore();
+        try{return (await store.load()).sessions[0].eventInbox.map(row=>row.kind);}
+        finally{store.close();}
+    });
+    expect(kinds).toContain('approval_superseded');
+    expect(kinds).toContain('tool_skipped');
+    expect(kinds).not.toContain('tool_started');
+    expect(kinds).not.toContain('tool_unknown');
+});
+
+test('a remote approval mode change waits for review and never replays the interrupted write',async({page,context})=>{
+    await configure(page);
+    await page.locator('#input').fill('MAKE');
+    await page.locator('#input').press('Enter');
+    await expect(page.locator('#approval-panel')).toBeVisible();
+    const observer=await context.newPage();
+    let requests=0;
+    observer.on('request',r=>{if(r.url().endsWith('/chat/completions'))requests++;});
+    await observer.goto('/');
+    await expect(observer.locator('#status')).toHaveText('Ready');
+    const old=await page.locator('#approve').elementHandle();
+    page.once('dialog',dialog=>dialog.accept());
+    await page.locator('#execution-mode').selectOption('auto');
+    await expect(page.locator('#save-status')).toHaveText('Saved');
+    await old.evaluate(button=>button.click());
+    await expect(page.locator('#approval-panel')).toBeVisible();
+    await page.close();
+    await expect(observer.locator('#global-error')).toContainText('Review unsaved work and reload');
+    await expect(observer.locator('#approval-panel')).toBeHidden();
+    await observer.reload();
+    await expect(observer.locator('#status')).toHaveText('Ready');
+    await expect(observer.locator('#file-list')).toContainText('No files');
+    expect(requests).toBe(0);
+    await observer.close();
+});
 test('two windows reject conflicting session saves instead of overwriting a newer draft',async({page,context})=>{
     await page.goto('/');await expect(page.locator('#status')).toHaveText('Ready');await expect(page.locator('#save-status')).toHaveText('Saved');const second=await context.newPage();await second.goto('/');await expect(second.locator('#status')).toHaveText('Ready');
     await second.locator('#input').fill('newer draft');await expect(second.locator('#save-status')).toHaveText('Saved');

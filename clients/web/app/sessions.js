@@ -4,13 +4,22 @@ import {claimTurn,SessionRevisionConflict} from './state/store.js';
 import {isTemporaryWorkspace} from './workspaces.js';
 import {initializeTitle} from './titles.js';
 import {SessionScope,WorkspaceService} from './session-scope.js';
+import {interruptedQuestion} from './question-history.js';
 export function connectionIdentity(config){return JSON.stringify([normalizeEndpoint(config.base_url,config.protocol),config.model,config.protocol,config.transport]);}
+export function checkSessionConnection(record,config,connectionId){
+    const identity=connectionIdentity(config);
+    if(!record.history.some(m=>m.role==='user'))return identity;
+    if(record.connectionId!==connectionId)throw new Error('This conversation belongs to another or deleted connection. Use Settings to explicitly attach the selected connection, or create a new conversation.');
+    if(record.connectionIdentity && record.connectionIdentity!==identity)throw new Error('This conversation belongs to another connection/model. Select its original connection or create a new conversation.');
+    return identity;
+}
 export class SessionController {
     constructor(Agent,store,hooks,context){
         if(!context)throw new Error('SessionController requires an application context.');
         this.Agent=Agent;this.store=store;this.hooks=hooks;this.context=context;
         this.records=new Map();this.agents=new Map();this.agentStarts=new Map();this.scopes=new Map();this.workspaces=new Map();
         this.nearLimit=new WeakSet();
+        this.reviewNotified=new WeakSet();
         this.deferred=new WeakSet();this.opening=new Map();
         this.remote=new Map();this.writes=new Set();this.hints=new Map();this.syncAbort=new AbortController();
         this.queues=new Map();this.timers=new Map();this.failed=new Map();this.conflicts=new Map();this.closing=false;this.closingSessions=new Set();this.closes=new Map();this.closeResults=new Map();this.shutdownPromise=null;
@@ -61,6 +70,15 @@ export class SessionController {
         this.syncing=false;
         if(!this.closing&&this.hints.size)this.syncTimer=setTimeout(()=>this.drainHints(),1500);
     }
+    #sameSettings(head,raw){
+        if(raw.connectionId===head.connectionId&&raw.connectionIdentity===head.connectionIdentity&&
+            (raw.mode??'ask')===(head.mode??'ask'))return true;
+        if(!this.reviewNotified.has(head)){
+            this.reviewNotified.add(head);
+            this.hooks.error?.(new Error('A conversation changed connection or approval mode in another tab. Review unsaved work and reload to reopen it. Nothing was replayed.'));
+        }
+        return false;
+    }
     async watchOwner(id,head,sanitize){
         // Wait without polling or holding a workspace lock. Once admitted,
         // read again: another observer may already have recovered the journal.
@@ -69,8 +87,7 @@ export class SessionController {
             if(this.closing||this.remote.get(id)!==head||this.records.has(id))return;
             const raw=await this.store.readSession(id);
             if(!raw||raw.id!==id||raw.workspaceId!==head.workspaceId||raw.revision<head.revision||
-                raw.connectionId!==head.connectionId||raw.connectionIdentity!==head.connectionIdentity||
-                (raw.mode??'ask')!==(head.mode??'ask')||this.remote.get(id)!==head||this.closing)return;
+                this.remote.get(id)!==head||this.closing||!this.#sameSettings(head,raw))return;
             await this.restore([raw],sanitize,[],id);
             const restored=this.records.get(id);
             if(restored){this.remote.delete(id);this.onCommit?.(restored);}
@@ -91,8 +108,7 @@ export class SessionController {
         if(!raw||raw.id!==id||raw.workspaceId!==head.workspaceId||raw.revision<=head.revision||
             !['idle','interrupted'].includes(raw.status)||raw.journal)return;
         if(!clean())return retry();
-        if((raw.mode??'ask')!==(head.mode??'ask')||raw.connectionId!==head.connectionId||
-            raw.connectionIdentity!==head.connectionIdentity)return;
+        if(!this.#sameSettings(head,raw))return;
         if(lazy){
             if(!raw.deferable)return;
             this.deferred.add(raw);this.records.set(id,raw);
@@ -144,10 +160,12 @@ export class SessionController {
         if(id){const record=this.records.get(id);if(this.timers.has(id)||(record&&this.failed.has(id)&&!this.conflicts.has(id))){clearTimeout(this.timers.get(id));this.timers.delete(id);await this.save(record);}await this.queues.get(id);}
         else await Promise.all([...this.records.keys()].map(key=>this.flush(key)));
     }
-    async create(workspaceId,name,connectionId=''){
+    async create(workspaceId,name,connectionId='',migration){
         if(this.closing)throw new Error('Session controller is closing.');
         const record={id:crypto.randomUUID(),workspaceId,name,titleSource:'default',connectionId,connectionIdentity:'',mode:'ask',history:[],transcript:[],draft:'',status:'idle',revision:0,journal:null,updatedAt:Date.now()};
-        await this.save(record);this.records.set(record.id,record);return record;
+        if(migration)record.goal=migration.goal;
+        await this.save(record,migration&&{goalRows:migration.goalRows,archiveSource:migration.source});
+        this.records.set(record.id,record);return record;
     }
     async fork(source,at,sanitize=()=> '[Saved message]'){
         if(this.closing)throw new Error('Session controller is closing.');
@@ -232,6 +250,7 @@ export class SessionController {
                 stage='title';
                 const migrate=!record.titleSource;initializeTitle(record,text=>sanitize(text,record));
                 stage='checkpoint';
+                const unconfirmed=recoverInbox(record,sanitize);
                 if(record.status==='running'||record.status==='approval'||record.journal){
                     const waiting=record.journal?.calls.find(call=>call.status==='waiting_user');
                     if(waiting){
@@ -239,18 +258,14 @@ export class SessionController {
                         if(fn?.name==='ask_user'){
                             let spec;
                             try{spec=JSON.parse(fn.arguments);}catch{ /* A broken label must not block recovery. */ }
-                            if(typeof spec?.question==='string'){
-                                const choices=Array.isArray(spec.options)?spec.options.slice(0,6).filter(s=>typeof s==='string'):[];
-                                const label=['? '+spec.question,...choices.map((s,i)=>String.fromCharCode(65+i)+'. '+s)].join('\n');
-                                record.transcript.push({type:'system',text:sanitize(label.slice(0,2048),record)+'\n[No answer saved. Reply in a new message.]'});
-                            }
+                            interruptedQuestion(record.transcript,spec,text=>sanitize(text,record));
                         }
                     }
                     record.history=recovered;record.journal=null;record.status='interrupted';
                     for(const line of record.transcript)if(line.pending){line.text+=' [interrupted]';delete line.pending;}
                     interruptToolViews(record);
                     record.transcript.push({type:'system',text:'Task interrupted by reload. No request, approval or tool was automatically repeated.'});await this.save(record);
-                }else if(migrate)await this.save(record);
+                }else if(migrate||unconfirmed)await this.save(record);
                 this.records.set(record.id,record);
             }catch(error){this.records.delete(record.id);this.hooks.error?.(new Error(`A saved session is invalid or could not be recovered. It was retained in storage, not opened. (stage: ${stage})`));}
             finally{release?.();}
@@ -286,9 +301,7 @@ export class SessionController {
         this.scopes.set(record.id,scope);return scope;
     }
     async configure(record,config,connectionId=''){
-        const identity=connectionIdentity(config);
-        if(record.history.some(m=>m.role==='user') && record.connectionId!==connectionId)throw new Error('This conversation belongs to another or deleted connection. Use Settings to explicitly attach the selected connection, or create a new conversation.');
-        if(record.connectionIdentity && record.connectionIdentity!==identity && record.history.some(m=>m.role==='user'))throw new Error('This conversation belongs to another connection/model. Select its original connection or create a new conversation.');
+        const identity=checkSessionConnection(record,config,connectionId);
         const agent=await this.scope(record).configure(config);
         this.agents.set(record.id,agent);
         record.connectionIdentity=identity;return agent;
@@ -320,3 +333,4 @@ export class SessionController {
         return this.shutdownPromise;
     }
 }
+import {recoverInbox} from './event-inbox.js';

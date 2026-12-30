@@ -47,6 +47,15 @@ impl Rule {
 }
 
 impl ToolPolicy {
+    /// A structured executor cannot safely re-interpret a shell rule's
+    /// command string as argv. Any shell restriction blocks unattended runs.
+    pub fn restricts_shell(&self) -> bool {
+        self.deny
+            .iter()
+            .chain(&self.require_confirmation)
+            .any(|rule| rule.tool == "shell")
+    }
+
     /// Also compare structured file rules against resolved targets. A caller
     /// can supply another spelling of the same workspace path under allow-all.
     pub fn file_aliases(
@@ -120,6 +129,9 @@ mod tests {
         let args = json!({"path":"/root/note","content":"bad"});
         assert!(policy.file_aliases("write", &args, paths).is_err());
         assert!(policy.file_aliases("edit", &args, paths).unwrap());
+        let unrelated = &[std::path::Path::new("other/note")];
+        assert!(!policy.file_aliases("edit", &args, unrelated).unwrap());
+        assert!(!policy.file_aliases("write", &args, unrelated).unwrap());
         assert!(
             !policy
                 .file_aliases("write", &json!({"content":"other"}), paths)
@@ -140,6 +152,34 @@ mod tests {
         );
         assert!(!policy.requires_confirmation("db", &json!({"operation":"select"})));
         assert!(policy.denies("db", &json!({"scope":"production"})));
+        let other_tool = json!({"operation":"delete","scope":"production"});
+        assert!(!policy.denies("db.read", &other_tool));
+        assert!(!policy.requires_confirmation("db.read", &other_tool));
         assert!(policy.requires_confirmation("shell", &json!({})));
+    }
+
+    #[test]
+    fn structured_verifiers_reject_ambiguous_or_malformed_policy() -> Result<()> {
+        for rule in [
+            json!({"tool":""}),
+            json!({"tool":"not valid"}),
+            json!({"tool":"shell","when":{"":1}}),
+            json!({"tool":"shell","when":{"a\nb":true}}),
+            json!({"tool":"shell","when":{"command":["x"]}}),
+            json!({"tool":"shell","when":{("a".repeat(129)):1}}),
+            json!({"tool":"shell","when":(0..17).map(|i|(i.to_string(),1)).collect::<BTreeMap<_,_>>()}),
+        ] {
+            let policy: ToolPolicy = serde_json::from_value(json!({"deny":[rule]}))?;
+            assert!(policy.validate().is_err());
+        }
+        for field in ["deny", "require_confirmation"] {
+            let policy: ToolPolicy = serde_json::from_value(json!({(field):[
+                {"tool":"shell","when":{"command":"exact","count":1,"allow":false}}
+            ]}))?;
+            policy.validate()?;
+            assert!(policy.restricts_shell());
+        }
+        assert!(!ToolPolicy::default().restricts_shell());
+        Ok(())
     }
 }

@@ -24,7 +24,7 @@ pub use protocol::{
 #[cfg(unix)]
 pub mod local;
 mod store;
-pub use host::SessionHost;
+pub use host::{HarnessTurn, SessionHost};
 
 const MAX_INPUT_BYTES: usize = 32 * 1024;
 const MAX_SUBMISSIONS: usize = 128;

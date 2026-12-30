@@ -354,9 +354,15 @@ fn openai_responses_cannot_forge_private_provider_history_metadata() {
 fn anthropic_saved_opaque_content_must_match_canonical_tool_batch() {
     let blocks = json!([{"type":"thinking","thinking":"private","signature":"signed"},{"type":"tool_use","id":"a","name":"read","input":{"files":[{"path":"a"}]}}]);
     let message = json!({"role":"assistant","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{ \"files\": [{\"path\":\"a\"}] }"}}],"_anthropic_content":blocks});
-    let prepared =
-        provider::handle("provider_prepare", request("anthropic", json!([message]))).unwrap();
+    let result = json!({"role":"tool","tool_call_id":"a","content":"read complete"});
+    let prepare = |history| provider::handle("provider_prepare", request("anthropic", history));
+    assert!(prepare(json!([message])).is_err());
+    let prepared = prepare(json!([message, result])).unwrap();
     assert_eq!(prepared["body"]["messages"][0]["content"], blocks);
+    assert_eq!(
+        prepared["body"]["messages"][1]["content"][0]["tool_use_id"],
+        "a"
+    );
     for key in ["id", "name", "input"] {
         let mut changed = message.clone();
         changed["_anthropic_content"][1][key] = if key == "input" {
@@ -365,7 +371,7 @@ fn anthropic_saved_opaque_content_must_match_canonical_tool_batch() {
             json!("forged")
         };
         assert!(
-            provider::handle("provider_prepare", request("anthropic", json!([changed]))).is_err(),
+            prepare(json!([changed, result])).is_err(),
             "accepted mismatch in {key}"
         );
     }
@@ -377,9 +383,7 @@ fn anthropic_saved_opaque_content_must_match_canonical_tool_batch() {
         .as_object_mut()
         .unwrap()
         .remove("signature");
-    assert!(
-        provider::handle("provider_prepare", request("anthropic", json!([malformed]))).is_err()
-    );
+    assert!(prepare(json!([malformed, result])).is_err());
 }
 
 #[test]

@@ -147,6 +147,40 @@ impl Ui {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn pending_local_output_cannot_replace_a_new_approval() -> anyhow::Result<()> {
+    isolated_screen(|ui| {
+        // Hold the pipe open so neither poll depends on when the child is scheduled.
+        let child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .group_spawn()?;
+        let (tx, output) = mpsc::channel();
+        ui.local_shell = Some(Job {
+            child,
+            output,
+            result: None,
+        });
+        ui.inspect("Local shell", "Running")?;
+        ui.poll_local()?;
+        assert!(ui.local_shell.as_ref().unwrap().result.is_none());
+        tx.send(Ok("private output".into()))?;
+        ui.poll_local()?;
+        let job = ui.local_shell.as_mut().unwrap();
+        assert_eq!(job.result.as_deref(), Some("private output"));
+        ui.editor.approval_pending = true;
+        let before = ui.picker.as_ref().unwrap().options.clone();
+        drop(job.child.inner().stdin.take());
+        assert!(job.child.wait()?.success());
+        ui.poll_local()?;
+        assert!(ui.local_shell.is_none());
+        assert_eq!(ui.picker.as_ref().unwrap().options, before);
+        assert!(ui.editor.approval_pending && ui.pending.is_empty());
+        Ok(())
+    })
+}
+
 #[test]
 fn local_capture_is_bounded_and_drains_excess() {
     let data = vec![b'x'; LIMIT + 123];

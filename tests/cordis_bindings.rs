@@ -5,6 +5,70 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 #[tokio::test]
+async fn aborting_a_call_releases_the_drain_lease() {
+    let root = Context::new();
+    let key = ServiceKey::<u32>::new("cancel");
+    let binding = root.provide(key.clone(), 42).unwrap();
+    let access = root.service(key.clone()).unwrap();
+    let stale = root.service(key).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        access
+            .call_async(|_, _| async move {
+                tx.send(()).unwrap();
+                std::future::pending::<anyhow::Result<()>>().await
+            })
+            .await
+    });
+    rx.await.unwrap();
+    let drain = binding.withdraw();
+    tokio::task::yield_now().await;
+    assert!(stale.call_async(|_, _| async { Ok(()) }).await.is_err());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(std::time::Duration::from_secs(3), drain)
+        .await
+        .unwrap()
+        .unwrap();
+    root.shutdown().await;
+}
+
+#[tokio::test]
+async fn async_safety_withdraw_waits_for_callback_but_not_for_replacement() {
+    let root = Context::new();
+    let key = ServiceKey::<u32>::new("generation");
+    let old = root.provide(key.clone(), 1).unwrap();
+    let stale = root.service(key.clone()).unwrap();
+    let borrowed = root.service(key.clone()).unwrap();
+    let gate = Semaphore::new(0);
+    let wait = &gate;
+    let work = borrowed.call_async(|v, _| async move {
+        wait.acquire().await.unwrap().forget();
+        Ok(*v)
+    });
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        _ = &mut work => panic!("missing barrier"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let mut drain = old.withdraw();
+    let next = root.provide(key.clone(), 2).unwrap();
+    assert!(stale.call(|v, _| *v).is_err());
+    assert_eq!(root.service(key).unwrap().call(|v, _| *v).unwrap(), 2);
+    tokio::select! {
+        biased;
+        _ = &mut drain => panic!("retired during an admitted callback"),
+        _ = tokio::task::yield_now() => {}
+    }
+    gate.add_permits(1);
+    assert_eq!(work.await.unwrap(), 1);
+    drain.await.unwrap();
+    next.withdraw().await.unwrap();
+    root.shutdown().await;
+}
+
+#[tokio::test]
 async fn disposing_consumer_unregisters_before_cleanup_but_still_pins_its_binding() {
     let root = Context::new();
     let binding = root.provide(ServiceKey::<u32>::new("resource"), 7).unwrap();

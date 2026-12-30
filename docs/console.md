@@ -88,9 +88,16 @@ threshold can trigger earlier but never enlarge the window. Existing
 Select a panel such as `/config`, `/model`, `/resume`, `/context` or `/history`
 and press Enter once to open it, even from a partial command. Tab only
 completes. Selecting a partial action like `/exit` or `/share` fills it first.
-The terminal shows five frequent commands first, then the rest alphabetically.
-Exact matches precede prefix matches. Only command names and counts are kept in
-the user cache (`command-counts.json`), not arguments or draft contents.
+In `/config` → User → Appearance, press Enter on **Command sort** to switch
+between **Frequency** (default) and **Name (A-Z)**. This applies immediately
+to slash commands, their catalogued subcommands and the goal picker, and
+persists across restarts. Name order uses the command, not the translated
+label. Counts continue to accumulate; switching back or resetting appearance
+restores frequency order without clearing counts.
+Exact matches precede prefix matches. The goal picker ranks command actions but
+keeps draft and confirmation slots fixed. Approval defaults are unchanged.
+Only registered names (including fixed subcommands) and counts are kept in
+`command-counts.json`, not free-form arguments or draft contents.
 Inside `/config`, ←/→ cycle through User, Project and Session. Session opens first.
 Session overrides Project, which overrides User. Inherit removes a session
 or project override; it does not copy a default. Session choices survive
@@ -322,8 +329,12 @@ requiring inline history stay on the original path.
 Local interactive sessions and ordinary noninteractive runs without a
 custom manifest initially advertise `shell`, `read` and `tools`.
 The model can request e.g. `tools({"names":["edit","search"]})`. The next
-request appends these schemas in order. Successful disclosures are restored
-from the session log, ignoring tools no longer available. This changes
+request includes these schemas in disclosure order. In the minimal profile,
+after six tool batches without use or lookup, a schema can leave the request.
+The name remains discoverable via `tools`; requesting it again restores its
+arguments. If policy blocks or requires approval for that lookup, the loaded
+schema stays visible. Resume reconstructs disclosure and recent use from
+available history, ignoring tools no longer available. This changes
 discovery, not execution permissions. Noninteractive runs with explicit
 question or blocker channels keep their dedicated schemas. A custom
 plugin named `tools` keeps legacy discovery. Stock sandboxed Share defers
@@ -333,6 +344,19 @@ write, harness tools and explicitly enabled plugins available initially.
 The browser has no shell. These defaults do not disable approval checks.
 Use `I_TOOL_PROFILE=full i` for direct disclosure, or
 `I_TOOL_PROFILE=minimal i` to opt in on a noninteractive invocation.
+
+While Auto can delegate, the native coordinator uses shorter tool descriptions.
+Direct disclosure still lists every available function, but initially shows
+common arguments for file browsing, images, archives and history. For example,
+to fold history or page multi-range output, the model can call
+`runtime_status({"full_schema":true})` alone. The next request includes full
+schemas for the rest of the turn. This costs a tool round trip. In minimal
+mode only Fleet help and the status hint change; load `runtime_status` via
+`tools` first. Explicitly loaded tools keep their arguments. If policy blocks
+the discovery path, the coordinator keeps full descriptions. No grants,
+approval checks or Goal bindings change. Explicit Solo, Parallel and Fleet
+modes keep their normal schemas.
+
 Compare profiles with `node scripts/eval_lean.mjs --plan target/min-size/i MODEL --single-model --compare-tool-injection`
 before authorizing a paid run. The read-only comparison counts discovery
 requests; fewer schema bytes do not necessarily mean lower total cost.
@@ -361,24 +385,104 @@ owns terminal input and redraws the input area after background output.
 
 ## Session goals and local background commands
 
-`/goal TEXT` saves one objective per workspace session and starts a normal
-agent turn. Inspect with `/goal`. Esc twice or `/goal pause` interrupts the turn;
+In the terminal, `/goal TEXT` saves one objective per workspace session and starts
+continuous execution with no fixed turn cap. `/goal --paused TEXT` saves a new
+objective without sending a model request. Use `/goal resume` to start it.
+Open `/goal` to view progress, manage drafts, pause, edit, resume or clear.
+In the terminal, `/goal review draft` and the older hint `/goal · review draft`
+open the draft menu, never a new objective. With no draft, or outside an
+interactive terminal, neither starts a turn. Select **Start draft** to run a
+proposal; cancelling the menu or failing to save leaves it available for review.
+Use `/goal --paused review draft` to save those exact words as an objective.
+`/goal status` prints the checklist directly. The timer between
+session and turn tracks active time and completed/total across turns.
+`Goal(1/14 running)` changes during approval, questions, verification, retry,
+reconnection and rate-limit waits. Saved stops distinguish failed checks,
+repeated failures and stalled work when the cause is known. A generic
+`blocked` means execution has stopped, not that an automatic retry is queued.
+Inspect `/goal status` before resuming.
+The menu highlights a saved in-progress item or an eligible task, never a
+blocked dependency. The live phase distinguishes host and independent review
+from reconnects, rate-limit backoff and approval waits. A verification phase
+means checks are running, not that they have passed.
+
+In the browser, `/goal TEXT` also runs continuously using `get_goal` and
+`update_goal`. `/goal status` shows saved task IDs, progress, and unmet
+prerequisites. Neither chat text nor `/goal done` can certify completion.
+Reloading does not restart work. Use `/goal resume` to restart with the
+saved checklist and a new explicit request allowance. Automatic turns share
+the allowance. `/goal verify JSON_PLAN` followed by a newline and the objective
+requires browser file checks on the latest attempt. Browser goals use local
+workspace storage, not the terminal's session files or environment options.
+
+Optional native terminal safeguards (set before launching `i`):
+
+- `I_GOAL_REVIEW=1` requires a separate, tool-free review of each valid
+  completion proposal. This sends saved goal data and the proposed update,
+  not the full transcript, using the configured summary model (otherwise the
+  current model). It costs an additional request per proposal, subject to
+  usage limits. Only an explicit PASS is accepted. This is a coverage check,
+  not independent proof of the work; configured host checks still apply.
+- `I_GOAL_RECONNECT=1` extends the native HTTP connection-setup retry window
+  for goal turns to at most one hour (24 retries unless network retries are
+  explicitly configured). Each attempt remains capped at 180 seconds. Cancel
+  normally to stop waiting. Unknown submission outcomes are not replayed;
+  rate limits still use the separate short Retry-After policy. This does not
+  restart an exited console or repeat a tool call.
+
+The local model reads saved milestones with `get_goal` and submits one
+`update_goal` per turn. The first update supplies task titles; subsequent
+updates need only include changed entries. Use id 0 for new tasks and the saved positive ID for changes or renames. States: todo, in_progress, done, blocked.
+Use `depends_on` for prerequisite IDs, or `[]` for independent tasks. New IDs
+are assigned in insertion order. Prerequisites accumulate; renaming an item
+cannot remove them. Missing IDs, cycles and attempts to start or finish a task
+before its prerequisites are done are rejected. `get_goal` reports `ready_ids`.
+The console shows unfinished prerequisites and pauses when the only unfinished
+work is blocked or waiting on blocked work. Dependencies guide scheduling;
+they do not grant permission to run a tool or prove a task was completed.
+Each done or blocked task needs a note. Unchanged tasks remain on the list.
+Only a matched tool result in a saved turn can advance the goal. The console
+requires fresh work and evidence, not just model claims or goal tool calls.
+The terminal also fingerprints complete edit/write previews, independently of
+reads or test output. If two- or three-step changes repeat without an increase
+in completed items, it asks for a different approach and pauses if the cycle
+persists on the next change. This does not detect arbitrary shell mutations,
+omitted previews or semantic equivalence. The completion report distinguishes
+model review from configured host checks. Use `/goal status` for all notes.
+The terminal tracks failed standalone test commands (for example `cargo test`,
+`pytest`, `node --test`, and `npm test`) across committed goal turns. An
+unrelated successful command does not resolve them: the same trimmed command
+must pass. The goal stores fingerprints, not copies of commands. Check history
+before retrying; do not replay unsafe actions. Compound shell expressions,
+custom runners and the actual scope of tests are not verified by this rule.
+The model should continue independent work if some items are blocked. A
+missing update after one restricted correction (when steps allow), repeated work, exhausted budget or only blocked items stops
+continuation. Completion requires an explicit complete update with all tasks
+done and ordered review notes covering the objective and each saved constraint. Model reports are not independent checks; checked goals additionally
+require host verification. Normal tool approvals still apply.
+
+The `/goal` menu and slash suggestions pair commands with short action hints.
+The menu only offers actions available in the current state; draft-only actions
+have no command prefix. Choosing Clear in the menu still requires confirmation.
+
+Esc twice or `/goal pause` interrupts the turn;
 `/goal resume` explicitly starts another turn with the saved objective and
 current session history, including after a restart. A new goal creates its
 session checkpoint before the first request. Even if interrupted before
 the first answer, select it in `/resume` and use `/goal resume` to continue.
 Selecting it alone sends no request. No process is reattached.
-An answer does not prove completion: use `/goal done` to confirm or
-`/goal clear` to clear the objective (not prior chat). Ordinary turns do not
+Use `/goal clear` to clear the objective (not prior chat). Ordinary turns do not
 silently restart the goal. The same approval and per-task limits apply.
 
 To turn an ordinary task into a goal in the local console or standalone
 browser, enter `/goal current` or a direct request such as
 `帮我转成/goal处理` or `把当前任务升级为 /goal`. During an ordinary turn this
 saves the objective without restarting the task or interrupting a tool.
-If another model request is needed, the worker appends the goal once, after
-the current tool batch. If the run ends first, the goal stays saved for
-explicit resume. Promotion alone never adds a request to a running task.
+If another model request is needed, the worker appends a one-time notice
+after the current tool batch. The running task keeps its existing tools,
+approvals and limits. It cannot commit goal progress or mark the goal done.
+Use `/goal resume` to start a goal turn after the task finishes. Promotion
+alone never adds a request to a running task.
 
 When idle (including after reopening a session), promotion uses the latest
 eligible local task in the same conversation. If it was a question such as
@@ -387,7 +491,11 @@ check, implement and validate that proposal under the original constraints.
 This is a local heuristic, not authorization of assistant-written commands.
 The discussion stays in history; assistant replies and image bytes are not
 copied into the objective. For a particular recommendation, name it explicitly:
-`帮我转成/goal处理：修复登录超时`.
+`帮我转成/goal处理：修复登录超时`. `好，继续帮我转成/goal处理` and
+`把上面讨论的方案升级成 /goal 来执行` refer to the current task. A named
+scope is kept literally: `好，将P0-P3转成 /goal 并完成` selects `P0-P3`,
+while `修复登录超时，转成/goal处理` selects `修复登录超时`. For ambiguous
+requests, use `/goal current` or `/goal TEXT` explicitly.
 
 Recognition is local, single-line and requires the literal `/goal`. It
 does not interpret a bare agreement, a quoted example or a question as
@@ -395,34 +503,23 @@ an instruction. It cannot override an open goal or parse commands inside
 an objective. Resolve pending work first. If the latest task is private,
 shared, lacks usable text or has unknown provenance in an older native
 session, specify `/goal TEXT` instead; no older task is selected automatically.
-Promotion is single-turn by default. An explicit completion clause, e.g.
-`帮我转成/goal处理，直到完成`, opts into at most four turns.
+Idle terminal promotion uses the same continuous mode, including accepted AI
+drafts. A conversational `/goal` mention outside known commands can prompt
+the model to propose a draft via `create_goal`. Open `/goal` to edit, start
+or discard the draft. An explicit local request such as `把上面的计划做成 /goal，并自动启动`
+can start the proposal directly when idle. Idle browser promotion also uses
+continuous mode: another turn requires progress, available resources and no
+pending work. To specify a turn limit, use `/goal auto N TEXT`.
 
 `/goal status` shows the objective, progress and latest stop reason when
 available. `/goal edit TEXT` updates an open, unchecked goal without starting
 work. This resets automatic continuation and previous progress, not the
 native budget. Committed local steering during a native goal is retained in
-order on pause or resume (16 constraints, 4096 bytes total). The host checks
+order on pause or resume, with overflow stored as versioned instructions. The host checks
 up to 512 recent messages for the matching attempt. Unsent drafts and remote
 steering are not promoted to local constraints. Shared follow-ups take
 precedence over automatic continuation. See [Share controls](local-session-share.md)
 for host confirmation of remote edit and resume proposals.
-
-`/goal auto N TEXT` opts into 1–12 turns including the first. N counts
-turns, not provider requests. An explicit `/goal resume` starts a fresh
-allowance of N turns for an auto goal. Only a successful turn with a matching
-saved prompt, nonempty tool output (excluding errors, interrupted output
-and unsuccessful shell status lines), and a new final
-`GOAL_PROGRESS: evidence` line can continue. This is a progress heuristic,
-not independent proof of tool success. Saved call arguments, visible results
-and edit diffs are hashed, ignoring call IDs, archive headers and shell duration.
-Repeating a subset of previous observations, even with a new explanation,
-does not advance. Neither do empty edits or status checks. Explicit resume
-starts a new observation set. An `ask_user` call, explicit `report_blocker` call,
-missing or conflicting markers, changed prompt, failed checkpoint, queued
-work or exhausted allowance stops automatic
-continuation. `GOAL_VERIFIED: evidence` ends the run for human review, never
-marks it done. No automatic dispatch on startup or session selection.
 
 `/bg run COMMAND` directly runs a **local, unsandboxed** shell command in
 the workspace, not a model tool. Use it for foreground programs such as a
@@ -468,10 +565,10 @@ input to that job. Input can execute commands as you. Revoke with
 ## Goal budgets
 
 Prefix an objective with `budget REQUESTS TOKENS USD`, for example
-`/goal budget 12 150000 0.75 auto 4 inspect the failing test` or
+`/goal budget 12 150000 0.75 inspect the failing test` or
 `/goal budget 6 - - verify checks.json finish the parser`. Requests are
 mandatory; `-` disables either of the other limits. See `/goal` for totals.
-An explicit resume renews the auto turn allowance but **not** these limits.
+Resuming a goal does **not** reset these limits.
 Clear and start a new goal only after reviewing the previous run.
 
 The worker reserves one logical provider request before dispatch (including
@@ -481,6 +578,26 @@ last response can overshoot. Tokens include full input, including cached
 tokens, plus output. USD uses configured reference rates and cache accounting,
 not the account bill. A USD cap requires rates. Missing required usage or
 an unsettled request blocks further spending under a token or USD cap.
+
+The terminal budget summary warns at 80% of any configured limit. Goal status
+includes up to 12 recent checkpoint notes (a bounded preview, not an audit log).
+Resume retains prior work fingerprints and refuses an unresolved tool journal.
+A failed last shell batch prevents completion. Repeated identical shell failure
+output prompts a different approach on the second turn and blocks on the third.
+This heuristic is not a substitute for an independent verification plan.
+
+### Isolated goal stress test
+
+`I_GOAL_STRESS=1 I_EVAL_TEST_BINARY="$(command -v i)" node --test --test-name-pattern='goal survives 100' scripts/test_eval_lean_native.mjs`
+uses a loopback provider. It checks ordered random file proofs, completion after
+100 turns, and settled request accounting in a temporary workspace.
+
+Only with an approved provider budget, run `node scripts/goal_stress.mjs --live TOKEN_LIMIT`
+with a positive integer in place of `TOKEN_LIMIT`. This uses the installed `i`
+and configured provider, ask mode, a fresh data directory, and up to 450 logical
+requests. The token threshold stops the next request, not the current response;
+it is not a billing cap. The test removes its own temporary data even on failure
+and does not automatically resume or approve prompts.
 
 ## Recovery
 
@@ -510,12 +627,40 @@ limits across resumes and host command checks require native execution.
 
 `/goal verify plan.json TEXT` selects a workspace-relative JSON plan (no
 spaces in the path) for a checked turn. This uses the native `--verify`
-checks, approvals and optional repair attempts, not an automatic turn loop.
+checks and approvals at proposed completion, not during active progress. Terminal goals allow one repair by default; set repair_attempts to 0 to disable or 2 for two repairs.
 Example: `{"checks":[{"kind":"file_contains","path":"result.txt","text":"expected"}]}`.
 The runner receives a private copy. If the file changes, resume refuses the
 new bytes. Review before clearing and creating a new goal. Each explicit
 resume starts a fresh attempt. Only the most recent matching host pass
-allows `/goal done`; a model claim or a previous attempt is not enough.
+allows automatic completion; a model claim or a previous attempt is not enough.
+
+Local native plans may include `pinned_files`, a map of 1-16 simple
+workspace-relative paths to lowercase SHA-256 digests (up to 1 MiB per file,
+no symlinks). When present, each command must start with `node`, `python3`
+or `sh` followed by a pinned script. Approval still applies to the declared
+command. The host checks the digests, stages read-only copies together and
+runs the script from that private tree with the workspace as its working
+directory. Resolve pinned fixtures relative to the script. Resume and final
+acceptance recheck the files. This does not freeze the code under test, the
+interpreter or unlisted dependencies. See the [Fleet plan](fleet-autonomy.verify.json).
+
+For a pinned test runner, add `"test_counts":true` to its command check.
+Require a zero exit and a single JSON object on stdout (at most 512 bytes),
+for example `{"passed":3,"failed":0,"skipped":0}`. All three fields must be
+unsigned integers. Zero passes, skips, malformed or missing output cannot
+pass or authorize an automatic repair. Ordinary command checks keep their
+exit-code semantics; they are not evidence of a test count.
+
+In a native `--task-report`, top-level `status` describes the turn.
+`delivery.status` separately records `verified`, `unverified`, `blocked`,
+`failed` or `unknown` from host observations. Read `delivery.verification`
+alongside the checks selected for that turn. A local cost estimate is not a
+bill; missing or partial pricing is unknown. A passed check alone does not
+mean code was committed, deployed or published.
+Opening a named local session or using `/resume` also shows the last recorded
+model, delivery status, check outcome and estimated cost when available.
+`/meter` includes the same line. This is
+the last metered turn, not an assertion that an interrupted job is live.
 
 ## Input
 
@@ -547,6 +692,9 @@ terminal reports focus or the user types; badge appearance depends on the termin
 In `/config` → Appearance, Title status and Title animation are independently switchable.
 In `/config` → Notifications, choose Desktop notifications, Bell fallback
 and individual events (completion, failure, approval, question). Each is on by default.
+Automatic goal continuations do not send turn-complete alerts. Goal completion
+uses the completion preference; a stopped goal needing review uses the failure
+preference. Approval and question alerts still apply during goal execution.
 After the terminal reports focus loss, entering an enabled state sends a single
 notification with the session name (or short identifier) and event, never the task
 or tool output. No focus reports means no background alerts. Session names may be
@@ -572,15 +720,82 @@ Shell defaults to 120 seconds unless the tool requests its own duration.
 zero disables the host deadline. After 30 seconds without stdout or stderr the
 console shows a quiet indicator. Output clears it without extending the deadline.
 Timeout returns partial output to the model, not an automatic replay.
+During an interactive goal turn, a short status question such as `现在进度如何？`
+shows local `/goal progress` without sending a model request. Recognized additions
+(`另外也要支持 iTerm2`, `其他终端也一样`) and changes (`修改需求：…`) open an
+editable `/goal append-doc` draft; `新任务：…` suggests `/queue`. Review the
+text and press Enter again to submit, or Ctrl+C to discard. An amendment adds
+a version, never overwrites an earlier requirement. Include the relevant task
+number and context explicitly. These are local phrase matches, not a model
+classifier. Answers and approvals retain precedence. Use `/steer TEXT` to bypass
+suggestions. Unrecognized plain text still steers the active task.
+
+On a running local Goal, a successful `/goal append` or `/goal append-doc`
+also signals the current worker. Before dispatching another tool, retrying
+a safe request or accepting a final answer, the worker can return control
+to the console. The console verifies the turn, original prompt, new document
+version and checkpoint before starting a new planning turn. A pending
+approval or an in-flight call is not rolled back; an unresolved question,
+denial, uncertain outcome or exhausted budget can still require review.
+
 While a task is running, plain text or `/steer TEXT` queues a user message.
 The current tool can finish, but pending steering skips the rest of its tool
 batch before the next dispatch. The next model request receives completed tool
 results, explicit skip results, and then the queued user messages in order.
+`/supplement TEXT` supplies additional context without skipping pending calls.
+Before executing an approved operation the native host checks for new steering
+again. Neither command rolls back an operation already in progress. A late
+instruction can invalidate an uncommitted final answer. For local goals,
+known superseded calls are not denials or work evidence. A changed scope
+invalidates the old completion review and can start a fresh planning turn
+if budget, queue, dependencies and safety checks permit. An explicit denial
+or an unknown execution outcome still requires review.
+
+Local steering, supplements and submitted asynchronous answers are written
+to the session inbox under the workspace data store, with a turn ID.
+After a failure or restart, `/restore` copies unconsumed local input to the
+editor for review, not straight into the next request. The original survives
+another crash until the new message is checkpointed. The editor carries
+the source IDs through a merge or edit. Submitting the reviewed draft
+transfers them together; typing identical text into an unrelated draft
+does not acknowledge them. Use `/restore --discard` to discard reviewed
+copies explicitly. A goal checkpoint
+may consume late instructions directly as constraints. Private tasks do not
+accept this channel. Shared inputs are never promoted to local drafts.
+Once the worker seals a final reply, a late local correction, supplement or
+question response is not sent. The console returns it to the editor or, if
+another draft is open, holds it in memory for `/restore` when idle. Review
+before resending. Late Share steering stays with its Share receipt and is
+marked interrupted when the turn ends.
+
+In Web, normal messages still queue; use `/steer TEXT` or `/supplement TEXT`
+during a non-private active request. Web checkpoints live input with the
+session; on reload review unconfirmed delivery before resending. For a Web
+goal, `/goal append` invalidates outstanding actions on the old version.
+Review the amended objective before `/goal resume`.
+
 `/queue TEXT` instead starts a separate follow-up after the current task.
-Use `/queue` to see pending local follow-ups. Their IDs do not shift when
+Use `/queue` to see pending local follow-ups and recent live input status.
+Queued, included in context and model response received are distinct stages;
+none means approval. Ordinary local follow-ups survive interruption as
+reviewable drafts. Private and shared tasks do not persist a local follow-up
+copy. Their IDs do not shift when
 another turn starts. Use `/queue --edit ID TEXT`, `/queue --drop ID`, or
 `/queue --before ID TARGET`. These operations never change an active turn,
 steering, held drafts, internal goals or submissions already sent to Share.
+
+`/events` shows recent session events, newest first in the terminal. Filter
+by kind with `/events tool`, `/events network`, `/events approval` or
+`/events goal`. These views do not print messages, provider call IDs,
+approval tokens or tool arguments. A network reconnect event does not prove
+whether the provider billed an earlier request. Check provider usage before
+resending work with an uncertain submission status.
+Use `/jobs` for current activity, outstanding questions and live input status.
+Both idle `/jobs` and `/queue` show how many local drafts are held for
+`/restore`; these are not queued for automatic execution.
+An approval request is not a tool start. A skipped tool never ran; an unknown
+outcome means the worker stopped without a confirmed result. Inspect the
+workspace and `/recover` before deciding whether to repeat that operation.
 
 In the local interactive console, `/continue keep going 10` sends "keep going"
 ten times, one turn at a time. The first reply starts immediately if idle,
@@ -644,6 +859,12 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   discounts compare priced cache reads with uncached input, not actual charges.
   Model menus compare the last reported input with the candidate's full window.
   This excludes new attachments, output reserves and any tokenizer differences.
+- On Unix, `i host NAME run < task.txt` starts a detached host with one local
+  owner task (UTF-8, max 64 KiB). Use `i start --session-name NAME` to attach,
+  `/leave` to disconnect and `i host NAME status` to check the host. This
+  requires no terminal multiplexer. The host still uses ask mode: unattended
+  local approvals are denied, not transferred to an attached guest. Startup
+  is not a completion receipt; check the session before submitting again.
 - `i host NAME wait` waits for the current background turn to finish, or returns
   `idle` immediately. It uses local event notifications, not model requests.
   Share remembers unconfirmed submissions in this tab's session storage when
@@ -663,6 +884,23 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   source. An index is zero-based and exclusive: the identified user input and
   later messages are not copied. Only referenced archived evidence follows the
   branch; approvals and queued work never do. Both sessions share the same files.
+  New branches record the source and fork point. On resume, look for
+  `Thread forked from ...`; it identifies the source, not a live synchronization.
+- `/agents` shows pending questions and up to five recent batches in this session,
+  with the first eight child IDs, epochs, state, Goal bindings and ledger holds.
+  Use `/agents inspect NAME ID` to see one reply. Inspecting never accepts it.
+- `/fleet NAME` shows local task counts and dispatch units for an existing graph.
+  It does not start workers or accept results. Use `i --fleet fork NAME ID EPOCH`
+  to turn one selected reply into a session, then use the printed `/resume`
+  command. With explicit `collaboration` and `delegate` grants, priced models
+  can also request a batch of tool-free analyses via `fleet_delegate` in
+  native chat and goals. On native HTTP without a persistent Goal budget,
+  `background: true` lets one independent parent request overlap a batch.
+  `fleet_collect` waits locally; otherwise the host collects before the next
+  synthesis. A running receipt is not evidence of Goal progress.
+  See [Fleet threads](fleet-threads.md) for limits and recovery, and the
+  [Fleet goal](fleet-autonomy.goal.md) for the unified checklist and offline
+  [verification plan](fleet-autonomy.verify.json).
 - `/rewind list` lists recorded text changes and complete turn groups within
   the last eight records. Preview a file or turn with `/rewind ID`, read the
   next page with `/rewind ID@2`, then use `/rewind apply ID` for the whole
@@ -683,8 +921,25 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   tool recovery and plugins requiring full history can also read image data.
   This is lazy image loading, not paging of the text transcript. Missing or
   damaged image data still blocks a request that actually needs that image.
-- With a draft at the idle prompt, Ctrl+P offers improvement, polishing or
-  structuring. Ctrl+P remembers your model selection for this session only.
+- The Ctrl+P hint follows the available action, even with timing disabled.
+  It moves to a separate line when space permits.
+- At an empty interactive prompt, Ctrl+P opens **project notes**, even while
+  a task runs. Left/right switches between project and global notes when not
+  editing. Type a new note or paste text; Enter saves it locally. Up/down or
+  PageUp/PageDown selects an entry. Enter edits the selection; Enter saves
+  changes at the top. Esc cancels an edit or closes the list. Ctrl+D twice
+  deletes a selected entry. Tab copies a saved note into an empty idle prompt
+  without removing it; review it before pressing Enter to submit. Notes are not
+  sent to the model, added to the queue, or treated as goal amendments.
+  When a question or approval arrives, leave the panel before answering.
+  Saved entries persist across restarts in plaintext `notes.json` under the
+  workspace state directory or the global data directory (default `~/.i/data`).
+  Each list supports 4096 entries, 64 KiB per note and 4 MiB serialized total.
+  Unsaved edits are not persistent. On a conflict, keep a copy of the edit and
+  reopen the list. Do not store secrets here.
+- With a draft, even while a task runs, Ctrl+P opens the same menu with
+  improvement selected. Polishing, structuring and Add to notes (text only)
+  are optional. Opening the menu does not send the draft. Ctrl+P remembers your model selection for this session only.
   In /config, choose Session, Project or User with ←/→, then select the prompt
   model. Session overrides project (`.i/prompt-model.json`), then user
   (`~/.i/config/prompt-model.json`). Inherit removes an override; Use current
@@ -696,8 +951,8 @@ long/multiline text. Images wait for Enter and allow an optional caption.
   history. Enter applies the preview without submitting; Tab retries, Esc
   cancels. Ctrl+P offers undo while the applied draft is unchanged.
 - Enter submits. A terminal supporting **bracketed paste** inserts pasted newlines
-  without submitting them. Multiline text or at least 1000 Unicode scalar values
-  folds to a localized label showing the count and up to ten graphemes at
+  without submitting them. A paste of up to 512 Unicode scalar values
+  stays directly editable, even across lines. From 513 onward it folds to a localized label showing the count and up to ten graphemes at
   each end. After submission, up to 200 characters on at most six lines
   appear in full. Click a longer submission's preview in live terminal history
   to expand or collapse it without sending it again. The task retains the full text,
@@ -812,6 +1067,12 @@ Press Esc to cancel while the model list loads.
 Launch with `i -m gpt-6-luna --effort low` or
 `i resume ID --model gpt-6.2-sol --effort medium`. Choose a level supported
 by the model. A subsequent picker selection replaces these launch overrides.
+The managed `/model` picker shows the last main request's reported input as
+an integer percentage of the selected model's context limit only for a matching
+account, endpoint and model. This is historical usage, not the current prompt
+size. Other candidates and unattributed or missing samples show `—` when the
+limit is known. Summary requests do not substitute for main usage.
+
 The managed model picker reuses the account-scoped catalog for 24 hours;
 `/model refresh` bypasses this cache. ChatGPT reference prices refresh separately
 in the background when opening the picker after 24 hours. Reopen to see new
@@ -829,7 +1090,42 @@ testing is off unless enabled with `/model test auto on`; turn it off with
 `/tools NUMBER` still jumps directly to a recent call's details; choosing a call
 never reruns it. Archived output remains under `/outputs`.
 
-When the agent invokes `ask_user`, the task pauses for a reply. It can ask
+In a local interactive terminal or supported non-private Web session,
+`ask_user_async` can register up to three questions. The tool returns a
+pending ID, not an answer. Its `kind` controls the scheduler:
+
+- `optional`: a nonessential preference. It does not prevent completion.
+- `decision` (default): allow independent built-in reads, not writes, arbitrary
+  shell commands, goal completion or finalization. A reply or skip requires
+  replanning before outstanding operations.
+- `blocking`: wait locally before another tool or model request. A supplement
+  does not answer this question.
+
+Waiting does not poll the model. See [Harness events](harness-events.md).
+Shift+Enter (CSI u or modifyOtherKeys) or `/questions` opens the first pending
+question without replacing the main draft. Use `/reply ID 2`,
+`/reply ID B: details`, `/reply ID TEXT` or `/skip ID` for a specific question.
+Replies are separate user events, never tool authorizations. Web shows one
+card per pending question, with choice, additional text and skip controls.
+After a Web Goal answer or skip, review `/goal` before `/goal resume`.
+Remote attached clients retain synchronous questions.
+
+Question text and options stay where the question was asked. The answer
+appears separately as `↪ Re: <question>` followed by the selected label and
+any extra text, a custom answer or a skip marker. Independent tool output
+between the question and reply remains in order.
+
+After an interruption the local terminal looks for accepted, unanswered
+questions in the interrupted turn's saved results and journal. The startup
+summary and `/recover` are read-only. While idle, `/questions` also looks
+back for unanswered questions from earlier turns, with a bounded scan.
+`/reply` and `/skip` only hold a local draft; inspect it with
+`/restore` and press Enter to send a new message. No previous approval,
+tool call or in-flight generation is resumed by answering. If the scan was
+incomplete, review history before continuing.
+
+When the agent invokes `ask_user`, the task pauses for a reply. Calls planned
+after it in the same batch are skipped so the model sees the decision first. It can ask
 an open question or offer 2–6 choices. Use Up/Down and Enter, a letter or
 number, or combine a choice and details (`B: only in staging`). Type a custom
 answer directly, or choose **手动输入…** after the last option and press Enter.
@@ -837,8 +1133,7 @@ Enter submits a single line (up to 2048 bytes) as text, even for `A`, `1`,
 `!pwd` or a slash command. Esc leaves this editor and restores the previous draft.
 On the host, `/answer TEXT` forces literal text even for `B` or a slash
 command. An attached local terminal uses the same picker and manual editor.
-While a question is open, ordinary replies answer it; use `/steer TEXT` or
-`/queue TEXT` for separate input. The attached terminal also accepts
+While a synchronous question is open, ordinary replies answer it. The attached terminal also accepts
 `/answer B: details` as a choice with details. Esc outside its manual editor
 detaches instead of stopping the host. A repeated snapshot of the same
 question keeps the draft; closing the question restores the previous input.
@@ -849,7 +1144,7 @@ or number to move to another option and Enter to confirm. Switching tabs
 keeps your unsent reply in memory for that question. Esc twice in the host terminal
 or Web question panel stops the task. This is separate from permission prompts, and
 numbered lists in ordinary assistant text are not treated as questions.
-Restored conversations show saved replies alongside their questions. A question
+Restored conversations show saved replies alongside their questions. A synchronous question
 interrupted before its answer was saved is shown as history, not an active
 prompt. Reply with a new message; the old tool call is never retried.
 
@@ -863,10 +1158,16 @@ active. A successful switch stops the old bridge; it does not transfer the
 old link to the new workspace conversation.
 Generated sessions take their title from the first user's task; use `/rename TITLE`
 to change the display title without changing its ID or history.
-Interactive terminals also receive the manually chosen title (OSC 0), including
-on resume. Unnamed sessions use `i` instead of exposing the first task in the
-window title. The terminal or editor may override the title.
+Interactive terminals receive the saved session title (OSC 0), including on
+resume. With no saved title, a named session shows `i · agent-fleet` and an
+automatically generated session shows a short ID such as `i #beedf34f`.
+The fallback never scans chat history. Saved titles may include text from the
+first task; use `/rename TITLE` to choose a public label before screen sharing.
+Zed, iTerm2 and other terminals can override or ignore these sequences; use a
+dynamic terminal title rather than a pinned tab label. No editor settings change.
 Each new console gets a separate session unless started with `i start --session-name NAME`.
+Interactive startup shows the welcome logo before restoring history.
+Use `i resume ID --no-logo` to skip it.
 Use `i resume ID` for saved sessions. For generated names, omit `console-`;
 both 32 hexadecimal digits and hyphenated UUIDs work. Use `-C DIR` to select
 the original workspace. Unknown IDs do not create empty sessions.
@@ -926,17 +1227,25 @@ Warnings and approval prompts stay separate. When scrolled up, the centered
 Back to bottom control shares a row with activity only if they do not overlap.
 
 Read-only `/help`, `/meter`, `/cache`, `/usage`, `/context [show]`,
-`/task [show]`, `/goal [status]`, `/approval [status]`, `/jobs`, `/raw`,
+`/task [show]`, `/goal [status]`, `/approval [status]`, `/jobs`, `/events`, `/raw`,
 `/history`, `/outputs`, `/skills`, and `/rewind` previews open a temporary scrollable panel in
 interactive terminals. Up/Down or Page Up/Down navigates; Esc or Enter closes
 it. These commands do not become conversation messages. During a running
 turn, `/context` shows the latest in-memory meter snapshot, which may be stale.
 Context undo and file rewinds still require an idle session. Non-interactive
 output remains plain text.
-The footer `Cache` is the latest main model response's cached input tokens
-divided by its total input tokens. Summary and cache refresh requests never
-replace it. Use `/meter` for weighted aggregates across responses that
-report both counts. A coverage label such as `(1/2)`
+Click the Goal counter or its timer to inspect saved task progress, dependencies
+and notes. Esc closes the read-only list without submitting the draft. Use
+`/goal archive` for archived tasks. Mouse tracking must be enabled.
+
+The footer `Cache` defaults to the current task's main-model total: sum of
+cached input tokens divided by sum of input tokens for responses reporting
+both. This excludes summaries and cache refreshes. To show only the last
+main-model response, enable **Cache: last request only** under `/config` →
+user → Status line below input (`cache_last_request: true` in statusline.json).
+Turn it off to return to cumulative display. Legacy plugins without model
+lane totals keep their reported slot. See `/meter` for session totals.
+A coverage label such as `(1/2)`
 means only one of two responses reported usable counts. `n/a` means the provider
 did not report enough information; it is not zero. `Stats:--` means a
 connection plugin has not sent any slot data yet.
@@ -979,12 +1288,16 @@ workspace can open. No shell commands are involved.
 
 ## Output, fallback and cleanup
 
-With the default ChatGPT retry policy, the first transport interruption with
-uncertain submission pauses a local interactive request before any resend.
-Stop is the default. Explicitly choosing the second option permits one more
-attempt of that request, potentially billed again, not a replay of earlier
-tools. Existing limits still apply. Shared tasks, unattended runs, summary
-requests and custom retry limits do not acquire this manual retry.
+Managed ChatGPT retries classified connection failures before submission.
+The timer shows reconnection progress; cancel to stop. A transport failure
+with **uncertain submission stops by default**, even when `network_retries`
+is positive. Review usage and `/recover` before resending. The separate
+`uncertain_retries` setting (0–3 per task or `"unlimited"`, default 0)
+opts in to resending the current model request, not previous tools. Each resend can be billed
+again and consumes a request slot. New input during an uncertain reconnect
+stops replay for review. Shared, private, unattended and summary requests
+do not get this replay. `network_retries: 0` disables retries. See
+[network policy](network.md) for retry limits and response failures.
 
 Local interactive sessions share a disposable 32 MiB emergency file in the
 desktop cache, created only when more than 1 GiB will remain free.
@@ -1147,6 +1460,9 @@ PNG path as a bracketed paste, the local message editor stages the image
 instead of sending the temporary path. Confirm the image marker before Enter.
 This does not grant tools access outside the workspace. For terminals without
 bracketed paste, use Ctrl-V to request an image directly from the clipboard.
+Both paths show a temporary “Pasting image…” status before reading or converting
+the image. Wait for the image marker before submitting. If the read fails, the
+previous draft stays in place. Ordinary text paste does not show this status.
 
 In fixed history mode, drag to highlight and copy displayed text on release.
 Release resumes live updates automatically. Esc cancels a drag without
@@ -1220,7 +1536,7 @@ Drafts, pending approvals and attached work are not forcibly discarded.
 Failure, interruption or another replacement invalidates the scheduled switch.
 
 The console reopens the current session without replaying `--task`. For
-`/goal auto`, only an approved next turn can cross the switch. The new
+continuous goals, only an approved next turn can cross the switch. The new
 process checks the goal revision, budget and final session checkpoint before
 reconstructing that turn. It never restarts an individual tool or request.
 After a forced kill, reopen with `i resume ID`; inspect `/recover` before

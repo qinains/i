@@ -86,6 +86,7 @@ pub(super) fn request_body(
     max_tokens: u64,
     definitions: &[Value],
 ) -> Result<Value> {
+    i_protocol::working::validate_tool_pairs(history)?;
     let tools: Vec<_> = definitions
         .iter()
         .map(|f| tool_schema(protocol, f))

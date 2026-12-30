@@ -20,6 +20,13 @@ from targeted tests. Include screenshots for desktop/mobile UI changes.
 - [ ] Cancellation, failure, size-limit and permission-denial cases
 - [ ] Known failures or unverified platforms explicitly listed
 
+[Coverage policy](../CONTRIBUTING.md#coverage-policy): report covered/executable lines,
+not just percentages. Use N/A only for no executable changes; label missing data unverified.
+
+- Changed lines (≥ 90%) and each critical module's changed lines (≥ 95%):
+- Comparable baseline → current, scope, branch coverage and new dead-code warnings:
+- Any approved exception, remaining risk and follow-up:
+
 ## Security and release hygiene
 
 - [ ] No API keys, SSH material, private endpoints, conversations or local configs

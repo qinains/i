@@ -33,6 +33,39 @@ fn config_categories_expose_only_their_own_fields() {
     assert!(!appearance.iter().any(|(_, key)| key == "clear"));
 }
 #[test]
+fn command_sort_is_user_appearance_and_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(dir.join("statusline.json"), r#"{"emoji":false}"#).unwrap();
+    let label = || {
+        let layout = statusline::Layout::load(dir).unwrap();
+        assert!(
+            !config_options(&layout, Some("top"))
+                .iter()
+                .any(|r| r.1 == "command_sort")
+        );
+        config_options(&layout, Some("appearance"))
+            .into_iter()
+            .find(|r| r.1 == "command_sort")
+            .unwrap()
+            .0
+    };
+    assert_eq!(label(), "Command sort: Frequency");
+    for _ in 0..2 {
+        assert!(
+            !statusline::Layout::toggle(dir, "command_sort")
+                .unwrap()
+                .emoji
+        );
+        assert_eq!(label(), "Command sort: Name (A-Z)");
+        statusline::Layout::toggle(dir, "command_sort").unwrap();
+        assert_eq!(label(), "Command sort: Frequency");
+    }
+    statusline::Layout::toggle(dir, "command_sort").unwrap();
+    statusline::Layout::toggle(dir, "reset_appearance").unwrap();
+    assert_eq!(label(), "Command sort: Frequency");
+}
+#[test]
 fn network_samples_are_private_frames_and_require_authentication() {
     let net = dashboard::Samples::default();
     let signals = RunSignals {
@@ -72,6 +105,34 @@ fn network_samples_are_private_frames_and_require_authentication() {
     )
     .unwrap();
     assert!(net.lock().unwrap().rows.is_empty());
+}
+
+#[test]
+fn network_summary_requires_matching_control_token_and_never_logs_traffic() {
+    let mut summary = json!(i_protocol::NetworkSummary::default());
+    summary["attempts"] = json!(5);
+    summary["tool_retries"] = json!(4);
+    let input = format!("before\x1etoken:network:{summary}\x1eafter");
+    for key in ["wrong", "token"] {
+        let signals = RunSignals::default();
+        let mut visible = Vec::new();
+        relay(
+            input.as_bytes(),
+            &mut visible,
+            &AtomicBool::new(false),
+            Some(key),
+            Some(&signals),
+        )
+        .unwrap();
+        let report = *signals.network.lock().unwrap();
+        if key == "token" {
+            assert_eq!(report.unwrap().tool_retries, 4);
+            assert_eq!(visible, b"beforeafter");
+        } else {
+            assert!(report.is_none());
+        }
+        assert!(signals.net.is_none());
+    }
 }
 
 #[test]
@@ -205,6 +266,19 @@ fn large_draft_uses_only_a_length_and_marker_on_argv() {
 }
 
 #[test]
+fn agent_mode_is_snapshotted_per_launch() {
+    use i_services::fleet::mode::Preference;
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("demo.json");
+    let args = ["--session".into(), session.to_string_lossy().into_owned()];
+    let command = || task_command("i", &args, &Task::from("first")).unwrap();
+    let original = command();
+    Preference::Solo.save(&session).unwrap();
+    assert!(original.get_args().any(|arg| arg == "--agent-mode=auto"));
+    assert!(command().get_args().any(|arg| arg == "--agent-mode=solo"));
+}
+
+#[test]
 fn private_memory_arguments_belong_to_one_task_only() {
     let mut task = Task::from("first message");
     task.memory = vec!["selected-id".into()];
@@ -312,9 +386,9 @@ fn image_task_owns_private_temporary_files_until_finished_or_discarded() {
     let args = vec!["-C".to_owned(), root.to_str().unwrap().to_owned()];
     let png = vec![137, 80, 78, 71, 13, 10, 26, 10];
     let task = image_task(
-        String::new(),
-        vec![png.clone()],
-        vec![Marker {
+        "",
+        std::slice::from_ref(&png),
+        &[Marker {
             offset: 0,
             number: 1,
         }],
@@ -326,7 +400,7 @@ fn image_task_owns_private_temporary_files_until_finished_or_discarded() {
     assert!(path.starts_with(root.join(".i/attachments")));
     drop(task);
     assert!(!path.exists());
-    assert!(image_task("/approve".into(), vec![png], vec![], &args).is_err());
+    assert!(image_task("/approve", &[png], &[], &args).is_err());
 }
 
 #[cfg(unix)]

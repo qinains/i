@@ -2,6 +2,172 @@ use super::*;
 use crate::console_editor::LIMIT;
 
 #[test]
+fn image_paste_restores_task_status_and_keeps_draft_on_failure() {
+    let mut ui = decoder();
+    ui.task_status = Some("running".to_owned());
+    assert!(ui.editor.paste("draft"));
+    assert!(ui.paste_image(|| anyhow::bail!("read failed")).is_err());
+    assert!(ui.paste_image(|| Ok(vec![])).is_err());
+    assert_eq!(ui.task_status.as_deref(), Some("running"));
+    assert_eq!(ui.editor.text, "draft");
+    assert!(ui.images.is_empty());
+    ui.paste_image(|| Ok(vec![137, 80, 78, 71, 13, 10, 26, 10]))
+        .unwrap();
+    assert_eq!(ui.task_status.as_deref(), Some("running"));
+    assert_eq!(ui.images.len(), 1);
+}
+
+#[test]
+fn async_question_shortcut_and_custom_answer_keep_the_main_draft() {
+    let mut ui = decoder();
+    let (sender, input) = mpsc::sync_channel(2);
+    ui.input = input;
+    for bytes in [b"draft\x1b[13;2u".as_slice(), b"\x1b[27;2;13~"] {
+        sender.send(RawInput::Bytes(bytes.to_vec())).unwrap();
+        assert!(
+            matches!(ui.next(Duration::ZERO).unwrap(), Some(Input::Line(line)) if line == "/questions")
+        );
+        assert_eq!(ui.editor.text, "draft");
+    }
+    let id = uuid::Uuid::new_v4();
+    ui.picker = Some(ChoicePicker {
+        page_bar: None,
+        heading: Some("? Database?".into()),
+        protect_draft: true,
+        kind: PickerKind::AsyncQuestion(id),
+        options: vec![("Manual".into(), String::new())],
+        selected: 0,
+        saved_editor: None,
+    });
+    assert_eq!(ui.picker.as_ref().unwrap().hint(), "? Database?");
+    sender
+        .send(RawInput::Bytes(b"\rSQLite\r".to_vec()))
+        .unwrap();
+    assert!(matches!(ui.next(Duration::ZERO).unwrap(),
+        Some(Input::Picked(PickerKind::AsyncQuestion(key), value)) if key == id && value == "/answer SQLite"));
+    ui.close_picker().unwrap();
+    assert_eq!(ui.editor.text, "draft");
+}
+
+#[test]
+fn question_input_waits_for_confirmation_instead_of_echoing_raw_choices() {
+    let mut ui = decoder();
+    ui.history = Some(History::new(100));
+    for (line, waiting) in [
+        ("2:extra", true),
+        ("/reply abcdef01 2", false),
+        ("/skip abcdef01", false),
+        ("ordinary next turn", false),
+    ] {
+        ui.local_question = waiting;
+        assert!(ui.editor.insert(line));
+        ui.deferred_keys = ui.keys.feed(b"\r");
+        assert!(matches!(ui.next(Duration::ZERO).unwrap(),Some(Input::Line(s)) if s == line));
+    }
+    let history = ui.history.as_mut().unwrap();
+    history.paint(&mut Vec::new(), 100, 20).unwrap();
+    let shown = history.screen.join("\n");
+    assert!(shown.contains("ordinary next turn"));
+    assert!(!shown.contains("abcdef01") && !shown.contains("2:extra"));
+}
+
+#[test]
+fn reviewed_draft_keeps_ids_on_edit_but_not_on_clear_or_recall() {
+    let mut ui = decoder();
+    ui.editor.replace_draft("older");
+    ui.editor.submit();
+    ui.editor.replace_draft("review");
+    ui.bind_review(&["id".into()]);
+    ui.editor.edit(Key::Previous);
+    assert!(ui.editor.review_ids.is_empty());
+    ui.editor.edit(Key::Next);
+    assert!(ui.editor.insert(" edited"));
+    assert_eq!(ui.editor.review_ids, ["id"]);
+    ui.editor.edit(Key::Clear);
+    assert!(ui.editor.insert("review edited"));
+    assert!(ui.editor.review_ids.is_empty());
+    ui.editor.replace_draft("a");
+    ui.bind_review(&["id".into()]);
+    ui.editor.edit(Key::Backspace);
+    assert!(ui.editor.review_ids.is_empty());
+}
+
+#[test]
+fn reviewed_question_echo_requires_a_matching_question_in_this_session() -> anyhow::Result<()> {
+    use serde_json::json;
+    let temp = tempfile::tempdir()?;
+    let session = temp.path().join("session.json");
+    let id = i_session::dialogue::question_id();
+    let spec = json!({"question":"Database?", "options":["SQLite", "Other"]});
+    let ack = json!({"accepted":true, "status":"pending", "question_id":id});
+    let snapshot = json!({"version":1,"workspace":temp.path(),"messages":[
+        {"role":"user","content":"inspect"},
+        {"role":"assistant","tool_calls":[{"id":"q","function":{
+            "name":"ask_user_async","arguments":spec.to_string()}}]},
+        {"role":"tool","tool_call_id":"q","content":ack.to_string()}
+    ]});
+    i_session::state::atomic(&session, &snapshot)?;
+    let body = json!({"type":"question_answered","choice":1,"question_id":id}).to_string();
+    let mut ui = decoder();
+    ui.editor.workspace = Some(temp.path().to_owned());
+    ui.notification_session(&session);
+    ui.history = Some(History::new(100));
+    ui.editor.replace_draft(&body);
+    let screen = |ui: &mut Ui| -> io::Result<String> {
+        let history = ui.history.as_mut().unwrap();
+        history.paint(&mut Vec::new(), 100, 20)?;
+        Ok(history.screen.join("\n"))
+    };
+    assert!(!screen(&mut ui)?.contains("Re:"));
+    ui.bind_review(std::slice::from_ref(&id));
+    ui.deferred_keys = ui.keys.feed(b"\r");
+    assert!(
+        matches!(ui.next(Duration::ZERO)?, Some(Input::Reviewed(s, ids)) if s == body && ids == [id.clone()])
+    );
+    let shown = screen(&mut ui)?;
+    assert!(
+        shown.contains("↪ Re: Database?") && shown.contains("SQLite"),
+        "{shown}"
+    );
+    assert!(!shown.contains("question_answered"));
+    ui.history = Some(History::new(100));
+    ui.editor.replace_draft(&body);
+    ui.deferred_keys = ui.keys.feed(b"\r");
+    assert!(matches!(ui.next(Duration::ZERO)?, Some(Input::Line(s)) if s == body));
+    assert!(screen(&mut ui)?.contains("question_answered"));
+    ui.notification_session(&temp.path().join("other.json"));
+    ui.history = Some(History::new(100));
+    ui.echo_submission(&body, None, &[id])?;
+    let shown = screen(&mut ui)?;
+    assert!(shown.contains("question_answered") && !shown.contains("Database?"));
+    Ok(())
+}
+
+#[test]
+fn ctrl_c_clears_draft_before_exit() {
+    let mut ui = decoder();
+    let (sender, input) = mpsc::sync_channel(1);
+    ui.input = input;
+    ui.stage_image(vec![137, 80, 78, 71, 13, 10, 26, 10])
+        .unwrap();
+    assert!(ui.editor.paste("第一行\n第二行"));
+    sender.send(RawInput::Bytes(vec![3])).unwrap();
+    assert!(ui.next(Duration::ZERO).unwrap().is_none());
+    assert!(ui.editor.draft_text().is_empty());
+    assert_eq!(ui.editor.cursor, 0);
+    assert!(ui.images.is_empty());
+    sender
+        .send(RawInput::Bytes(b"/mod\x03new\r".to_vec()))
+        .unwrap();
+    assert!(matches!(ui.next(Duration::ZERO).unwrap(), Some(Input::Line(line)) if line == "new"));
+    sender.send(RawInput::Bytes(vec![3])).unwrap();
+    assert!(matches!(
+        ui.next(Duration::ZERO).unwrap(),
+        Some(Input::Cancel)
+    ));
+}
+
+#[test]
 fn combining_marks_do_not_bloat_paste_preview_or_change_the_body() {
     let mut ui = decoder();
     let text = format!("a{}\nend", "\u{301}".repeat(50_000));
@@ -24,7 +190,8 @@ fn arrow_keys_skip_staged_blocks_and_enter_expands_only_text() {
     let mut ui = decoder();
     ui.stage_image(vec![137, 80, 78, 71, 13, 10, 26, 10])
         .unwrap();
-    ui.editor.paste("甲\n乙");
+    let body = "甲\n乙".repeat(171);
+    ui.editor.paste(&body);
     let end = ui.editor.cursor;
     ui.editor.insert("中文");
     let (sender, input) = mpsc::sync_channel(1);
@@ -34,7 +201,7 @@ fn arrow_keys_skip_staged_blocks_and_enter_expands_only_text() {
         ("\x1b[D", "[Image #1]".len()),
         ("\x1b[D", 0),
         ("\x1b[C\x1b[C", end),
-        ("\x1b[D\r", "[Image #1]甲\n乙".len()),
+        ("\x1b[D\r", "[Image #1]".len() + body.len()),
     ] {
         sender
             .send(RawInput::Bytes(keys.as_bytes().to_vec()))
@@ -46,10 +213,10 @@ fn arrow_keys_skip_staged_blocks_and_enter_expands_only_text() {
             expected == "[Image #1]".len()
         );
     }
-    assert_eq!(ui.editor.text, "[Image #1]甲\n乙中文");
+    assert_eq!(ui.editor.text, format!("[Image #1]{body}中文"));
     sender.send(RawInput::Bytes(b"\r".to_vec())).unwrap();
     assert!(
-        matches!(ui.next(Duration::ZERO).unwrap(),Some(Input::Attachments{line,images,..}) if line=="甲\n乙中文" && images.len()==1)
+        matches!(ui.next(Duration::ZERO).unwrap(),Some(Input::Attachments{line,images,..}) if line==format!("{body}中文") && images.len()==1)
     );
 }
 
@@ -63,12 +230,13 @@ fn literal_brackets_are_editable_and_nested_image_markers_remain_literal() {
     editor.edit(Key::Left);
     assert_eq!(editor.cursor, "[说明".len());
     editor.edit(Key::End);
-    editor.paste("literal\n[Image #1]");
+    let body = format!("{}\n[Image #1]", "literal".repeat(80));
+    editor.paste(&body);
     let images = vec![("[Image #1]".to_string(), vec![])];
     editor.place_cursor(editor.cursor - 2, &images);
     assert_eq!(editor.cursor, "[说明]".len());
     assert!(editor.expand_paste(&images).is_err());
-    assert_eq!(editor.submit(), "[说明]literal\n[Image #1]");
+    assert_eq!(editor.submit(), format!("[说明]{body}"));
 }
 
 #[test]
@@ -89,7 +257,7 @@ fn sent_paste_preview_toggles_without_resubmitting_or_changing_draft() {
     ui.tools.tracking = true;
     for body in [
         "一段\n短内容".to_string(),
-        format!("0123456789\n{}\nabcdefghij", "中间内容".repeat(60)),
+        format!("0123456789\n{}\nabcdefghij", "中间内容".repeat(125)),
     ] {
         assert!(ui.editor.paste(&body));
         if body.len() > 200 {
@@ -123,11 +291,24 @@ fn sent_paste_preview_toggles_without_resubmitting_or_changing_draft() {
 }
 
 #[test]
-fn short_multiline_paste_folds_without_losing_lines() {
+fn short_multiline_paste_stays_editable_without_losing_lines() {
     let mut editor = Editor::default();
     editor.paste("one\ntwo");
-    assert!(editor.text.contains(&crate::labels::UI.paste));
+    assert_eq!(editor.text, "one\ntwo");
     assert_eq!(editor.submit(), "one\ntwo");
+    for len in [511, 512, 513] {
+        for prefix in ["中", "\n"] {
+            let text = format!("{prefix}{}", "🎯".repeat(len - 1));
+            assert!(editor.paste(&text));
+            assert_eq!(editor.has_folded_paste(), len > 512);
+            if len <= 512 {
+                assert_eq!(editor.text, text);
+                editor.edit(Key::Backspace);
+                assert!(editor.insert("🎯"));
+            }
+            assert_eq!(editor.submit(), text);
+        }
+    }
 }
 #[test]
 fn folded_paste_budget_and_atomic_backspace_do_not_leave_hidden_content() {
@@ -320,6 +501,11 @@ fn enter_opens_panels_from_a_prefix_but_tab_only_completes() {
         ("/resu", "/resume"),
         ("/cont", "/context"),
         ("/his", "/history"),
+        ("/eve", "/events"),
+        ("/events net", "/events network"),
+        ("/events fl", "/events fleet"),
+        ("/agen", "/agent"),
+        ("/events qu", "/events question"),
         ("/met", "/meter"),
         ("/context sh", "/context show"),
     ] {
@@ -353,6 +539,8 @@ fn enter_opens_panels_from_a_prefix_but_tab_only_completes() {
 #[test]
 fn complete_panel_commands_submit_on_enter_and_tab_keeps_subcommands() {
     for (name, subcommand) in [
+        ("/agent", Some("/agent solo")),
+        ("/agents", None),
         ("/model", Some("/model status")),
         ("/resume", None),
         ("/context", Some("/context show")),
@@ -368,6 +556,24 @@ fn complete_panel_commands_submit_on_enter_and_tab_keeps_subcommands() {
             assert!(editor.suggestions().iter().any(|row| row.0 == subcommand));
         }
         assert!(!editor.completion_key(&Key::Enter));
+    }
+}
+
+#[test]
+fn agent_mode_completion_preserves_agents_management_and_confirms_mutations() {
+    let mut editor = Editor::default();
+    editor.insert("/agen");
+    assert_eq!(editor.suggestions()[0].0, "/agent");
+    assert_eq!(editor.suggestions()[1].0, "/agents");
+    assert!(editor.completion_key(&Key::Next));
+    assert!(!editor.completion_key(&Key::Enter));
+    assert_eq!(editor.submit(), "/agents");
+    for mode in ["auto", "solo", "parallel", "fleet"] {
+        editor.insert(&format!("/agent {}", &mode[..1]));
+        assert!(editor.completion_key(&Key::Enter));
+        assert_eq!(editor.text, format!("/agent {mode}"));
+        assert!(!editor.completion_key(&Key::Enter));
+        editor.submit();
     }
 }
 
@@ -410,6 +616,14 @@ fn read_only_panels_do_not_consume_mutation_commands() {
         "/goal status",
         "/approval",
         "/jobs",
+        "/fleet project",
+        "/agent",
+        "/agents",
+        "/agents inspect project",
+        "/events goal",
+        "/events question",
+        "/queue",
+        "/recover",
         "/rewind",
         "/rewind some-id",
     ] {
@@ -417,8 +631,11 @@ fn read_only_panels_do_not_consume_mutation_commands() {
     }
     for line in [
         "/context undo",
+        "/agent solo",
         "/approval ask",
         "/goal resume",
+        "/queue later",
+        "/queue --drop 1",
         "/task clear",
         "/rewind apply some-id",
         "hello /meter",
@@ -519,7 +736,7 @@ fn raw_menu_enter_fills_then_requires_a_second_enter_to_submit() {
         .send(RawInput::Bytes(b"\x1b[200~/exit\n/help\x1b[201~".to_vec()))
         .unwrap();
     assert!(ui.next(Duration::ZERO).unwrap().is_none());
-    assert!(ui.editor.text.contains(&crate::labels::UI.paste));
+    assert_eq!(ui.editor.text, "/exit\n/help");
 }
 #[test]
 fn chinese_backspace_and_delete_remove_whole_scalars() {
@@ -814,6 +1031,7 @@ pub(crate) fn decoder() -> Ui {
         keys: Keys::default(),
         escape_confirm: None,
         editor: Editor::default(),
+        notes: Default::default(),
         utf8: [Vec::new(), Vec::new()],
         markdown: false,
         emoji: true,
@@ -838,6 +1056,9 @@ pub(crate) fn decoder() -> Ui {
         timings: None,
         footer: None,
         picker: None,
+        local_question: false,
+        session: None,
+        goal_hit: None,
         back_to_bottom_row: None,
         footer_hits: Default::default(),
         menu_hits: None,
@@ -851,6 +1072,7 @@ pub(crate) fn decoder() -> Ui {
         turn_changes: Default::default(),
         saved_tools: None,
         live_tool_group: None,
+        live_changes_group: None,
     }
 }
 #[test]
@@ -935,7 +1157,7 @@ fn completed_edit_opens_colored_diff_at_first_page() {
         ]}}})
     ].into()).unwrap();
     let rows = ui.tools.rows(100, 14);
-    assert!(rows[0].text.contains("a.rs +1 -1"));
+    assert!(!rows[0].text.contains("+1 -1"));
     assert!(!rows.iter().any(|r| r.text.contains(&preview)));
     assert!(
         rows.iter()
@@ -974,16 +1196,26 @@ fn turn_changes_cross_input_and_eviction_without_leaking_command_output() {
     ui.tool_events([call(53), result(53, "second")].into())
         .unwrap();
     ui.finish_tool_turn().unwrap();
-    let group = usize::MAX - 2;
+    let group = usize::MAX - 1;
     assert!(ui.open_saved_tools(group).unwrap());
     let rows = ui.saved_tools.as_ref().unwrap().1.rows(100, 18);
     assert!(rows[0].text.contains("a.rs +2 -0"));
-    assert!(rows[1].text.contains("Δ a.rs"));
+    assert!(
+        rows[0]
+            .text
+            .trim_start()
+            .starts_with(&format!("▾ {}", crate::labels::WORK[1]))
+    );
+    assert!(
+        rows[1]
+            .text
+            .contains(&format!("▾ [{}] a.rs", crate::labels::WORK[1]))
+    );
     assert!(rows.iter().any(|r| r.text.contains("+ first")));
     assert!(rows.iter().any(|r| r.text.contains("+ second")));
     assert!(!rows.iter().any(|r| r.text.contains("private output")));
     ui.begin_tool_turn().unwrap();
-    assert!(std::mem::take(&mut ui.turn_changes).finish().is_empty());
+    assert!(ui.turn_changes.snapshot().is_none());
 }
 
 #[test]
@@ -999,23 +1231,61 @@ fn shell_files_remain_open_and_clickable_after_success() {
         ]}}})
     ].into()).unwrap();
     assert!(ui.tools.open);
-    let rows = ui.tools.rows(100, 18);
+    ui.tools.hit(ToolHit::Item(1), 0);
+    ui.tool_events([json!({"type":"tool","id":"b","name":"read"})].into())
+        .unwrap();
+    let mixed = ui.tools.rows(100, 18);
+    assert_eq!(mixed.len(), 3);
+    assert!(mixed[1].text.trim_start().starts_with("▸ #1 shell"));
+    assert!(mixed[2].text.trim_start().starts_with("▸ #2 read"));
+    assert!(!mixed[0].text.contains("+1 -1"));
+    assert!(ui.open_saved_tools(usize::MAX - 1).unwrap());
+    let panel = &mut ui.saved_tools.as_mut().unwrap().1;
+    let files = panel.rows(100, 18);
+    assert_eq!(files.len(), 3);
     assert!(
-        rows[0]
+        files[0]
             .text
             .contains(&format!("2 {} +1 -1", crate::labels::WORK[3]))
     );
-    ui.tools.hit(ToolHit::Item(1), 0);
-    let file = ui
-        .tools
-        .rows(100, 18)
-        .into_iter()
-        .find(|r| r.text.contains("Δ b.rs"))
-        .unwrap();
-    ui.tools.hit(file.hit.unwrap(), 0);
-    let rows = ui.tools.rows(100, 18);
+    panel.hit(files[2].hit.unwrap(), 0);
+    let rows = panel.rows(100, 18);
+    assert_eq!(
+        rows[1].text.trim_start(),
+        format!("▾ [{}] b.rs", crate::labels::WORK[1])
+    );
     assert!(rows.iter().any(|r| r.text.contains("+ second")));
     assert!(!rows.iter().any(|r| r.text.contains("- first")));
+}
+
+#[test]
+fn open_changes_follow_the_same_file_when_other_calls_settle_out_of_order() {
+    use serde_json::json;
+    let mut ui = decoder();
+    ui.history = Some(History::new(100));
+    let call = |id| json!({"type":"tool","id":id,"name":"edit"});
+    let result = |id, path| json!({"type":"tool_result","id":id,"display":{"diff":{"path":path,"rows":[{"kind":"add","new":1,"text":path}]}}});
+    ui.tool_events([call(1), call(2), result(2, "z.rs")].into())
+        .unwrap();
+    let group = ui.live_changes_group.unwrap();
+    assert!(ui.open_saved_tools(group).unwrap());
+    ui.tool_events([result(1, "a.rs")].into()).unwrap();
+    assert_eq!(ui.live_changes_group, Some(group));
+    let panel = &mut ui.saved_tools.as_mut().unwrap().1;
+    let rows = panel.rows(100, 18);
+    assert!(rows.iter().any(|r| r.text.contains("+ z.rs")));
+    assert!(!rows.iter().any(|r| r.text.contains("+ a.rs")));
+    panel.hit(rows[1].hit.unwrap(), 0);
+    assert_eq!(panel.rows(100, 18).len(), 3);
+    ui.finish_tool_turn().unwrap();
+    ui.begin_tool_turn().unwrap();
+    assert!(ui.open_saved_tools(group).unwrap());
+    assert_eq!(ui.saved_tools.as_ref().unwrap().1.rows(100, 18).len(), 3);
+    assert!(ui.open_saved_tools(usize::MAX).unwrap());
+    let calls = ui.saved_tools.as_ref().unwrap().1.rows(100, 18);
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].text.contains("#1 edit"));
+    assert!(calls[2].text.contains("#2 edit"));
 }
 
 #[test]
@@ -1027,15 +1297,21 @@ fn failed_turn_keeps_paginated_changes_without_success_banner() {
     }
     ui.finish_tool_changes().unwrap();
     assert!(!ui.task_finished);
-    ui.open_saved_tools(usize::MAX - 4).unwrap();
+    ui.open_saved_tools(usize::MAX).unwrap();
     let panel = &mut ui.saved_tools.as_mut().unwrap().1;
     let rows = panel.rows(100, 10);
     assert!(
         rows[0]
             .text
-            .contains(&format!("20 {}", crate::labels::WORK[3]))
+            .contains(&format!("24 {}", crate::labels::WORK[3]))
     );
-    let first = rows.iter().find(|r| r.text.contains("Δ 05.rs")).unwrap();
+    let first = rows
+        .iter()
+        .find(|r| {
+            r.text
+                .contains(&format!("▸ [{}] 05.rs", crate::labels::WORK[1]))
+        })
+        .unwrap();
     panel.hit(first.hit.unwrap(), 0);
     assert!(
         panel
@@ -1447,4 +1723,27 @@ fn title_pulses_while_waiting_and_clears_on_state_change() {
     };
     assert_eq!(stat.update(ProgramStatus::Choice, true, now), Some("! i"));
     assert_eq!(stat.update(ProgramStatus::Choice, true, next), None);
+}
+
+#[test]
+fn notebook_input_does_not_dispatch_or_steer_even_with_coalesced_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ui = decoder();
+    ui.set_notes_roots(tmp.path(), tmp.path());
+    let (sender, input) = mpsc::sync_channel(1);
+    ui.input = input;
+    let send = |ui: &mut Ui, bytes: &[u8]| {
+        sender.send(RawInput::Bytes(bytes.to_vec())).unwrap();
+        ui.next(Duration::ZERO).unwrap()
+    };
+    assert!(send(&mut ui, b"\x10/goal append idea\r").is_none());
+    assert!(ui.notes.open && ui.editor.text.is_empty());
+    for key in [7, 16, 20, 22] {
+        assert!(send(&mut ui, &[key]).is_none());
+    }
+    assert!(send(&mut ui, b"\t\r").is_none());
+    assert_eq!(ui.editor.text, "/goal append idea");
+    assert!(send(&mut ui, b"\x10\x10").is_none());
+    assert!(matches!(send(&mut ui, &[16]), Some(Input::Improve)));
+    assert!(matches!(send(&mut ui,b"\r"),Some(Input::Line(s)) if s=="/goal append idea"));
 }

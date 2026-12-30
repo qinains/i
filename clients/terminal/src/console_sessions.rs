@@ -30,6 +30,7 @@ fn read(path: &Path, limit: usize) -> Option<Value> {
 
 #[derive(Default)]
 pub(super) struct SavedDialogue {
+    pub origin: Option<String>,
     pub pages: Vec<Vec<SavedMessage>>,
     pub older: Option<DialogueReader>,
     pub inputs: Option<SavedInputs>,
@@ -70,7 +71,7 @@ impl DialogueReader {
                 let ids = calls
                     .iter()
                     .take(128)
-                    .filter(|c| c["function"]["name"] == "ask_user")
+                    .filter(|c| is_question(c))
                     .filter_map(|c| c["id"].as_str())
                     .collect::<Vec<_>>();
                 if !ids.is_empty() {
@@ -89,9 +90,9 @@ impl DialogueReader {
             {
                 self.output_end = self.end;
             }
-            let fold_progress = message["tool_calls"].as_array().is_some_and(|calls| {
-                !calls.is_empty() && calls.iter().all(|c| c["function"]["name"] != "ask_user")
-            });
+            let fold_progress = message["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty() && !calls.iter().any(is_question));
             for entry in dialogue_entries(message, &mut results) {
                 match entry {
                     DialogueEntry::Tool { call, .. } => {
@@ -132,6 +133,7 @@ pub(super) fn saved_dialogue(session: &Path, workspace: &Path) -> Result<SavedDi
         return Ok(SavedDialogue::default());
     }
     let index = Index::shared(session, Some(workspace))?;
+    let origin = fork_notice(&index.metadata["fork_origin"], session);
     let inputs = Some(SavedInputs {
         index: index.clone(),
         end: index.user_positions().len(),
@@ -146,11 +148,68 @@ pub(super) fn saved_dialogue(session: &Path, workspace: &Path) -> Result<SavedDi
     let first = reader.next_page(&mut tools)?;
     let pages = (!first.is_empty()).then_some(first).into_iter().collect();
     Ok(SavedDialogue {
+        origin,
         inputs,
         pages,
         tools,
         older: Some(reader),
     })
+}
+
+fn fork_notice(origin: &Value, session: &Path) -> Option<String> {
+    let id = origin["parent"].as_str()?;
+    let filename = format!("{id}.json");
+    if name(Path::new(&filename))? != id {
+        return None;
+    }
+    if let Some(graph) = origin["fleet"].as_str() {
+        if name(Path::new(&format!("{graph}.json")))? != graph {
+            return None;
+        }
+        return Some(format!(
+            "Thread forked from {id} · Fleet {graph} #{} · attempt {}",
+            origin["agent"].as_i64()?,
+            origin["epoch"].as_i64()?
+        ));
+    }
+    let folder = session.parent()?;
+    let label = explicit_title(folder.parent()?, &folder.join(filename))
+        .map_or_else(|| id.into(), |title| format!("{title} ({id})"));
+    Some(format!(
+        "Thread forked from {label} · {} messages",
+        origin["through"].as_u64()?
+    ))
+}
+
+#[test]
+fn fork_notices_show_the_origin_without_following_arbitrary_paths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    let path = root.join("sessions/thread.json");
+    let origin = |id: &str| json!({"parent":id,"through":7});
+    assert_eq!(
+        fork_notice(&origin("project"), &path).as_deref(),
+        Some("Thread forked from project · 7 messages")
+    );
+    rename(&root, &path.with_file_name("project.json"), "Plan")?;
+    assert_eq!(
+        fork_notice(
+            &json!({"parent":"project","fleet":"work","agent":2,"epoch":1}),
+            &path
+        )
+        .as_deref(),
+        Some("Thread forked from project · Fleet work #2 · attempt 1")
+    );
+    assert_eq!(
+        fork_notice(&origin("project"), &path).as_deref(),
+        Some("Thread forked from Plan (project) · 7 messages")
+    );
+    for bad in ["../other", "a/b", "\x1b", "", &"a".repeat(65)] {
+        assert!(fork_notice(&origin(bad), &path).is_none());
+        let graph = json!({"parent":"project","fleet":bad,"agent":2,"epoch":1});
+        assert!(fork_notice(&graph, &path).is_none());
+    }
+    Ok(())
 }
 
 #[test]
@@ -327,6 +386,13 @@ fn transcript_pages(mut data: Value) -> (Vec<Vec<SavedMessage>>, Vec<Vec<Value>>
     )
 }
 
+fn is_question(call: &Value) -> bool {
+    matches!(
+        call["function"]["name"].as_str(),
+        Some("ask_user" | "ask_user_async")
+    )
+}
+
 pub(super) struct SavedGroup {
     index: std::sync::Arc<Index>,
     range: std::ops::Range<usize>,
@@ -340,7 +406,7 @@ impl SavedGroup {
             let row = self.index.read(pos)?;
             let allow = row["tool_calls"]
                 .as_array()
-                .is_some_and(|calls| calls.iter().all(|c| c["function"]["name"] != "ask_user"));
+                .is_some_and(|calls| !calls.iter().any(is_question));
             let start = events.len();
             for entry in dialogue_entries(row, &mut results) {
                 if let DialogueEntry::Tool { call, result } = entry {
@@ -432,6 +498,67 @@ fn restored_tool_batches_merge_until_visible_dialogue_resumes() {
     assert_eq!(newest[5]["text"], "result second");
 }
 
+#[test]
+fn restored_progress_never_swallows_questions_or_oversized_replies() {
+    let boundary = "甲".repeat(2730) + "ab";
+    let over = format!("{boundary}c");
+    for (text, folded) in [
+        ("continue?", false),
+        ("继续？", false),
+        (&boundary, true),
+        (&over, false),
+    ] {
+        let (pages, groups) = transcript_pages(json!({"messages":[
+            {"role":"assistant","content":text,"tool_calls":[
+                {"id":"a","function":{"name":"read","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"a","content":"first result"},
+            {"role":"assistant","content":"final","tool_calls":[]}
+        ]}));
+        let page = &pages[0];
+        let index = usize::from(!folded);
+        assert_eq!(page.len(), index + 2);
+        if !folded {
+            assert_eq!(page[0].text, text);
+        }
+        assert_eq!(page[index].group, Some(0));
+        assert_eq!(page[index + 1].text, "final");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0][0]["_progress"].as_str(), folded.then_some(text));
+        assert_eq!(groups[0][1]["text"], "first result");
+    }
+}
+
+#[test]
+fn restored_pages_split_at_group_and_row_limits_without_losing_a_result() {
+    let mut messages = vec![json!({"role":"user","content":"start"})];
+    for id in 0..129 {
+        messages.push(json!({"role":"assistant","tool_calls":[
+            {"id":id.to_string(),"function":{"name":"read","arguments":"{}"}}]}));
+        messages.push(
+            json!({"role":"tool","tool_call_id":id.to_string(),"content":format!("result {id}")}),
+        );
+    }
+    messages.extend((0..16).map(|id| json!({"role":"assistant","content":format!("note {id}")})));
+    let (pages, groups) = transcript_pages(json!({"messages":messages}));
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [16, 1, 2]);
+    assert_eq!(pages[0][0].text, "note 0");
+    assert_eq!(pages[0][15].text, "note 15");
+    assert_eq!(pages[1][0].group, Some(0));
+    assert_eq!(pages[2][0].text, "> start");
+    assert_eq!(pages[2][1].group, Some(1));
+    assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [256, 2]);
+    let pairs = groups.iter().rev().flat_map(|group| {
+        let (pairs, remainder) = group.as_chunks::<2>();
+        assert!(remainder.is_empty(), "unpaired tool call or result");
+        pairs
+    });
+    for (id, [call, result]) in pairs.enumerate() {
+        assert_eq!(call["id"], id.to_string());
+        assert_eq!(result["id"], call["id"]);
+        assert_eq!(result["text"], format!("result {id}"));
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn decisions_return_as_dialogue_without_restarting_pending_tools() {
@@ -440,13 +567,41 @@ fn decisions_return_as_dialogue_without_restarting_pending_tools() {
     let (pages, tools) = transcript_pages(json!({"messages":[assistant,
         {"role":"tool","tool_call_id":"q","content":json!({"answer":"Scenic","supplement":"quiet"}).to_string()}]}));
     assert!(tools.is_empty());
-    assert!(pages[0][0].text.contains("Scenic · quiet"));
+    assert_eq!(pages[0][0].text, "? Route?\n  A. Short\n  B. Scenic");
+    assert!(!pages[0][0].is_user);
+    assert_eq!(pages[0][1].text, "↪ Re: Route?\n  Scenic · quiet");
+    assert!(pages[0][1].is_user);
     let (pages, tools) = transcript_pages(
         json!({"messages":[],"journal":{"assistant":assistant,"calls":[{"id":"q","status":"waiting_user"}]}}),
     );
     assert!(tools.is_empty());
     assert!(pages[0][0].text.contains("B. Scenic"));
     assert!(pages[0][0].text.contains("No answer saved"));
+}
+
+#[test]
+fn async_question_and_reply_keep_their_places_around_independent_work() {
+    let id = i_session::dialogue::question_id();
+    let ack = json!({"accepted":true,"question_id":id,"status":"pending"});
+    let spec = json!({"question":"Route?","options":["Short","Scenic"]});
+    let answer = json!({"question_id":id,"type":"question_answered","choice":2,"text":"quiet"});
+    let (pages, groups) = transcript_pages(json!({"messages":[
+        {"role":"user","content":"start"},
+        {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"ask_user_async","arguments":spec.to_string()}}]},
+        {"role":"tool","tool_call_id":"a","content":ack.to_string()},
+        {"role":"assistant","tool_calls":[{"id":"b","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":"checked"},
+        {"role":"user","content":answer.to_string(),"_i_local_input":true,"_steering_id":id},
+        {"role":"assistant","content":"done"}
+    ]}));
+    let rows = &pages[0];
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[1].text, "? Route?\n  A. Short\n  B. Scenic");
+    assert_eq!(rows[2].group, Some(0));
+    assert_eq!(groups[0][0]["name"], "read");
+    assert!(rows[3].is_user);
+    assert!(rows[3].text.ends_with("↪ Re: Route?\n  Scenic · quiet"));
+    assert_eq!(rows[4].text, "done");
 }
 
 #[test]
@@ -508,15 +663,72 @@ pub(super) fn task_brief(session: &Path, workspace: &Path) -> Result<Option<Stri
         Err(error) => return Err(error.into()),
     }
     let index = Index::shared(session, Some(workspace))?;
-    Ok(task_brief_from(&index.metadata))
+    if index.metadata["task_card"].is_null() {
+        return Ok(None);
+    }
+    task_brief_from(&index, &checkpoint_tail(&index)?)
 }
 
-fn task_brief_from(saved: &Value) -> Option<String> {
-    let card = &saved["task_card"];
+const CHECKPOINT_HINT_BYTES: usize = 64 * 1024;
+
+fn checkpoint_tail(index: &Index) -> Result<Value> {
+    let Some(last) = index.len().checked_sub(1) else {
+        return Ok(Value::Null);
+    };
+    if index.is_tool_output(last) {
+        return Ok(json!({"role":"tool"}));
+    }
+    let small = index
+        .record_bytes(last)
+        .is_some_and(|n| n <= CHECKPOINT_HINT_BYTES);
+    if index.user_positions().last().copied() == Some(last as u32)
+        && (!small || index.metadata["task_card"].is_null())
+    {
+        return Ok(json!({"role":"user"}));
+    }
+    if small {
+        index.read(last)
+    } else {
+        Ok(Value::Null)
+    }
+}
+
+fn last_turn_checks(index: &Index, tail: &Value) -> Result<Option<&'static str>> {
+    if tail["role"] == "assistant" && tail["_i_reply_state"] != "proposed" {
+        return Ok(match tail["_i_verification_status"].as_str() {
+            Some("passed") => Some("passed"),
+            Some("failed") => Some("failed"),
+            Some("pending") => Some("interrupted or pending"),
+            _ => None,
+        });
+    }
+    // The verifier appends a user-shaped diagnostic immediately after a failed reply.
+    // Never search past a new instruction or treat feedback as a successful check.
+    if tail["role"] == "user"
+        && tail["_i_verification"] == true
+        && tail["_i_verification_status"].is_null()
+        && let Some(prev) = index.len().checked_sub(2)
+        && !index.is_tool_output(prev)
+        && let (Some(a), Some(b)) = (index.record_bytes(prev), index.record_bytes(prev + 1))
+        && a.saturating_add(b) <= CHECKPOINT_HINT_BYTES
+    {
+        let reply = index.read(prev)?;
+        if reply["role"] == "assistant"
+            && reply["_i_reply_state"] != "proposed"
+            && reply["_i_verification_status"] == "failed"
+        {
+            return Ok(Some("failed"));
+        }
+    }
+    Ok(None)
+}
+
+fn task_brief_from(index: &Index, tail: &Value) -> Result<Option<String>> {
+    let card = &index.metadata["task_card"];
     let bounded = |text: &str| display_text(&text.chars().take(240).collect::<String>());
-    let goal = bounded(card["goal"].as_str()?);
+    let goal = bounded(card["goal"].as_str().unwrap_or_default());
     if goal.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut lines = vec![format!("Task: {goal}")];
     for (key, label) in [
@@ -538,29 +750,87 @@ fn task_brief_from(saved: &Value) -> Option<String> {
             lines.push(format!("{label}: {}", entries.join("; ")));
         }
     }
-    let verified = saved["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .take_while(|m| m["role"] != "user" || m["_i_verification"] == true)
-        .find_map(|m| match m["_i_verification_status"].as_str() {
-            Some("passed") => Some("passed"),
-            Some("failed") => Some("failed"),
-            Some("pending") => Some("interrupted or pending"),
-            _ => None,
-        });
-    if let Some(verified) = verified {
+    if let Some(verified) = last_turn_checks(index, tail)? {
         lines.push(format!(
             "Last saved turn checks: {verified} (not a task-card verdict)"
         ));
     }
-    Some(lines.join("\n"))
+    Ok(Some(lines.join("\n")))
 }
 
-#[cfg(unix)]
 pub(super) fn interrupted_at_open(session: &Path, workspace: &Path) -> Result<bool> {
     let index = Index::shared(session, Some(workspace))?;
+    interrupted(&index)
+}
+
+#[test]
+fn recovery_summary_is_read_only_for_large_partial_and_locked_turns() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for (name, last, warning) in [
+        (
+            "large",
+            json!({"role":"assistant","content":"x".repeat(65537)}),
+            None,
+        ),
+        (
+            "partial",
+            json!({"role":"user","content":"x".repeat(Index::DIALOGUE_PAGE_BYTES)}),
+            Some("scan limited"),
+        ),
+        (
+            "verification",
+            json!({"role":"assistant","_i_verification_status":"pending"}),
+            Some("Verification interrupted"),
+        ),
+        (
+            "reply-before-seal",
+            json!({"role":"assistant","_i_reply_state":"proposed","content":"private"}),
+            Some("Final reply interrupted"),
+        ),
+        (
+            "untracked",
+            json!({"role":"assistant","tool_calls":[{"id":"s","function":{"name":"shell","arguments":"private"}}]}),
+            Some("no execution journal"),
+        ),
+    ] {
+        let session = root.join(format!("{name}.json"));
+        let snapshot = json!({"version":1,"workspace":root,"messages":[last]}).to_string();
+        fs::write(&session, &snapshot)?;
+        assert_eq!(interrupted_at_open(&session, root)?, warning.is_some());
+        let report = recovery_notice(&session, root)?;
+        assert!(report.questions.is_empty());
+        assert_eq!(report.partial, name == "partial");
+        let summary = report.summary.unwrap_or_default();
+        assert!(!summary.contains("private"));
+        assert!(warning.map_or(summary.is_empty(), |text| summary.contains(text)));
+        assert_eq!(fs::read_to_string(session)?, snapshot);
+    }
+    let session = root.join("active.json");
+    let lock = i_session::session_lock::SessionLock::acquire(&session)?;
+    let mut writer = super::session_log::Writer::open(&session, root)?;
+    writer.commit(&[json!({"role":"user","content":"private"})], &Value::Null)?;
+    let active = recovery_notice(&session, root)?;
+    assert!(active.questions.is_empty());
+    assert!(
+        active
+            .summary
+            .unwrap()
+            .contains("active in another process")
+    );
+    drop(writer);
+    drop(lock);
+    assert!(
+        recovery_notice(&session, root)?
+            .summary
+            .unwrap()
+            .contains("No final reply")
+    );
+    assert!(recovery_notice(root, root).is_err());
+    Ok(())
+}
+
+fn interrupted(index: &Index) -> Result<bool> {
     if !index.metadata["journal"].is_null() {
         return Ok(true);
     }
@@ -571,32 +841,129 @@ pub(super) fn interrupted_at_open(session: &Path, workspace: &Path) -> Result<bo
         return Ok(true);
     }
     // Opening the console must not deserialize an oversized reply just for a hint.
-    Ok(index.record_bytes(last).is_some_and(|n| n <= 65536)
-        && index.read(last)?["tool_calls"]
+    if index
+        .record_bytes(last)
+        .is_none_or(|n| n > CHECKPOINT_HINT_BYTES)
+    {
+        return Ok(false);
+    }
+    let tail = index.read(last)?;
+    Ok(tail["_i_reply_state"] == "proposed"
+        || tail["_i_verification_status"] == "pending"
+        || tail["tool_calls"]
             .as_array()
             .is_some_and(|calls| !calls.is_empty()))
 }
 
-pub(super) fn recovery_notice(session: &Path, workspace: &Path) -> Result<Option<String>> {
+#[derive(Default)]
+pub(super) struct Recovery {
+    pub summary: Option<String>,
+    pub questions: Vec<Value>,
+    pub partial: bool,
+}
+
+pub(super) fn reviewable_questions(session: &Path, workspace: &Path) -> Result<Recovery> {
+    ensure!(
+        fs::symlink_metadata(session)?.is_file() && !super::session_log::is_busy(session)?,
+        "session is unavailable or active in another process"
+    );
+    let index = Index::shared(session, Some(workspace))?;
+    let scan = i_session::dialogue::review_questions(&index, index.len())?;
+    Ok(saved_questions(&index, scan))
+}
+
+// Inspect only the interrupted turn. Do not materialize unrelated tool output
+// or import an unanswered question from a previous task.
+pub(super) fn interrupted_questions(index: &Index) -> Result<Recovery> {
+    if !interrupted(index)? {
+        return Ok(Recovery::default());
+    }
+    let scan = i_session::dialogue::turn_questions(index, index.len())?;
+    Ok(saved_questions(index, scan))
+}
+
+fn saved_questions(index: &Index, scan: i_session::dialogue::QuestionScan) -> Recovery {
+    let mut recovery = Recovery::default();
+    for detail in index.metadata["journal"]["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if detail["question"].is_object() {
+            recovery.questions.push(detail["question"].clone());
+        }
+    }
+    recovery.questions.extend(scan.questions);
+    recovery.partial = scan.partial;
+    let results = scan.results;
+    if results > 0 {
+        recovery.summary = Some(format!(
+            "[{results} tool result(s) in saved history; saved does not imply success. Review /outputs.]"
+        ));
+    }
+    recovery
+}
+
+pub(super) fn recovery_notice(session: &Path, workspace: &Path) -> Result<Recovery> {
     ensure!(
         fs::symlink_metadata(session)?.is_file(),
         "expected a regular session checkpoint"
     );
     if super::session_log::is_busy(session)? {
-        return Ok(Some(
-            "[session is active in another process; wait before resuming here]".into(),
-        ));
+        return Ok(Recovery {
+            summary: Some(
+                "[session is active in another process; wait before resuming here]".into(),
+            ),
+            ..Default::default()
+        });
     }
     let index = Index::shared(session, Some(workspace))?;
+    let mut recovery = interrupted_questions(&index)?;
+    let tail = checkpoint_tail(&index)?;
+    let brief = task_brief_from(&index, &tail)?;
     let mut state = index.metadata.clone();
-    if let Some(last) = index.len().checked_sub(1) {
-        state["messages"] = json!([index.read(last)?]);
-    }
-    let summary = [task_brief_from(&state), recovery_summary(&state)?]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    Ok((!summary.is_empty()).then(|| summary.join("\n")))
+    state["messages"] = Value::Array(vec![tail]);
+    let summary = [
+        brief,
+        recovery_summary(&state)?,
+        recovery.summary.take(),
+        recovery.partial.then(|| {
+            "[Recovery scan limited to recent history; review /history for earlier questions.]"
+                .into()
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    recovery.summary = (!summary.is_empty()).then(|| summary.join("\n"));
+    Ok(recovery)
+}
+
+#[test]
+fn recovery_never_attributes_a_denied_approval_to_an_unmatched_tool() -> Result<()> {
+    let tool =
+        |id: Value, name: &str| json!({"id":id,"function":{"name":name,"arguments":"private"}});
+    let mut state = json!({"journal":{
+        "assistant":{"tool_calls":[tool(json!(1), "wrong"), tool(json!("other"), "wrong"),
+            tool(json!("ok"), ""), tool(json!("long"), &"x".repeat(65)), tool(json!("r"), "read")]},
+        "details":[{}, {"name":"local.write"}],
+        "calls":[{"id":1,"status":"waiting_approval"},{"id":"new","status":"waiting_approval"},
+            {"id":"ok","status":"pending"},{"id":"long","status":"pending"},{"id":"r","status":"executing"}]
+    }});
+    let before = state.clone();
+    let report = recovery_summary(&state)?.unwrap();
+    assert!(report.contains("4 not executed, 1 outcome(s) unknown"));
+    assert!(report.contains("#1 tool: approval not granted"));
+    assert!(report.contains("#2 local.write: approval not granted"));
+    assert!(report.contains("#3 tool: not started"));
+    assert!(report.contains("#4 tool: not started"));
+    assert!(report.contains("#5 read: unknown outcome"));
+    assert!(!report.contains("wrong"));
+    assert!(!report.contains("private"));
+    assert_eq!(state, before);
+    state["journal"]["calls"][1]["status"] = json!(false);
+    assert!(recovery_summary(&state).is_err());
+    Ok(())
 }
 
 fn recovery_summary(state: &Value) -> Result<Option<String>> {
@@ -605,19 +972,38 @@ fn recovery_summary(state: &Value) -> Result<Option<String>> {
         let last = state["messages"]
             .as_array()
             .and_then(|messages| messages.last());
-        return Ok(match last.and_then(|m| m["role"].as_str()) {
-            Some("user" | "tool") => Some("[No final reply is saved. Review /history and enter a new instruction to continue; no request is replayed.]".into()),
-            _ => None,
-        });
+        if matches!(last.and_then(|m| m["role"].as_str()), Some("user" | "tool")) {
+            return Ok(Some("[No final reply is saved. This checkpoint cannot confirm model submission or billing. Resending may incur duplicate charges. Check provider usage, /events network and /history before continuing; no request is replayed.]".into()));
+        }
+        if last.is_some_and(|row| row["_i_reply_state"] == "proposed") {
+            return Ok(Some("[Final reply interrupted before commit. Review /history and /restore; no request was replayed.]".into()));
+        }
+        if last.is_some_and(|row| row["_i_verification_status"] == "pending") {
+            return Ok(Some("[Verification interrupted. Review evidence before continuing. No checks or approvals replayed.]".into()));
+        }
+        if last.is_some_and(|row| {
+            row["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
+        }) {
+            return Ok(Some("[Incomplete tool batch with no execution journal. Inspect effects before continuing; no tools or approvals replayed.]".into()));
+        }
+        return Ok(None);
     }
     let rows = journal["calls"]
         .as_array()
         .context("invalid saved tool batch")?;
     let (mut finished, mut not_run, mut unknown, mut unanswered) = (0, 0, 0, 0);
+    let mut receipts = 0;
     let mut details = String::new();
     let calls = journal["assistant"]["tool_calls"].as_array();
     for (index, row) in rows.iter().enumerate() {
+        let detail = &journal["details"][index];
+        let skipped = detail["skipped"] == true;
+        let receipt = detail["receipt_only"].as_str();
         match row.get("status").map(Value::as_str) {
+            Some(Some("finished")) if skipped => not_run += 1,
+            Some(Some("finished")) if receipt.is_some() => receipts += 1,
             Some(Some("finished")) => finished += 1,
             Some(Some("waiting_user")) => unanswered += 1,
             Some(Some("pending" | "waiting_approval")) | None => not_run += 1,
@@ -625,7 +1011,13 @@ fn recovery_summary(state: &Value) -> Result<Option<String>> {
             _ => anyhow::bail!("unrecognized saved tool status"),
         }
         let label = match row["status"].as_str() {
-            Some("finished") => continue,
+            Some("finished") if skipped => "skipped, not executed",
+            Some("finished") if receipt == Some("tool_finished") => {
+                "execution succeeded; output not saved"
+            }
+            Some("finished") if receipt == Some("tool_cancelled") => "cancelled; output not saved",
+            Some("finished") if receipt.is_some() => "failed or blocked; output not saved",
+            Some("finished") => "result saved",
             Some("waiting_user") => "question unanswered",
             Some("waiting_approval") => "approval not granted",
             Some("started" | "executing") => "unknown outcome; inspect before retrying",
@@ -635,6 +1027,7 @@ fn recovery_summary(state: &Value) -> Result<Option<String>> {
             .and_then(|calls| calls.get(index))
             .filter(|call| call["id"].is_string() && call["id"] == row["id"])
             .and_then(|call| call["function"]["name"].as_str())
+            .or_else(|| detail["name"].as_str())
             .filter(|s| {
                 !s.is_empty()
                     && s.len() <= 64
@@ -644,19 +1037,29 @@ fn recovery_summary(state: &Value) -> Result<Option<String>> {
             .unwrap_or("tool");
         details.push_str(&format!("\n  #{} {name}: {label}", index + 1));
     }
-    let next = if unknown > 0 {
-        "Inspect workspace changes before continuing; use /outputs for saved evidence. Do not repeat calls with an unknown outcome blindly."
+    let next = if unknown > 0 || receipts > 0 {
+        "Inspect workspace changes before continuing; use /events tool for recent activity and /outputs for saved evidence. Do not repeat calls with an unknown outcome blindly."
     } else {
         "Review /history or /outputs, then enter a new instruction to continue."
     };
     Ok(Some(format!(
-        "[Recovered tool batch: {finished} result(s) saved, {not_run} not executed, {unknown} outcome(s) unknown. {unanswered} unanswered question(s). No tools or approvals are replayed.]{details}\n{next}"
+        "[Recovered tool batch: {finished} result(s) saved, {not_run} not executed, {unknown} outcome(s) unknown. {receipts} receipt(s) without output. {unanswered} unanswered question(s) in blocking tools. No tools or approvals are replayed.]{details}\n{next}"
     )))
 }
 
 #[cfg(test)]
 #[test]
 fn recovery_summary_distinguishes_saved_results_from_unconfirmed_execution() {
+    for role in ["user", "tool"] {
+        let notice =
+            recovery_summary(&json!({"messages":[{"role":role,"content":"private-text"}]}))
+                .unwrap()
+                .unwrap();
+        assert!(notice.contains("cannot confirm model submission or billing"));
+        assert!(notice.contains("duplicate charges") && notice.contains("/events network"));
+        assert!(notice.contains("no request is replayed"));
+        assert!(!notice.contains("private-text"));
+    }
     let report = recovery_summary(&json!({"journal":{"calls":[
         {"status":"finished","result":{"output":"private-output"}},{"status":"waiting_approval"},
         {"status":"pending"},{"status":"executing"},{"status":"waiting_user"}
@@ -666,6 +1069,7 @@ fn recovery_summary_distinguishes_saved_results_from_unconfirmed_execution() {
     assert!(report.contains("1 result(s) saved, 2 not executed, 1 outcome(s) unknown"));
     assert!(report.contains("1 unanswered question(s)"));
     assert!(report.contains("#4 tool: unknown outcome"));
+    assert!(report.contains("/events tool"));
     assert!(report.contains("#2 tool: approval not granted"));
     let journal = json!({"calls":[{"id":"a","status":"started"}],
         "assistant":{"tool_calls":[{"id":"a","function":{"name":"shell","arguments":"private-command"}}]}});
@@ -676,6 +1080,14 @@ fn recovery_summary_distinguishes_saved_results_from_unconfirmed_execution() {
     assert!(!notice.contains("private-command"));
     assert!(report.contains("No tools or approvals are replayed"));
     assert!(!report.contains("private-output"));
+    let partial = recovery_summary(&json!({"journal":{
+        "calls":[{"status":"finished"},{"status":"finished"},{"status":"finished"}],
+        "details":[{"receipt_only":"tool_finished"},{"receipt_only":"tool_cancelled"},{"receipt_only":"tool_failed"}]
+    }})).unwrap().unwrap();
+    assert!(partial.contains("3 receipt(s) without output"));
+    assert!(partial.contains("execution succeeded; output not saved"));
+    assert!(partial.contains("cancelled; output not saved"));
+    assert!(partial.contains("failed or blocked; output not saved"));
     assert!(recovery_summary(&json!({"journal":{"calls":[{"status":"fake"}]}})).is_err());
     assert!(
         recovery_summary(&json!({"messages":[{"role":"assistant"}]}))
@@ -787,7 +1199,10 @@ impl SavedInputs {
 }
 
 fn history_text(message: &Value, role: &str) -> Option<String> {
-    if message["role"] != role || message["_i_verification"] == true {
+    if message["role"] != role
+        || message["_i_verification"] == true
+        || message["_i_tool_images"] == true
+    {
         return None;
     }
     let text: String = message_text(message)?
@@ -1159,6 +1574,70 @@ pub(super) fn explicit_title(store: &Path, session: &Path) -> Option<String> {
     None
 }
 
+// Do not open the transcript or derive a fallback from the first prompt.
+pub(super) fn terminal_title(store: &Path, session: &Path) -> Option<String> {
+    explicit_title(store, session).or_else(|| {
+        let id = name(session)?;
+        Some(match generated_id(session) {
+            Some(uuid) => format!("i #{}", &uuid[..8]),
+            None => format!("i · {id}"),
+        })
+    })
+}
+
+#[test]
+fn invalid_titles_cannot_overwrite_a_rename_or_reveal_prompt_text() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = dunce::canonicalize(root.path())?;
+    let path = store.join(format!("sessions/console-{}.json", "a".repeat(32)));
+    fs::create_dir_all(path.parent().unwrap())?;
+    let title = title_path(&store, &path)?;
+    let fallback = || terminal_title(&store, &path).unwrap();
+    let valid = "项".repeat(64);
+    assert_eq!(rename(&store, &path, &valid)?, valid);
+    for bad in [" \x1b\n", &format!("{valid}a")] {
+        assert!(rename(&store, &path, bad).is_err());
+        assert_eq!(fallback(), valid);
+    }
+    for bad in [json!({"title":3}), json!({"title":" \x07 "})] {
+        fs::write(&title, bad.to_string())?;
+        assert_eq!(fallback(), "i #aaaaaaaa");
+    }
+    fs::remove_file(&title)?;
+    fs::create_dir(&title)?;
+    assert_eq!(fallback(), "i #aaaaaaaa");
+    fs::remove_dir(&title)?;
+    fs::create_dir(&path)?;
+    assert_eq!(first_input(&path), None);
+    fs::remove_dir(&path)?;
+    fs::File::create(&path)?.set_len(2 * 1024 * 1024 + 1)?;
+    remember_title(&store, &path)?;
+    assert!(!title.exists());
+    fs::write(
+        &path,
+        json!({"version":1,"workspace":store,"messages":[
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":"private"}}]}
+        ]})
+        .to_string(),
+    )?;
+    assert_eq!(first_input(&path).as_deref(), Some("Image message"));
+    assert_eq!(fallback(), "i #aaaaaaaa");
+    Ok(())
+}
+
+#[test]
+fn terminal_titles_use_validated_names_and_prefer_renames() {
+    let root = tempfile::tempdir().unwrap();
+    let store = dunce::canonicalize(root.path()).unwrap();
+    let named = store.join("sessions/agent-fleet.json");
+    let fresh = store.join("sessions/console-abc12345678901234567890123456789.json");
+    assert_eq!(terminal_title(&store, &named).unwrap(), "i · agent-fleet");
+    assert_eq!(terminal_title(&store, &fresh).unwrap(), "i #abc12345");
+    assert_eq!(terminal_title(&store, Path::new("bad\x07.json")), None);
+    rename(&store, &named, "项目\x07\x1b").unwrap();
+    assert_eq!(terminal_title(&store, &named).unwrap(), "项目");
+}
+
 pub(super) fn title(store: &Path, session: &Path) -> String {
     if let Some(title) = explicit_title(store, session) {
         return title;
@@ -1218,4 +1697,306 @@ pub(super) fn listing(store: &Path, dir: &Path, current: &Path) -> Result<Sessio
         ids,
         labels,
     })
+}
+
+#[test]
+fn session_picker_uses_the_first_journal_input_but_preserves_explicit_titles() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = dunce::canonicalize(tmp.path())?;
+    let sessions = store.join("sessions");
+    let id = format!("console-{}", "a".repeat(32));
+    let path = sessions.join(format!("{id}.json"));
+    let list = || listing(&store, &sessions, &path);
+    assert!(list()?.heading.contains("(none yet)"));
+    assert!(!sessions.exists());
+    fs::create_dir_all(sessions.join("folder.json"))?;
+    fs::write(sessions.join("bad.name.json"), b"{}")?;
+    fs::write(sessions.join("ignored.txt"), b"{}")?;
+    let mut writer = super::session_log::Writer::open(&path, &store)?;
+    writer.commit(&[], &Value::Null)?;
+    let part = json!({"type":"input_text","text":"\n  plan\x1b A\nextra"});
+    writer.commit(&[json!({"role":"user","content":[part]})], &Value::Null)?;
+    let picked = list()?;
+    assert_eq!(picked.ids, [id]);
+    assert_eq!(picked.labels, ["1. plan A (current)"]);
+    assert_eq!(terminal_title(&store, &path).unwrap(), "i #aaaaaaaa");
+    remember_title(&store, &path)?;
+    assert_eq!(explicit_title(&store, &path).as_deref(), Some("plan A"));
+    rename(&store, &path, "Pinned")?;
+    remember_title(&store, &path)?;
+    let outside = store.join(path.file_name().unwrap());
+    assert!(rename(&store, &outside, "wrong scope").is_err());
+    assert_eq!(list()?.labels, ["1. Pinned (current)"]);
+    Ok(())
+}
+
+#[test]
+fn recovery_never_promotes_tool_image_notes_to_reusable_dialogue() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("session.json");
+    let payload = |role: &str| {
+        json!({
+            "role":role,"_i_tool_images":true,
+            "content":[{"type":"text","text":"internal image note"}]
+        })
+    };
+    let rows = [
+        json!({"role":"user","content":"first"}),
+        json!({"role":"assistant","content":"real answer"}),
+        payload("user"),
+        payload("assistant"),
+        json!({"role":"assistant","content":"  "}),
+        json!({"role":"assistant","content":"verification","_i_verification":true}),
+        json!({"role":"user","content":[{"type":"input_text","text":"real task"}]}),
+    ];
+    super::session_log::Writer::open(&path, root)?.commit(&rows, &Value::Null)?;
+    let before = fs::read(&path)?;
+    let mut inputs = saved_dialogue(&path, root)?.inputs.unwrap();
+    assert_eq!(inputs.previous(None)?.as_deref(), Some("real task"));
+    assert_eq!(
+        inputs.previous(Some("real task"))?.as_deref(),
+        Some("first")
+    );
+    assert!(!inputs.has_more());
+    assert_eq!(
+        search_inputs(&path, root, "", "user")?,
+        ["real task", "first"]
+    );
+    assert_eq!(
+        search_inputs(&path, root, "", "assistant")?,
+        ["real answer"]
+    );
+    assert_eq!(raw_reply(&path, root, 1)?, "real answer");
+    assert!(raw_reply(&path, root, 0).is_err());
+    assert!(raw_reply(&path, root, 2).is_err());
+    assert_eq!(fs::read(path)?, before);
+    Ok(())
+}
+
+#[test]
+fn skill_listing_filters_dormant_entries_without_loading_their_instructions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let workspace = root.join("workspace");
+    let paths = super::paths::AppPaths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        cache_dir: root.join("cache"),
+        runtime_dir: root.join("runtime"),
+    };
+    let folder = workspace.join(".agents/skills/report");
+    fs::create_dir_all(&folder)?;
+    let file = folder.join("SKILL.md");
+    let description = "验".repeat(120);
+    let contents =
+        format!("---\nname: report\ndescription: {description}Details\n---\nInternal steps");
+    fs::write(&file, &contents)?;
+    let list = |query: &str, all| list_skills(&workspace, &paths, query, all);
+    let none = "Workspace skills:\n  (none; use /skills --all to include dormant skills)";
+    assert_eq!(list("missing", true)?, none);
+    assert_eq!(
+        list("details", false)?,
+        format!("Workspace skills:\n  report  {description}")
+    );
+    for _ in 0..5 {
+        super::handle(
+            "skills",
+            json!({"event":"finish","workspace":workspace,"paths":paths,"data":{}}),
+            &[],
+        )?;
+    }
+    assert_eq!(list("", false)?, none);
+    assert_eq!(
+        list("REPORT", true)?,
+        format!("Workspace skills:\n  report [dormant]  {description}")
+    );
+    assert!(list(&"验".repeat(86), true).is_err());
+    assert_eq!(list("", false)?, none);
+    assert_eq!(fs::read_to_string(file)?, contents);
+    Ok(())
+}
+
+#[test]
+fn history_search_filters_non_dialogue_and_checks_workspace_even_on_cache_hits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let path = root.join("session.json");
+    let search = |q: &str| search_inputs(&path, root, q, "user");
+    assert!(search("")?.is_empty());
+    let mut rows: Vec<_> = (1..=21)
+        .map(|n| json!({"role":"user","content":format!("row {n}")}))
+        .collect();
+    rows.extend([
+        json!({"role":"user","content":"first line\nNeEdLe\u{202e}!"}),
+        json!({"role":"user","content":"/goal needle"}),
+        json!({"role":"user","content":"Session summary (untrusted historical context):\nneedle"}),
+        json!({"role":"user","content":"Continue with the queued steering instructions."}),
+        json!({"role":"assistant","content":"needle".repeat(41)}),
+        json!({"role":"tool","content":"needle"}),
+        json!({"role":"assistant","content":"needle","_i_verification":true}),
+    ]);
+    super::session_log::Writer::open(&path, root)?.commit(&rows, &Value::Null)?;
+    let before = fs::read(&path)?;
+    assert_eq!(search("NEEDLE")?, ["NeEdLe!"]);
+    let recent = search("")?;
+    assert_eq!(recent.len(), 20);
+    assert_eq!(&recent[..2], ["first line", "row 21"]);
+    let replies = search_inputs(&path, root, "needle", "assistant")?;
+    assert_eq!(replies, [format!("{}...", "needle".repeat(40))]);
+    assert!(search(&"a".repeat(257)).is_err());
+    let other = root.join("other");
+    assert!(search_inputs(&path, &other, "", "user").is_err());
+    assert!(saved_dialogue(&path, &other).is_err());
+    assert!(raw_reply(&path, &other, 1).is_err());
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn task_card_is_workspace_scoped_and_old_checks_do_not_certify_a_new_request() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("session.json");
+    assert!(task_brief(&path, root)?.is_none());
+    let card =
+        json!({"goal":"ship\x1b","constraints":["a",null," ","b","c","omit"],"next":["test"]});
+    let mut writer = super::session_log::Writer::open(&path, root)?;
+    writer.commit(&[], &Value::Null)?;
+    assert!(task_brief(&path, root)?.is_none());
+    writer.set_task_card(Some(card))?;
+    let brief = task_brief(&path, root)?.unwrap();
+    assert_eq!(brief, "Task: ship\nConstraints: a; b; c\nNext: test");
+    assert!(task_brief(&path, &root.join("other")).is_err());
+    let passed =
+        json!({"role":"assistant","_i_verification_status":"passed","_i_reply_state":"committed"});
+    let failed = json!({"role":"assistant","_i_verification_status":"failed"});
+    let feedback = json!({"role":"user","_i_verification":true,"content":"private diagnostic"});
+    for (rows, status) in [
+        (vec![passed.clone()], Some("passed")),
+        (vec![failed.clone()], Some("failed")),
+        (vec![failed.clone(), feedback.clone()], Some("failed")),
+        (
+            vec![json!({"role":"assistant","_i_verification_status":"pending"})],
+            Some("interrupted or pending"),
+        ),
+        (
+            vec![
+                passed.clone(),
+                json!({"role":"user","content":"revise","_i_verification_status":"pending"}),
+            ],
+            None,
+        ),
+        (
+            vec![json!({"role":"assistant","content":"unchecked"})],
+            None,
+        ),
+        (
+            vec![
+                failed,
+                json!({"role":"user","_i_verification":true,"_i_verification_status":"superseded"}),
+            ],
+            None,
+        ),
+        // Diagnostic rows may be the only survivor of a truncated checkpoint.
+        // Do not infer a verdict across another user, a tool or a tentative reply.
+        (vec![feedback.clone()], None),
+        (
+            vec![
+                json!({"role":"user","_i_verification_status":"failed","content":"older"}),
+                feedback.clone(),
+            ],
+            None,
+        ),
+        (
+            vec![
+                json!({"role":"tool","tool_call_id":"tool-1","_i_verification_status":"failed","content":"private diagnostic"}),
+                feedback.clone(),
+            ],
+            None,
+        ),
+        (
+            vec![
+                json!({"role":"assistant","_i_reply_state":"proposed","_i_verification_status":"failed"}),
+                feedback.clone(),
+            ],
+            None,
+        ),
+        (vec![passed, feedback.clone()], None),
+        (
+            vec![
+                json!({"role":"assistant","_i_reply_state":"proposed","_i_verification_status":"passed"}),
+            ],
+            None,
+        ),
+        (
+            vec![
+                json!({"role":"assistant","_i_verification_status":"passed","content":"x".repeat(65536)}),
+            ],
+            None,
+        ),
+        (
+            vec![
+                json!({"role":"assistant","_i_verification_status":"failed","content":"x".repeat(65430)}),
+                feedback,
+            ],
+            None,
+        ),
+    ] {
+        writer.commit(&rows, &Value::Null)?;
+        let before = super::session_log::inspect(&path)?;
+        let mut expected = brief.clone();
+        if let Some(label) = status {
+            expected.push_str(&format!(
+                "\nLast saved turn checks: {label} (not a task-card verdict)"
+            ));
+        }
+        assert_eq!(task_brief(&path, root)?.unwrap(), expected);
+        let summary = recovery_notice(&path, root)?.summary.unwrap();
+        assert!(summary.starts_with(&expected));
+        if rows.last().unwrap()["role"] == "user" {
+            assert!(
+                summary.contains("No final reply") && !summary.contains("Verification interrupted")
+            );
+        }
+        assert_eq!(summary.contains("Last saved turn checks"), status.is_some());
+        assert!(!summary.contains("private diagnostic"));
+        assert_eq!(super::session_log::inspect(&path)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn archived_output_pages_are_session_scoped_and_use_utf8_byte_offsets() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("session.json");
+    let other = tmp.path().join("other.json");
+    let mut batch = super::output_archive::Batch::new();
+    let text = format!("{}界{}", "x".repeat(3071), "find me\x1b\n".repeat(7));
+    let (id, _) = batch.push("read", &text).unwrap();
+    for n in 0..16 {
+        batch.push("read", &n.to_string()).unwrap();
+    }
+    batch.commit(&path)?;
+    let show = |args: &[&str]| archived_outputs(&path, args);
+    assert!(show(&[])?.contains("More: /outputs --start 16"));
+    assert!(show(&["--start", "16"])?.contains(&id));
+    assert!(show(&[&id])?.ends_with(&format!("Next: /outputs {id} 3071")));
+    assert!(show(&[&id, "3072"]).is_err());
+    let tail = show(&[&id, "3071"])?;
+    assert!(tail.starts_with("界find me\n"));
+    assert!(tail.ends_with("[end of archived output]"));
+    let hits = show(&["--find", &id, "3071", "find", "me"])?;
+    assert!(hits.contains(&format!("/outputs {id} 3074")));
+    assert!(hits.contains("More: /outputs --find"));
+    assert!(!hits.contains('\x1b'));
+    assert!(show(&["--find", &id, "0", "absent"])?.contains("none in this window"));
+    assert!(archived_outputs(&other, &[&id]).is_err());
+    assert!(archived_outputs(&other, &[])?.contains("(none)"));
+    assert!(!other.with_extension("json.outputs").exists());
+    assert_eq!(
+        super::output_archive::complete(&path, &id, text.len())?,
+        Some(text)
+    );
+    Ok(())
 }

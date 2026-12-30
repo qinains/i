@@ -1,5 +1,13 @@
 **/target/
+*.profraw
+*.profdata
 /dist/
+/docs/product/
+/services/
+/scripts/check_product_delivery.mjs
+/scripts/check_delivery_cost.mjs
+/scripts/delivery_cost.mjs
+/scripts/delivery_cost.test.mjs
 /.i/
 /.1k/
 .env

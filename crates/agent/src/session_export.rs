@@ -11,7 +11,7 @@ pub fn render(history: &[Value], private_context: bool, evidence: &[(String, Str
         out.push('\n');
     }
     let mut out = String::from("# Session export\n\n");
-    if private_context || history.iter().any(|m| m["_i_private_context_used"] == true) {
+    if private_context || history.iter().any(i_protocol::requires_privacy) {
         out.push_str("Dialogue and evidence withheld: this session used private context.\n");
         return out;
     }
@@ -58,6 +58,51 @@ pub fn render(history: &[Value], private_context: bool, evidence: &[(String, Str
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn export_withholds_dialogue_and_evidence_for_ambiguous_privacy() {
+        let evidence = [("id".into(), "SAMPLE_EVIDENCE".into())];
+        let mut rows = [
+            json!({"role":"user","content":"SAMPLE_REQUEST"}),
+            json!({"role":"tool","_i_private_context_used":false}),
+        ];
+        let visible = render(&rows, false, &evidence);
+        assert!(visible.contains("SAMPLE_REQUEST") && visible.contains("SAMPLE_EVIDENCE"));
+        for flag in [
+            json!(true),
+            Value::Null,
+            json!(0),
+            json!("false"),
+            json!([]),
+        ] {
+            rows[1]["_i_private_context_used"] = flag;
+            let out = render(&rows, false, &evidence);
+            assert!(out.contains("withheld") && !out.contains("SAMPLE_"));
+        }
+    }
+
+    #[test]
+    fn export_renders_only_explicit_text_parts_in_mixed_legacy_history() {
+        let history = [
+            json!({"role":"assistant","content":{"text":"internal object"}}),
+            json!({"role":"user","content":[
+                {"type":"input_text","text":"question\n\u{001b}answer"},
+                {"type":"text","text":{"raw":"internal metadata"}},
+                {"type":"input_image","image_url":"private bytes"},
+                {"type":"tool_result","text":"not dialogue"}
+            ]}),
+            json!({"role":"user","_i_tool_images":true,"content":"image annotation"}),
+            json!({"role":"assistant","content":[{"type":"output_text","text":"reply"}]}),
+        ];
+        assert_eq!(
+            render(&history, false, &[]),
+            concat!(
+                "# Session export\n\n## Assistant\n\n## User\n\n",
+                "    question\n    answer\n\n    [image omitted]\n\n",
+                "## Assistant\n\n    reply\n\n"
+            )
+        );
+    }
+
     #[test]
     fn export_omits_non_dialogue_fields_and_private_derivatives() {
         let history = [

@@ -42,6 +42,8 @@ pub(super) struct Transcript {
     deferred: bool,
     disk_failure: bool,
     pending: bool,
+    // Debug metadata only; never part of the working or accepted snapshot.
+    pending_trace: Option<Value>,
     backup: Option<Vec<Value>>,
     edit: Option<Value>,
 }
@@ -77,12 +79,18 @@ fn recover_snapshot<T>(
         result = write();
     }
     if result.as_ref().is_err_and(storage_wait::full) {
-        eprintln!(
-            "[Local storage: disk full; working context save deferred. Session journal still required.]"
-        );
+        eprintln!("[{}]", storage_wait::deferred_save());
         return Ok((None, true));
     }
     Ok((Some(result?), failed))
+}
+
+fn edit_status(before: usize, after: usize, kept: usize, zh: bool) -> String {
+    if zh {
+        format!("[上下文已更新：{before} → {after} 条，另保留新增的 {kept} 条]")
+    } else {
+        format!("[Context updated: {before} → {after} items; new items kept: {kept}]")
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -216,6 +224,7 @@ impl Transcript {
             deferred: false,
             disk_failure: false,
             pending: false,
+            pending_trace: None,
             backup: None,
             edit: None,
         };
@@ -256,6 +265,7 @@ impl Transcript {
             deferred: false,
             disk_failure: false,
             pending: false,
+            pending_trace: None,
             backup: None,
             edit: None,
         };
@@ -501,7 +511,10 @@ impl Transcript {
                     let new = self.format.encode(&rows[1..])?;
                     let stats = EditStats::compare(&old, &new, tokens, mid_turn);
                     let (before, after) = (stats.items_before, stats.items_after);
-                    let kept = self.format.encode(&history[self.cursor..])?.len();
+                    let tail = self.format.encode(&history[self.cursor..])?;
+                    let kept = tail.len();
+                    self.pending_trace =
+                        debug_enabled().then(|| fold_trace::compare("edit", &old, &new, &tail));
                     let mut edit = json!(stats);
                     edit["tail"] = json!(kept);
                     edit["format"] = json!(self.format);
@@ -535,9 +548,7 @@ impl Transcript {
                     if let Some(count) = stats.viewed_images {
                         eprintln!("[Context: viewed {count} image(s)]");
                     } else {
-                        eprintln!(
-                            "[Context: loaded edited transcript; {before} -> {after} items; kept {kept} new]"
-                        );
+                        eprintln!("{}", edit_status(before, after, kept, prefers_chinese()));
                     }
                 }
                 Ok(None) => {}
@@ -636,6 +647,7 @@ impl Transcript {
         self.rows = backup;
         self.rows.push(json!({"role":"user","content":note}));
         self.edit = None;
+        self.pending_trace = None;
         self.detached = true;
         self.pending = false;
         self.publish()?;
@@ -701,6 +713,9 @@ impl Transcript {
             hash
         };
         self.detached |= self.pending;
+        if let Some(trace) = self.pending_trace.take() {
+            fold_trace::emit(&trace);
+        }
         self.pending = false;
         if hash.is_some() {
             self.backup = None;
@@ -740,6 +755,18 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_status_distinguishes_the_updated_prefix_from_new_items() {
+        assert_eq!(
+            edit_status(213, 111, 2, true),
+            "[上下文已更新：213 → 111 条，另保留新增的 2 条]"
+        );
+        assert_eq!(
+            edit_status(7, 9, 0, false),
+            "[Context updated: 7 → 9 items; new items kept: 0]"
+        );
+    }
 
     #[test]
     fn full_working_copy_keeps_tail_and_does_not_seal_stale_rows() -> Result<()> {

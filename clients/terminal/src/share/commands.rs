@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, VecDeque},
     env,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
@@ -14,6 +14,28 @@ use std::{
 pub(crate) fn background() -> bool {
     env::var_os("I_SHARE_BACKGROUND").is_some()
         && env::args().nth(1).as_deref() == Some("--runtime")
+}
+
+pub(crate) fn owner_task(input: impl Read) -> Result<String> {
+    let mut task = String::new();
+    input.take(65537).read_to_string(&mut task)?;
+    ensure!(
+        task.len() <= 65536 && !task.trim().is_empty() && !task.contains('\0'),
+        "expected a nonempty owner task on stdin (max 64 KiB)"
+    );
+    Ok(task)
+}
+
+#[test]
+fn owner_task_is_one_bounded_message() -> Result<()> {
+    for bad in [vec![0], vec![0xff], vec![b' '; 4], vec![b'x'; 65537]] {
+        assert!(owner_task(&bad[..]).is_err());
+    }
+    assert_eq!(
+        owner_task(&b"first\n--allow-all"[..])?,
+        "first\n--allow-all"
+    );
+    Ok(())
 }
 
 fn plugin() -> Result<Command> {
@@ -339,7 +361,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             || (args[0] == "share"
                 && args.len() == 4
                 && matches!(args[3].as_str(), "--persistent" | "--revoke")),
-        "usage: i host NAME [status|wait|stop] or i share NAME [view|write|control] [--persistent|--revoke]"
+        "usage: i host NAME [run|status|wait|stop] or i share NAME [view|write|control] [--persistent|--revoke]"
     );
     let name = &args[1];
     let path = i_services::workspace_session(&env::current_dir()?, name)?;
@@ -376,7 +398,8 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         return Err(cmd.exec().into());
     }
-    if let Some(action) = action {
+    let owner = action == Some("run");
+    if let Some(action) = action.filter(|_| !owner) {
         if action == "bg" {
             let client = LocalClient::discover(&dir)?;
             if matches!(args.get(3).map(String::as_str), Some("pty" | "run")) {
@@ -421,7 +444,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         let request = match action {
             "status" => Request::HostInfo,
             "stop" => Request::StopHost,
-            _ => bail!("usage: i host NAME [status|wait|stop]"),
+            _ => bail!("usage: i host NAME [run|status|wait|stop]"),
         };
         let result = LocalClient::discover(&dir)?.request(request)?;
         if let Response::Rejected { reason } = result {
@@ -436,6 +459,21 @@ pub fn run(args: &[String]) -> Result<i32> {
             .is_err(),
         "session already hosted"
     );
+    let task = if owner {
+        ensure!(
+            [
+                "I_CONSOLE_SHARED_TASK",
+                "I_SHARE_BACKGROUND",
+                "I_APPROVAL_TOKEN"
+            ]
+            .iter()
+            .all(|k| env::var_os(k).is_none()),
+            "requires a local owner"
+        );
+        Some(owner_task(std::io::stdin().lock())?)
+    } else {
+        None
+    };
     let mut child = Command::new(env::current_exe()?)
         .args([
             "--runtime",
@@ -445,12 +483,19 @@ pub fn run(args: &[String]) -> Result<i32> {
             "--session-name",
             name,
         ])
-        .env("I_SHARE_BACKGROUND", "1")
-        .stdin(Stdio::null())
+        .env("I_SHARE_BACKGROUND", if owner { "owner-task" } else { "1" })
+        .stdin(if owner { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()?;
+    if let Some(task) = task {
+        child
+            .stdin
+            .take()
+            .context("missing owner pipe")?
+            .write_all(task.as_bytes())?;
+    }
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         ensure!(
@@ -518,4 +563,123 @@ fn secondary_link_stops_without_stopping_primary() {
     assert!(bridge.exit_notice().is_none());
     bridge.stop();
     assert!(bridge.links.is_empty());
+}
+
+#[cfg(test)]
+mod offline {
+    use super::*;
+    use crate::share::Access;
+
+    fn mock(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear().args(["-c", script, "fixture"]);
+        cmd
+    }
+
+    #[test]
+    fn startup_errors_explain_the_stage_without_echoing_plugin_output() {
+        for (line, reason) in [
+            ("startup-error:host", "host unavailable"),
+            ("startup-error:origin", "invalid Share URL"),
+            ("startup-error:invite", "invite setup failed"),
+            ("startup-error:gateway", "gateway connection failed"),
+            ("fixture-only", "unable to start Share"),
+        ] {
+            let mut cmd = mock(r#"printf '%s\nfixture-only\n' "$1""#);
+            cmd.arg(line);
+            let error = Link::open(cmd).err().expect("invalid greeting").to_string();
+            assert!(error.contains(reason));
+            assert!(!error.contains("fixture-only"));
+        }
+    }
+
+    #[test]
+    fn device_changes_are_validated_before_writing_and_presence_is_bounded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path();
+        let session = store.join("sessions/demo.json");
+        let cmd = mock(
+            r#"
+            echo http://localhost/
+            read -r line && test "$line" = '/share devices' || exit 1
+            printf 'join:\njoin:bad\tname\ntrusted:bad,abcdef0123456789abcd\n'
+            for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do
+                echo "join:guest$n"; echo +
+            done
+            read -r line && test "$line" = '/share trust abcdef0123456789abcd' || exit 2
+            read -r line && test "$line" = '/share untrust abcdef0123456789abcd' || exit 3
+            printf 'trusted:\nrename:confirmed\n-\n'
+        "#,
+        );
+        let (link, _) = Link::open(cmd)?;
+        let presence = link.presence.clone();
+        let wait = |count| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while presence.lock().unwrap().online != count {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut bridge = Bridge::default();
+        bridge.links.insert("primary".into(), link);
+        wait(17);
+        let devices = bridge.control(store, &session, &["devices"])?;
+        assert_eq!(devices.matches("s ago:").count(), 8);
+        assert!(devices.contains("/share untrust abcdef0123456789abcd"));
+        assert!(!devices.contains("trusted bad"));
+        assert_eq!(bridge.next_notice().unwrap(), "[Share] guest2 joined");
+        for bad in ["short", "0123456789012345678Z"] {
+            assert!(bridge.control(store, &session, &["trust", bad]).is_err());
+        }
+        for action in ["trust", "untrust"] {
+            bridge.control(store, &session, &[action, "ABCDEF0123456789ABCD"])?;
+        }
+        wait(16);
+        let devices = bridge.control(store, &session, &["devices"])?;
+        assert!(!devices.contains("trusted"));
+        let notices: Vec<_> = std::iter::from_fn(|| bridge.next_notice()).collect();
+        assert!(notices.last().unwrap().ends_with("changed to confirmed"));
+        let primary = bridge.links.get_mut("primary").unwrap();
+        assert!(primary.child.wait()?.success());
+        assert_eq!(bridge.exit_notice(), Some("[Share bridge closed]"));
+        assert!(bridge.exit_notice().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cleanup_revokes_live_access_and_allows_scoped_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path();
+        let session = store.join("sessions/demo.json");
+        let invites = directory(store, &session).unwrap();
+        let blocked = invites.join("invite-write");
+        std::fs::create_dir_all(&blocked)?;
+        let saved = invites.join("invite-control");
+        let unrelated = invites.join("submissions.json");
+        std::fs::write(&saved, "fixture")?;
+        std::fs::write(&unrelated, "unchanged")?;
+        let (link, _) = Link::open(mock("echo http://localhost/; read -r line; read -r line"))?;
+        let mut bridge = Bridge {
+            links: BTreeMap::from([("primary".into(), link)]),
+            access: Some(Access::Control),
+        };
+        let outside = store.join("demo.json");
+        assert!(bridge.control(store, &outside, &["revoke"]).is_err());
+        let mut rejected = |args: &[&str]| bridge.control(store, &session, args).is_err();
+        assert!(rejected(&["device", ".."]));
+        assert!(rejected(&["device", "primary"]));
+        assert!(rejected(&["revoke", "primary"]));
+        assert!(matches!(bridge.access(), Some(Access::Control)));
+        assert_eq!(bridge.links.len(), 1);
+        assert!(bridge.control(store, &session, &["revoke"]).is_err());
+        assert!(bridge.links.is_empty());
+        assert!(bridge.access().is_none());
+        assert!(saved.exists());
+        std::fs::remove_dir(blocked)?;
+        bridge.control(store, &session, &["revoke"])?;
+        bridge.control(store, &session, &["revoke"])?;
+        assert!(!saved.exists());
+        assert_eq!(std::fs::read_to_string(unrelated)?, "unchanged");
+        Ok(())
+    }
 }

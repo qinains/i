@@ -186,6 +186,29 @@ fn write_config(path: &Path, value: &Value) -> Result<()> {
         .map_err(|_| anyhow!("Cannot save configuration"))
 }
 
+pub(crate) fn error_reply(id: Value, error: anyhow::Error) -> Value {
+    let mut reply = json!({"id":id,"error":crate::inference::worker_diagnostic(&error)});
+    if let Some(phase) = crate::inference::worker_diagnostic_phase(&error) {
+        reply["diagnostic_phase"] = json!(phase);
+    }
+    if let Some(kind) = crate::inference::retryable_connection_kind(&error) {
+        reply["error_kind"] = json!(kind);
+    } else if let Some(hint) = crate::inference::worker_recovery_hint(&error) {
+        reply["recovery_hint"] = json!(hint);
+    }
+    if crate::inference::worker_context_rejection(&error) {
+        reply["error_kind"] = json!("context_length_exceeded");
+    }
+    if let Some(rejection) = crate::inference::worker_history_rejection(&error) {
+        reply["history_rejection"] = json!(rejection.kind);
+        reply["history_detail"] = json!(rejection);
+    }
+    if let Some(seconds) = crate::inference::retry_after_seconds(&error) {
+        reply["retry_after_seconds"] = json!(seconds);
+    }
+    reply
+}
+
 async fn worker(backend: Backend) -> Result<()> {
     let mut prefix = crate::backend::InputPrefix::default();
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
@@ -242,27 +265,7 @@ async fn worker(backend: Backend) -> Result<()> {
         };
         let reply = match result {
             Ok(data) => json!({"id":id,"data":data}),
-            Err(error) => {
-                let mut reply =
-                    json!({"id":id,"error":crate::inference::worker_diagnostic(&error)});
-                if let Some(phase) = crate::inference::worker_diagnostic_phase(&error) {
-                    reply["diagnostic_phase"] = json!(phase);
-                }
-                if let Some(kind) = crate::inference::retryable_connection_kind(&error) {
-                    reply["error_kind"] = json!(kind);
-                }
-                if crate::inference::worker_context_rejection(&error) {
-                    reply["error_kind"] = json!("context_length_exceeded");
-                }
-                if let Some(rejection) = crate::inference::worker_history_rejection(&error) {
-                    reply["history_rejection"] = json!(rejection.kind);
-                    reply["history_detail"] = json!(rejection);
-                }
-                if let Some(seconds) = crate::inference::refresh_retry_after_seconds(&error) {
-                    reply["retry_after_seconds"] = json!(seconds);
-                }
-                reply
-            }
+            Err(error) => error_reply(id, error),
         };
         let mut line =
             serde_json::to_vec(&reply).map_err(|_| anyhow!("Cannot encode worker response"))?;

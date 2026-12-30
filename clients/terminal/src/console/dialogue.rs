@@ -1,4 +1,4 @@
-use super::{Arc, Result, Running, Ui, Value, Write, question_response};
+use super::{Arc, Result, Running, Ui, Value, Write, json, question_response};
 
 #[derive(Default)]
 pub(super) struct Pending {
@@ -30,6 +30,22 @@ pub(super) enum Reply<'a> {
     Shared(Value),
 }
 
+fn reply_label(spec: &Value, response: &Value) -> Option<String> {
+    let event = if let Some(index) = response["choice"].as_u64() {
+        let answer = spec["options"]
+            .get(usize::try_from(index).ok()?)?
+            .as_str()?;
+        let mut event = json!({"answer":answer,"choice":index+1});
+        if let Some(text) = response["text"].as_str() {
+            event["supplement"] = json!(text);
+        }
+        event
+    } else {
+        json!({"answer":response["text"].as_str()?})
+    };
+    i_session::dialogue::question_reply(spec, &event)
+}
+
 pub(super) fn submit(
     task: &mut Running,
     ui: &mut Ui,
@@ -57,27 +73,34 @@ pub(super) fn submit(
     if let Some(stdin) = task.child.inner().stdin.as_mut() {
         writeln!(stdin, "{response}")?;
         stdin.flush()?;
-        let choice = response["choice"].as_u64().map(|n| {
-            format!(
-                "{}. {}",
-                (b'A' + n as u8) as char,
-                spec["options"][n as usize].as_str().unwrap_or_default()
-            )
-        });
-        let answer = [choice.as_deref(), response["text"].as_str()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        ui.choice_note(&format!(
-            "↪ Re: {}\n  {answer}",
-            spec["question"].as_str().unwrap_or_default()
-        ))?;
+        if let Some(label) = reply_label(spec, &response) {
+            ui.choice_note(&label)?;
+        }
     } else {
         ui.note("[question closed; answer not sent]")?;
     }
     ui.dismiss_question()?;
     Ok(())
+}
+
+#[test]
+fn question_label_uses_the_confirmed_option_or_literal_answer() {
+    let spec = json!({"question":"Database?", "options":["SQLite", "PostgreSQL"]});
+    for (input, expected) in [
+        ("1", "SQLite"),
+        ("B: local", "PostgreSQL · local"),
+        ("/answer 2", "2"),
+        ("other", "other"),
+    ] {
+        let response = question_response(&spec, input).unwrap();
+        assert_eq!(
+            reply_label(&spec, &response).unwrap(),
+            format!("↪ Re: Database?\n  {expected}")
+        );
+    }
+    for invalid in [json!({"choice":2}), json!({}), json!({"text":"bad\x1b[0m"})] {
+        assert_eq!(reply_label(&spec, &invalid), None);
+    }
 }
 
 #[test]

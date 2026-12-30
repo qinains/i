@@ -104,7 +104,39 @@ impl Api {
     ) -> Result<()> {
         let interrupted_request = self.turn.network.lock().unwrap().mark_interrupted();
         if let Some(path) = session_path {
-            let usage = self.turn.task_usage.lock().unwrap().snapshot();
+            let mut usage = self.turn.task_usage.lock().unwrap().snapshot();
+            if !self.turn.private_turn {
+                let terminal = result.as_ref().err().map(blockers::terminal);
+                let blockers = self
+                    .turn
+                    .lean_run
+                    .lock()
+                    .unwrap()
+                    .blockers
+                    .snapshot(terminal);
+                usage["delivery"] = delivery_card(
+                    result.is_ok() && report.closed && report.errors.is_empty(),
+                    interrupted_request,
+                    *self.turn.verification.lock().unwrap(),
+                    &blockers,
+                    &usage["resources"],
+                );
+                usage["delivery"]["model"] = json!(self.model);
+            }
+            if let Some(scope) = self.catalog_scope.as_deref()
+                && self.plugins.provider["managed_connection"].is_string()
+                && !interrupted_request
+                && i_services::model_caps::scope(
+                    &self.plugins.provider,
+                    &self.protocol,
+                    &self.url,
+                    &self.key,
+                )
+                .as_deref()
+                    == Some(scope)
+            {
+                usage["meter_key"] = json!(i_services::model_caps::meter_key(scope, &self.model));
+            }
             let completed = completion_key.filter(|_| {
                 result.is_ok()
                     && report.closed
@@ -118,7 +150,12 @@ impl Api {
                 eprintln!("[session meter unavailable: {error}]");
             }
         }
-        if !console_tools_enabled() {
+        if console_tools_enabled() {
+            let summary = self.turn.network.lock().unwrap().summary();
+            if summary.attempts > 0 {
+                console_frame(&format!(":network:{}", json!(summary)));
+            }
+        } else {
             let usage = self.turn.task_usage.lock().unwrap();
             if let Some(summary) = usage.summary() {
                 eprintln!("{summary}");
@@ -160,7 +197,7 @@ impl Api {
             }
         }
         if let (Some(path), Some(timing)) = (task_report, timing) {
-            let (active_attempt_folds, task_blockers, context_estimate) = {
+            let (active_attempt_folds, task_blockers, context_estimate, progress) = {
                 let mut run = self.turn.lean_run.lock().unwrap();
                 if interrupted_request {
                     run.blockers.host(blockers::Kind::SubmissionUnknown);
@@ -180,11 +217,24 @@ impl Api {
                         .map_or(0, serde_json::Map::len),
                     run.blockers.snapshot(terminal),
                     run.context.clone(),
+                    run.progress(),
                 )
             };
-            let data = json!({"version":1,"model":self.model,"status":if result.is_ok() {"completed"}else{"failed"},
+            let usage = self.turn.task_usage.lock().unwrap().snapshot();
+            let delivery = delivery_card(
+                result.is_ok(),
+                interrupted_request,
+                *self.turn.verification.lock().unwrap(),
+                &task_blockers,
+                &usage["resources"],
+            );
+            let data = json!({"version":1,"attempt_id":i_session::session_meter::attempt_id(),
+            "model":self.model,"status":if result.is_ok() {"completed"}else{"failed"},
+            "delivery":delivery,
+            "agent":self.plugins.execution.lock().unwrap().report(),
             "network":self.turn.network.lock().unwrap().snapshot(),
-            "usage":self.turn.task_usage.lock().unwrap().snapshot(),"timing":timing,
+            "progress":progress,
+            "usage":usage,"timing":timing,
             "active_attempt_folds":active_attempt_folds,"blockers":task_blockers,"context_estimate":context_estimate});
             let write = session_maintenance::write_new(path, &serde_json::to_vec_pretty(&data)?);
             if let Err(error) = write {
@@ -214,6 +264,7 @@ impl Api {
                     "unpriced":resources["unpriced_requests"],
                     "folds":resources["fold_stats"],
                     "summary":resources["summary"],
+                    "delegate":resources["delegate"],
                     "model_input_span":resources["model_input_span"],
                     "prefix_stats":resources["prefix_stats"],
                     "zero_reads":resources["model"]["cache_zero_reads"],
@@ -227,13 +278,117 @@ impl Api {
             );
         }
         if console_tools_enabled()
-            && result.as_ref().err().and_then(worker::diagnostic_phase)
-                == Some("response_stream_error")
+            && let Err(error) = &result
+            && worker::diagnostic_phase(error) == Some("response_stream_error")
         {
-            return Err(anyhow::anyhow!(
-                "ChatGPT ended the response with a stream error. The request may count toward usage; this response's tool calls did not run. To continue, send a new instruction in this session. The failed request was not replayed."
-            ));
+            return Err(stream_failure(error));
         }
         result
     }
+}
+
+// A completed model turn is not proof of a delivered change. Keep host facts
+// separate from model assertions and do not export workspace paths or commands.
+fn delivery_card(
+    ok: bool,
+    interrupted: bool,
+    verified: Option<bool>,
+    blockers: &Value,
+    resources: &Value,
+) -> Value {
+    let observed = |kind: &str| {
+        blockers["terminal"] == kind || blockers["host"][kind].as_u64().unwrap_or_default() > 0
+    };
+    let unknown = interrupted || observed("model_submission_unknown");
+    let status = if unknown {
+        "unknown"
+    } else if observed("approval_denied") || observed("policy_denied") {
+        "blocked"
+    } else if !ok || verified == Some(false) {
+        "failed"
+    } else if verified == Some(true) {
+        "verified"
+    } else {
+        "unverified"
+    };
+    let priced =
+        resources["estimated_usd"].is_number() && resources["unpriced_requests"] == 0 && !unknown;
+    json!({"status":status,
+        "verification":match verified {Some(true)=>"passed",Some(false)=>"failed",None=>"not_run"},
+        "cost_source":if priced {"local_estimate"} else {"unknown"},
+        "estimated_usd":priced.then_some(&resources["estimated_usd"])})
+}
+
+#[test]
+fn delivery_is_a_host_projection_not_a_model_verdict() {
+    let priced = json!({"estimated_usd":0.25,"unpriced_requests":0});
+    let clean = Value::Null;
+    let card = delivery_card(true, false, Some(true), &clean, &priced);
+    assert_eq!(card["status"], "verified");
+    assert_eq!(card["cost_source"], "local_estimate");
+    assert_eq!(card["estimated_usd"], 0.25);
+    for (ok, unknown, check, host, status) in [
+        (true, false, None, json!({}), "unverified"),
+        (false, false, Some(true), json!({}), "failed"),
+        (true, false, Some(false), json!({}), "failed"),
+        (true, true, Some(true), json!({}), "unknown"),
+        (
+            true,
+            false,
+            Some(true),
+            json!({"model_submission_unknown":1}),
+            "unknown",
+        ),
+        (true, false, None, json!({"approval_denied":1}), "blocked"),
+        (
+            true,
+            false,
+            Some(true),
+            json!({"policy_denied":1}),
+            "blocked",
+        ),
+    ] {
+        let report = delivery_card(
+            ok,
+            unknown,
+            check,
+            &json!({"host":host}),
+            &json!({"estimated_usd":0,"unpriced_requests":1}),
+        );
+        assert_eq!(report["status"], status);
+        assert!(report["estimated_usd"].is_null());
+        assert_eq!(report["cost_source"], "unknown");
+    }
+}
+
+fn stream_failure(error: &anyhow::Error) -> anyhow::Error {
+    // The worker error is a JSON string, not trusted terminal output.
+    let detail = error
+        .root_cause()
+        .to_string()
+        .strip_prefix("worker: ")
+        .and_then(|raw| serde_json::from_str::<String>(raw).ok())
+        .and_then(|text| i_context_budget::stream_diagnostic::display_detail(&text))
+        .map(|text| format!(" ({text})"))
+        .unwrap_or_default();
+    anyhow::anyhow!(
+        "ChatGPT ended the response with a stream error{detail}. The request may count toward usage; this response's tool calls did not run. To continue, send a new instruction in this session. The failed request was not replayed."
+    )
+}
+
+#[test]
+fn stream_failure_redacts_worker_data() {
+    let show = |msg: &str| {
+        stream_failure(&anyhow::anyhow!("worker: {}", serde_json::json!(msg)).context("PRIVATE"))
+            .to_string()
+    };
+    let text = i_context_budget::stream_diagnostic::diagnostic(
+        "response.failed",
+        Some("overloaded_error"),
+    );
+    let result = show(&text);
+    assert!(result.contains("response.failed: overloaded_error"));
+    assert!(result.contains("not replayed") && !result.contains("PRIVATE"));
+    assert!(!show(&text.replace("overloaded_error", "PRIVATE")).contains("PRIVATE"));
+    assert!(show("PRIVATE").contains("stream error. The request may count"));
 }

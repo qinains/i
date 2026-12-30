@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 DIRECTORIES = {".github", "adapters", "assets", "benches", "completions", "crates", "docs", "examples", "extensions", "locales", "plugins", "scripts", "server", "site", "apps", "tests", "third_party", "tools", "clients"}
-FILES = {".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_LICENSES.txt", "README.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md"}
+FILES = {".gitattributes", ".gitignore", ".gitleaks.toml", "AGENTS.md", "CHANGELOG.md", "Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_LICENSES.txt", "README.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md"}
 SKIP_PARTS = {".git", ".i", ".1k", ".gstack", ".superpowers", "superpowers", "target", "dist", "node_modules", "__pycache__", "test-results", "playwright-report", "xcuserdata"}
 SKIP_PATHS = {"examples/plugins.json", "docs/tools-composer-verification.md", "docs/dependency-size-history.md", "clients/web/app/pkg", "clients/web/app/plugin-pkg", "clients/web/app/assets.json", "clients/web/app/service-worker.js", "clients/web/app/downloads", "clients/web/app/icons/icon-192.png", "clients/web/app/icons/icon-512.png"}
 
@@ -18,22 +18,51 @@ SKIP_PATHS |= {"docs/dependency-audit.md", "docs/dependency-size.md", "docs/size
 SKIP_PATHS.add("clients/web/app/plugins/vendor")
 SKIP_PATHS.add("plugins/wasm-protocol/pkg")
 SKIP_PATHS |= {"clients/web/app/locale-catalog.js", "clients/web/app/locale-index.js", "clients/web/app/locale-packs"}
+SKIP_PATHS |= {"clients/web/app/LICENSE.txt", "clients/web/app/THIRD_PARTY_LICENSES.txt"}
+SKIP_PATHS |= {
+    "clients/web/app/markdown.js",
+    "clients/web/app/chat-ui.js",
+    "clients/web/app/chat-ui.css",
+    "clients/web/app/cors-downloads.js",
+}
+SKIP_PATHS |= {
+    "docs/product",
+    "scripts/check_product_delivery.mjs",
+    "scripts/check_delivery_cost.mjs",
+    "scripts/delivery_cost.mjs",
+    "scripts/delivery_cost.test.mjs",
+}
 
 
 def included(relative):
+    if not relative.parts or (relative.as_posix() not in FILES and relative.parts[0] not in DIRECTORIES):
+        return False
     if any(part in SKIP_PARTS for part in relative.parts):
         return False
-    if any(relative == Path(path) or Path(path) in relative.parents for path in SKIP_PATHS):
+    if any(parent.as_posix() in SKIP_PATHS for parent in (relative, *relative.parents)):
+        return False
+    if relative.parent == Path("clients/web/app") and relative.match("manifest.*.webmanifest"):
         return False
     if relative.name == ".DS_Store" or relative.name.startswith(".env"):
         return False
-    return not relative.name.endswith((".pyc", ".local.json", ".pem", ".key", ".log", ".swp"))
+    return not relative.name.endswith((".pyc", ".local.json", ".pem", ".key", ".log", ".swp", ".profraw", ".profdata"))
 
 
 def source_files(source):
-    if source.is_symlink():
-        raise SystemExit("Release root must not be a symbolic link: " + source.name)
-    return sorted(source.rglob("*")) if source.is_dir() else [source]
+    paths = []
+
+    def visit(path):
+        if path.is_symlink():
+            raise SystemExit("Release source must not contain symbolic links: " + path.name)
+        if path.is_dir():
+            for child in path.iterdir():
+                if included(child.relative_to(ROOT)):
+                    visit(child)
+        else:
+            paths.append(path)
+
+    visit(source)
+    return sorted(paths)
 
 
 def main(argv=None):
@@ -50,12 +79,8 @@ def main(argv=None):
     staging = Path(tempfile.mkdtemp(prefix="release-source-", dir=destination.parent))
     inventory = []
     for name in sorted(FILES | DIRECTORIES):
-        source = ROOT / name
-        paths = source_files(source)
-        for path in paths:
+        for path in source_files(ROOT / name):
             relative = path.relative_to(ROOT)
-            if not included(relative):
-                continue
             if path.is_symlink():
                 raise SystemExit("Release source must not contain symbolic links: " + str(relative))
             if not path.is_file():

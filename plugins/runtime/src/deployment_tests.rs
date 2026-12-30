@@ -102,3 +102,37 @@ fn deployment_options_and_secret_references_fail_closed() {
     );
     assert!(super::super::credentials::store("invalid\nkey").is_err());
 }
+
+#[test]
+fn large_local_build_replaces_large_binary_with_exact_backup() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    let bin = root.path().join("bin");
+    let len = 64 * 1024 * 1024 + 1;
+    std::fs::File::create(&source)?.set_len(len)?;
+    let target = install::copy(&source, &bin, false, None)?;
+    std::fs::File::create(&source)?.set_len(len + 1)?;
+    install::copy(&source, &bin, true, None)?;
+    let backup = std::fs::read_dir(&bin)?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().contains(".backup-"))
+        .unwrap();
+    assert_eq!(backup.metadata()?.len(), len);
+    assert!(std::fs::read(backup.path())?.iter().all(|b| *b == 0));
+    std::fs::File::create(&source)?.set_len(128 * 1024 * 1024 + 1)?;
+    assert!(install::copy(&source, &bin, true, None).is_err());
+    assert_eq!(target.metadata()?.len(), len + 1);
+    Ok(())
+}
+
+#[test]
+fn config_backup_keeps_original_size_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join("config");
+    std::fs::write(&config, b"original")?;
+    assert_eq!(std::fs::read(backup(&config)?)?, b"original");
+    std::fs::File::create(&config)?.set_len(64 * 1024 * 1024 + 1)?;
+    assert!(backup(&config).is_err());
+    assert_eq!(std::fs::read_dir(root.path())?.count(), 2);
+    Ok(())
+}

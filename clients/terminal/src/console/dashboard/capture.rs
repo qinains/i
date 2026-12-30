@@ -69,6 +69,8 @@ pub(crate) struct Capture {
     // Process-wide sequence of the first sample, even after ring eviction.
     pub(crate) origin: Option<u64>,
     pub(crate) rows: VecDeque<Value>,
+    // A busy tool loop can evict 48 ordinary samples between two edits.
+    pub(super) folds: VecDeque<Value>,
     pub(crate) totals: Totals,
 }
 
@@ -116,6 +118,21 @@ impl Capture {
         }
         if self.origin.is_none() {
             self.origin = row["sequence"].as_u64();
+        }
+        if self.debug && row["stage"] == "debug.fold" && row["body"].is_object() {
+            // Keep the full comparison in one place. The normal timeline and
+            // filters only need a compact summary; recording above stays intact.
+            let trace = row["body"].take();
+            row["body"] = serde_json::json!({
+                "event": trace["event"], "retained": trace["retained"], "tail": trace["tail"],
+                "before": trace["before"]["total"], "after": trace["after"]["total"]
+            });
+            if self.folds.len() == 12 {
+                self.folds.pop_front();
+            }
+            let mut item = trace;
+            item["sequence"] = row["sequence"].clone();
+            self.folds.push_back(item);
         }
         let body = &row["body"];
         match row["stage"].as_str() {

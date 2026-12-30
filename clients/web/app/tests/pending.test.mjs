@@ -27,3 +27,15 @@ test('queues are bounded and restore validation rejects malformed records',()=>{
     assert.throws(()=>validatePending({pendingMessages:[{visible:'invalid'}]}));
     assert.throws(()=>validatePending({pendingMessages:[record.pendingMessages[0],record.pendingMessages[0]]}));
 });
+
+test('new queued amendments and edits are refused even across block boundaries, legacy queues remain readable',()=>{
+    const record={composerBlocks:[{kind:'text',token:'[paste]',text:'my goal'}]};
+    assert.throws(()=>enqueueMessage(record,'add to [paste]',connection),/amendments/);
+    assert.equal(record.pendingMessages,undefined);
+    const entry=enqueueMessage(record,'describe [paste]',connection);
+    assert.throws(()=>editMessage(record,entry.id,'update [paste]'),/amendments/);
+    assert.equal(entry.visible,'describe [paste]');
+    entry.visible='update [paste]';
+    validatePending(record);
+    assert.equal(removeMessage(record,entry.id),true);
+});

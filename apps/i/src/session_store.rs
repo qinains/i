@@ -21,6 +21,10 @@ impl Api {
         if self.turn.private_turn {
             return Ok(());
         }
+        if !self.plugins.handles("before_save") {
+            i::agent::history::validate_history(history)?;
+            return self.commit_save(path, history);
+        }
         let next = self.prepare_save(path, history)?;
         self.commit_save(path, &next)?;
         *history = next;
@@ -38,10 +42,18 @@ impl Api {
         let mut data = self
             .plugins
             .emit("before_save", json!({"messages":history,"path":path}))?;
-        checked_history(data["messages"].take())
+        let next = checked_history(data["messages"].take())?;
+        if let Some(tail) = history.last().filter(|m| !m["_i_reply_state"].is_null()) {
+            ensure!(
+                next.last() == Some(tail),
+                "before_save changed final reply or fence"
+            );
+        }
+        Ok(next)
     }
 
     pub(super) fn commit_save(&self, path: Option<&Path>, history: &[Value]) -> Result<()> {
+        self.plugins.prepare_steering(history)?;
         self.write_checkpoint(path, history)?;
         self.plugins.after_save(path, history)
     }
@@ -139,9 +151,11 @@ pub(super) fn manage_sessions(
                 !ws.yes,
             )?;
             fs::remove_file(session.path())?;
+            i_services::fleet::mode::Preference::session_deleted(session.path())?;
             i_session::session_log::remove_log(session.path())?;
             i_session::output_archive::remove(session.path())?;
             i_session::session_images::remove(session.path())?;
+            i_session::session_log::remove_segments(session.path())?;
         }
     }
     Ok(())
@@ -194,7 +208,6 @@ pub(super) fn save_session_state(
     folds: &Value,
 ) -> Result<()> {
     if let Some(path) = path {
-        const LIMIT: u64 = 64 * 1024 * 1024;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -208,21 +221,102 @@ pub(super) fn save_session_state(
         if folds.as_object().is_some_and(|folds| !folds.is_empty()) {
             state["context_folds"] = folds.clone();
         }
+        i_session::session_log::segment_snapshot(path, &mut state)?;
         serde_json::to_writer(&mut file, &state)?;
-        let bytes = file.as_file().metadata()?.len();
-        ensure!(
-            bytes <= LIMIT,
-            "session checkpoint exceeds 64 MiB; previous checkpoint retained. Start a new session."
-        );
-        let warn = bytes >= LIMIT * 4 / 5
-            && fs::metadata(path).map_or(true, |meta| meta.len() < LIMIT * 4 / 5);
-        file.as_file().sync_all()?;
-        file.persist(path).context("commit session")?;
-        if warn {
-            eprintln!(
-                "[session checkpoint reached 80% of 64 MiB; consider starting a new session]"
-            );
-        }
+        persist_checkpoint(file, path, i_session::session_log::SNAPSHOT_MAX as u64)?;
     }
+    Ok(())
+}
+
+// Return true only on the first crossing of the soft limit after a successful commit.
+fn persist_checkpoint(file: tempfile::NamedTempFile, path: &Path, limit: u64) -> Result<bool> {
+    let bytes = file.as_file().metadata()?.len();
+    ensure!(
+        bytes <= limit,
+        "session checkpoint exceeds 128 MiB; previous checkpoint retained. Start a new session."
+    );
+    let threshold = limit * 4 / 5;
+    let warn = bytes >= threshold && fs::metadata(path).map_or(true, |meta| meta.len() < threshold);
+    file.as_file().sync_all()?;
+    file.persist(path).context("commit session")?;
+    if warn {
+        eprintln!("[session checkpoint reached 80% of 128 MiB; consider starting a new session]");
+    }
+    Ok(warn)
+}
+
+#[test]
+fn saved_checkpoint_keeps_folds_but_never_turns_a_pending_call_into_consent() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let path = root.join("cache/turn.json");
+    let (mut messages, _) = load_session_checkpoint(None, &root)?;
+    messages.push(json!({"role":"user","content":"waiting"}));
+    let journal = json!({
+        "assistant":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"write","arguments":"{}"}}]},
+        "calls":[{"id":"a","status":"waiting_approval"}]
+    });
+    let folds = json!({"image_folds":{"1:0":"summary"}});
+    save_session_state(None, &root, &messages, Some(&journal), &folds)?;
+    assert!(!path.parent().unwrap().exists());
+    save_session_state(Some(&path), &root, &messages, Some(&journal), &folds)?;
+    let bytes = fs::read(&path)?;
+    let (recovered, projection) = load_session_checkpoint(Some(&path), &root)?;
+    assert_eq!(projection, folds);
+    assert_eq!(&recovered[..2], &messages);
+    assert_eq!(recovered[2], journal["assistant"]);
+    assert_eq!(recovered[3]["tool_call_id"], "a");
+    assert!(
+        recovered[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("waiting for approval; not executed")
+    );
+    assert_eq!(recovered.len(), 4);
+    assert!(load_session_checkpoint(Some(&path), path.parent().unwrap()).is_err());
+    assert_eq!(fs::read(&path)?, bytes);
+    save_session_state(Some(&path), &root, &messages, None, &json!({}))?;
+    let saved = i_session::session_log::read(&path)?;
+    assert!(saved.get("context_folds").is_none());
+    assert!(saved.get("journal").is_none());
+    assert_eq!(
+        load_session_checkpoint(Some(&path), &root)?,
+        (messages, Value::Null)
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_history_with_pending_work_is_not_a_fresh_session() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut state = json!({"version":1,"workspace":root,"messages":[]});
+    assert_eq!(
+        recovered_session(&state, root)?,
+        load_session_checkpoint(None, root)?
+    );
+    state["journal"] = json!({"calls":[{"id":"a","status":"executing"}]});
+    let before = state.clone();
+    assert!(recovered_session(&state, root).is_err());
+    assert_eq!(state, before);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_limit_preserves_the_last_saved_bytes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("checkpoint");
+    let commit = |bytes: &[u8]| {
+        let mut file = tempfile::NamedTempFile::new_in(root.path())?;
+        file.write_all(bytes)?;
+        persist_checkpoint(file, &path, 10)
+    };
+    assert!(!commit(b"1234567")?);
+    assert!(commit(b"12345678")?);
+    assert!(!commit(b"1234567890")?);
+    assert!(commit(b"abcdefghijk").is_err());
+    assert_eq!(fs::read(&path)?, b"1234567890");
+    assert_eq!(fs::read_dir(root.path())?.count(), 1);
     Ok(())
 }

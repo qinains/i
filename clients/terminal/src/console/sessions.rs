@@ -169,12 +169,12 @@ impl SessionMenu<'_> {
             Destination::Guest(client, status) => {
                 let publisher = std::mem::take(&mut ui.publisher);
                 ui.notification_session(path);
-                ui.session_title(console_sessions::explicit_title(store, path))?;
+                ui.session_title(console_sessions::terminal_title(store, path))?;
                 let outcome = console::attach(client, status, ui, path, workspace, cancelled);
 
                 ui.report_program_status(ProgramStatus::Idle)?;
                 ui.notification_session(current_session);
-                ui.session_title(console_sessions::explicit_title(store, current_session))?;
+                ui.session_title(console_sessions::terminal_title(store, current_session))?;
                 ui.task_status(None, None, false)?;
                 ui.reset_tools()?;
                 ui.restore_transcript(current_session, workspace)?;

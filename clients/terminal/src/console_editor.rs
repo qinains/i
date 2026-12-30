@@ -77,6 +77,7 @@ pub(super) enum Key {
     PageUp,
     PageDown,
     HistoryBottom,
+    Questions,
     Enter,
     Eof,
     Cancel,
@@ -158,6 +159,7 @@ impl Keys {
                     b"\x1b[B" => Some(Key::Next),
                     b"\x1b[5~" => Some(Key::PageUp),
                     b"\x1b[6~" => Some(Key::PageDown),
+                    b"\x1b[13;2u" | b"\x1b[27;2;13~" => Some(Key::Questions),
                     b"\x1b[1;5F" | b"\x1b[4;5~" | b"\x1b[8;5~" => Some(Key::HistoryBottom),
                     b"\x1b[I" => Some(Key::Focus(true)),
                     b"\x1b[O" => Some(Key::Focus(false)),
@@ -272,6 +274,7 @@ fn pointer_key(bytes: &[u8]) -> Option<Key> {
 #[derive(Clone, Default)]
 pub(super) struct Editor {
     pub text: String,
+    pub review_ids: Vec<String>,
     pub cursor: usize,
     history: VecDeque<String>,
     older: Option<super::console_sessions::SavedInputs>,
@@ -279,6 +282,7 @@ pub(super) struct Editor {
     selected: Option<usize>,
     draft: String,
     draft_pastes: Vec<(String, String)>,
+    draft_review_ids: Vec<String>,
     completion_selected: usize,
     pub usage: crate::command_catalog::Usage,
     completion_dismissed: bool,
@@ -299,6 +303,8 @@ pub(crate) fn slash_command(text: &str) -> bool {
 
 impl Editor {
     pub fn restore_inputs(&mut self, older: Option<super::console_sessions::SavedInputs>) {
+        self.review_ids.clear();
+        self.draft_review_ids.clear();
         self.history.clear();
         self.history_pending = false;
         self.selected = None;
@@ -510,7 +516,7 @@ impl Editor {
             return false;
         }
         let count = clean.chars().count();
-        let inserted = if count >= 1000 || clean.contains('\n') {
+        let inserted = if count > 512 {
             self.pastes
                 .retain(|(token, _)| self.text.contains(token.as_str()));
             let preview = paste_preview(&clean);
@@ -560,6 +566,8 @@ impl Editor {
     }
 
     pub fn replace_draft(&mut self, text: &str) {
+        self.review_ids.clear();
+        self.draft_review_ids.clear();
         self.pastes.clear();
         self.text = text.to_owned();
         self.cursor = self.text.len();
@@ -607,6 +615,7 @@ impl Editor {
     }
 
     fn recall(&mut self, index: usize) {
+        self.review_ids.clear();
         self.pastes.clear();
         self.text.clear();
         self.cursor = 0;
@@ -727,6 +736,9 @@ impl Editor {
                     _ => {
                         self.cursor = range.start;
                         self.text.replace_range(range, "");
+                        if self.text.is_empty() {
+                            self.review_ids.clear();
+                        }
                     }
                 }
                 self.align_cursor();
@@ -770,6 +782,7 @@ impl Editor {
                 if self.selected.is_none() {
                     self.draft = std::mem::take(&mut self.text);
                     self.draft_pastes = std::mem::take(&mut self.pastes);
+                    self.draft_review_ids = std::mem::take(&mut self.review_ids);
                 }
                 let index = self
                     .selected
@@ -786,11 +799,15 @@ impl Editor {
                     } else {
                         self.text = std::mem::take(&mut self.draft);
                         self.pastes = std::mem::take(&mut self.draft_pastes);
+                        self.review_ids = std::mem::take(&mut self.draft_review_ids);
                         self.cursor = self.text.len();
                     }
                 }
             }
             _ => {}
+        }
+        if self.text.is_empty() {
+            self.review_ids.clear();
         }
     }
     #[cfg(test)]
@@ -807,6 +824,8 @@ impl Editor {
         &mut self,
         tokens: &[&str],
     ) -> (String, Vec<(usize, super::image_markers::Marker)>) {
+        self.review_ids.clear();
+        self.draft_review_ids.clear();
         self.completion_dismissed = false;
         self.completion_selected = 0;
         self.cursor = 0;

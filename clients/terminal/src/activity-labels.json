@@ -3,6 +3,7 @@
     "shell_command": "Shell command",
     "queued": "Queued for next model request",
     "included": "Included in context",
+    "responded": "Model response received",
     "followup": "Queued as a separate turn",
     "loading": "Loading models… Esc cancels",
     "stop": "Esc again to stop",
@@ -18,12 +19,14 @@
     "keys": "Signing keys unavailable",
     "refresh": "Refreshing session",
     "uncertain": "Response interrupted: possible duplicate charge",
+    "invalid_plugin": "Invalid native plugin record. The current connection was not changed.",
     "storage": "Low disk space"
   },
   "zh-CN": {
     "shell_command": "Shell 命令",
     "queued": "等待下一次模型请求",
     "included": "已加入上下文",
+    "responded": "模型已返回响应",
     "followup": "已排入独立回合",
     "loading": "加载模型中… Esc 取消",
     "stop": "再按 Esc 停止",
@@ -39,12 +42,14 @@
     "keys": "签名密钥不可用",
     "refresh": "刷新会话",
     "uncertain": "响应中断，可能重复计费",
+    "invalid_plugin": "原生插件配置无效，当前连接未更改。",
     "storage": "磁盘空间不足"
   },
   "zh-TW": {
     "shell_command": "Shell 指令",
     "queued": "等待下次模型請求",
     "included": "已加入上下文",
+    "responded": "模型已傳回回應",
     "followup": "已排入獨立回合",
     "loading": "載入模型中… Esc 取消",
     "stop": "再按 Esc 停止",
@@ -60,12 +65,14 @@
     "keys": "簽章金鑰不可用",
     "refresh": "重新整理工作階段",
     "uncertain": "回應中斷，可能重複計費",
+    "invalid_plugin": "原生外掛程式設定無效，目前的連線未變更。",
     "storage": "磁碟空間不足"
   },
   "ja": {
     "shell_command": "シェルコマンド",
     "queued": "次のモデル要求を待機中",
     "included": "コンテキストに追加済み",
+    "responded": "モデルから応答を受信",
     "followup": "別のターンとして待機中",
     "loading": "モデルを読み込み中… Esc で中止",
     "stop": "もう一度 Esc で停止",
@@ -81,12 +88,14 @@
     "keys": "署名鍵を利用できません",
     "refresh": "セッション更新中",
     "uncertain": "応答中断：二重課金の可能性あり",
+    "invalid_plugin": "ネイティブプラグインの設定が無効です。現在の接続は変更されていません。",
     "storage": "ディスク容量不足"
   },
   "ko": {
     "shell_command": "셸 명령",
     "queued": "다음 모델 요청 대기 중",
     "included": "컨텍스트에 포함됨",
+    "responded": "모델 응답 수신",
     "followup": "별도 턴으로 대기 중",
     "loading": "모델 로딩 중… Esc 취소",
     "stop": "Esc 한 번 더 눌러 중지",
@@ -102,12 +111,14 @@
     "keys": "서명 키 사용 불가",
     "refresh": "세션 갱신 중",
     "uncertain": "응답 중단: 중복 과금 가능",
+    "invalid_plugin": "네이티브 플러그인 설정이 잘못되었습니다. 현재 연결은 변경되지 않았습니다.",
     "storage": "디스크 공간 부족"
   },
   "fr": {
     "shell_command": "Commande Shell",
     "queued": "En attente de la prochaine requête",
     "included": "Inclus dans le contexte",
+    "responded": "Réponse du modèle reçue",
     "followup": "En attente pour un tour distinct",
     "loading": "Chargement des modèles… Esc pour annuler",
     "stop": "Encore Esc pour arrêter",
@@ -123,12 +134,14 @@
     "keys": "Clés de signature indisponibles",
     "refresh": "Actualisation de session",
     "uncertain": "Réponse interrompue : double facturation possible",
+    "invalid_plugin": "Configuration de l’extension native invalide. Connexion actuelle inchangée.",
     "storage": "Espace disque faible"
   },
   "de": {
     "shell_command": "Shell-Befehl",
     "queued": "Für nächste Modellanfrage vorgemerkt",
     "included": "Im Kontext enthalten",
+    "responded": "Modellantwort erhalten",
     "followup": "Als separate Runde vorgemerkt",
     "loading": "Modelle laden… Esc bricht ab",
     "stop": "Erneut Esc zum Stoppen",
@@ -144,12 +157,14 @@
     "keys": "Signaturschlüssel fehlen",
     "refresh": "Sitzung aktualisieren",
     "uncertain": "Antwort unterbrochen: doppelte Abrechnung möglich",
+    "invalid_plugin": "Ungültige Konfiguration des nativen Plugins. Die aktuelle Verbindung wurde nicht geändert.",
     "storage": "Wenig Speicherplatz"
   },
   "es": {
     "shell_command": "Comando de Shell",
     "queued": "En cola para la próxima solicitud",
     "included": "Incluido en el contexto",
+    "responded": "Respuesta del modelo recibida",
     "followup": "En cola como turno aparte",
     "loading": "Cargando modelos… Esc cancela",
     "stop": "Esc de nuevo para detener",
@@ -165,12 +180,14 @@
     "keys": "Claves de firma no disponibles",
     "refresh": "Actualizando sesión",
     "uncertain": "Respuesta interrumpida: posible cobro doble",
+    "invalid_plugin": "Configuración del complemento nativo no válida. La conexión actual no ha cambiado.",
     "storage": "Poco espacio en disco"
   },
   "pt": {
     "shell_command": "Comando Shell",
     "queued": "Na fila da próxima solicitação",
     "included": "Incluído no contexto",
+    "responded": "Resposta do modelo recebida",
     "followup": "Na fila como turno separado",
     "loading": "Carregando modelos… Esc cancela",
     "stop": "Esc novamente para parar",
@@ -186,12 +203,14 @@
     "keys": "Chaves de assinatura indisponíveis",
     "refresh": "Atualizando sessão",
     "uncertain": "Resposta interrompida: possível cobrança dupla",
+    "invalid_plugin": "Configuração inválida do plugin nativo. A conexão atual não foi alterada.",
     "storage": "Pouco espaço em disco"
   },
   "it": {
     "shell_command": "Comando Shell",
     "queued": "In coda per la prossima richiesta",
     "included": "Incluso nel contesto",
+    "responded": "Risposta del modello ricevuta",
     "followup": "In coda come turno separato",
     "loading": "Caricamento modelli… Esc annulla",
     "stop": "Ancora Esc per fermare",
@@ -207,12 +226,14 @@
     "keys": "Chiavi di firma non disponibili",
     "refresh": "Aggiornamento sessione",
     "uncertain": "Risposta interrotta: possibile doppio addebito",
+    "invalid_plugin": "Configurazione del plugin nativo non valida. La connessione attuale non è stata modificata.",
     "storage": "Spazio su disco insufficiente"
   },
   "ru": {
     "shell_command": "Команда Shell",
     "queued": "В очереди на следующий запрос",
     "included": "Добавлено в контекст",
+    "responded": "Получен ответ модели",
     "followup": "В очереди отдельным ходом",
     "loading": "Загрузка моделей… Esc — отмена",
     "stop": "Ещё раз Esc для остановки",
@@ -228,12 +249,14 @@
     "keys": "Нет ключей подписи",
     "refresh": "Обновление сеанса",
     "uncertain": "Ответ прерван: возможно двойное списание",
+    "invalid_plugin": "Неверная конфигурация нативного плагина. Текущее подключение не изменено.",
     "storage": "Мало места на диске"
   },
   "ar": {
     "shell_command": "أمر Shell",
     "queued": "بانتظار الطلب التالي",
     "included": "أضيف إلى السياق",
+    "responded": "تم استلام رد النموذج",
     "followup": "في انتظار جولة منفصلة",
     "loading": "تحميل النماذج… Esc للإلغاء",
     "stop": "Esc مجددًا للإيقاف",
@@ -249,12 +272,14 @@
     "keys": "مفاتيح التوقيع غير متاحة",
     "refresh": "تحديث الجلسة",
     "uncertain": "انقطعت الاستجابة: احتمال تكرار الرسوم",
+    "invalid_plugin": "إعدادات المكوّن الإضافي الأصلي غير صالحة. لم يتغير الاتصال الحالي.",
     "storage": "مساحة القرص منخفضة"
   },
   "nl": {
     "shell_command": "Shell-opdracht",
     "queued": "In wachtrij voor volgend verzoek",
     "included": "In context opgenomen",
+    "responded": "Modelantwoord ontvangen",
     "followup": "Als aparte beurt in wachtrij",
     "loading": "Modellen laden… Esc annuleert",
     "stop": "Nogmaals Esc om te stoppen",
@@ -270,12 +295,14 @@
     "keys": "Ondertekeningssleutels ontbreken",
     "refresh": "Sessie vernieuwen",
     "uncertain": "Antwoord onderbroken: mogelijk dubbele kosten",
+    "invalid_plugin": "Ongeldige configuratie voor de native plug-in. De huidige verbinding is niet gewijzigd.",
     "storage": "Weinig schijfruimte"
   },
   "pl": {
     "shell_command": "Polecenie Shell",
     "queued": "W kolejce do następnego żądania",
     "included": "Dodano do kontekstu",
+    "responded": "Odebrano odpowiedź modelu",
     "followup": "W kolejce jako osobna tura",
     "loading": "Ładowanie modeli… Esc anuluje",
     "stop": "Ponownie Esc, aby zatrzymać",
@@ -291,12 +318,14 @@
     "keys": "Klucze podpisu niedostępne",
     "refresh": "Odświeżanie sesji",
     "uncertain": "Przerwana odpowiedź: ryzyko podwójnej opłaty",
+    "invalid_plugin": "Nieprawidłowa konfiguracja wtyczki natywnej. Bieżące połączenie nie zostało zmienione.",
     "storage": "Mało miejsca na dysku"
   },
   "tr": {
     "shell_command": "Kabuk komutu",
     "queued": "Sonraki istek için sırada",
     "included": "Bağlama eklendi",
+    "responded": "Model yanıtı alındı",
     "followup": "Ayrı tur olarak sırada",
     "loading": "Modeller yükleniyor… Esc iptal",
     "stop": "Durdurmak için tekrar Esc",
@@ -312,12 +341,14 @@
     "keys": "İmza anahtarları yok",
     "refresh": "Oturum yenileniyor",
     "uncertain": "Yanıt kesildi: çift ücret alınabilir",
+    "invalid_plugin": "Yerel eklenti yapılandırması geçersiz. Mevcut bağlantı değiştirilmedi.",
     "storage": "Disk alanı az"
   },
   "th": {
     "shell_command": "คำสั่ง Shell",
     "queued": "รอคำขอถัดไป",
     "included": "รวมในบริบทแล้ว",
+    "responded": "ได้รับคำตอบจากโมเดลแล้ว",
     "followup": "รอเป็นรอบแยก",
     "loading": "กำลังโหลดโมเดล… Esc ยกเลิก",
     "stop": "กด Esc อีกครั้งเพื่อหยุด",
@@ -333,12 +364,14 @@
     "keys": "ไม่พบคีย์ลงนาม",
     "refresh": "กำลังรีเฟรชเซสชัน",
     "uncertain": "การตอบกลับขาดหาย อาจถูกคิดเงินซ้ำ",
+    "invalid_plugin": "การตั้งค่าปลั๊กอินเนทีฟไม่ถูกต้อง การเชื่อมต่อปัจจุบันยังคงเดิม",
     "storage": "พื้นที่ดิสก์เหลือน้อย"
   },
   "vi": {
     "shell_command": "Lệnh Shell",
     "queued": "Chờ yêu cầu tiếp theo",
     "included": "Đã thêm vào ngữ cảnh",
+    "responded": "Đã nhận phản hồi từ mô hình",
     "followup": "Đang chờ lượt riêng",
     "loading": "Đang tải mô hình… Esc để hủy",
     "stop": "Nhấn Esc lần nữa để dừng",
@@ -354,6 +387,7 @@
     "keys": "Không có khóa ký",
     "refresh": "Làm mới phiên",
     "uncertain": "Phản hồi bị ngắt: có thể tính phí hai lần",
+    "invalid_plugin": "Cấu hình tiện ích gốc không hợp lệ. Kết nối hiện tại không thay đổi.",
     "storage": "Sắp hết dung lượng đĩa"
   }
 }

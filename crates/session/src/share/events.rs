@@ -245,6 +245,76 @@ mod tests {
         );
     }
     #[test]
+    fn paged_output_advances_across_hidden_events_without_skipping_visible_bytes() -> Result<()> {
+        let mut log = EventLog::new();
+        let start = log.cursor();
+        // Two fit on a page; the third stays queued even if we skipped a hidden event.
+        let output = |c: char| HostEvent::Notice {
+            notice: c.to_string().repeat(200 * 1024),
+        };
+        let a = log.push(output('a'))?;
+        let b = log.push(output('b'))?;
+        let hidden = log.push(HostEvent::ApprovalChanged)?;
+        let c = log.push(output('c'))?;
+        let end = log.push(HostEvent::Meter {
+            meter: json!({"value":42}),
+        })?;
+        let page = |from, access| -> Result<_> {
+            let Events::Page { events, cursor } = log.page(from, access) else {
+                anyhow::bail!("unexpected snapshot");
+            };
+            Ok((
+                events
+                    .into_iter()
+                    .map(|event| event.cursor)
+                    .collect::<Vec<_>>(),
+                cursor,
+            ))
+        };
+        assert_eq!(page(start, Access::View)?, (vec![a, b], hidden));
+        assert_eq!(page(hidden, Access::View)?, (vec![c], end));
+        assert_eq!(page(c, Access::View)?, (vec![], end));
+        assert_eq!(page(b, Access::Control)?, (vec![hidden, c, end], end));
+        let future = Cursor {
+            sequence: end.sequence + 1,
+            ..end
+        };
+        assert_eq!(
+            log.page(future, Access::View),
+            Events::SnapshotRequired { latest: end }
+        );
+        assert!(
+            log.push(HostEvent::Notice {
+                notice: "x".repeat(MAX_EVENT_BYTES)
+            })
+            .is_err()
+        );
+        assert_eq!(log.cursor(), end);
+        // Byte pressure evicts old pages well before the count limit.
+        for _ in 0..10 {
+            log.push(output('d'))?;
+        }
+        assert_eq!(
+            log.page(start, Access::Control),
+            Events::SnapshotRequired {
+                latest: log.cursor()
+            }
+        );
+        assert!(log.bytes <= MAX_BUFFER_BYTES);
+        // The small trailing meter still fits alongside the ten new notices.
+        assert_eq!(
+            log.entries.front().map(|(_, event)| event.cursor),
+            Some(end)
+        );
+        assert_eq!(log.entries.len(), 11);
+        let Events::Page { events, .. } = log.page(c, Access::View) else {
+            anyhow::bail!("cursor immediately before the oldest event is still valid");
+        };
+        assert_eq!(events[0].cursor.sequence, end.sequence + 1);
+        Ok(())
+    }
+
+    #[test]
     fn sustained_stream_bounds_memory_and_hides_operator_only_status() {
         let mut log = EventLog::new();
         let start = log.cursor();

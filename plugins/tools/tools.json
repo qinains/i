@@ -20,7 +20,7 @@
     "type": "function",
     "function": {
       "name": "read",
-      "description": "Batch read UTF-8 line ranges (1-based, inclusive). Default 200, maximum 1000 lines per range. Returns bounded JSON with per-file errors and continuation; prefer search first. since: 'track' returns a range version; reuse it for changed numbered lines and new range length, omit for full text.",
+      "description": "UTF-8 lines, 1-based inclusive (200 default, 1000 max). Search first. Bounded JSON: per-file errors/continuation. since:'track' gets version; reuse for changed numbered lines and new length; omit for full text.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -36,7 +36,7 @@
     "type": "function",
     "function": {
       "name": "write",
-      "description": "Create or overwrite a file. Requires approval.",
+      "description": "Create or overwrite a complete file. Prefer edit for existing files. Keep independent changes small (about 4-8 KiB per call when practical); never overwrite with a partial file. Requires approval.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -52,7 +52,7 @@
     "type": "function",
     "function": {
       "name": "edit",
-      "description": "Apply 1..64 sequential replacements atomically to one file. Use read to copy exact, small old blocks; never copy truncated previews. Optional line_number selects the 1-based start line, including for multiline matches, after earlier edits in the batch. If a replacement fails, nothing is written. Requires approval.",
+      "description": "Apply 1..64 sequential replacements atomically to one file. Keep related edits atomic, but split independent edits into small calls (about 4-8 KiB when practical). Use read to copy exact, small old blocks; never copy truncated previews. Optional line_number selects the 1-based start line, including for multiline matches, after earlier edits in the batch. If a replacement fails, nothing is written. Requires approval.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -100,7 +100,7 @@
     "type": "function",
     "function": {
       "name": "shell",
-      "description": "Unsandboxed shell; host approval applies. Default 120s; set timeout_seconds for long builds or short probes. Explicit host cap wins. Describe action in user's language, no secrets.",
+      "description": "Unsandboxed; host approval applies. Default 120s; host cap overrides timeout_seconds. Describe in user's language; no secrets.",
       "parameters": {
         "type": "object",
         "properties": {

@@ -340,6 +340,21 @@ mod tests {
         );
     }
     #[test]
+    fn configuration_errors_never_authorize_repairs_even_if_the_detail_mentions_history() {
+        for param in [
+            "tools[0].name",
+            "tools.function",
+            "reasoning.mode",
+            "effort",
+        ] {
+            let body = json!({"error":{"param":param,"message":"invalid image in input[0]"}});
+            let detail = Detail::classify(400, &body);
+            assert_eq!(detail, None, "{param}");
+            assert_eq!(Recovery::plan(detail, false, false, true), Recovery::Stop);
+        }
+    }
+
+    #[test]
     fn preserves_visible_items_and_never_retries_unchanged_input() {
         let mut rows = vec![
             json!({"role":"assistant","content":"answer","_responses_output":[{"type":"reasoning"},{"type":"function_call","call_id":"x"}]}),
@@ -352,5 +367,57 @@ mod tests {
         assert_eq!(rows[0]["_responses_output"][0]["call_id"], "x");
         assert_eq!(rows[0]["content"], "answer");
         assert_eq!(rows[1]["content"][1]["text"], "keep");
+    }
+
+    #[test]
+    fn pending_limit_or_no_matching_row_does_not_arm_a_deferred_repair() {
+        use std::borrow::Cow;
+        let rows = [json!({"role":"user","content":[{"type":"image"}]})];
+        let image = Detail::from(Rejection::Image);
+        let mut repairs = Repairs::default();
+        for decision in [
+            Recovery::plan(Some(Detail::limit()), false, true, true),
+            Recovery::plan(Some(image), true, true, true),
+        ] {
+            assert_eq!(decision, Recovery::CompactPending);
+            assert!(!repairs.record(decision.repair().unwrap(), &rows));
+        }
+        assert!(
+            Recovery::plan(Some(image), false, true, false)
+                .repair()
+                .is_none()
+        );
+        assert!(!repairs.record(image, &[json!({"role":"user","content":"text"})]));
+        let mut view = Cow::Borrowed(rows.as_slice());
+        repairs.apply(&mut view);
+        assert!(matches!(view, Cow::Borrowed(_)));
+        assert!(repairs.record(image, &rows));
+    }
+
+    #[test]
+    fn deferred_repairs_follow_rejected_rows_once_without_replaying_tool_pairs() {
+        use std::borrow::Cow;
+        let call = json!({"role":"assistant","tool_calls":[{"id":"one"}]});
+        let mut proposal = call.clone();
+        proposal["_anthropic_content"] = json!([{"type":"redacted_thinking"}]);
+        proposal["signature"] = json!("obsolete");
+        let result = json!({"role":"tool","tool_call_id":"one","content":"done"});
+        let attachment = |id| json!({"role":"user","content":[{"type":"input_image","id":id}]});
+        let mut history = vec![proposal, result.clone(), attachment(1)];
+        let mut repairs = Repairs::default();
+        assert!(repairs.record(Rejection::Reasoning.into(), &history));
+        assert!(repairs.record(Rejection::Image.into(), &history));
+        history.insert(0, attachment(2));
+        let original = history.clone();
+        assert!(!repairs.record(Rejection::Image.into(), &history));
+        let mut view = Cow::Borrowed(history.as_slice());
+        repairs.apply(&mut view);
+        assert_eq!(&view[..3], &[attachment(2), call, result]);
+        assert_eq!(view[3]["content"][0]["type"], "text");
+        assert_eq!(view.len(), history.len() + 2);
+        let once = view.clone();
+        repairs.apply(&mut view);
+        assert_eq!(view, once);
+        assert_eq!(history, original);
     }
 }

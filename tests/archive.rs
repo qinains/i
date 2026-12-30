@@ -45,7 +45,11 @@ impl FileSystem for MountedFs {
     }
     async fn read_dir(&self, p: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
         let (fs, relative) = self.mount(p);
-        let paths = fs.read_dir(relative).await?;
+        let mut paths = fs.read_dir(relative).await?;
+        // The virtual scratch mount can be listed alongside a persistent `tmp/`.
+        if p.as_os_str().is_empty() {
+            paths.push("/tmp".into());
+        }
         Ok(paths
             .into_iter()
             .map(|child| {
@@ -93,6 +97,7 @@ async fn mounted_archive_excludes_scratch_unless_selected_and_rejects_zip_collis
         .unwrap();
     let archive = ws.archive(&DownloadRequest::default()).await.unwrap();
     let mut reader = zip::ZipArchive::new(Cursor::new(archive.bytes)).unwrap();
+    assert_eq!(reader.len(), 2);
     let mut text = String::new();
     reader
         .by_name("tmp/a")
@@ -276,7 +281,7 @@ async fn native_default_excludes_generated_archives() {
 }
 
 #[tokio::test]
-async fn growth_after_metadata_cannot_bypass_archive_limit() {
+async fn growth_or_replacement_after_metadata_cannot_bypass_archive_limits() {
     use i::platform::FileMetadata;
     use std::path::PathBuf;
     struct GrowingFs(NativeFs);
@@ -298,7 +303,13 @@ async fn growth_after_metadata_cannot_bypass_archive_limit() {
             self.0.read_dir(p).await
         }
         async fn metadata(&self, p: &Path) -> anyhow::Result<Option<FileMetadata>> {
-            self.0.metadata(p).await
+            let snapshot = self.0.metadata(p).await?;
+            if p == Path::new("replace") && snapshot.as_ref().is_some_and(|m| m.is_file) {
+                self.0.remove_file(p).await?;
+                self.0.create_dir_all(p).await?;
+                self.0.write_file(&p.join("unrelated"), b"keep").await?;
+            }
+            Ok(snapshot)
         }
         async fn canonicalize(&self, p: &Path) -> anyhow::Result<PathBuf> {
             self.0.canonicalize(p).await
@@ -325,4 +336,16 @@ async fn growth_after_metadata_cannot_bypass_archive_limit() {
         std::fs::read(root.path().join("x")).unwrap(),
         b"grown after metadata"
     );
+    let file = root.path().join("replace");
+    std::fs::write(&file, b"old").unwrap();
+    let error = ws
+        .archive(&DownloadRequest {
+            paths: Some(vec!["replace".into()]),
+            filename: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("file changed"));
+    assert_eq!(std::fs::read(file.join("unrelated")).unwrap(), b"keep");
 }

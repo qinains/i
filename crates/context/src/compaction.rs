@@ -131,6 +131,52 @@ fn summary_identifier_is_not_an_endpoint() {
 }
 
 #[test]
+fn invalid_overrides_are_rejected_even_for_inactive_models() {
+    use serde_json::json;
+    let parse = |value| serde_json::from_value::<Policy>(value).unwrap();
+    for key in ["model", "/model", "responses/"] {
+        let policy = parse(json!({"model_overrides":{(key):{}}}));
+        assert!(!policy.valid(), "{key}");
+    }
+    for field in ["reserve_tokens", "keep_recent_tokens", "threshold_tokens"] {
+        for n in [0, 1, 1_000_000_000, 1_000_000_001_u64] {
+            let value = json!({(field):n});
+            let scoped = parse(json!({"model_overrides":{"responses/other":value}}));
+            let accepted = matches!(n, 1 | 1_000_000_000);
+            assert_eq!(parse(value).valid(), accepted, "{field}={n}");
+            assert_eq!(scoped.valid(), accepted, "override {field}={n}");
+        }
+    }
+    for (len, accepted) in [(192, true), (193, false)] {
+        assert_eq!(
+            parse(json!({"summary_model":"m".repeat(len)})).valid(),
+            accepted
+        );
+    }
+}
+
+#[test]
+fn unknown_window_uses_only_the_enabled_soft_threshold() {
+    let policy: Policy = serde_json::from_value(serde_json::json!({
+        "enabled":true, "reserve_tokens":20, "threshold_tokens":90,
+        "model_overrides":{"responses/small":{"reserve_tokens":40}}
+    }))
+    .unwrap();
+    let small = policy.resolve("responses", "small");
+    assert!(!small.due(0, 90));
+    assert!(small.due(0, 91));
+    assert!(!small.due(100, 60));
+    assert!(small.due(100, 61));
+    assert!(!policy.resolve("other", "small").due(100, 61));
+    let disabled = Settings {
+        enabled: false,
+        ..small
+    };
+    assert!(!disabled.due(0, u64::MAX));
+    assert!(disabled.due(100, 61));
+}
+
+#[test]
 fn overrides_are_scoped_and_do_not_erase_defaults() {
     let defaults = Policy::default().resolve("openai", "model");
     assert_eq!(defaults.strategy, Some(Strategy::ModelManaged));

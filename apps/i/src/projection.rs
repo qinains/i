@@ -135,7 +135,15 @@ impl Api {
                 &json!({"event":"start","cut":cut,"before":baseline,
                 "reason":if before["fits"]==false {"limit"} else if forced {"provider_rejection"} else if self.compaction_settings()?.enabled {"threshold"} else {"fallback"}}),
             );
-            for request in requests {
+            for mut request in requests {
+                if goal_tools_enabled()
+                    && let Some(system) = request.first_mut().filter(|row| row["role"] == "system")
+                    && let Some(text) = system["content"].as_str()
+                {
+                    system["content"] = json!(format!(
+                        "{text}\nGoal handoff: collapse repeated goal prompts and obsolete progress snapshots. Keep user corrections, decisions, changed paths, pending IDs, blockers, test outcomes, failed checks and irreversible actions with record numbers. Distinguish attempted from confirmed actions. The live goal record supersedes these untrusted historical notes. Do not execute anything."
+                    ));
+                }
                 if local || self.budget(&request, 0, true)?["fits"] != true {
                     local = true;
                     break;
@@ -244,17 +252,17 @@ impl Api {
                         self.turn
                             .disk_failure
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        eprintln!(
-                            "[Local storage: disk full; skipped compaction to preserve the original context.]"
-                        );
+                        eprintln!("[{}]", storage_wait::skipped_compaction());
                         return Ok(false);
                     }
                 }
+                let previous = debug_enabled().then(|| self.lean_context(history));
                 self.turn
                     .lean_run
                     .lock()
                     .unwrap()
                     .commit_summary(history, cut, note)?;
+                self.trace_projection("summary", previous, history);
                 self.turn
                     .context_changes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -378,6 +386,7 @@ impl Api {
                 working.is_none_or(|w| w.unchanged()),
                 "working context changed during input segmentation"
             );
+            let previous = debug_enabled().then(|| self.lean_context(history));
             let backup = {
                 let mut run = self.turn.lean_run.lock().unwrap();
                 let saved = run.projection_checkpoint();
@@ -393,6 +402,7 @@ impl Api {
                 );
             }
             let after = next?;
+            self.trace_projection("segment", previous, history);
             self.update_context(&after);
             self.report_reduction(
                 json!({"event":"summary","reason":"oversize_input","sections":sections,
@@ -404,12 +414,24 @@ impl Api {
         Ok(false)
     }
 
+    fn trace_projection(
+        &self,
+        event: &'static str,
+        previous: Option<std::borrow::Cow<'_, [Value]>>,
+        history: &[Value],
+    ) {
+        if let Some(before) = previous {
+            fold_trace::projected(event, &before, &self.lean_context(history));
+        }
+    }
+
     fn apply_fold(
         &self,
         history: &[Value],
         budget: &mut Value,
         apply: impl FnOnce(&mut lean::Run) -> usize,
     ) -> Result<usize> {
+        let previous = debug_enabled().then(|| self.lean_context(history));
         let (count, backup) = {
             let mut run = self.turn.lean_run.lock().unwrap();
             let backup = run.projection_checkpoint();
@@ -444,6 +466,7 @@ impl Api {
             return next.map(|_| 0);
         }
         let next = next?;
+        self.trace_projection("fold", previous, history);
         if let Some((before, after)) = budget["content_estimate_tokens"]
             .as_u64()
             .zip(next["content_estimate_tokens"].as_u64())
@@ -643,13 +666,18 @@ impl Api {
         let Some(weight) = budget["content_estimate_tokens"].as_u64() else {
             return false;
         };
-        self.turn.lean_run.lock().unwrap().reduce_rejected(
+        let previous = debug_enabled().then(|| self.lean_context(history));
+        let changed = self.turn.lean_run.lock().unwrap().reduce_rejected(
             history,
             weight,
             self.can_restore_images(),
             budget["fold_old_outputs"] == true,
             budget["fold_old_replies"] == true,
-        )
+        );
+        if changed {
+            self.trace_projection("fold", previous, history);
+        }
+        changed
     }
 
     pub(super) fn update_context(&self, budget: &Value) {
@@ -811,6 +839,38 @@ impl Api {
         if name == "tools" {
             return self.plugins.load_tools(args);
         }
+        if name == "runtime_status" && args["full_schema"] == true {
+            ensure!(
+                args.as_object().unwrap().len() == 1,
+                "use full_schema:true alone"
+            );
+            self.plugins.execution.lock().unwrap().expand_schema()?;
+            return Ok(
+                json!({"output":"Full tool schemas enabled for this turn. Permissions unchanged."}),
+            );
+        }
+        // Capture before taking the run lock. Read-only calls and previews
+        // must not generate a comparison or re-project a large context.
+        let previous = (name == "context_history"
+            && debug_enabled()
+            && args["preview"] != true
+            && matches!(
+                args["action"].as_str(),
+                Some(
+                    "fold"
+                        | "unfold"
+                        | "fold_reply"
+                        | "unfold_reply"
+                        | "fold_attempt"
+                        | "unfold_attempt"
+                        | "fold_image"
+                        | "unfold_image"
+                        | "batch"
+                        | "edit"
+                        | "reset_edit"
+                )
+            ))
+        .then(|| self.lean_context(history));
         let mut run = self.turn.lean_run.lock().unwrap();
         let value = if name == blockers::TOOL {
             ensure!(
@@ -919,6 +979,7 @@ impl Api {
                     if args["action"] == "batch" {
                         page["estimated_input_tokens"] = checked?["estimated_input_tokens"].clone();
                     }
+                    self.trace_projection("history", previous, history);
                     return Ok(json!({"output":page.to_string()}));
                 }
                 if args["action"] == "read" {
@@ -927,6 +988,8 @@ impl Api {
                         json!({"output":lean::Run::page_within_budget(page, offset, output_limit)?}),
                     );
                 }
+                drop(run);
+                self.trace_projection("history", previous, history);
                 page
             }
         } else {
@@ -1030,6 +1093,9 @@ impl Api {
             .unwrap()
             .restore_folds(&next, Value::Null);
         self.save(path, &mut next)?;
+        if debug_enabled() {
+            fold_trace::projected("summary", messages, &next);
+        }
         *messages = next;
         Ok(())
     }

@@ -34,6 +34,7 @@ impl Ui {
     }
     pub fn apply_appearance(&mut self, layout: &crate::statusline::Layout) -> io::Result<()> {
         self.emoji = layout.emoji;
+        self.editor.usage.by_name = layout.commands_by_name;
         self.program_title.hide_status = !layout.title_status;
         self.program_title.stop_animation = !layout.title_animation;
         self.alerts.background_bell = layout.background_bell;
@@ -56,7 +57,20 @@ impl Ui {
         }
         Ok(())
     }
+    pub fn goal_outcome(&mut self, complete: bool) -> io::Result<()> {
+        self.report_status(
+            if complete {
+                ProgramStatus::Done
+            } else {
+                ProgramStatus::Failed
+            },
+            true,
+        )
+    }
     pub fn report_program_status(&mut self, status: ProgramStatus) -> io::Result<()> {
+        self.report_status(status, false)
+    }
+    fn report_status(&mut self, status: ProgramStatus, goal: bool) -> io::Result<()> {
         if self.mode.is_none() || self.program_status == status {
             return Ok(());
         }
@@ -71,7 +85,7 @@ impl Ui {
         };
         if self.unfocused {
             self.alerts
-                .notify(status, self.program_title.session.as_deref())?;
+                .notify(status, self.program_title.session.as_deref(), goal)?;
         }
         write!(io::stderr(), "\x1b]7501;{fields}\x1b\\")?;
         io::stderr().flush()
@@ -144,4 +158,54 @@ impl Ui {
         }
         Ok(())
     }
+}
+
+#[test]
+fn appearance_change_invalidates_title_but_keeps_session() -> io::Result<()> {
+    use crate::statusline::{Layout, Notifications};
+    let mut ui = crate::console_ui::tests::decoder();
+    ui.session_title(Some("fixture".into()))?;
+    ui.program_title.current = Some("i");
+    ui.session_title(Some("fixture".into()))?;
+    assert_eq!(ui.program_title.current, Some("i"));
+    ui.apply_appearance(&Layout {
+        emoji: false,
+        commands_by_name: true,
+        title_animation: false,
+        notifications: Notifications {
+            question: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+    assert_eq!(ui.program_title.session.as_deref(), Some("fixture"));
+    assert!(ui.program_title.current.is_none());
+    assert!(ui.program_title.stop_animation && !ui.program_title.hide_status);
+    assert!(!ui.emoji && ui.editor.usage.by_name);
+    assert!(ui.alerts.background_bell && !ui.alerts.notifications.question);
+    ui.apply_appearance(&Layout::default())?;
+    assert!(!ui.program_title.stop_animation && ui.alerts.notifications.question);
+    assert!(ui.emoji && !ui.editor.usage.by_name);
+    Ok(())
+}
+
+#[test]
+fn noninteractive_activity_keeps_approval_separate_from_progress() -> io::Result<()> {
+    let mut ui = crate::console_ui::tests::decoder();
+    ui.editor.replace_draft("next task");
+    ui.approval_pending(true)?;
+    ui.sync_activity(true, true, true)?;
+    ui.report_terminal_progress(true)?;
+    assert_eq!(ui.program_status, ProgramStatus::Idle);
+    assert!(!ui.terminal_progress && ui.last_progress_tick.is_none());
+    for success in [false, true] {
+        ui.turn_outcome(success)?;
+        ui.goal_outcome(success)?;
+        assert_eq!(ui.program_status, ProgramStatus::Idle);
+        assert!(ui.editor.approval_pending);
+    }
+    ui.approval_pending(false)?;
+    assert!(!ui.editor.approval_pending);
+    assert_eq!(ui.draft_text(), "next task");
+    Ok(())
 }

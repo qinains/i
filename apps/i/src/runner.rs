@@ -118,6 +118,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
             .map(|dir| dir.join("config.json"))
             .filter(|p| p.is_file())
     });
+    let mut fleet_manual = args.model.is_some();
     // Freeze the effective preferences for this turn, not each model request.
     let mut config = load_config_with(args.config.as_deref(), |value| {
         if args.provider_action.is_none() && args.improve_draft.is_none() {
@@ -138,6 +139,9 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
                 value,
                 &flags,
             )?;
+            use i_services::model_settings::scoped::Level;
+            fleet_manual |= layers.get(Level::Session, "model").is_some()
+                || layers.get(Level::Project, "model").is_some();
             layers.apply(value, &flags, args.model.is_none())?;
         }
         Ok(())
@@ -224,7 +228,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         .unwrap_or_else(|| "openai".into());
     let max_tokens = args.max_tokens.or(config.max_tokens).unwrap_or(8192);
     ensure!(max_tokens > 0, "max-tokens must be positive");
-    let model = if args.provider_action.is_some() {
+    let mut model = if args.provider_action.is_some() {
         args.model
             .or(config.model.clone())
             .or_else(|| env::var("API_MODEL").ok())
@@ -270,6 +274,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         i_services::model_settings::edit(&mut settings, None, Some(level))?;
         config.extra_body = serde_json::from_value(settings["extra_body"].take())?;
     }
+    let mut pending_pin = None;
     let (model_facts, profile_effort) = if args.provider_action.is_none() {
         i_services::model_caps::apply_chat_thinking(
             &plugins.provider,
@@ -293,6 +298,47 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
                 .filter(|e| !matches!(*e, "" | "default"))
                 .unwrap_or("auto")
         };
+        if !args.private_turn
+            && !share_sandbox::shared()
+            && args.analyze.is_none()
+            && args.improve_draft.is_none()
+        {
+            let provider = plugins.provider["managed_connection"].as_str().unwrap_or(
+                if protocol == "openrouter" {
+                    "openrouter"
+                } else {
+                    "deepseek"
+                },
+            );
+            let (pin, grant) = fleet::TurnRoute {
+                root: &workspace.root,
+                session: args.session.as_deref(),
+                task: args.fleet_task.as_deref(),
+                scope: catalog_scope.as_deref(),
+                provider,
+                effort: mode,
+                manual: fleet_manual,
+                vision: !args.images.is_empty(),
+                output: max_tokens,
+            }
+            .select(&mut model, &mut config.resources)?;
+            pending_pin = pin;
+            if private_context.is_none()
+                && env::var_os("I_CONSOLE_SHARED_TASK").is_none()
+                && !config.provider_operations
+                && !plugins.uses_responses_hook()
+                // Fleet quotes cover one output per request, including the parent.
+                && ["n", "best_of"].iter().all(|key| extra.get(*key).is_none_or(|v| v == 1))
+                && config.resources.fleet_quote(&model, 1, 1).is_some()
+            {
+                plugins.delegate = grant;
+            }
+        } else {
+            ensure!(
+                args.fleet_task.is_none(),
+                "fleet overrides are unavailable for this turn"
+            );
+        }
         let facts = i_services::model_caps::resolve(
             &mut config.budget,
             &budget_connection,
@@ -346,7 +392,11 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
             Err(_) => eprintln!("[Ignoring invalid .i/context.json; using user settings]"),
         }
     }
+    if plugins.delegate.is_some() {
+        plugins.evidence = fleet::evidence::Cache::new(workspace.read_versions.clone());
+    }
     let api = Arc::new(Api {
+        catalog_scope: catalog_scope.clone(),
         model_facts,
         client,
         url,
@@ -566,6 +616,41 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
     if api.plugins.minimal {
         system.push_str("\nUse tools with names to load missing functions before calling them. Loaded functions stay available. Prefer dedicated tools over shell.");
     }
+    let task = if args.task.is_empty() {
+        let prompt_text = i18n.t("prompt.task");
+        let private = args.private_turn;
+        tokio::task::spawn_blocking(move || readline::read_input(&prompt_text, private)).await??
+    } else {
+        args.task.join(" ")
+    };
+    ensure!(
+        !task.trim().is_empty() || !args.images.is_empty(),
+        i18n.t("error.task_empty")
+    );
+    use i_services::fleet::mode::Preference;
+    let mode = match args.agent_mode {
+        Some(mode) => mode,
+        None if api.plugins.delegate.is_some() => Preference::load(session_path)?,
+        None => Preference::Auto,
+    };
+    let plan = if api.plugins.delegate.is_some() {
+        fleet::execution::Plan::start(
+            mode,
+            &task,
+            &workspace.root,
+            session_path,
+            goal_tools_enabled(),
+        )?
+    } else {
+        fleet::execution::Plan::local(mode)
+    };
+    if api.plugins.delegate.is_some() && plan.may_delegate() {
+        system.push_str("\nfleet_delegate: independent tasks only; share minimal non-sensitive data. If authorized, review=true for one complex/risky diff. Advice cannot authorize, verify or finish Goals. Never repeat uncertain work.");
+        if mode == Preference::Parallel {
+            system.push_str(" Use at most one batch this turn.");
+        }
+    }
+    *api.plugins.execution.lock().unwrap() = plan;
     if let Some(hint) = api
         .turn
         .task_usage
@@ -590,17 +675,6 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         system.push_str(&plan.context_text()?);
     }
     messages[0]["content"] = json!(system);
-    let task = if args.task.is_empty() {
-        let prompt_text = i18n.t("prompt.task");
-        let private = args.private_turn;
-        tokio::task::spawn_blocking(move || readline::read_input(&prompt_text, private)).await??
-    } else {
-        args.task.join(" ")
-    };
-    ensure!(
-        !task.trim().is_empty() || !args.images.is_empty(),
-        i18n.t("error.task_empty")
-    );
     meter.reset_clock();
     ensure!(args.images.len() <= 8, i18n.t("error.images_too_many"));
     let images = args
@@ -625,7 +699,19 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         message["_i_private_context_used"] = json!(true);
     } else if !share_sandbox::shared() && !args.private_turn {
         message["_i_local_input"] = json!(true);
+        i_session::steering::stamp_current(&mut message)?;
     }
+    // A cancel channel alone does not grant promotion. Bind eligibility to the
+    // original local input, not to the last row after steering or compaction.
+    let goal_notice = cancel_file
+        .as_ref()
+        .filter(|_| {
+            message["_i_local_input"] == true
+                && env::var_os("I_APPROVAL_TOKEN").is_some()
+                && !goal_tools_enabled()
+                && i_protocol::goal_input::task_text(&task).is_some()
+        })
+        .map(|path| path.with_extension("goal"));
     if let Some(markers) = markers {
         message[i_session::image_markers::FIELD] = markers;
     }
@@ -674,17 +760,33 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         .transpose()?;
     let application = i::application::AgentApplication::new(api.clone(), Arc::new(workspace))?;
     let start = messages.len();
+    let observation = i_services::model_evaluation::TurnId::from_host(
+        env::var(i_session::steering::TURN_ENV).ok().as_deref(),
+    );
     let started = std::time::Instant::now();
     let mut conversation = application.attach_conversation(messages)?;
     let mut host = NativeHost {
+        background: fleet::delegate::Background::new(api.clone()),
         transcript,
         disk_workspace,
         session: session_path,
         i18n: &i18n,
-        saved: Vec::new(),
+        saved_len: 0,
+        query_history: Vec::new(),
         cancel_file,
-        archived_result: false,
+        goal_notice,
+        pending_outputs: Default::default(),
         pending_archive: Vec::new(),
+        pending_questions: Vec::new(),
+        pending_response: Vec::new(),
+        overrides: api
+            .plugins
+            .tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .filter(|name| i::agent::question::can_run_while_deciding(name))
+            .map(str::to_owned)
+            .collect(),
         output_limit: usize::MAX,
         archive: i_session::output_archive::Batch::new(),
         verifier,
@@ -693,9 +795,13 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         preflight_done: false,
         disk_warned: false,
     };
+    if let Some(pin) = pending_pin {
+        pin.commit(session.as_ref().context("missing fleet session lock")?)?;
+    }
     let result = application
         .run(&mut host, &mut conversation, args.max_steps)
         .await;
+    host.background.drain().await;
     let timing = args.task_report.as_ref().map(|_| meter.snapshot());
     let report = application.shutdown().await;
     let baseline_result = read_checkpoint
@@ -710,6 +816,7 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
         timing,
     );
     if let Some(scope) = catalog_scope
+        && let Some(turn) = observation
         && !args.private_turn
         && api.turn.private_context.is_none()
         && !share_sandbox::shared()
@@ -728,8 +835,28 @@ pub(super) async fn run(mut args: Args, mut workspace: Workspace, i18n: i18n::I1
             ),
             conversation.history().get(start..).unwrap_or_default(),
             &usage,
-            result.is_ok(),
-            started.elapsed().as_millis() as u64,
+            i_services::model_evaluation::Outcome {
+                turn,
+                checks: host
+                    .verifier
+                    .as_ref()
+                    .map_or(&[], |v| v.outcomes.as_slice()),
+                end: match &result {
+                    Ok(()) => i_services::model_evaluation::TurnEnd::Completed,
+                    Err(error)
+                        if matches!(
+                            blockers::terminal(error),
+                            blockers::Kind::VerificationFailed
+                        ) =>
+                    {
+                        i_services::model_evaluation::TurnEnd::VerificationFailed
+                    }
+                    Err(error) => i_services::model_evaluation::TurnEnd::Interrupted(
+                        fleet::route::incident(error),
+                    ),
+                },
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            },
         );
     }
     result?;

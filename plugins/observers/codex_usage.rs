@@ -256,6 +256,144 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_windows_ignore_invalid_data_and_expired_limits() {
+        let mut limits = json!({"rateLimits":{
+            "primary":{"usedPercent":100,"windowDurationMins":45,"resetsAt":1},
+            "secondary":{"usedPercent":20.1,"windowDurationMins":2880}
+        }});
+        let parsed = windows(&limits).unwrap();
+        assert_eq!(footer(&parsed).as_deref(), Some("2d 79% left"));
+        let text = details(&parsed);
+        assert!(text.contains("45m: 0% left; reset time passed"));
+        assert!(text.contains("2d: 79% left; reset time unavailable"));
+        limits["rateLimits"]["limitId"] = json!("codex");
+        limits["rateLimits"]["primary"]["usedPercent"] = json!(-1);
+        limits["rateLimits"]["secondary"]["windowDurationMins"] = json!(0);
+        assert!(windows(&limits).is_err());
+        let invalid = Window {
+            used_percent: f64::NAN,
+            window_duration_mins: 60,
+            resets_at: None,
+        };
+        assert_eq!(footer(&[invalid]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allowance_rpc_is_scoped_to_one_account_and_never_refreshes() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        // Only the isolated child can resolve the fixture CLI. Never replace the
+        // parent process's PATH or let a missing fixture fall back to a real CLI.
+        if std::env::var_os("I_TEST_ALLOWANCE_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .env_clear()
+                .env("PATH", std::env::join_paths([&root]).unwrap())
+                .env("HOME", &root)
+                .env("TMPDIR", &root)
+                .env("I_TEST_ALLOWANCE_CHILD", "1")
+                .current_dir(&root)
+                .arg("allowance_rpc_is_scoped_to_one_account_and_never_refreshes");
+            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+                child.env("LLVM_PROFILE_FILE", profile);
+            }
+            assert!(child.status().unwrap().success());
+            assert!(root.join("calls").is_file(), "fixture did not run");
+            return;
+        }
+
+        let root = std::env::current_dir().unwrap();
+        for key in ["HOME", "PATH", "TMPDIR"] {
+            assert_eq!(std::env::var_os(key).unwrap(), root.as_os_str());
+        }
+        let cli = root.join("codex");
+        fs::File::create_new(&cli).unwrap();
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+test "$*" = "app-server --listen stdio://" || exit 1
+exec 3<"$HOME/replies"
+printf '%s\n' '{"method":"notice"}' '{"id":9,"result":{}}' '{"id":1,"method":"notice"}'
+while IFS= read -r request; do
+    printf '%s\n' "$request" >>"$HOME/calls"
+    case "$request" in
+        *'"method":"initialized"'*) continue ;;
+    esac
+    IFS= read -r reply <&3 || exit 1
+    printf '%s\n' "$reply"
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let email = "owner@example.test";
+        let account = |id, email| {
+            json!({"id":id,"result":{"account":{
+            "type":"chatgpt","planType":"plus","email":email}}})
+        };
+        let rate = json!({"id":3,"result":{"rateLimits":{"primary":{
+            "windowDurationMins":10080,"usedPercent":25}}}});
+        let query = |rate: Value, last: Value, expected: &str| {
+            let replies = [json!({"id":1,"result":{}}), account(2, email), rate, last];
+            fs::write(
+                "replies",
+                replies.iter().map(|v| format!("{v}\n")).collect::<String>(),
+            )
+            .unwrap();
+            fs::write("calls", "").unwrap();
+            read(expected)
+        };
+        let ok = query(rate.clone(), account(4, email), email).unwrap();
+        assert_eq!(footer(&ok).as_deref(), Some("7d 75% left"));
+        let calls = fs::read_to_string("calls").unwrap();
+        let requests: Vec<Value> = calls
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0]["method"], "initialize");
+        assert_eq!(requests[1], json!({"method":"initialized"}));
+        for id in [2, 4] {
+            assert_eq!(
+                requests[id],
+                json!({"method":"account/read","id":id,"params":{"refreshToken":false}})
+            );
+        }
+        assert_eq!(requests[3]["method"], "account/rateLimits/read");
+        assert!(
+            query(rate.clone(), account(4, "other@example.test"), email)
+                .unwrap_err()
+                .to_string()
+                .contains("account changed")
+        );
+        assert!(query(rate, account(4, email), "").is_err());
+        assert!(
+            !fs::read_to_string("calls")
+                .unwrap()
+                .contains("account/rateLimits/read")
+        );
+        let rejected = query(
+            json!({"id":3,"error":"PRIVATE_DIAGNOSTIC"}),
+            Value::Null,
+            email,
+        );
+        assert_eq!(
+            rejected.unwrap_err().to_string(),
+            "Codex rejected account/rateLimits/read"
+        );
+        for bad in ["malformed".into(), "x".repeat(MAX_FRAME as usize)] {
+            fs::write("replies", format!("{bad}\n")).unwrap();
+            assert_eq!(
+                read(email).unwrap_err().to_string(),
+                "Codex app-server closed or timed out"
+            );
+        }
+    }
+
+    #[test]
     fn usage_countdown_uses_days_and_omits_zero_units() {
         for (seconds, expected) in [
             (12, "less than 1m"),

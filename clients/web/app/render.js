@@ -123,6 +123,13 @@ export function renderModelBalanceError(text){
     return container;
 }
 export function renderMessage(record,{onChange=()=>{},onConfigure}={}) {
+    if(record.dialogue==='question'||record.dialogue==='answer'){
+        const el=node('div','',`line dialogue ${record.dialogue==='answer'?'user answer':'question'}`);
+        const [title,...body]=messagePreview(record.text).split('\n',7);
+        const heading=node('div',title,'dialogue-heading');heading.dir='auto';el.append(heading);
+        for(const text of body){const row=node('div',text);row.dir='auto';el.append(row);}
+        return el;
+    }
     if(record.type==='assistant'&&!visibleReply(record.text))return document.createDocumentFragment();
     // Hide the transcript prefix, preserving any '>' the user typed themselves.
     if(record.type==='user'&&record.text.startsWith('> '))record={...record,text:record.text.slice(2)};

@@ -17,6 +17,7 @@ impl BrowserHost {
 
     pub(super) async fn fetch_attempt(&mut self, body: &Value) -> Result<Value> {
         anyhow::ensure!(!self.cancelled(), blockers::Kind::Cancelled);
+        self.require_current(Boundary::BeforeRetry)?;
         self.usage.begin_request()?;
         let encoded = body.to_string();
         let shape = Shape::from_encoded_body(body, encoded.len());
@@ -34,12 +35,14 @@ impl BrowserHost {
         }
         self.last_shape = Some(shape);
         self.emit(json!({"type":"resources","data":self.usage.resources(),"usage":self.usage.snapshot(),"context":self.run.context}))?;
+        // A final answer is provisional until outstanding preferences are settled.
+        let defer_answer = self.verifier.is_some() || !self.input.borrow().questions.is_empty();
         let result = fetch_config(
             &self.config,
             &encoded,
             &self.controller,
             &self.terminal.event,
-            self.verifier.is_some(),
+            defer_answer,
         )
         .await
         .map_err(|error| {

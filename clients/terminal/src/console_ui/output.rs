@@ -264,3 +264,49 @@ impl Ui {
         self.markdown
     }
 }
+
+#[test]
+fn streamed_table_keeps_split_utf8_separate_from_diagnostics() -> io::Result<()> {
+    let mut ui = crate::console_ui::tests::decoder();
+    ui.history = Some(History::new(80));
+    ui.markdown = true;
+    ui.decode(0, b"| key | value |\r\n| --- | --- |\r\n| a | \xe4", false)?;
+    ui.decode(1, b"tool: read\t\x07\r\npending", false)?;
+    ui.decode(0, b"\xbd\xa0\x1b[2J |", true)?;
+    ui.flush_markdown_line()?;
+    assert_eq!(
+        ui.markdown_table,
+        [
+            "| key | value |",
+            "| --- | --- |",
+            "| a | \u{4f60}\\u{1b}[2J |"
+        ]
+    );
+    assert!(ui.markdown_line.is_empty() && ui.utf8[0].is_empty());
+    assert_eq!(ui.tail, "pending");
+    ui.finish_tail()?;
+    let mut transcript = Vec::new();
+    ui.history.as_ref().unwrap().replay(&mut transcript)?;
+    assert_eq!(
+        transcript,
+        format!("{DIM}tool: read    \\u{{7}}{RESET}\r\npending\r\n").as_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn long_output_flushes_only_after_a_complete_character() -> io::Result<()> {
+    let mut ui = crate::console_ui::tests::decoder();
+    ui.history = Some(History::new(80));
+    let prefix = "x".repeat(8191);
+    ui.decode(0, prefix.as_bytes(), false)?;
+    ui.decode(0, b"\xc3", false)?;
+    assert_eq!(ui.tail, prefix);
+    ui.decode(0, b"\xa9end", true)?;
+    assert_eq!(ui.tail, "end");
+    ui.finish_tail()?;
+    let mut transcript = Vec::new();
+    ui.history.as_ref().unwrap().replay(&mut transcript)?;
+    assert_eq!(transcript, format!("{prefix}\u{e9}\r\nend\r\n").as_bytes());
+    Ok(())
+}
