@@ -1159,6 +1159,135 @@ async fn download_does_not_replace_a_file_created_after_the_overwrite_check() ->
 }
 
 #[tokio::test]
+async fn recovery_confines_auto_reads_and_checks_the_whole_batch_before_reading() -> Result<()> {
+    let (_dir, mut ws) = workspace();
+    let mut plugins = load_plugins(None)?;
+    plugins.allow_all = true;
+    let outside = ws.root.join("outside");
+    std::fs::write(&outside, "external fixture")?;
+    ws.root.push("project");
+    std::fs::create_dir(&ws.root)?;
+    std::fs::write(ws.root.join("note"), "local fixture")?;
+    let read = |path: &str| json!({"files":[{"path":path}]});
+    let mixed = json!({"files":[{"path":"note"},{"path":"../outside"}]});
+    ws.recovering_effects = true;
+    let error = ws
+        .tool("read", &mixed, &plugins, 8, &|| false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "path cannot contain '..'");
+    assert!(ws.read_versions.checkpoint(&ws.root).is_empty());
+    let local = ws
+        .tool("read", &read("note"), &plugins, 8, &|| false)
+        .await?;
+    assert!(field(&local, "output")?.contains("local fixture"));
+    assert!(!ws.read_versions.checkpoint(&ws.root).is_empty());
+    ws.recovering_effects = false;
+    let external = ws
+        .tool("read", &read("../outside"), &plugins, 8, &|| false)
+        .await?;
+    assert!(field(&external, "output")?.contains("external fixture"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_never_auto_approves_plugin_or_confirmation_required_reads() -> Result<()> {
+    let (_dir, mut ws) = workspace();
+    let mut plugins = load_plugins(None)?;
+    plugins.allow_all = true;
+    ws.recovering_effects = true;
+    std::fs::write(ws.root.join("note"), "local fixture")?;
+    let args = json!({"files":[{"path":"note"}]});
+    for plugin in [false, true] {
+        if plugin {
+            plugins.tool_policy = Default::default();
+            plugins.tools.push(json!({"name":"read","risk":"low"}));
+        } else {
+            plugins.tool_policy =
+                serde_json::from_value(json!({"require_confirmation":[{"tool":"read"}]}))?;
+        }
+        let error = ws
+            .dispatch_tool(
+                "read",
+                &args,
+                &plugins,
+                8,
+                ToolLifecycle {
+                    api: None,
+                    parallel_read: false,
+                    load_output: &|_, _| unreachable!(),
+                    waiting: &|| anyhow::bail!(blockers::Kind::ApprovalDenied),
+                    executing: || panic!("denied read must not start"),
+                    cancelled: &|| false,
+                    record: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(blockers::terminal(&error), blockers::Kind::ApprovalDenied);
+        assert!(ws.read_versions.checkpoint(&ws.root).is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_download_requires_fresh_approval_even_in_auto_mode() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_dir, mut ws) = workspace();
+    let mut plugins = load_plugins(None)?;
+    plugins.allow_all = true;
+    let args = json!({"filename":"report.zip"});
+    ws.interrupted = execution::InterruptedEffects::from_journal(&json!({
+        "assistant":{"role":"assistant","tool_calls":[{"id":"old","type":"function",
+            "function":{"name":"download","arguments":args.to_string()}}]},
+        "calls":[{"id":"old","status":"executing"}]
+    }))?;
+    let downloads = ws.root.join(".i/downloads");
+    std::fs::write(ws.root.join("notes"), b"export me")?;
+    let prompts = AtomicUsize::new(0);
+    let starts = AtomicUsize::new(0);
+    let deny = || {
+        prompts.fetch_add(1, Ordering::Relaxed);
+        anyhow::bail!(blockers::Kind::ApprovalDenied)
+    };
+    let lifecycle = || ToolLifecycle {
+        api: None,
+        parallel_read: false,
+        load_output: &|_, _| unreachable!(),
+        waiting: &deny,
+        executing: || {
+            starts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+        cancelled: &|| false,
+        record: None,
+    };
+    for attempt in 1..=2 {
+        let error = ws
+            .dispatch_tool("download", &args, &plugins, 8, lifecycle())
+            .await
+            .unwrap_err();
+        assert_eq!(blockers::terminal(&error), blockers::Kind::ApprovalDenied);
+        assert_eq!(prompts.load(Ordering::Relaxed), attempt);
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        assert!(!downloads.exists());
+    }
+    let other = json!({"filename":"other.zip"});
+    ws.dispatch_tool("download", &other, &plugins, 8, lifecycle())
+        .await?;
+    assert_eq!(prompts.load(Ordering::Relaxed), 2);
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(downloads.join("other.zip"))?)?;
+    assert_eq!(archive.len(), 1);
+    assert_eq!(
+        std::io::read_to_string(archive.by_name("notes")?)?,
+        "export me"
+    );
+    assert_eq!(std::fs::read_dir(downloads)?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn download_checks_cancellation_before_publishing_an_approved_replacement() -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (_dir, ws) = workspace();
@@ -1285,6 +1414,7 @@ async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
     let args = json!({"command":"python3 -I -S -B -c \"import json,sys; print(sum(map(int,json.load(sys.stdin).values())))\"","output_ids":["left","right","left"]});
     let mut plugins = validate(&json!({"tools":[],"shell_output_inputs":true}), None).unwrap();
     let loads = AtomicUsize::new(0);
+    let starts = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     let cancel_after_read = AtomicBool::new(false);
     let load = |id: &str, _limit: usize| {
@@ -1297,7 +1427,10 @@ async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
         api: None,
         parallel_read: false,
         waiting: &|| Ok(()),
-        executing: &|| Ok(()),
+        executing: || {
+            starts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
         cancelled: &check,
         record: None,
         load_output: &load,
@@ -1309,6 +1442,18 @@ async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
             .is_err()
     );
     plugins.allow_all = true;
+    plugins.output_paging = false;
+    let error = ws
+        .dispatch_tool("shell", &args, &plugins, 8, lifecycle())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "output inputs unavailable or too many IDs"
+    );
+    assert_eq!(loads.load(Ordering::Relaxed), 0);
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    plugins.output_paging = true;
     plugins.tool_policy=serde_json::from_value(json!({"deny":[{"tool":"read_tool_output","when":{"complete":true,"destination":"shell"}}]})).unwrap();
     assert!(
         ws.dispatch_tool("shell", &args, &plugins, 8, lifecycle())
@@ -1316,6 +1461,7 @@ async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
             .is_err()
     );
     assert_eq!(loads.load(Ordering::Relaxed), 0);
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
     plugins.tool_policy = Default::default();
     let result = ws
         .dispatch_tool("shell", &args, &plugins, 8, lifecycle())
@@ -1326,6 +1472,7 @@ async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
         "{result}"
     );
     assert_eq!(loads.load(Ordering::Relaxed), 2);
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
     cancel_after_read.store(true, Ordering::Relaxed);
     let error = ws
         .dispatch_tool("shell", &args, &plugins, 8, lifecycle())
@@ -1333,6 +1480,7 @@ async fn retained_shell_stdin_is_opt_in_authorized_and_cancellable() {
         .unwrap_err();
     assert!(error.to_string().contains("cancelled"));
     assert_eq!(loads.load(Ordering::Relaxed), 3);
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
 }
 
 #[cfg(windows)]

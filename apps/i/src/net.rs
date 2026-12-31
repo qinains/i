@@ -513,11 +513,11 @@ mod tests {
         let meter = crate::task_meter::Meter::default();
         let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ready = live.local_addr().unwrap();
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // Reserve without listening so a parallel test cannot make this proxy appear ready.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = reserved.local_addr().unwrap();
+        assert!(std::net::TcpListener::bind(closed).is_err());
         let mut checks = 0;
         let tick = Duration::from_millis(10);
         let wait = wait_local_proxy(&meter, 1, tick, || {
@@ -637,6 +637,22 @@ mod tests {
             socket.write_all(header.as_bytes()).await.unwrap();
         });
         (url, task)
+    }
+
+    #[tokio::test]
+    async fn expired_exchange_is_rejected_before_opening_a_connection() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let request = http::Request::post(format!("http://{}/", listener.local_addr()?))
+            .body(b"not submitted".to_vec())?;
+        let result = exchange(&client(Some(""))?, request, Duration::ZERO).await;
+        let error = result.err().expect("expired request must fail");
+        assert_eq!(blockers::terminal(&error), blockers::Kind::BeforeSubmission);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        Ok(())
     }
 
     #[tokio::test]
