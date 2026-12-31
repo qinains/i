@@ -98,6 +98,12 @@ impl Ui {
         self.draw()
     }
 
+    pub fn show_tool_views(&mut self, views: crate::console_tools::ToolViews) -> io::Result<()> {
+        self.tools.log.skip_evicted(views.skipped);
+        self.tools.folds += views.folds;
+        self.tool_events(views.into_events())
+    }
+
     pub fn tool_events(&mut self, events: VecDeque<serde_json::Value>) -> io::Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -494,6 +500,89 @@ fn tool_publication_withholds_previews_and_shell_diffs_but_keeps_local_changes()
     assert_eq!(payloads[2]["type"], "tool_result");
     assert!(payloads[2]["display"]["diff"].is_null());
     assert!(!serde_json::to_string(&payloads)?.contains("local"));
+    Ok(())
+}
+
+#[test]
+fn overflowing_tool_views_preserve_steps_and_match_reversed_results() -> io::Result<()> {
+    use crate::console_tools::{LIMIT, ToolViews};
+    use serde_json::json;
+    let mut ui = tests::decoder();
+    let mut views = ToolViews::default();
+    let total = LIMIT * 3;
+    for id in 1..=total {
+        views.push(json!({"type":"step","step":id}));
+        views.push(json!({"type":"tool","name":"shell","id":id,"arguments":"{}"}));
+        assert!(views.frames.len() <= LIMIT * 2);
+    }
+    for id in (1..=total).rev() {
+        views.push(
+            json!({"type":"tool_result","id":id,"display":{"output":format!("reply-{id}!")}}),
+        );
+        assert!(views.frames.len() <= LIMIT * 2);
+    }
+    // Late results and trailing metadata must not displace any retained pair.
+    views.push(json!({"type":"lifecycle","phase":"context.folded"}));
+    views.push(json!({"type":"step","step":501}));
+    views.push(json!({"type":"step","step":502}));
+    ui.show_tool_views(views)?;
+    assert_eq!(ui.active_step(), 502);
+    assert_eq!(ui.tools.folds, 1);
+    assert!(
+        ui.tools
+            .group_label(false)
+            .unwrap()
+            .contains(&crate::console_tools::group_title(total, false))
+    );
+    let log = ui.tool_log();
+    assert_eq!(log.last_number(), total);
+    assert_eq!(log.list_since(0).len(), LIMIT);
+    for (number, step, _) in log.list_since(0) {
+        assert_eq!(step, number as u64);
+        assert!(
+            log.details(number, false)
+                .unwrap()
+                .contains(&format!("reply-{number}!"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn overflowing_shell_previews_do_not_hide_the_final_result_or_the_next_step() -> io::Result<()> {
+    use crate::console_tools::{LIMIT, ToolViews};
+    use serde_json::json;
+    let mut ui = tests::decoder();
+    let mut views = ToolViews::default();
+    views.push(json!({"type":"step","step":9}));
+    views.push(json!({"type":"tool","name":"shell","id":"a","arguments":"{}"}));
+    for _ in 0..500 {
+        views.push(json!({"type":"shell_preview","delta":"still running"}));
+    }
+    views.push(json!({"type":"tool_result","id":"a","text":"ERROR: denied"}));
+    views.push(json!({"type":"step","step":10}));
+    views.push(json!({"type":"tool","name":"read","id":"b"}));
+    assert_eq!(views.frames.len(), LIMIT * 2);
+    ui.show_tool_views(views)?;
+    let log = ui.tool_log();
+    assert_eq!(log.last_number(), 2);
+    assert_eq!(log.pending_number(&json!("a")), None);
+    let failed = log.list_since(0).next_back().unwrap();
+    assert_eq!(failed.0, 1);
+    assert!(
+        failed
+            .2
+            .contains(&format!("[{}]", crate::labels::UI.failed))
+    );
+    let details = log.details(1, false).unwrap();
+    assert!(details.contains("denied") && !details.contains("still running"));
+    assert_eq!(log.pending_number(&json!("b")), Some(2));
+    assert_eq!(
+        log.list_since(0)
+            .map(|(_, step, _)| step)
+            .collect::<Vec<_>>(),
+        [10, 9]
+    );
     Ok(())
 }
 

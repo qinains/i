@@ -2296,7 +2296,12 @@ import sys,time
 if "models" in sys.argv:
     from pathlib import Path
     with Path(__file__).with_name('catalog-count').open('a') as f: f.write('x')
-    time.sleep(.4)
+    # Startup maintenance also fetches models. Keep the cache cold until the click.
+    release = Path(__file__).with_name('release-catalog')
+    deadline = time.monotonic() + 12
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert release.exists(), 'catalog fixture was not released'
 print('{"models":[{"slug":"fixture-one"},{"slug":"fixture-two"}],"accounts":[{"active":true,"signed_in":true,"email":"test@example.invalid"}]}')
 ''')
     plugin.chmod(0o755)
@@ -2339,7 +2344,9 @@ for line in sys.stdin:
                 console.wait(lambda:b'WORK_WAIT' in console.data)
             console.send('中文草稿')
             click_field('fixture-one auto' if fixed else 'fixture-two auto')
-            if fixed: console.wait(lambda:b'Loading models' in console.data)
+            if fixed:
+                console.wait(lambda:b'Loading models' in console.data)
+                (data/'release-catalog').touch()
             console.wait(lambda:b'Choose a model' in console.data and model.encode() in console.data)
             if fixed:
                 catalog_calls = (data/'catalog-count').read_text()

@@ -79,7 +79,7 @@ pub(crate) struct RunSignals {
     pub(super) goal_draft: Mutex<Option<String>>,
     pub(super) goal_revised: AtomicBool,
     pub(super) step_limit: AtomicBool,
-    pub(super) tool_views: Mutex<VecDeque<Value>>,
+    pub(super) tool_views: Mutex<console_tools::ToolViews>,
     pub(super) net: Option<super::dashboard::Samples>,
     pub(super) draft_context_limit: AtomicBool,
     pub(super) submission_unknown: AtomicBool,
@@ -325,10 +325,7 @@ pub(crate) fn relay(
                                     if view["type"] == "tool_result" {
                                         signals.completed_tools.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    let mut views = signals.tool_views.lock().unwrap();
-                                    if views.len() < console_tools::LIMIT * 2 {
-                                        views.push_back(view);
-                                    }
+                                    signals.tool_views.lock().unwrap().push(view);
                                 } else if let Some(ms) = event
                                     .strip_prefix(b":tool-done:")
                                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -395,6 +392,11 @@ pub(super) struct Running {
     pub(super) draft: Option<Task>,
 }
 impl RunSignals {
+    fn show_tools(&self, ui: &mut Ui) -> Result<()> {
+        let views = std::mem::take(&mut *self.tool_views.lock().unwrap());
+        Ok(ui.show_tool_views(views)?)
+    }
+
     pub(super) fn supersede_approval(
         &self,
         pending: &AtomicBool,
@@ -514,7 +516,7 @@ fn relay_separates_drafts_tool_views_and_approval_from_stale_or_malformed_frames
         console_tools::LIMIT * 2
     );
     assert_eq!(
-        signals.tool_views.lock().unwrap().len(),
+        signals.tool_views.lock().unwrap().frames.len(),
         console_tools::LIMIT * 2
     );
     let mut reply = Vec::new();
@@ -560,6 +562,64 @@ fn detached_relay_never_downgrades_scoped_approval_or_prints_network_samples() -
     assert_eq!(denied.id, 18);
     assert_eq!(denied.decision, Decision::Deny);
     assert!(signals.local_approval.lock().unwrap().is_none());
+    Ok(())
+}
+
+#[test]
+fn relay_keeps_the_latest_calls_and_scoped_approval_when_the_ui_falls_behind() -> Result<()> {
+    let signals = RunSignals::default();
+    let pending = AtomicBool::new(false);
+    let mut ui = crate::console_ui::tests::decoder();
+    let send = |input: &str| {
+        let mut visible = Vec::new();
+        relay(
+            input.as_bytes(),
+            &mut visible,
+            &pending,
+            Some("k"),
+            Some(&signals),
+        )?;
+        assert!(visible.is_empty());
+        Ok::<_, anyhow::Error>(())
+    };
+    let pair = |n: usize| {
+        let id = n.to_string();
+        let call = json!({"type":"tool","id":id,"name":"shell","arguments":"{}"});
+        let result = json!({"type":"tool_result","id":id,"display":{"output":"ok"}});
+        format!("\x1ek:tool-view:{call}\x1e\x1ek:tool-view:{result}\x1e")
+    };
+    send(&pair(1))?;
+    signals.show_tools(&mut ui)?;
+    // As in the live-selection PTY check, let the backend finish before the next draw.
+    let mut burst = String::from("\x1ek:tool-view:{\"type\":\"step\",\"step\":7}\x1e");
+    for n in 2..=60 {
+        burst.push_str(&pair(n));
+    }
+    burst.push_str("\x1ek:tool-approval:42\x1e");
+    send(&burst)?;
+    assert!(pending.swap(false, Ordering::AcqRel));
+    let mut reply = Vec::new();
+    signals.reply_approval(&mut reply, Decision::Deny)?;
+    assert_eq!(
+        serde_json::from_slice::<Reply>(&reply)?,
+        Reply {
+            id: 42,
+            decision: Decision::Deny
+        }
+    );
+    assert_eq!(signals.completed_tools.load(Ordering::Relaxed), 60);
+    signals.show_tools(&mut ui)?;
+    let log = ui.tool_log();
+    assert_eq!(log.last_number(), 60);
+    assert_eq!(log.list_since(0).len(), console_tools::LIMIT);
+    for (n, (number, step, _)) in (13..=60).zip(log.list_since(0).rev()) {
+        assert_eq!((number, step), (n, 7));
+        assert!(log.settled_success(n));
+    }
+    send(&pair(61))?;
+    signals.show_tools(&mut ui)?;
+    assert_eq!(ui.tool_log().last_number(), 61);
+    assert!(ui.tool_log().settled_success(61));
     Ok(())
 }
 
@@ -762,7 +822,7 @@ fn frames_drive_localized_footer_without_printing_control_bytes() {
         Some(RunProgress::Reads { done: 2, total: 4 })
     ));
     assert_eq!(signals.completed_tools.load(Ordering::Relaxed), 0);
-    assert!(signals.tool_views.lock().unwrap().is_empty());
+    assert!(signals.tool_views.lock().unwrap().frames.is_empty());
     assert_eq!(send("reads-done"), Phase::Thinking);
     assert!(matches!(send("compacting"), Phase::Compacting));
     assert!(matches!(signals.phase(true, true), Phase::Approval));
@@ -903,8 +963,7 @@ impl Running {
         (phase, label)
     }
     pub(super) fn show_tools(&self, ui: &mut Ui) -> Result<()> {
-        let events = std::mem::take(&mut *self.signals.tool_views.lock().unwrap());
-        Ok(ui.tool_events(events)?)
+        self.signals.show_tools(ui)
     }
     pub(super) fn timing(&self) -> TurnTiming {
         let now = self.exited.map_or_else(Instant::now, |(_, exit)| exit);

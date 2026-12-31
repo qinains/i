@@ -9,6 +9,98 @@ use std::{
 pub(super) const FRAME_LIMIT: usize = 256 * 1024;
 pub(super) const LIMIT: usize = 48;
 
+// The stderr reader must keep draining control frames (notably approvals) even
+// when the UI is paused. Only compact the display stream, and only on overflow.
+#[derive(Default)]
+pub(super) struct ToolViews {
+    // A compacted step belongs before the next retained event, not at the start
+    // of the batch. Keep it out of the wire format and out of result matching.
+    pub frames: VecDeque<(Option<u64>, Value)>,
+    pending_step: Option<u64>,
+    pub skipped: usize,
+    pub folds: usize,
+}
+
+impl ToolViews {
+    pub fn push(&mut self, event: Value) {
+        self.frames.push_back((self.pending_step.take(), event));
+        if self.frames.len() <= LIMIT * 2 {
+            return;
+        }
+        if let Some(i) = self
+            .frames
+            .iter()
+            .position(|(_, e)| !matches!(e["type"].as_str(), Some("tool" | "tool_result")))
+        {
+            self.remove(i);
+            return;
+        }
+
+        let calls = self.frames.iter().filter(|(_, e)| e["type"] == "tool");
+        if calls.count() > LIMIT {
+            // Evict the oldest call and its result, which may not be adjacent.
+            let i = self
+                .frames
+                .iter()
+                .position(|(_, e)| e["type"] == "tool")
+                .unwrap();
+            let call = self.remove(i);
+            self.skipped += 1;
+            if let Some(offset) = self
+                .frames
+                .iter()
+                .skip(i)
+                .position(|(_, e)| e["type"] == "tool_result" && e["id"] == call["id"])
+            {
+                self.remove(i + offset);
+            }
+        } else {
+            // More results than slots: prefer results of calls still on screen
+            // over late completions for calls that have already rolled off.
+            let mut pending = std::collections::HashSet::new();
+            let i = self
+                .frames
+                .iter()
+                .position(|(_, e)| {
+                    if e["type"] == "tool" {
+                        pending.insert(&e["id"]);
+                        false
+                    } else {
+                        !pending.remove(&e["id"])
+                    }
+                })
+                .unwrap();
+            self.remove(i);
+        }
+    }
+
+    fn remove(&mut self, i: usize) -> Value {
+        let (mut step, event) = self.frames.remove(i).unwrap();
+        if event["type"] == "step" {
+            step = event["step"].as_u64().or(step);
+        } else if event["type"] == "lifecycle" && event["phase"] == "context.folded" {
+            self.folds += 1;
+        }
+        let next = self
+            .frames
+            .get_mut(i)
+            .map_or(&mut self.pending_step, |(s, _)| s);
+        *next = next.or(step);
+        event
+    }
+
+    pub fn into_events(self) -> VecDeque<Value> {
+        let mut events = VecDeque::with_capacity(self.frames.len());
+        let step = |n| serde_json::json!({"type":"step", "step":n});
+        for (before, event) in self.frames {
+            events.extend(before.map(step));
+            events.push_back(event);
+        }
+        events.extend(self.pending_step.map(step));
+        events
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ToolLog {
     pub changes_only: bool,
@@ -250,6 +342,11 @@ impl ToolLog {
     }
     pub fn last_number(&self) -> usize {
         self.next
+    }
+
+    pub fn skip_evicted(&mut self, skipped: usize) {
+        // If any calls were skipped, the incoming suffix fills the entire log.
+        self.next += skipped;
     }
 
     pub fn snapshot_since(&self, number: usize) -> Self {
