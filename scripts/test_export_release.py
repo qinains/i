@@ -1,6 +1,6 @@
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import runpy
 import shutil
 import sys
@@ -14,6 +14,18 @@ spec.loader.exec_module(release)
 
 
 class ExportPolicyTests(unittest.TestCase):
+    def test_inventory_uses_portable_paths_and_hashes_the_copied_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "index.md"
+            target.write_bytes(b"abc")
+            expected = {
+                "path": "docs/index.md",
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            }
+            for relative in (PurePosixPath("docs/index.md"), PureWindowsPath(r"docs\index.md")):
+                with self.subTest(relative=relative):
+                    self.assertEqual(release.inventory_entry(relative, target), expected)
+
     def test_cli_exports_only_public_files_and_inventory_without_git(self):
         public = [
             ".gitleaks.toml", "AGENTS.md", "CHANGELOG.md", "docs/index.md",

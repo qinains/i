@@ -65,6 +65,10 @@ def source_files(source):
     return sorted(paths)
 
 
+def inventory_entry(relative, target):
+    return {"path": relative.as_posix(), "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination", default="dist/release-source", help="fresh snapshot path inside dist/")
@@ -88,7 +92,7 @@ def main(argv=None):
             target = staging / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
-            inventory.append({"path": str(relative), "sha256": hashlib.sha256(target.read_bytes()).hexdigest()})
+            inventory.append(inventory_entry(relative, target))
     staging.rename(destination)
     inventory_name = "release-inventory.json" if destination.name == "release-source" else destination.name + "-inventory.json"
     (destination.parent / inventory_name).write_text(json.dumps(inventory, indent=2) + "\n")
