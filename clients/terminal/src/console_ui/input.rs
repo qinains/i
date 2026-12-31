@@ -448,15 +448,24 @@ impl Ui {
                 self.clear()?;
                 let mut keys = keys.into_iter();
                 while let Some(key) = keys.next() {
+                    // Legacy terminals send CR for both Enter and Shift+Enter. Never
+                    // steal a draft submission, an approval, or a picker confirmation.
+                    let empty_enter = key == Key::Enter
+                        && self.pending_question
+                        && !self.local_question
+                        && self.editor.text.is_empty()
+                        && self.images.is_empty()
+                        && self.media.is_none();
+                    if (key == Key::Questions || empty_enter)
+                        && !self.notes.open
+                        && self.picker.is_none()
+                        && !self.editor.approval_pending
+                    {
+                        self.pending.push_back(Input::Line("/questions".into()));
+                        self.deferred_keys.extend(keys);
+                        break;
+                    }
                     if key == Key::Questions {
-                        if !self.notes.open
-                            && self.picker.is_none()
-                            && !self.editor.approval_pending
-                        {
-                            self.pending.push_back(Input::Line("/questions".into()));
-                            self.deferred_keys.extend(keys);
-                            break;
-                        }
                         continue;
                     }
                     if let Key::Focus(focused) = key {

@@ -245,6 +245,26 @@ pub fn pending(path: &Path) -> Result<Vec<Value>> {
     Ok(live(path)?.items)
 }
 
+/// Check a single read-only snapshot before releasing a session's in-memory
+/// draft copies. Never settle, mark reviewed or enqueue work just to switch.
+pub fn can_leave<'a>(
+    path: &Path,
+    drafts: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<bool> {
+    let inbox = live(path)?;
+    if !inbox.items.is_empty() || !inbox.followups.is_empty() || inbox.admission.is_some() {
+        return Ok(false);
+    }
+    let saved = inbox
+        .held
+        .iter()
+        .map(|row| (row["id"].as_str(), row["text"].as_str()))
+        .collect::<HashSet<_>>();
+    Ok(drafts
+        .into_iter()
+        .all(|(id, text)| saved.contains(&(Some(id), Some(text)))))
+}
+
 fn update<T>(path: &Path, edit: impl FnOnce(&mut Vec<Value>) -> Result<(T, bool)>) -> Result<T> {
     change(path, |inbox| edit(&mut inbox.items))
 }

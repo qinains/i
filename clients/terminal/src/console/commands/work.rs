@@ -593,7 +593,7 @@ impl Work<'_> {
             let questions = task.signals.questions.lock().unwrap().count();
             if questions > 0 {
                 lines.push(format!(
-                    "? {questions} · Shift+Enter /questions · /events question"
+                    "? {questions} · Ctrl+O / Shift+Enter · /questions · /events question"
                 ));
             }
             queue.feedback.input_summary(&mut lines);

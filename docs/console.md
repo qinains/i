@@ -1102,8 +1102,12 @@ pending ID, not an answer. Its `kind` controls the scheduler:
   does not answer this question.
 
 Waiting does not poll the model. See [Harness events](harness-events.md).
-Shift+Enter (CSI u or modifyOtherKeys) or `/questions` opens the first pending
-question without replacing the main draft. Use `/reply ID 2`,
+Press Ctrl+O or use `/questions` to open the first pending question without
+replacing the main draft. Shift+Enter also works in terminals that distinguish
+it from Enter (CSI u or modifyOtherKeys). If your terminal sends ordinary
+Enter instead, use it **with an empty prompt** while a question is pending.
+This opens the question; it does not answer it. With a draft, use Ctrl+O so
+Enter does not submit your draft. Use `/reply ID 2`,
 `/reply ID B: details`, `/reply ID TEXT` or `/skip ID` for a specific question.
 Replies are separate user events, never tool authorizations. Web shows one
 card per pending question, with choice, additional text and skip controls.
@@ -1151,8 +1155,13 @@ prompt. Reply with a new message; the old tool call is never retried.
 ## Sessions and status line
 
 `/new` starts a fresh session without deleting the old one or calling a model.
-`/resume` lists saved sessions for the current workspace, newest first. Use Up/Down and
+`/resume` lists saved sessions for the current workspace, newest first, with the
+age of the last session file update (for example, `5m ago`). Use Up/Down and
 Enter or type the number; Esc cancels. `/resume NAME` also accepts the original session ID.
+You can use `/resume` again after opening a session with saved local input.
+That input stays in its original session. Return there and use `/restore` to
+copy it to your draft without sending it. Running tasks, queued work and
+input held only in memory still block switching.
 If the target session cannot be bound, the current session and Share link stay
 active. A successful switch stops the old bridge; it does not transfer the
 old link to the new workspace conversation.
@@ -1300,15 +1309,15 @@ do not get this replay. `network_retries: 0` disables retries. See
 [network policy](network.md) for retry limits and response failures.
 
 Local interactive sessions share a disposable 32 MiB emergency file in the
-desktop cache, created only when more than 1 GiB will remain free.
-At 1 GiB or less on the workspace or session volume, the next
+desktop cache, created only when more than 2 GiB will remain free.
+At 2 GiB or less on the workspace or session volume, the next
 model step gets a transient storage warning, not a new authorization. It asks
 the model to verify free space and clean only its own disposable task outputs.
 On disk exhaustion the host can release the reserve, retain previews instead
 of full tool output, and retry an unambiguous checkpoint once. It never retries
 a tool for this reason. If an editable context snapshot still cannot be saved,
 the local worker keeps the current rows in memory and flags the next model
-request even if the 1 GiB warning already fired. The next sync retries the
+request even if the 2 GiB warning already fired. The next sync retries the
 snapshot without sealing stale rows or overwriting intervening edits. This
 does not make unsaved edits durable. If durable writes are still unsafe, free space manually;
 an interrupted journal write requires reopening the session. Shared tasks do

@@ -2549,10 +2549,13 @@ fn console_run(
                 action,
                 &command[1..],
                 || {
-                    Ok(lifecycle.active()
-                        || lifecycle.exiting
-                        || queue.busy()
-                        || !steering::pending(&inbox)?.is_empty())
+                    if lifecycle.active() || lifecycle.exiting {
+                        return Ok(true);
+                    }
+                    if action == "/resume" {
+                        return Ok(!queue.can_resume(&inbox)?);
+                    }
+                    Ok(queue.busy() || !steering::pending(&inbox)?.is_empty())
                 },
                 &mut resume_choices,
             )?

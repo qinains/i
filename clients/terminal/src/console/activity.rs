@@ -292,11 +292,13 @@ impl Activity<'_> {
             labels.insert(0, format!("[{}]", ACTIVITY.loading));
         }
         feedback.append_labels(&mut labels);
-        if let Some(task) = running {
-            let count = task.signals.questions.lock().unwrap().count();
-            if count > 0 {
-                labels.insert(0, format!("? {count} · Shift+Enter /questions"));
-            }
+        let questions = running.map_or(0, |task| task.signals.questions.lock().unwrap().count());
+        ui.pending_question = questions > 0;
+        if ui.pending_question {
+            labels.insert(
+                0,
+                format!("? {questions} · Ctrl+O / Shift+Enter · /questions"),
+            );
         }
         let mut timings = super::timing::with_goal(layout, timings, goal_timer);
         if running.is_none()

@@ -4,7 +4,7 @@ use std::{path::Path, time::Duration};
 pub(super) use i_session::state::storage::full;
 use i_session::state::storage::{self, EMERGENCY, MIN_FREE as RESERVE};
 const MAX_DELAY: u64 = 30;
-const WARN: u64 = 1024 * 1024 * 1024;
+const WARN: u64 = 2 * 1024 * 1024 * 1024;
 
 // Keep the runtime diagnostic independent of the UI locale and workspace files.
 #[derive(serde::Deserialize)]
@@ -95,16 +95,22 @@ pub(super) fn warning(
     if !local() {
         return None;
     }
-    let low = |p: &Path| {
-        volume(p)
-            .ok()
-            .and_then(|v| i_services::available_space(v).ok())
-            .is_some_and(|n| n <= WARN)
-    };
+    warning_with(workspace, session, failed, |path| {
+        i_services::available_space(volume(path).ok()?).ok()
+    })
+}
+
+fn warning_with(
+    workspace: &Path,
+    session: Option<&Path>,
+    failed: bool,
+    available: impl Fn(&Path) -> Option<u64>,
+) -> Option<&'static str> {
+    let low = |path: &Path| available(path).is_some_and(|bytes| bytes <= WARN);
     let reason = if failed {
         "Local storage: No space left on device (ENOSPC) during a write. Tool results may only have previews. The working transcript may be stale; do not edit it until storage recovers."
     } else if low(workspace) || session.is_some_and(low) {
-        "Local storage: 1 GiB or less available on workspace or session volume."
+        "Local storage: 2 GiB or less available on workspace or session volume."
     } else {
         return None;
     };
@@ -220,15 +226,40 @@ async fn wait_until(
 mod tests {
     use super::*;
     #[test]
+    fn warning_checks_both_volumes_without_treating_unknown_space_as_full() {
+        let workspace = Path::new("project");
+        let session = Path::new("session");
+        let threshold = 2 * 1024 * 1024 * 1024;
+        let check = |project, saved| {
+            warning_with(workspace, Some(session), false, |path| match path {
+                p if p == workspace => project,
+                p if p == session => saved,
+                _ => panic!("unexpected path"),
+            })
+        };
+        let enough = Some(threshold + 1);
+        assert_eq!(check(enough, enough), None);
+        assert_eq!(check(None, None), None);
+        let warning = check(Some(threshold), enough).unwrap();
+        assert!(warning.contains("2 GiB or less"));
+        assert_eq!(check(enough, Some(threshold)), Some(warning));
+        assert_eq!(check(None, Some(threshold - 1)), Some(warning));
+        let failed = warning_with(workspace, None, true, |_| {
+            panic!("write failure takes precedence")
+        });
+        assert!(failed.unwrap().contains("ENOSPC"));
+    }
+
+    #[test]
     fn storage_locales_and_diagnostic_branches() {
         assert!(diagnostic(true, false).contains("ENOSPC"));
-        assert!(diagnostic(false, true).contains("1 GiB"));
+        assert!(diagnostic(false, true).contains("2 GiB"));
         assert!(!skipped_compaction().is_empty());
         assert_ne!(skipped_compaction(), deferred_save());
         let cn = messages("zh_CN.UTF-8");
         assert_eq!(
             cn.diagnostic(false, true),
-            "[工作区或会话所在磁盘的可用空间不超过 1 GiB。 正在通知模型。]"
+            "[工作区或会话所在磁盘的可用空间不超过 2 GiB，请及时清理空间。 正在通知模型。]"
         );
         assert!(cn.diagnostic(true, false).contains("未通知模型"));
         assert_eq!(messages("zh-Hant-HK").workspace, "工作區");
@@ -240,7 +271,7 @@ mod tests {
         for (lang, row) in all.as_object().unwrap() {
             let m = messages(lang);
             assert_eq!(row["low"], m.low);
-            assert!(m.low.contains("1 GiB") && m.full.contains("ENOSPC"));
+            assert!(m.low.contains("2 GiB") && m.full.contains("ENOSPC"));
             assert!(m.stop.contains("16 MiB") && m.stop.matches("{volume}").count() == 1);
             assert_ne!(m.notifying, m.omitted);
         }

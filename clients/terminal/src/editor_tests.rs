@@ -22,7 +22,12 @@ fn async_question_shortcut_and_custom_answer_keep_the_main_draft() {
     let mut ui = decoder();
     let (sender, input) = mpsc::sync_channel(2);
     ui.input = input;
-    for bytes in [b"draft\x1b[13;2u".as_slice(), b"\x1b[27;2;13~"] {
+    for bytes in [
+        b"draft\x1b[13;2u".as_slice(),
+        b"\x1b[27;2;13~",
+        b"\x0f",
+        b"\x1b[13;2:1u",
+    ] {
         sender.send(RawInput::Bytes(bytes.to_vec())).unwrap();
         assert!(
             matches!(ui.next(Duration::ZERO).unwrap(), Some(Input::Line(line)) if line == "/questions")
@@ -47,6 +52,24 @@ fn async_question_shortcut_and_custom_answer_keep_the_main_draft() {
         Some(Input::Picked(PickerKind::AsyncQuestion(key), value)) if key == id && value == "/answer SQLite"));
     ui.close_picker().unwrap();
     assert_eq!(ui.editor.text, "draft");
+}
+
+#[test]
+fn plain_enter_only_opens_questions_from_an_empty_composer() {
+    let mut ui = decoder();
+    let (sender, input) = mpsc::sync_channel(2);
+    ui.input = input;
+    ui.pending_question = true;
+    sender.send(RawInput::Bytes(b"\r".to_vec())).unwrap();
+    assert!(
+        matches!(ui.next(Duration::ZERO).unwrap(), Some(Input::Line(line)) if line == "/questions")
+    );
+    sender
+        .send(RawInput::Bytes(b"ordinary text\r".to_vec()))
+        .unwrap();
+    assert!(
+        matches!(ui.next(Duration::ZERO).unwrap(), Some(Input::Line(line)) if line == "ordinary text")
+    );
 }
 
 #[test]
@@ -1057,6 +1080,7 @@ pub(crate) fn decoder() -> Ui {
         footer: None,
         picker: None,
         local_question: false,
+        pending_question: false,
         session: None,
         goal_hit: None,
         back_to_bottom_row: None,

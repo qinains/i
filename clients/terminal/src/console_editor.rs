@@ -159,7 +159,7 @@ impl Keys {
                     b"\x1b[B" => Some(Key::Next),
                     b"\x1b[5~" => Some(Key::PageUp),
                     b"\x1b[6~" => Some(Key::PageDown),
-                    b"\x1b[13;2u" | b"\x1b[27;2;13~" => Some(Key::Questions),
+                    b"\x1b[13;2u" | b"\x1b[13;2:1u" | b"\x1b[27;2;13~" => Some(Key::Questions),
                     b"\x1b[1;5F" | b"\x1b[4;5~" | b"\x1b[8;5~" => Some(Key::HistoryBottom),
                     b"\x1b[I" => Some(Key::Focus(true)),
                     b"\x1b[O" => Some(Key::Focus(false)),
@@ -188,6 +188,7 @@ impl Keys {
                     21 => Some(Key::Clear),
                     20 => Some(Key::ToggleToolMouse),
                     7 => Some(Key::Upgrade),
+                    15 => Some(Key::Questions), // Ctrl+O, including terminals without CSI u
                     16 => Some(Key::Improve),
                     22 => Some(Key::Clipboard),
                     11 => Some(Key::Kill),

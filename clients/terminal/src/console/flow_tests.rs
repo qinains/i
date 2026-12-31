@@ -1551,7 +1551,10 @@ fn async_picker_records_one_answer_and_a_skip_while_the_worker_continues() -> Re
             ("> B. Scenic", "\r"),
             ("Re: Route?", "/reply 11111111 1\r"),
             ("unknown question", "/jobs\r"),
-            ("? 1 · Shift+Enter /questions", "/skip 22222222\r"),
+            (
+                "? 1 · Ctrl+O / Shift+Enter · /questions",
+                "/skip 22222222\r",
+            ),
             ("Re: Stop?", "/questions\r"),
             ("No pending questions", "\x03"),
         ],

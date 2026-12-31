@@ -61,6 +61,26 @@ impl Queue {
     pub fn busy(&self) -> bool {
         self.ready() || self.has_held()
     }
+    pub fn can_resume(&self, inbox: &Path) -> Result<bool> {
+        if self.ready() {
+            return Ok(false);
+        }
+        let mut drafts = Vec::with_capacity(self.held.len());
+        for task in &self.held {
+            let Some((path, id)) = &task.held_input else {
+                return Ok(false);
+            };
+            if path != inbox
+                || !task.images.is_empty()
+                || !task.unstaged_images.is_empty()
+                || !task.memory.is_empty()
+            {
+                return Ok(false);
+            }
+            drafts.push((id.as_str(), task.text.as_str()));
+        }
+        steering::can_leave(inbox, drafts)
+    }
     pub fn counts(&self, inbox: &Path) -> Result<(usize, usize)> {
         Ok((
             self.ready.len() + steering::pending(inbox)?.len(),
@@ -638,6 +658,58 @@ fn dispatch_without_checkpoint_interruption_and_exit_have_distinct_outcomes() ->
 }
 
 #[test]
+fn resume_requires_matching_durable_drafts_and_no_runnable_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = dir.path().join("session.json");
+    let inbox = steering::session_path(dir.path(), &session)?;
+    let other = steering::session_path(dir.path(), &dir.path().join("other.json"))?;
+    let mut queue = Queue::default();
+    assert!(queue.can_resume(&inbox)?);
+    queue.followup("review later", Some(&inbox))?;
+    assert!(!queue.can_resume(&inbox)?);
+    drop(queue);
+    let mut queue = Queue::default();
+    assert!(!queue.can_resume(&inbox)?);
+    queue.settle(&inbox, &session, false)?;
+    let saved = std::fs::read(&inbox)?;
+    assert!(queue.busy());
+    assert!(queue.can_resume(&inbox)?);
+    assert!(!queue.can_resume(&other)?);
+    queue.held.push_back("only in memory".into());
+    assert!(!queue.can_resume(&inbox)?);
+    queue.held.pop_back();
+    queue.held[0].unstaged_images.push(vec![1]);
+    assert!(!queue.can_resume(&inbox)?);
+    queue.held[0].unstaged_images.clear();
+    queue.held[0].images.push((
+        tempfile::NamedTempFile::new_in(dir.path())?,
+        "preview".into(),
+    ));
+    assert!(!queue.can_resume(&inbox)?);
+    assert!(queue.held[0].images[0].0.path().is_file());
+    queue.held[0].images.clear();
+    queue.held[0].memory.push("unsubmitted reference".into());
+    assert!(!queue.can_resume(&inbox)?);
+    queue.held[0].memory.clear();
+    queue.held[0].text.push('!');
+    assert!(!queue.can_resume(&inbox)?);
+    queue.held[0].text.pop();
+    assert_eq!(std::fs::read(&inbox)?, saved);
+    std::fs::write(&inbox, b"bad snapshot")?;
+    assert!(queue.can_resume(&inbox).is_err());
+    assert_eq!(queue.held[0].text, "review later");
+    std::fs::write(&inbox, &saved)?;
+    assert!(queue.can_resume(&inbox)?);
+    queue.settle(&other, &dir.path().join("other.json"), false)?;
+    assert!(!queue.busy());
+    queue.settle(&inbox, &session, false)?;
+    assert_eq!(queue.held.len(), 1);
+    assert_eq!(queue.held[0].text, "review later");
+    assert!(queue.dispatch(&inbox)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn restart_recovers_only_unowned_followups_and_restore_survives_editor_loss() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let session = dir.path().join("session.json");
@@ -681,10 +753,13 @@ fn rejected_admission_reuses_its_own_held_copy_not_an_identical_older_draft() ->
     let mut q = Queue::default();
     let mut ui = crate::console_ui::tests::decoder();
     let (older, _) = steering::enqueue_local(&inbox, "same")?;
+    assert!(!q.can_resume(&inbox)?);
     q.settle(&inbox, &session, false)?;
+    assert!(q.can_resume(&inbox)?);
     let (_, admission) =
         steering::begin_console_task(&inbox, false, None, Some((&session, "same")), None, &[])?;
     let admission = admission.unwrap();
+    assert!(!q.can_resume(&inbox)?);
     q.recover(&mut ui, &inbox, &session)?;
     let rejected = || {
         let mut task = Task::from("same");

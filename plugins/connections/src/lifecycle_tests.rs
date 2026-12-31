@@ -787,6 +787,7 @@ async fn negotiated_transport_never_replays_incomplete_function_arguments() {
         }
         let mut wire =
             String::from("data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n");
+        let mut delta_wire = String::new();
         for (event, last) in [
             (
                 json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item1","call_id":"c","name":"read","status":"in_progress"}}),
@@ -806,6 +807,9 @@ async fn negotiated_transport_never_replays_incomplete_function_arguments() {
             ),
         ] {
             wire.push_str(&format!("data: {event}\n\n"));
+            if last == "function_arguments_delta" {
+                delta_wire.clone_from(&wire);
+            }
             fixture.exchange.lock().unwrap().interrupted_sse = Some(wire.clone());
             let err = backend
                 .complete(request.clone(), &mut prefix)
@@ -901,7 +905,11 @@ async fn negotiated_transport_never_replays_incomplete_function_arguments() {
         tail.push_str(&" ".repeat(24_628 - tail.len()));
         wire.push_str(&tail);
         fixture.exchange.lock().unwrap().interrupted_sse = Some(wire);
-        let err = backend.complete(request, &mut prefix).await.err().unwrap();
+        let err = backend
+            .complete(request.clone(), &mut prefix)
+            .await
+            .err()
+            .unwrap();
         let frame = crate::cli::error_reply(json!(4), err);
         let diagnostic = frame["error"].as_str().unwrap();
         assert!(diagnostic.contains("first_non_text=function_call; completed=false; tail_bytes=24628; last_event=unknown_event"), "{diagnostic}");
@@ -912,6 +920,28 @@ async fn negotiated_transport_never_replays_incomplete_function_arguments() {
         assert_eq!(
             fixture.exchange.lock().unwrap().inference_versions,
             [expected; 8]
+        );
+        // Unlike a clean boundary after the delta, even a small trailing
+        // fragment precludes replay. Pad with an SSE comment, not user data.
+        let tail = "data: {\"type\":\"response.fun";
+        let padding = "x".repeat(33_654 - delta_wire.len() - tail.len() - 3);
+        fixture.exchange.lock().unwrap().interrupted_sse =
+            Some(format!(":{padding}\n\n{delta_wire}{tail}"));
+        let err = backend.complete(request, &mut prefix).await.err().unwrap();
+        let frame = crate::cli::error_reply(json!(5), err);
+        let diagnostic = frame["error"].as_str().unwrap();
+        assert!(
+            diagnostic.contains("content_type=missing; bytes=33654"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("first_non_text=function_call; completed=false; tail_bytes=27; last_event=function_arguments_delta"), "{diagnostic}");
+        assert_eq!(frame["diagnostic_phase"], "response_body");
+        assert_eq!(frame["recovery_hint"], "tool_stream_partial_frame");
+        assert_eq!(frame.as_object().unwrap().len(), 4, "{frame}");
+        assert!(!frame.to_string().contains("PRIVATE"));
+        assert_eq!(
+            fixture.exchange.lock().unwrap().inference_versions,
+            [expected; 9]
         );
         assert_eq!(fs::read(root.path().join("accounts.json")).unwrap(), before);
     }

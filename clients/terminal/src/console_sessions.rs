@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub(super) fn name(path: &Path) -> Option<&str> {
@@ -1658,6 +1658,19 @@ pub(super) struct SessionList {
     pub labels: Vec<String>,
 }
 
+fn updated_ago(now: SystemTime, modified: Option<SystemTime>) -> String {
+    let Some(then) = modified else {
+        return String::new();
+    };
+    let secs = now.duration_since(then).unwrap_or_default().as_secs();
+    match secs {
+        0..=59 => " · just now".into(),
+        60..=3599 => format!(" · {}m ago", secs / 60),
+        3600..=86399 => format!(" · {}h ago", secs / 3600),
+        _ => format!(" · {}d ago", secs / 86400),
+    }
+}
+
 pub(super) fn listing(store: &Path, dir: &Path, current: &Path) -> Result<SessionList> {
     let mut entries = Vec::new();
     match fs::read_dir(dir) {
@@ -1686,17 +1699,43 @@ pub(super) fn listing(store: &Path, dir: &Path, current: &Path) -> Result<Sessio
     }
     let mut ids = Vec::new();
     let mut labels = Vec::new();
-    for (index, (_, path)) in entries.iter().enumerate() {
+    let now = SystemTime::now();
+    for (index, (modified, path)) in entries.iter().enumerate() {
         let label = title(store, path);
+        let age = updated_ago(now, *modified);
         let suffix = if path == current { " (current)" } else { "" };
         ids.push(name(path).unwrap().to_owned());
-        labels.push(format!("{}. {label}{suffix}", index + 1));
+        labels.push(format!("{}. {label}{suffix}{age}", index + 1));
     }
     Ok(SessionList {
         heading,
         ids,
         labels,
     })
+}
+
+#[test]
+fn session_age_handles_clock_skew_missing_times_and_unit_boundaries() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(200_000);
+    assert_eq!(updated_ago(now, None), "");
+    assert_eq!(
+        updated_ago(now, Some(now + Duration::from_secs(10))),
+        " · just now"
+    );
+    for (seconds, expected) in [
+        (59, "just now"),
+        (60, "1m ago"),
+        (3599, "59m ago"),
+        (3600, "1h ago"),
+        (86399, "23h ago"),
+        (86400, "1d ago"),
+        (172800, "2d ago"),
+    ] {
+        assert_eq!(
+            updated_ago(now, Some(now - Duration::from_secs(seconds))),
+            format!(" · {expected}")
+        );
+    }
 }
 
 #[test]
@@ -1718,7 +1757,7 @@ fn session_picker_uses_the_first_journal_input_but_preserves_explicit_titles() -
     writer.commit(&[json!({"role":"user","content":[part]})], &Value::Null)?;
     let picked = list()?;
     assert_eq!(picked.ids, [id]);
-    assert_eq!(picked.labels, ["1. plan A (current)"]);
+    assert_eq!(picked.labels, ["1. plan A (current) · just now"]);
     assert_eq!(terminal_title(&store, &path).unwrap(), "i #aaaaaaaa");
     remember_title(&store, &path)?;
     assert_eq!(explicit_title(&store, &path).as_deref(), Some("plan A"));
@@ -1726,7 +1765,7 @@ fn session_picker_uses_the_first_journal_input_but_preserves_explicit_titles() -
     remember_title(&store, &path)?;
     let outside = store.join(path.file_name().unwrap());
     assert!(rename(&store, &outside, "wrong scope").is_err());
-    assert_eq!(list()?.labels, ["1. Pinned (current)"]);
+    assert_eq!(list()?.labels, ["1. Pinned (current) · just now"]);
     Ok(())
 }
 

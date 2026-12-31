@@ -183,6 +183,44 @@ class Console:
         termios.tcsetattr(self.slave,termios.TCSANOW,self.original)
         os.close(self.master);os.close(self.slave)
 
+def check_resume_with_saved_input(fixed):
+    import hashlib
+    with tempfile.TemporaryDirectory(prefix='i-resume-') as tmp:
+        root=Path(tmp).resolve()
+        c=Console(root,'/usr/bin/false',session='fresh',rows=18,
+                  terminal={'I_FIXED_COMPOSER':fixed,'I_LANG':'en'})
+        try:
+            workspace=next((root/'data/workspaces').iterdir())
+            sessions=workspace/'sessions'
+            sessions.mkdir(exist_ok=True)
+            for name in ('alpha','beta'):
+                path=sessions/(name+'.json')
+                path.write_text(json.dumps(dict(version=1,workspace=str(root),messages=[
+                    dict(role='user',content='question '+name),dict(role='assistant',content='reply '+name)])))
+                if name=='beta':
+                    old=time.time()-305
+                    os.utime(path,(old,old))
+            sid=hashlib.sha256(os.fsencode(sessions/'alpha.json')).hexdigest()
+            inbox=workspace/'steering'/(sid+'.json')
+            held=[dict(id='2'*32,text='SAVED-ONLY-A')]
+            inbox.write_text(json.dumps(dict(events=dict(session_id=sid,sequence=0,rows=[]),items=[],held=held)))
+            def expect(keys,marker):
+                start=len(c.data)
+                c.send(keys)
+                c.wait(lambda:marker in c.data[start:])
+            expect('/resume\r',b'2. beta')
+            expect('\r',b'Saved local input')
+            expect('/resume\r',b'2. beta')
+            assert b'5m ago' in c.data
+            expect('\x1b[B\r',b'session: beta;')
+            assert json.loads(inbox.read_bytes())['held']==held
+            assert b'SAVED-ONLY-A' not in c.data
+            expect('/resume alpha\r',b'Saved local input')
+            expect('/restore\r',b'SAVED-ONLY-A')
+            assert c.records()==[]
+            c.send('\x15/exit\r');c.finish(0,'resume with saved local input')
+        finally:c.close()
+
 def check_followup_recovery():
     import http.server
     import threading
@@ -421,7 +459,10 @@ def check_async_questions(restart=False, synchronous=False, kind=None, host=Fals
                     if host:
                         host_command(root,'question.answer')
                     else:
-                        console.send(b'\x1b[13;2u')
+                        # Legacy terminals report Shift+Enter as a plain CR.
+                        console.send(b'\r' if kind=='blocking' else b'\x1b[13;2u')
+                        console.wait(lambda: b'> A. SQLite' in console.data)
+                        assert len(requests)==1, 'opening a question must not answer it'
                         console.send(b'\r')
                 console.wait(lambda: len(requests)==3 and console.finished(1),15)
                 history = requests[1]['messages']
@@ -502,7 +543,7 @@ def check_async_questions(restart=False, synchronous=False, kind=None, host=Fals
                 console.finish(0,'restored reply history')
                 return
             console.send('kept draft')
-            console.send(b'\x1b[13;2u')
+            console.send(b'\x0f')  # Ctrl+O works without extended key reporting.
             console.send(b'\r')
             console.wait(lambda: len(requests)==4 and console.finished(1),15)
             answer = json.loads(requests[3]['messages'][-1]['content'])
@@ -520,6 +561,13 @@ if sys.argv[2:]==['--question-gates-only']:
         check_async_questions(kind=kind)
     print('PASS: blocking, decision, optional question gates')
     sys.exit(0)
+
+if not sys.argv[2:] or sys.argv[2:]==['--resume-only']:
+    for fixed in ('0','1'):
+        check_resume_with_saved_input(fixed)
+    if sys.argv[2:]:
+        print('PASS: /resume keeps saved input local to its session')
+        sys.exit(0)
 
 if sys.argv[2:]==['--questions-only']:
     check_async_questions()
@@ -2613,8 +2661,9 @@ else: print('任务完成',flush=True)
                     console.pump(.001)
             assert b'STREAM_DONE' not in console.data
             (work/'stop-stream').touch()
-            console.wait(lambda:console.finished(1))
-            assert b'STREAM_DONE' in console.data and console.screen.line()=='> '+draft
+            # The done notification may arrive before the last composer repaint.
+            console.wait(lambda: console.finished(1) and b'STREAM_DONE' in console.data
+                         and console.screen.line()=='> '+draft)
             assert console.records()==['tool-stream']
             print(f'tool stream fixed={fixed}: edit P95 {sorted(times)[37]:.2f} ms',flush=True)
             console.send(b'\x15/exit\r')

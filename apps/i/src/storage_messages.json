@@ -1,6 +1,6 @@
 {
   "en": {
-    "low": "Local storage: 1 GiB or less available on the workspace or session volume.",
+    "low": "Local storage: 2 GiB or less available on the workspace or session volume.",
     "full": "Write failed: disk full (ENOSPC). Tool results may be previews only. Do not edit the potentially stale transcript until space is available.",
     "notifying": "Notifying model.",
     "omitted": "Context full; model not notified.",
@@ -11,7 +11,7 @@
     "stop": "Low disk space ({volume}). Free 16 MiB plus room for a session snapshot, then resume. No automatic task replay."
   },
   "zh-CN": {
-    "low": "工作区或会话所在磁盘的可用空间不超过 1 GiB。",
+    "low": "工作区或会话所在磁盘的可用空间不超过 2 GiB，请及时清理空间。",
     "full": "磁盘已满，写入失败（ENOSPC）。工具结果可能只有预览。工作记录可能已过期，空间恢复前请勿编辑。",
     "notifying": "正在通知模型。",
     "omitted": "上下文已满，未通知模型。",
@@ -22,7 +22,7 @@
     "stop": "{volume}所在磁盘空间不足。请腾出 16 MiB 和保存会话快照所需的额外空间后再继续。任务未自动重跑。"
   },
   "zh-TW": {
-    "low": "工作區或工作階段所在磁碟的可用空間不超過 1 GiB。",
+    "low": "工作區或工作階段所在磁碟的可用空間不超過 2 GiB，請及時清理空間。",
     "full": "磁碟已滿，寫入失敗（ENOSPC）。工具結果可能只有預覽。工作記錄可能已過期，空間恢復前請勿編輯。",
     "notifying": "正在通知模型。",
     "omitted": "上下文已滿，未通知模型。",
@@ -33,7 +33,7 @@
     "stop": "{volume}所在磁碟空間不足。請騰出 16 MiB 和儲存工作階段快照所需的額外空間後再繼續。任務未自動重跑。"
   },
   "ja": {
-    "low": "作業領域またはセッション用ディスクの空き容量が 1 GiB 以下です。",
+    "low": "作業領域またはセッション用ディスクの空き容量が 2 GiB 以下です。",
     "full": "容量不足で書き込み失敗（ENOSPC）。ツール結果はプレビューのみの場合があります。記録が古い可能性があるため空き容量が戻るまで編集しないでください。",
     "notifying": "モデルに通知しています。",
     "omitted": "コンテキストが満杯のためモデルに通知できませんでした。",
@@ -44,7 +44,7 @@
     "stop": "{volume}の容量不足です。16 MiB とセッションのスナップショット用の容量を確保して再開してください。自動再実行はしていません。"
   },
   "ko": {
-    "low": "작업 공간 또는 세션 디스크의 여유 공간이 1 GiB 이하입니다.",
+    "low": "작업 공간 또는 세션 디스크의 여유 공간이 2 GiB 이하입니다.",
     "full": "디스크가 가득 차 쓰기 실패(ENOSPC). 도구 결과가 미리 보기만 표시될 수 있습니다. 기록이 오래되었을 수 있으니 공간 확보 전에는 편집하지 마세요.",
     "notifying": "모델에 알리는 중입니다.",
     "omitted": "컨텍스트가 가득 차 모델에 알리지 못했습니다.",
@@ -55,7 +55,7 @@
     "stop": "{volume} 디스크 공간이 부족합니다. 16 MiB와 세션 스냅샷 공간을 확보한 뒤 재개하세요. 자동 재실행하지 않았습니다."
   },
   "fr": {
-    "low": "Il reste au plus 1 GiB sur le disque de travail ou de session.",
+    "low": "Il reste au plus 2 GiB sur le disque de travail ou de session.",
     "full": "Écriture impossible, disque plein (ENOSPC). Résultats parfois limités aux aperçus. Ne modifiez pas la transcription potentiellement obsolète avant de libérer de l’espace.",
     "notifying": "Notification du modèle en cours.",
     "omitted": "Contexte plein, modèle non averti.",
@@ -66,7 +66,7 @@
     "stop": "Disque presque plein ({volume}). Libérez 16 MiB plus la place nécessaire à un instantané de session avant de reprendre. Aucune relance automatique."
   },
   "de": {
-    "low": "Auf dem Arbeits- oder Sitzungslaufwerk sind höchstens 1 GiB frei.",
+    "low": "Auf dem Arbeits- oder Sitzungslaufwerk sind höchstens 2 GiB frei.",
     "full": "Schreiben fehlgeschlagen: Datenträger voll (ENOSPC). Werkzeugergebnisse eventuell nur als Vorschau. Das möglicherweise veraltete Protokoll erst nach Freigabe von Speicherplatz bearbeiten.",
     "notifying": "Modell wird benachrichtigt.",
     "omitted": "Kontext voll, Modell nicht benachrichtigt.",
@@ -77,7 +77,7 @@
     "stop": "Zu wenig Speicherplatz ({volume}). Vor dem Fortsetzen 16 MiB plus Platz für einen Sitzungsschnappschuss freigeben. Keine automatische Wiederholung."
   },
   "es": {
-    "low": "Queda 1 GiB o menos en el disco del espacio de trabajo o de la sesión.",
+    "low": "Quedan 2 GiB o menos en el disco del espacio de trabajo o de la sesión.",
     "full": "Error de escritura: disco lleno (ENOSPC). Puede que solo haya vistas previas. No edites la transcripción posiblemente desactualizada hasta liberar espacio.",
     "notifying": "Avisando al modelo.",
     "omitted": "Contexto lleno; no se avisó al modelo.",
@@ -88,7 +88,7 @@
     "stop": "Poco espacio en disco ({volume}). Libera 16 MiB más espacio para una instantánea de sesión antes de reanudar. No se repitió la tarea automáticamente."
   },
   "it": {
-    "low": "Spazio disponibile sul disco di lavoro o di sessione: 1 GiB o meno.",
+    "low": "Spazio disponibile sul disco di lavoro o di sessione: 2 GiB o meno.",
     "full": "Scrittura fallita: disco pieno (ENOSPC). Potrebbero esserci solo anteprime. Non modificare la trascrizione potenzialmente obsoleta prima di liberare spazio.",
     "notifying": "Notifica al modello in corso.",
     "omitted": "Contesto pieno; modello non avvisato.",
@@ -99,7 +99,7 @@
     "stop": "Spazio insufficiente ({volume}). Libera 16 MiB più lo spazio per un’istantanea della sessione prima di riprendere. Nessuna riesecuzione automatica."
   },
   "pt": {
-    "low": "Resta 1 GiB ou menos no disco da área de trabalho ou da sessão.",
+    "low": "Restam 2 GiB ou menos no disco da área de trabalho ou da sessão.",
     "full": "Falha na gravação: disco cheio (ENOSPC). Pode haver apenas prévias dos resultados. Não edite a transcrição possivelmente desatualizada até liberar espaço.",
     "notifying": "Notificando o modelo.",
     "omitted": "Contexto cheio; modelo não notificado.",
@@ -110,7 +110,7 @@
     "stop": "Pouco espaço em disco ({volume}). Libere 16 MiB mais espaço para um instantâneo da sessão antes de retomar. Sem repetição automática."
   },
   "nl": {
-    "low": "Op de werk- of sessieschijf is nog maximaal 1 GiB vrij.",
+    "low": "Op de werk- of sessieschijf is nog maximaal 2 GiB vrij.",
     "full": "Schrijven mislukt: schijf vol (ENOSPC). Mogelijk zijn alleen voorbeelden beschikbaar. Bewerk het mogelijk verouderde transcript pas na het vrijmaken van ruimte.",
     "notifying": "Model wordt ingelicht.",
     "omitted": "Context vol; model niet ingelicht.",
@@ -121,7 +121,7 @@
     "stop": "Te weinig schijfruimte ({volume}). Maak 16 MiB plus ruimte voor een momentopname van de sessie vrij en hervat. Geen automatische herhaling."
   },
   "pl": {
-    "low": "Na dysku obszaru roboczego lub sesji pozostało najwyżej 1 GiB.",
+    "low": "Na dysku obszaru roboczego lub sesji pozostało najwyżej 2 GiB.",
     "full": "Błąd zapisu: dysk pełny (ENOSPC). Dostępne mogą być tylko podglądy. Nie edytuj potencjalnie nieaktualnego zapisu przed zwolnieniem miejsca.",
     "notifying": "Powiadamianie modelu.",
     "omitted": "Kontekst pełny; model nie został powiadomiony.",
@@ -132,7 +132,7 @@
     "stop": "Mało miejsca na dysku ({volume}). Przed wznowieniem zwolnij 16 MiB i miejsce na migawkę sesji. Bez automatycznego ponowienia."
   },
   "ru": {
-    "low": "На диске рабочей области или сеанса осталось не более 1 GiB.",
+    "low": "На диске рабочей области или сеанса осталось не более 2 GiB.",
     "full": "Ошибка записи: диск заполнен (ENOSPC). Может быть доступен только предпросмотр результатов. До освобождения места не редактируйте запись: она могла устареть.",
     "notifying": "Уведомляем модель.",
     "omitted": "Контекст заполнен, модель не уведомлена.",
@@ -143,7 +143,7 @@
     "stop": "Мало места на диске ({volume}). Перед продолжением освободите 16 MiB и место для снимка сеанса. Автоматического перезапуска не было."
   },
   "tr": {
-    "low": "Çalışma alanı veya oturum diskinde en fazla 1 GiB boş yer kaldı.",
+    "low": "Çalışma alanı veya oturum diskinde en fazla 2 GiB boş yer kaldı.",
     "full": "Yazma başarısız: disk dolu (ENOSPC). Yalnızca önizlemeler olabilir. Yer açana kadar güncelliğini yitirmiş olabilecek kaydı düzenlemeyin.",
     "notifying": "Modele bildiriliyor.",
     "omitted": "Bağlam dolu; modele bildirilmedi.",
@@ -154,7 +154,7 @@
     "stop": "Disk alanı yetersiz ({volume}). Devam etmeden önce 16 MiB ve oturum anlık görüntüsü için ek yer açın. Otomatik tekrar yapılmadı."
   },
   "vi": {
-    "low": "Ổ đĩa của không gian làm việc hoặc phiên còn tối đa 1 GiB.",
+    "low": "Ổ đĩa của không gian làm việc hoặc phiên còn tối đa 2 GiB.",
     "full": "Ghi thất bại: đầy đĩa (ENOSPC). Có thể chỉ có bản xem trước. Không sửa bản ghi có thể đã cũ cho đến khi có chỗ trống.",
     "notifying": "Đang thông báo cho mô hình.",
     "omitted": "Ngữ cảnh đã đầy; chưa thông báo cho mô hình.",
@@ -165,7 +165,7 @@
     "stop": "Thiếu dung lượng ({volume}). Hãy giải phóng 16 MiB và chỗ cho ảnh chụp phiên rồi tiếp tục. Tác vụ không tự chạy lại."
   },
   "th": {
-    "low": "ดิสก์พื้นที่ทำงานหรือเซสชันเหลือพื้นที่ไม่เกิน 1 GiB",
+    "low": "ดิสก์พื้นที่ทำงานหรือเซสชันเหลือพื้นที่ไม่เกิน 2 GiB",
     "full": "เขียนไม่สำเร็จเพราะดิสก์เต็ม (ENOSPC) อาจมีแค่ตัวอย่างผลลัพธ์ อย่าแก้ไขบันทึกที่อาจล้าสมัยจนกว่าจะมีพื้นที่ว่าง",
     "notifying": "กำลังแจ้งโมเดล",
     "omitted": "บริบทเต็ม ไม่ได้แจ้งโมเดล",
@@ -176,7 +176,7 @@
     "stop": "พื้นที่ดิสก์ไม่พอ ({volume}) โปรดเพิ่มพื้นที่ว่าง 16 MiB และพื้นที่สำหรับสแนปช็อตเซสชันก่อนดำเนินการต่อ ไม่มีการรันงานซ้ำอัตโนมัติ"
   },
   "ar": {
-    "low": "المساحة المتاحة على قرص العمل أو الجلسة لا تتجاوز 1 GiB.",
+    "low": "المساحة المتاحة على قرص العمل أو الجلسة لا تتجاوز 2 GiB.",
     "full": "فشلت الكتابة لامتلاء القرص (ENOSPC). قد تتوفر معاينات فقط. لا تعدّل السجل الذي قد يكون قديمًا قبل توفير مساحة.",
     "notifying": "جارٍ إخطار النموذج.",
     "omitted": "السياق ممتلئ؛ لم يُخطر النموذج.",
