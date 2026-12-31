@@ -9,6 +9,39 @@ import {checkSiteThemes,checkWorkspacePluginTheme} from './theme-check.mjs';
 const browsers={chromium,webkit},requested=process.argv[2];
 if(requested&&!Object.hasOwn(browsers,requested))throw new Error('Expected chromium or webkit');
 const origin=process.env.SITE_TEST_ORIGIN||'http://localhost:8090';
+async function checkEarlySearch(page){
+    const query='Manage sign-in plugins with i',input=page.locator('#search'),results=page.locator('#search-results');
+    const script=origin+'/assets/site.js',index=origin+'/en/search-index.json';
+    for(const action of ['clear','blur','search']){
+        // Hold the module, not the input, so the first keystrokes really precede initialization.
+        let release,requests=0;
+        const gate=new Promise(resolve=>{release=resolve;});
+        const hold=async route=>{await gate;await route.continue();};
+        const count=request=>{if(request.url()===index)requests++;};
+        page.on('request',count);
+        await page.route(script,hold);
+        try{
+            await page.goto(origin+'/en/downloads/',{waitUntil:'commit'});
+            await input.fill(query);
+            if(action==='clear')await input.clear();
+            if(action==='blur')await input.blur();
+            assert.equal(requests,0);
+            release();
+            await page.waitForLoadState('load');
+            assert.equal(await input.inputValue(),action==='clear'?'':query);
+            if(action==='search'){
+                await results.locator('a[href="/docs/chatgpt-login/en/"]').waitFor({timeout:5000});
+                assert.equal(requests,1);
+                await input.press('Escape');
+            }else assert.equal(requests,0);
+            assert.ok(await results.isHidden());
+        }finally{
+            release();
+            await page.unroute(script,hold);
+            page.off('request',count);
+        }
+    }
+}
 async function checkPublishedAssets(page){
     const manifest=await page.request.get(origin+'/downloads/cors-helper.json');
     assert.ok(manifest.ok());
@@ -70,6 +103,7 @@ try{
         const context=await browser.launchPersistentContext(join(profile,name),{...(checkPwa?{channel:'chromium'}:{}),headless:true,viewport:{width:1440,height:1000}}),page=await context.newPage(),errors=[];
         page.on('pageerror',error=>errors.push(error.message));
         try{
+            await checkEarlySearch(page);
             await checkSiteThemes(page,origin);
             await page.goto(origin+'/');await page.getByRole('heading',{name:/你的工具/}).waitFor();
             await page.screenshot({path:new URL(`../dist/site-screenshots/${name}-home.png`,import.meta.url).pathname,fullPage:true});
