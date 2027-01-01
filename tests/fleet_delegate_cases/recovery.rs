@@ -290,6 +290,12 @@ json.dump(d,sys.stdout)
             assert!(resumed.wait_with_output().unwrap().status.success());
             continue;
         }
+        // Hold the response until we have observed the in-flight request. A POST is
+        // neither a delivery nor proof that the worker has settled its budget.
+        let pending = status();
+        assert_eq!(pending["state"]["sent"], 1, "{case}: {pending}");
+        assert_eq!(pending["delivery"]["events"], json!([]));
+        assert_eq!(pending["budget"]["settled"], 0);
         if case == "offline" {
             // The child POST was read but its response was lost.
             drop(worker);
@@ -304,14 +310,12 @@ json.dump(d,sys.stdout)
             _ => "review",
         };
         let deadline = Instant::now() + Duration::from_secs(15);
-        let before = loop {
-            let state = status();
-            if state["state"][expected] == 1 {
-                break state;
-            }
-            assert!(Instant::now() < deadline, "{case}: {state}");
+        let mut before = pending;
+        while before["state"][expected] != 1 {
+            assert!(Instant::now() < deadline, "{case}: {before}");
             thread::sleep(Duration::from_millis(30));
-        };
+            before = status();
+        }
         if matches!(case, "revision_live" | "second_wave") {
             if case == "revision_live" {
                 assert_eq!(

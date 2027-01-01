@@ -283,6 +283,53 @@ mod tests {
         );
     }
     #[test]
+    fn only_the_local_console_can_reclaim_the_desktop_reserve() -> Result<()> {
+        // Exercise the actual process environment without changing other tests' cache paths.
+        const MODE: &str = "I_TEST_DESKTOP_RESERVE_MODE";
+        if let Ok(mode) = std::env::var(MODE) {
+            let cache = i_services::paths::AppPaths::desktop()?.cache_dir;
+            std::fs::create_dir(&cache)?;
+            let reserve = cache.join(storage::FILE);
+            let draft = cache.join("draft");
+            std::fs::write(&draft, "keep")?;
+            std::fs::write(&reserve, "not a reserve")?;
+            prepare();
+            assert!(!release());
+            assert_eq!(std::fs::read(&reserve)?, b"not a reserve");
+            std::fs::File::create(&reserve)?.set_len(EMERGENCY)?;
+            assert_eq!(release(), mode == "local");
+            assert_eq!(reserve.try_exists()?, mode != "local");
+            assert!(!release());
+            assert_eq!(std::fs::read(draft)?, b"keep");
+            return Ok(());
+        }
+        for mode in ["shared", "headless", "local"] {
+            let dir = tempfile::tempdir()?;
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .arg("only_the_local_console_can_reclaim_the_desktop_reserve")
+                .env(MODE, mode)
+                .env("HOME", dir.path())
+                .env("USERPROFILE", dir.path())
+                .env("I_CACHE_DIR", dir.path().join("cache"))
+                .env_remove("I_CONFIG_DIR")
+                .env_remove("I_DATA_DIR")
+                .env_remove("I_RUNTIME_DIR")
+                .env_remove("I_CONSOLE_SHARED_TASK")
+                .env_remove("I_CONSOLE_TOOL_DETAILS");
+            if mode != "headless" {
+                child.env("I_CONSOLE_TOOL_DETAILS", "1");
+            }
+            if mode == "shared" {
+                child.env("I_CONSOLE_SHARED_TASK", "1");
+            }
+            assert!(child.status()?.success(), "{mode}");
+            assert_eq!(std::fs::read(dir.path().join("cache/draft"))?, b"keep");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn emergency_reclaims_only_owned_reserve() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let other = dir.path().join("keep");

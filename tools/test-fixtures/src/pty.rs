@@ -13,6 +13,30 @@ fn pointer_row(drawn: &str, label: &str) -> Option<usize> {
 }
 
 #[cfg(unix)]
+fn latest_view(output: &str) -> &str {
+    // A single read can include both sides of the console's erase-to-end redraw.
+    output
+        .rsplit_once("\x1b[0J")
+        .map_or(output, |(_, view)| view)
+}
+
+#[cfg(unix)]
+#[test]
+fn summary_does_not_inherit_arguments_from_an_erased_view() {
+    let details = "Arguments:\r\nORIGINAL\r\n\x1b[3G";
+    let summary = "▾ [Changes] notes.txt\r\n+ REPLACED\r\n\x1b[3G";
+    let both = format!("{details}\r\x1b[0J{summary}");
+    assert!(!latest_view(&both).contains("Arguments:"));
+    assert_eq!(latest_view(&both), summary);
+    // A stale summary must not make an incomplete redraw look ready either.
+    let partial = format!("{both}\r\x1b[0J▾ [Changes] notes.txt");
+    assert!(!latest_view(&partial).contains("+ REPLACED"));
+    let leaked = format!("{both}\r\x1b[0J{details}{summary}");
+    assert!(latest_view(&leaked).contains("Arguments:"));
+    assert_eq!(latest_view(details), details);
+}
+
+#[cfg(unix)]
 #[test]
 fn pointer_waits_for_the_latest_rows_caret_across_pty_reads() {
     let first = "▸ Changes\r\n\x1b[3G";
@@ -777,23 +801,26 @@ printf 'Saved choice.\n'
         "{expanded}"
     );
     let summary = console.click(&expanded, "▸ Changes", 29, |text| {
+        let text = latest_view(text);
         text.contains("▾ [Changes] notes.txt")
             && text.contains("Changes: #1 notes.txt")
             && text.contains("- ORIGINAL")
-            && text.contains("+ REPLACED")
+            && pointer_row(text, "+ REPLACED").is_some()
     });
-    assert!(!summary.contains("Arguments:"), "{summary}");
+    assert!(!latest_view(&summary).contains("Arguments:"), "{summary}");
     let restored = console.expect(b"\x1b", |text| {
+        let text = latest_view(text);
         pointer_row(text, "▾ Step 3 · #1 edit").is_some() && text.contains("Arguments:")
     });
     let item = console.click(&restored, "▾ Step 3 · #1 edit", 5, |text| {
         text.contains("▸ #1 edit") && pointer_row(text, "▾ 1 tool call").is_some()
     });
     let compact = console.click(&item, "▾ 1 tool call", 3, |text| {
-        pointer_row(text, "▸ 1 tool call").is_some()
+        pointer_row(latest_view(text), "▸ 1 tool call").is_some()
     });
+    let visible = latest_view(&compact);
     assert!(
-        !compact.contains("ORIGINAL") && !compact.contains("Edited notes.txt"),
+        !visible.contains("ORIGINAL") && !visible.contains("Edited notes.txt"),
         "{compact}"
     );
     assert!(

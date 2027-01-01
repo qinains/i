@@ -10,10 +10,27 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def restore_binary(backup, installed, old_hash, new_hash):
+    # Windows can briefly deny replacement just after the reopened CLI exits.
+    # Only retry the rename, never an install, model request or session restore.
+    waits = (0.05, 0.15, 0.4)
+    for attempt in range(len(waits) + 1):
+        if digest(backup) != old_hash or digest(installed) != new_hash:
+            raise RuntimeError('rollback files changed; refusing replacement')
+        try:
+            backup.replace(installed)
+            return
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) not in (5, 32) or attempt == len(waits):
+                raise
+            time.sleep(waits[attempt])
 
 
 def exercise(old, new, root, server):
@@ -66,7 +83,7 @@ def exercise(old, new, root, server):
     # Never open newer session data with an older executable.
     state.rename(root / 'post-upgrade')
     snapshot.rename(state)
-    backup.replace(installed)
+    restore_binary(backup, installed, digest(old), digest(new))
     assert digest(installed) == digest(old)
     turn('rolled-back', original)
     print(f'PASS: {digest(old)[:12]} -> {digest(new)[:12]} -> restored; 4 local requests')
